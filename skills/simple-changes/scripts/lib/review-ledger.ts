@@ -14,14 +14,17 @@ import { spawnSync } from "bun";
 import {
   type AuthoringEffort,
   type AuthoringSidecar,
+  type CapDecisionSetting,
   canonicalModelId,
   EFFORT_LEVELS,
+  FAST_CAPABLE,
   higherEffort,
   isHarnessId,
   isModelName,
   MODEL_ID_REQUIRED,
   MOST_CAPABLE,
   type RepositoryAuthoring,
+  type ResolvedCapDecider,
   type ResolvedReviewLoop,
   type ReviewEscalationTrigger,
   resolveRepositoryAuthoring,
@@ -51,6 +54,7 @@ import { captureInventory, locateRepository } from "./inventory.ts";
 import {
   type LoopLockWait,
   loopLockPath,
+  readControllerBinding,
   readLeaseFromCommonDirectory,
   withLoopStateLockBounded,
 } from "./loop-lease-core.ts";
@@ -84,6 +88,9 @@ import {
 // ledger holding extensions in JSON this runtime would respell reads as
 // malformed; one that differs only in spacing reads, but is never replaced;
 // and no write drops or changes an extensions object already in the file.
+// The one exception is the root's `capDecisions`, the round-cap decisions:
+// this runtime reads it and appends to it, keeping every recorded decision
+// and every other root member exactly.
 
 type Environment = Record<string, string | undefined>;
 
@@ -289,6 +296,13 @@ export interface ReviewerProposalEvidence {
 
 export interface ReviewerResolution {
   adversarial: boolean;
+  // Who decides at the round cap (`review.extensions.capDecider`); null
+  // under `ask`.
+  capDecider: ResolvedCapDecider | null;
+  capDecision: CapDecisionSetting;
+  // The proposal's recorded round-cap decisions, oldest first; empty before
+  // a proposal is named.
+  capDecisions: CapDecisionRecord[];
   effort: AuthoringEffort | null;
   effortSource: "configured" | "escalation" | null;
   harness: string | null;
@@ -316,6 +330,69 @@ export interface ReviewLoopStatus {
   // should-fix finding without a clean result: ask the user how to proceed.
   roundCap: "reached" | "not-reached" | "off";
   roundsSinceEscalation: number;
+}
+
+/**
+ * The rubric clause a round-cap decision rests on (references/review-and-
+ * merge.md, "Review rounds"). Findings inside the change's goal are part of
+ * the work; only findings outside it may ship with issues filed; the ask
+ * clauses send the question to the user.
+ */
+export type CapDecisionClause =
+  | "inside-goal"
+  | "root-cause"
+  | "outside-goal"
+  | "blocking-open"
+  | "wider-scope"
+  | "redesign-failed"
+  | "not-confident";
+
+/** What the decider chose; `redesign` happens at most once per proposal. */
+export type CapDecisionOutcome =
+  | "fix"
+  | "redesign"
+  | "ship-with-issues"
+  | "ask-user";
+
+/** The outcomes each clause allows. */
+export const CAP_DECISION_CLAUSES: Readonly<
+  Record<CapDecisionClause, readonly CapDecisionOutcome[]>
+> = {
+  "blocking-open": ["ask-user"],
+  "inside-goal": ["fix", "redesign"],
+  "not-confident": ["ask-user"],
+  "outside-goal": ["ship-with-issues"],
+  "redesign-failed": ["ask-user"],
+  "root-cause": ["fix", "redesign"],
+  "wider-scope": ["ask-user"],
+};
+
+/**
+ * One round-cap decision, kept under the ledger root's
+ * `extensions.capDecisions` by proposal id: a runtime that ignores it asks
+ * the user at the cap, which is stricter, so 0.32.0 and 0.33.0 keep reading
+ * and writing the ledger. Records are only ever appended.
+ */
+export interface CapDecisionRecord {
+  clause: CapDecisionClause;
+  // The deciding instance as it reported itself; `agent` is the model ID
+  // that actually ran.
+  decider: RuntimeIdentity;
+  decisionId: string;
+  effort: AuthoringEffort;
+  /** Members a newer runtime recorded; kept on every write and never read. */
+  extensions?: RecordExtensions;
+  headRevision: string;
+  outcome: CapDecisionOutcome;
+  // One line the user reads, with the override.
+  reason: string;
+  recordedAt: string;
+  // The executing identity that recorded it: the run's controller.
+  recordedBy: RuntimeIdentity;
+  // The configured decider (the model may be a sentinel).
+  requested: { effort: AuthoringEffort; harness: string; model: string };
+  // The review round the decision answers: the proposal's latest round.
+  roundAttemptId: string;
 }
 
 /** Proof that the caller holds the loop lock; writers refuse without it. */
@@ -1135,6 +1212,179 @@ export const validateReviewLedger = (
 };
 
 // ---------------------------------------------------------------------------
+// Round-cap decisions under the ledger root's extensions
+
+const CAP_DECISIONS_KEY = "capDecisions";
+const CAP_DECISION_KEYS = [
+  "clause",
+  "decider",
+  "decisionId",
+  "effort",
+  "headRevision",
+  "outcome",
+  "reason",
+  "recordedAt",
+  "recordedBy",
+  "requested",
+  "roundAttemptId",
+];
+
+const isCapDecisionClause = (value: unknown): value is CapDecisionClause =>
+  typeof value === "string" && Object.hasOwn(CAP_DECISION_CLAUSES, value);
+
+const checkIdentityRecord = (
+  checker: Checker,
+  value: unknown,
+  path: string
+): void => {
+  if (checker.object(value, path)) {
+    checker.keys(value, IDENTITY_KEYS, path);
+    checker.identity(value, path);
+  }
+};
+
+const checkCapDecision = (
+  checker: Checker,
+  value: unknown,
+  path: string
+): void => {
+  if (!checker.object(value, path)) {
+    return;
+  }
+  checker.keys(value, CAP_DECISION_KEYS, path, true);
+  checker.check(
+    isUuid(value.decisionId),
+    `${path}.decisionId`,
+    "must be a UUID"
+  );
+  checker.check(
+    isUuid(value.roundAttemptId),
+    `${path}.roundAttemptId`,
+    "must be a UUID"
+  );
+  checker.check(
+    isCommitSha(value.headRevision),
+    `${path}.headRevision`,
+    "must be a full SHA"
+  );
+  checkIdentityRecord(checker, value.decider, `${path}.decider`);
+  checkIdentityRecord(checker, value.recordedBy, `${path}.recordedBy`);
+  checkRequested(checker, value.requested, `${path}.requested`);
+  checker.check(isEffort(value.effort), `${path}.effort`, "is invalid");
+  const { clause } = value;
+  checker.check(
+    isCapDecisionClause(clause),
+    `${path}.clause`,
+    `must be one of ${Object.keys(CAP_DECISION_CLAUSES).join(", ")}`
+  );
+  checker.check(
+    isCapDecisionClause(clause) &&
+      (CAP_DECISION_CLAUSES[clause] as readonly unknown[]).includes(
+        value.outcome
+      ),
+    `${path}.outcome`,
+    "must be an outcome its clause allows"
+  );
+  checker.check(
+    isText(value.reason, REASON_LIMIT),
+    `${path}.reason`,
+    `must be one line of at most ${REASON_LIMIT} characters`
+  );
+  checker.check(
+    isTimestamp(value.recordedAt),
+    `${path}.recordedAt`,
+    "must be a date-time"
+  );
+};
+
+export interface CapDecisionsState {
+  decisions: Record<string, CapDecisionRecord[]>;
+  // Non-empty when the member exists but this runtime cannot read it; then
+  // no decision counts and none can be recorded until the owner repairs it.
+  errors: string[];
+}
+
+/**
+ * The round-cap decisions a ledger holds. The rest of the ledger never
+ * depends on them, so an unreadable member is reported here and leaves the
+ * ledger readable: no decision counts, which asks the user, as a runtime
+ * that ignores the member does.
+ */
+export const readCapDecisions = (ledger: ReviewLedger): CapDecisionsState => {
+  const root = ledger.extensions;
+  if (!(isRecord(root) && Object.hasOwn(root, CAP_DECISIONS_KEY))) {
+    return { decisions: {}, errors: [] };
+  }
+  const value = root[CAP_DECISIONS_KEY];
+  const path = `ledger.${EXTENSIONS_KEY}.${CAP_DECISIONS_KEY}`;
+  const checker = new Checker();
+  if (checker.object(value, path)) {
+    const decisionIds = new Set<string>();
+    for (const [proposalId, list] of Object.entries(value)) {
+      const listPath = `${path}.${proposalId}`;
+      checker.check(isProposalId(proposalId), listPath, "is not a proposal id");
+      if (!Array.isArray(list) || list.length === 0) {
+        checker.check(false, listPath, "must be a non-empty array");
+        continue;
+      }
+      const rounds = new Set<unknown>();
+      for (const [index, entry] of list.entries()) {
+        const entryPath = `${listPath}[${index}]`;
+        checkCapDecision(checker, entry, entryPath);
+        const record = entry as Partial<CapDecisionRecord> | null;
+        checker.check(
+          !decisionIds.has(String(record?.decisionId)),
+          `${entryPath}.decisionId`,
+          "repeats a decision id"
+        );
+        checker.check(
+          !rounds.has(record?.roundAttemptId),
+          `${entryPath}.roundAttemptId`,
+          "repeats a round already decided"
+        );
+        decisionIds.add(String(record?.decisionId));
+        rounds.add(record?.roundAttemptId);
+      }
+    }
+  }
+  return checker.errors.length > 0
+    ? { decisions: {}, errors: checker.errors }
+    : {
+        decisions: value as Record<string, CapDecisionRecord[]>,
+        errors: [],
+      };
+};
+
+// The decisions under the ledger root's extensions by decision id, when the
+// member is a map of lists whose records each carry a distinct UUID; null
+// otherwise, and then the root extensions object is kept whole.
+const appendedDecisions = (
+  root: RecordExtensions
+): Map<string, { path: string; text: string }> | null => {
+  const value = root[CAP_DECISIONS_KEY];
+  if (!isRecord(value)) {
+    return null;
+  }
+  const found = new Map<string, { path: string; text: string }>();
+  for (const [proposalId, list] of Object.entries(value)) {
+    if (!Array.isArray(list)) {
+      return null;
+    }
+    for (const [index, entry] of list.entries()) {
+      const id = isRecord(entry) ? entry.decisionId : undefined;
+      if (!isUuid(id) || found.has(id)) {
+        return null;
+      }
+      found.set(id, {
+        path: `ledger.${EXTENSIONS_KEY}.${CAP_DECISIONS_KEY}.${proposalId}[${index}]`,
+        text: JSON.stringify(entry),
+      });
+    }
+  }
+  return found;
+};
+
+// ---------------------------------------------------------------------------
 // Reading, locking, and atomic writes
 
 export const reviewLedgerPath = (commonGitDirectory: string): string =>
@@ -1285,7 +1535,25 @@ const extensionsByRecord = (
       });
     }
   };
-  note("ledger", "ledger", ledger);
+  // The root keeps every member exactly, except that this runtime appends
+  // round-cap decisions to its own: each recorded decision is kept exactly,
+  // and the rest of the root object is compared without that member.
+  const root = ledger.extensions;
+  const decisions = root ? appendedDecisions(root) : null;
+  if (root && decisions) {
+    const rest = Object.fromEntries(
+      Object.entries(root).filter(([key]) => key !== CAP_DECISIONS_KEY)
+    );
+    found.set("ledger", {
+      path: `ledger.${EXTENSIONS_KEY}`,
+      text: JSON.stringify(rest),
+    });
+    for (const [id, decision] of decisions) {
+      found.set(JSON.stringify(["capDecision", id]), decision);
+    }
+  } else {
+    note("ledger", "ledger", ledger);
+  }
   for (const [commit, list] of Object.entries(ledger.attestations)) {
     for (const [index, entry] of list.entries()) {
       note(
@@ -1318,7 +1586,8 @@ const extensionsByRecord = (
 
 /**
  * The writer's own boundary: a write replaces the file only when that keeps
- * every `extensions` object in it byte for byte. It refuses to replace a
+ * every `extensions` object in it byte for byte, the root's apart from the
+ * round-cap decisions appended to it, each of which is kept exactly. It refuses to replace a
  * malformed ledger, which it could not read back, a ledger holding
  * extensions whose text is not exactly what `serializeLedger` writes (other
  * spacing; a reader already refuses other spellings), and a new ledger that
@@ -2435,6 +2704,77 @@ export const escalatedEffort = (
 };
 
 /**
+ * A review that carries evidence, and so is a round: findings, accepted or
+ * not, or an accepted clean result. A failed review and a clean review the
+ * gate rejected carry none.
+ */
+const isReviewRound = (
+  attempt: Pick<ReviewAttempt, "accepted" | "verdict">
+): boolean =>
+  attempt.verdict === "findings" ||
+  (attempt.verdict === "clean" && attempt.accepted);
+
+/** The proposal's latest round, which a round-cap decision answers. */
+export const latestReviewRound = <
+  T extends Pick<ReviewAttempt, "accepted" | "verdict">,
+>(
+  attempts: readonly T[]
+): T | null => attempts.filter(isReviewRound).at(-1) ?? null;
+
+/** What a reached round cap asks for under the round-cap setting. */
+export interface CapStep {
+  decider: ResolvedCapDecider | null;
+  // The decision recorded for the proposal's latest round, if any.
+  decision: CapDecisionRecord | null;
+  // Why no decision can be made or trusted here; then the user is asked.
+  problem: string | null;
+  setting: CapDecisionSetting;
+}
+
+const ASK_AT_CAP =
+  "ask the user whether to ship with the open findings filed as issues, change the design, or keep reviewing";
+
+const OUTCOME_STEPS: Record<Exclude<CapDecisionOutcome, "ask-user">, string> = {
+  fix: "fix the open findings and review again",
+  redesign: "change the design as decided and review again",
+  "ship-with-issues":
+    "file the open findings as issues, under the authority the run already has to open proposals on this provider (otherwise list them in the report), tell the reviewer they are deferred, and review again, since approval still needs a clean review",
+};
+
+const deciderModel = (decider: ResolvedCapDecider): string => {
+  if (decider.model === FAST_CAPABLE) {
+    return "its fastest model that is still strong at reasoning";
+  }
+  return decider.model === MOST_CAPABLE
+    ? "its most capable model"
+    : decider.model;
+};
+
+/**
+ * The round-cap step: ask the user under `ask`, or when a `decide` cannot
+ * be carried out; otherwise carry out the recorded decision, or start the
+ * decider that makes it. A decision never grants authority or skips a
+ * review.
+ */
+const capMessage = (counted: string, cap: CapStep | undefined): string => {
+  if (!cap || cap.setting === "ask") {
+    return `${counted}: stop and ${ASK_AT_CAP}.`;
+  }
+  if (cap.problem) {
+    return `${counted}. The round-cap decision is decide, but ${cap.problem}: stop and ${ASK_AT_CAP}.`;
+  }
+  const { decision } = cap;
+  if (decision) {
+    const by = `by ${decision.decider.agent ?? "an unreported model"} in ${decision.decider.harness ?? "an unreported harness"}`;
+    return decision.outcome === "ask-user"
+      ? `${counted}. Decision ${decision.decisionId} for this round (${decision.clause}, ${by}) is to ${ASK_AT_CAP}.`
+      : `${counted}. Decision ${decision.decisionId} for this round (${decision.clause}, ${by}): ${OUTCOME_STEPS[decision.outcome]}. Carry it out in this turn and tell the user why, with a one-line override; the next round past the cap needs a fresh decision.`;
+  }
+  const decider = cap.decider as ResolvedCapDecider;
+  return `${counted}. The round-cap decision is decide: start a fresh agent instance in ${decider.harness} running ${deciderModel(decider)} at ${decider.effort} effort, one that wrote none of this proposal's commits and is not this run's controller. Brief it with the change's goal (the user's request and the proposal's purpose), the open findings with their severities, a summary of the diff, the repository's threat model when it has one, and the rubric in references/review-and-merge.md ("Review rounds"). Record its answer with \`proposal record-decision\`, naming the model ID it ran, carry it out in this turn, and tell the user why, with a one-line override. It grants no push, merge, deploy, migration, or install authority and never skips a review.`;
+};
+
+/**
  * The loop since the proposal's last accepted clean review, over its rounds
  * in the order the ledger recorded them, which appends each attempt; a
  * timestamp is never used to reorder them. A round is a review that carries
@@ -2446,13 +2786,10 @@ export const escalatedEffort = (
  */
 export const reviewLoopStatus = (
   attempts: readonly (GradedAttempt & Pick<ReviewAttempt, "accepted">)[],
-  loop: ResolvedReviewLoop
+  loop: ResolvedReviewLoop,
+  cap?: CapStep
 ): ReviewLoopStatus => {
-  const rounds = attempts.filter(
-    (attempt) =>
-      attempt.verdict === "findings" ||
-      (attempt.verdict === "clean" && attempt.accepted)
-  );
+  const rounds = attempts.filter(isReviewRound);
   let lastClean = -1;
   for (const [index, attempt] of rounds.entries()) {
     if (attempt.verdict === "clean") {
@@ -2486,7 +2823,10 @@ export const reviewLoopStatus = (
   const messages: string[] = [];
   if (roundCap === "reached") {
     messages.push(
-      `${sinceEscalation} review round(s) ran after the first ${kind} without a clean result: stop and ask the user whether to ship with the open findings filed as issues, change the design, or keep reviewing.`
+      capMessage(
+        `${sinceEscalation} review round(s) ran after the first ${kind} without a clean result`,
+        cap
+      )
     );
   }
   if (convergenceCheck === "due") {
@@ -2647,6 +2987,7 @@ const verifiedEvidence = (
 ): {
   attempts: ReviewAttempt[];
   authors: Attestation[];
+  decisions: CapDecisionsState;
   evidence: ReviewerProposalEvidence;
   failure: ReviewerReason | null;
 } => {
@@ -2664,13 +3005,26 @@ const verifiedEvidence = (
     unattributed: [],
   };
   if (state.reason) {
-    return { attempts: [], authors: [], evidence, failure: state.reason };
+    return {
+      attempts: [],
+      authors: [],
+      decisions: { decisions: {}, errors: [] },
+      evidence,
+      failure: state.reason,
+    };
   }
   const proposal = ownValue(state.ledger.proposals, proposalId);
   const record = proposal ? ownValue(proposal.heads, head) : undefined;
   const attempts = proposal?.attempts ?? [];
+  const decisions = readCapDecisions(state.ledger);
   if (!record) {
-    return { attempts, authors: [], evidence, failure: "authors-not-recorded" };
+    return {
+      attempts,
+      authors: [],
+      decisions,
+      evidence,
+      failure: "authors-not-recorded",
+    };
   }
   const coverage = headCoverage(state.ledger, record.commits);
   const decision = coverageDecision(record, coverage);
@@ -2689,8 +3043,45 @@ const verifiedEvidence = (
   return {
     attempts,
     authors: uniqueAuthors(coverage),
+    decisions,
     evidence,
     failure: decision.covered ? null : "coverage-incomplete",
+  };
+};
+
+// The cap step for a proposal: the recorded decision for its latest round,
+// or why a `decide` cannot be carried out.
+const capStepFor = (
+  authoring: RepositoryAuthoring,
+  proposalId: string,
+  verified: { attempts: ReviewAttempt[]; decisions: CapDecisionsState }
+): { decisions: CapDecisionRecord[]; step: CapStep } => {
+  const cap = authoring.capDecision;
+  const decisions =
+    ownValue(verified.decisions.decisions, proposalId) ?? ([] as const);
+  const round = latestReviewRound(verified.attempts);
+  let problem: string | null = null;
+  if (cap.setting === "decide") {
+    if (cap.problems.length > 0) {
+      problem = `its settings cannot be read (${cap.problems.join("; ")})`;
+    } else if (verified.decisions.errors.length > 0) {
+      problem = `the recorded decisions cannot be read (${verified.decisions.errors.join("; ")}); ask the owner to repair the ledger`;
+    } else if (cap.decider?.status === "unresolved") {
+      problem =
+        "no decider agent can be resolved; record capDecider with setup --authoring";
+    }
+  }
+  return {
+    decisions: [...decisions],
+    step: {
+      decider: cap.decider,
+      decision:
+        decisions.find(
+          (entry) => round !== null && entry.roundAttemptId === round.attemptId
+        ) ?? null,
+      problem,
+      setting: cap.setting,
+    },
   };
 };
 
@@ -2728,6 +3119,9 @@ export const resolveReviewer = (input: {
   const mode = target === null ? "provisional" : "verified";
   const resolution: ReviewerResolution = {
     adversarial: review.adversarial,
+    capDecider: input.authoring.capDecision.decider,
+    capDecision: input.authoring.capDecision.setting,
+    capDecisions: [],
     effort: null,
     effortSource: null,
     harness: null,
@@ -2758,8 +3152,14 @@ export const resolveReviewer = (input: {
     verified?.attempts ?? [],
     review.reviewLoop.escalateOn
   );
-  if (verified) {
-    resolution.loop = reviewLoopStatus(verified.attempts, review.reviewLoop);
+  if (verified && target) {
+    const cap = capStepFor(input.authoring, target.proposalId, verified);
+    resolution.capDecisions = cap.decisions;
+    resolution.loop = reviewLoopStatus(
+      verified.attempts,
+      review.reviewLoop,
+      cap.step
+    );
   }
   resolution.effort = effort.effort;
   resolution.effortSource = effort.effortSource;
@@ -4369,6 +4769,438 @@ export const recordReviewAttempt = (
         },
         disclosure: reviewDisclosure(attempt),
         ledgerPath,
+        status: "recorded" as const,
+      };
+    },
+    input.lockWait
+  );
+};
+
+// ---------------------------------------------------------------------------
+// proposal record-decision
+
+export interface RecordCapDecisionInput extends ExecutingIdentityInput {
+  /** Resolved from the primary checkout's sidecars when omitted. */
+  authoring?: Pick<
+    RepositoryAuthoring,
+    "capDecision" | "effective" | "repairRequired"
+  >;
+  decisionId: string;
+  head: string;
+  lockWait?: LoopLockWait;
+  proposalId: string;
+  /** The parsed `--receipt` JSON with the decider's answer. */
+  receipt: unknown;
+  repositoryPath: string;
+  /** The validated `--authoring-request`; it can only turn decide into ask. */
+  request?: AuthoringSidecar;
+}
+
+export interface RecordCapDecisionResult {
+  decision: CapDecisionRecord;
+  // Set when the decider ran somewhere other than the configured target.
+  disclosure: string | null;
+  ledgerPath: string;
+  // What the controller does next.
+  next: string;
+  status: "recorded" | "unchanged";
+}
+
+type CapDecisionPayload = Pick<
+  CapDecisionRecord,
+  "clause" | "decider" | "effort" | "outcome" | "reason"
+>;
+
+const CAP_DECISION_RECEIPT_KEYS = [
+  "clause",
+  "decider",
+  "effort",
+  "outcome",
+  "reason",
+];
+
+const parseCapDecisionReceipt = (receipt: unknown): CapDecisionPayload => {
+  const checker = new Checker();
+  if (!checker.object(receipt, "receipt")) {
+    throw new SimpleChangesError(
+      "The record-decision receipt must be a JSON object.",
+      EXIT_CODES.validation
+    );
+  }
+  checker.keys(receipt, CAP_DECISION_RECEIPT_KEYS, "receipt");
+  const sample: Record<string, unknown> = {
+    ...receipt,
+    decisionId: randomUUID(),
+    headRevision: "0".repeat(40),
+    recordedAt: new Date().toISOString(),
+    recordedBy: { agent: null, harness: null, instance: null, session: null },
+    requested: { effort: "medium", harness: "unknown", model: FAST_CAPABLE },
+    roundAttemptId: randomUUID(),
+  };
+  checkCapDecision(checker, sample, "receipt");
+  if (checker.errors.length > 0) {
+    throw new SimpleChangesError(
+      `Invalid record-decision receipt: ${checker.errors.join("; ")}`,
+      EXIT_CODES.validation
+    );
+  }
+  const decider = receipt.decider as Record<string, unknown>;
+  return {
+    clause: receipt.clause as CapDecisionClause,
+    decider: {
+      agent: decider.agent as string | null,
+      harness: decider.harness as string | null,
+      instance: decider.instance as string | null,
+      session: decider.session as string | null,
+    },
+    effort: receipt.effort as AuthoringEffort,
+    outcome: receipt.outcome as CapDecisionOutcome,
+    reason: (receipt.reason as string).trim(),
+  };
+};
+
+const capDecisionKey = (
+  record: Pick<CapDecisionRecord, "headRevision" | keyof CapDecisionPayload>,
+  proposalId: string
+): string =>
+  JSON.stringify([
+    proposalId,
+    record.headRevision,
+    record.clause,
+    record.outcome,
+    record.reason,
+    record.effort,
+    IDENTITY_KEYS.map((key) => record.decider[key]),
+  ]);
+
+const refuseDecision = (code: string, message: string): never => {
+  throw new SimpleChangesError(`${code}: ${message}`, EXIT_CODES.validation);
+};
+
+/**
+ * The independence a decision needs: the decider is a different agent
+ * instance from every recorded author of the head (the effective authors
+ * must show an instance or session to compare), from the executing instance
+ * that records it, and from the controller session the run's lease binds.
+ * The rule is executor independence, the reviewer's.
+ */
+const assertDeciderIndependent = (
+  decider: RuntimeIdentity,
+  coverage: HeadCoverage,
+  controllers: readonly RuntimeIdentity[]
+): void => {
+  if (
+    uniqueAuthors(coverage, coverage.recordedAuthors).some(
+      (author) => executorIndependence(decider, author) === "same"
+    )
+  ) {
+    refuseDecision(
+      "decider-is-author",
+      "the decider is an author of this head; start a fresh instance that wrote none of it."
+    );
+  }
+  if (
+    controllers.some(
+      (controller) => executorIndependence(decider, controller) === "same"
+    )
+  ) {
+    refuseDecision(
+      "decider-is-controller",
+      "the decider is the instance recording the decision or the run's controller; start a fresh instance, and record its answer from the controller."
+    );
+  }
+  if (
+    [...uniqueAuthors(coverage), ...controllers].some(
+      (other) => executorIndependence(decider, other) === "unknown"
+    )
+  ) {
+    refuseDecision(
+      "independence-unproven",
+      "the decider, an author, or the recording controller reports neither an instance nor a session to compare; record the decider's instance, and pass --instance when the controller and decider share a session."
+    );
+  }
+};
+
+// The controller identities a decider must differ from: the executing one,
+// and the session the run's lease binds, when there is one.
+const controllerIdentities = (
+  commonGitDirectory: string,
+  recorder: RuntimeIdentity
+): RuntimeIdentity[] => {
+  const lease = readLeaseFromCommonDirectory(commonGitDirectory);
+  const session = lease ? readControllerBinding(lease)?.session : null;
+  return session
+    ? [
+        recorder,
+        {
+          agent: null,
+          harness: session.harness,
+          instance: null,
+          session: session.sessionId,
+        },
+      ]
+    : [recorder];
+};
+
+const FIRST_LETTER = /^./u;
+
+const decisionNext = (decision: CapDecisionRecord): string =>
+  decision.outcome === "ask-user"
+    ? `The decider says to ask: ${ASK_AT_CAP}.`
+    : `${OUTCOME_STEPS[decision.outcome].replace(FIRST_LETTER, (first) => first.toUpperCase())} in this turn, and tell the user in one line why, with the override (for example: "${decision.reason}"). The decision grants no push, merge, deploy, migration, or install authority and skips no review.`;
+
+// A retry of a recorded decision id: unchanged when the payload is the same,
+// refused when it differs. Null for a new id.
+const priorDecision = (
+  state: CapDecisionsState,
+  decisionId: string,
+  key: string
+): CapDecisionRecord | null => {
+  for (const [proposalId, list] of Object.entries(state.decisions)) {
+    const entry = list.find((item) => item.decisionId === decisionId);
+    if (entry) {
+      if (capDecisionKey(entry, proposalId) !== key) {
+        refuseDecision(
+          "decision-conflict",
+          `decision ${decisionId} is already recorded with a different payload; use a new decision id.`
+        );
+      }
+      return entry;
+    }
+  }
+  return null;
+};
+
+// The setting in force must be `decide` with a decider this runtime can
+// resolve; anything else asks the user.
+const requireDecider = (
+  authoring: Pick<RepositoryAuthoring, "capDecision" | "repairRequired">
+): ResolvedCapDecider => {
+  const { capDecision } = authoring;
+  if (authoring.repairRequired) {
+    refuseDecision(
+      "authoring-repair",
+      "an authoring sidecar is malformed; ask the owner to repair it, and ask the user meanwhile."
+    );
+  }
+  if (capDecision.setting !== "decide" || capDecision.decider === null) {
+    return refuseDecision(
+      "cap-decision-ask",
+      `the round-cap decision is ask (${capDecision.source.capDecision}); ${ASK_AT_CAP}.`
+    );
+  }
+  if (
+    capDecision.problems.length > 0 ||
+    capDecision.decider.status === "unresolved"
+  ) {
+    refuseDecision(
+      "decider-unresolved",
+      `no decider can be resolved${capDecision.problems.length > 0 ? ` (${capDecision.problems.join("; ")})` : ""}; ${ASK_AT_CAP}.`
+    );
+  }
+  return capDecision.decider;
+};
+
+// The round the decision answers: the latest one of the proposal's latest
+// recorded head, at a reached cap, not yet decided, with complete coverage.
+const decidableRound = (
+  ledger: ReviewLedger,
+  decisions: readonly CapDecisionRecord[],
+  input: {
+    head: string;
+    loop: ResolvedReviewLoop;
+    proposalId: string;
+  }
+): { coverage: HeadCoverage; round: ReviewAttempt } => {
+  const proposal = ownValue(ledger.proposals, input.proposalId);
+  const head = proposal ? ownValue(proposal.heads, input.head) : undefined;
+  if (!(proposal && head)) {
+    return refuseDecision(
+      "authors-not-recorded",
+      `run proposal record-authors for ${input.proposalId} at ${input.head} first.`
+    );
+  }
+  if (latestRecordedHead(proposal) !== input.head) {
+    refuseDecision(
+      "stale-head",
+      `${input.head} is not the latest head recorded for ${input.proposalId}.`
+    );
+  }
+  const round = latestReviewRound(proposal.attempts);
+  if (
+    round === null ||
+    reviewLoopStatus(proposal.attempts, input.loop).roundCap !== "reached"
+  ) {
+    return refuseDecision(
+      "round-cap-not-reached",
+      "the round cap is not reached; findings inside the change's goal are fixed without a decision."
+    );
+  }
+  const decided = decisions.find(
+    (entry) => entry.roundAttemptId === round.attemptId
+  );
+  if (decided) {
+    refuseDecision(
+      "decision-conflict",
+      `round ${round.attemptId} already has decision ${decided.decisionId}; the next round past the cap gets its own.`
+    );
+  }
+  const coverage = headCoverage(ledger, head.commits);
+  if (!coverageDecision(head, coverage).covered) {
+    refuseDecision(
+      "coverage-incomplete",
+      "the head's authors are not fully recorded or waived, so the decider's independence cannot be checked."
+    );
+  }
+  return { coverage, round };
+};
+
+// The rubric's limits the ledger can check: never ship past a blocking or
+// ungraded finding (a reached cap means the latest round reported
+// findings), and one automatic redesign per proposal.
+const assertWithinRubric = (
+  payload: CapDecisionPayload,
+  round: ReviewAttempt,
+  decisions: readonly CapDecisionRecord[]
+): void => {
+  if (
+    payload.outcome === "ship-with-issues" &&
+    (round.severities === undefined || round.severities.blocking > 0)
+  ) {
+    refuseDecision(
+      "blocking-open",
+      "shipping would leave a blocking or ungraded finding open; the rubric sends that to the user."
+    );
+  }
+  if (
+    payload.outcome === "redesign" &&
+    decisions.some((entry) => entry.outcome === "redesign")
+  ) {
+    refuseDecision(
+      "redesign-already-chosen",
+      "this proposal already had its one automatic redesign; ask the user."
+    );
+  }
+};
+
+const appendDecision = (
+  ledger: ReviewLedger,
+  proposalId: string,
+  decision: CapDecisionRecord
+): void => {
+  ledger.extensions ??= {};
+  const root = ledger.extensions;
+  const lists = (root[CAP_DECISIONS_KEY] ?? {}) as Record<
+    string,
+    CapDecisionRecord[]
+  >;
+  lists[proposalId] = [...(ownValue(lists, proposalId) ?? []), decision];
+  root[CAP_DECISIONS_KEY] = lists;
+};
+
+/**
+ * `proposal record-decision`: records the round-cap decision a fresh agent
+ * instance made, in the ledger root's `extensions.capDecisions`. It is
+ * accepted only under `capDecision: "decide"` (a request may turn that into
+ * `ask`), when the proposal's latest recorded head is the one named, its
+ * round cap is reached, its coverage is complete or waived, and the decider
+ * is independent of every author and of the controller and reported the
+ * model ID it ran. A decision that would ship with a blocking or ungraded
+ * finding open, or a second automatic redesign, is refused: those go to the
+ * user. One decision per round; idempotent on `decisionId`.
+ */
+export const recordCapDecision = (
+  input: RecordCapDecisionInput
+): RecordCapDecisionResult => {
+  const proposalId = requireProposalId(input.proposalId);
+  const decisionId = input.decisionId.trim().toLowerCase();
+  if (!isUuid(decisionId)) {
+    throw new SimpleChangesError(
+      "--decision-id must be a UUID.",
+      EXIT_CODES.usage
+    );
+  }
+  const payload = parseCapDecisionReceipt(input.receipt);
+  const recorder = executingIdentity(input, "proposal record-decision");
+  const cwd = input.repositoryPath;
+  const { commonGitDirectory } = locateRepository(cwd).repository;
+  const ledgerPath = reviewLedgerPath(commonGitDirectory);
+  return withLedgerTransaction(
+    commonGitDirectory,
+    "proposal record-decision",
+    (ledger) => {
+      // Read under the loop lock, like record-review's settings.
+      const authoring =
+        input.authoring ??
+        resolveRepositoryAuthoring(primaryCheckoutOf(cwd), {
+          ...(input.request === undefined ? {} : { request: input.request }),
+        });
+      const head = resolveCommit(cwd, input.head, "--head");
+      const state = readCapDecisions(ledger);
+      if (state.errors.length > 0) {
+        refuseDecision(
+          "cap-decisions-unreadable",
+          `the recorded decisions cannot be read (${state.errors.join("; ")}); ask the owner to repair the ledger.`
+        );
+      }
+      const prior = priorDecision(
+        state,
+        decisionId,
+        capDecisionKey({ ...payload, headRevision: head }, proposalId)
+      );
+      if (prior) {
+        return {
+          decision: prior,
+          disclosure: null,
+          ledgerPath,
+          next: decisionNext(prior),
+          status: "unchanged" as const,
+        };
+      }
+      const decider = requireDecider(authoring);
+      const decisions = ownValue(state.decisions, proposalId) ?? [];
+      const { coverage, round } = decidableRound(ledger, decisions, {
+        head,
+        loop: authoring.effective.review.reviewLoop,
+        proposalId,
+      });
+      if (
+        reportedHarness(payload.decider.harness) === null ||
+        reportedModelId(payload.decider.agent) === null
+      ) {
+        refuseDecision(
+          "decider-identity-missing",
+          `the decider must report its harness and the model ID it ran. ${MODEL_ID_REQUIRED}`
+        );
+      }
+      assertDeciderIndependent(
+        payload.decider,
+        coverage,
+        controllerIdentities(commonGitDirectory, recorder.identity)
+      );
+      assertWithinRubric(payload, round, decisions);
+      const decision: CapDecisionRecord = {
+        ...payload,
+        decisionId,
+        headRevision: head,
+        recordedAt: new Date().toISOString(),
+        recordedBy: recorder.identity,
+        requested: {
+          effort: decider.effort,
+          harness: decider.harness,
+          model: decider.model,
+        },
+        roundAttemptId: round.attemptId,
+      };
+      appendDecision(ledger, proposalId, decision);
+      return {
+        decision,
+        disclosure:
+          payload.decider.harness === decider.harness
+            ? null
+            : `Configured ${decider.model} in ${decider.harness}; the decider reported ${payload.decider.agent} in ${payload.decider.harness}.`,
+        ledgerPath,
+        next: decisionNext(decision),
         status: "recorded" as const,
       };
     },

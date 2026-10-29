@@ -63,6 +63,12 @@ export const EFFORT_LEVELS: readonly AuthoringEffort[] = [
 ];
 export const DEFAULT_EFFORT: AuthoringEffort = "xhigh";
 export const MOST_CAPABLE = "most-capable";
+// The fastest model the target agent reports that is still strong at
+// reasoning, resolved at run time like `most-capable`; the round-cap decider
+// uses it, and the decision records the model ID that actually ran.
+export const FAST_CAPABLE = "fast-capable";
+// Planning targets the agent resolves at run time; never a model ID.
+export const MODEL_SENTINELS: readonly string[] = [MOST_CAPABLE, FAST_CAPABLE];
 export const RUNNING_HARNESS = "running";
 export const UNKNOWN_HARNESS = "unknown";
 export const REPOSITORY_AUTHORING_FILENAME = ".simple-changes-authoring.json";
@@ -129,6 +135,46 @@ const REVIEW_ESCALATION_TRIGGERS: readonly ReviewEscalationTrigger[] = [
 const REVIEW_LOOP_KEYS = ["convergenceRounds", "escalateOn", "roundCap"];
 const CONVERGENCE_ROUNDS_MAX = 10;
 const ROUND_CAP_MAX = 20;
+
+/**
+ * Who makes the call when a proposal's review loop reaches its round cap:
+ * `ask` (the default) asks the user, as before; `decide` has a fresh agent
+ * instance decide by the rubric in references/review-and-merge.md and
+ * continue. Recorded as `review.extensions.capDecision`, never in
+ * `reviewLoop`, which runtimes before 0.34.0 close: a runtime that ignores
+ * it asks the user, which is stricter.
+ */
+export type CapDecisionSetting = "ask" | "decide";
+
+/** `review.extensions.capDecider`: the agent, model, and effort that decide. */
+export interface CapDeciderEntry {
+  effort?: AuthoringEffort;
+  // A concrete harness id, never `running`.
+  harness: string;
+  // A model ID or a sentinel (`fast-capable`, `most-capable`).
+  model: string;
+}
+
+export interface ResolvedCapDecider {
+  effort: AuthoringEffort;
+  // A concrete harness id, or "unknown" when none can be resolved.
+  harness: string;
+  model: string;
+  // `configured`: the capDecider entry; `recommended`: none is set, so the
+  // onboarding recommendation for the recorded agents applies.
+  origin: "configured" | "recommended";
+  status: "resolved" | "fast-capable" | "most-capable" | "unresolved";
+}
+
+export interface ResolvedCapDecision {
+  // Null under `ask`.
+  decider: ResolvedCapDecider | null;
+  // Extension values this runtime could not read; each leaves the stricter
+  // reading in force (`ask`, or an unresolved decider).
+  problems: string[];
+  setting: CapDecisionSetting;
+  source: { capDecider: AuthoringLayer; capDecision: AuthoringLayer };
+}
 
 export interface AuthoringRoleEntry {
   adversarial?: boolean;
@@ -210,6 +256,13 @@ export interface RepositoryAuthoring {
     models: AuthoringQuestionState;
     review: AuthoringQuestionState;
   };
+  // The round-cap decision in force, with the request combined by the
+  // stricter value.
+  capDecision: ResolvedCapDecision;
+  // True when a valid sidecar's review role keeps a round cap and records no
+  // capDecision, so the existing-user question is due; until it is
+  // answered the setting stays `ask`.
+  capDecisionQuestionPending: boolean;
   detectedHarnesses: DetectedHarness[];
   effective: { proposals: ResolvedAuthoringRole; review: ResolvedReviewRole };
   // Set when the harness data file is missing or malformed: detection then
@@ -264,8 +317,9 @@ export const MODEL_ID_ALIASES: Readonly<Record<string, string>> = {};
  * an ID. A harness reports an ID such as `model-5-5`; case and one
  * `provider/` prefix do not change it, and an explicit alias maps it.
  * Anything else, a display name (`Model 5.5`), an effort label
- * (`model-5-5 high`), a note, a blank name, or the `most-capable` planning
- * sentinel, is not an ID, so a check that needs one fails closed.
+ * (`model-5-5 high`), a note, a blank name, or a planning sentinel
+ * (`most-capable`, `fast-capable`), is not an ID, so a check that needs one
+ * fails closed.
  */
 export const canonicalModelId = (
   value: string | null | undefined
@@ -278,7 +332,7 @@ export const canonicalModelId = (
   // An effort setting on its own is not a model, however it is spelled.
   if (
     !MODEL_ID_PATTERN.test(id) ||
-    id === MOST_CAPABLE ||
+    MODEL_SENTINELS.includes(id) ||
     (EFFORT_LEVELS as readonly string[]).includes(id)
   ) {
     return null;
@@ -1156,6 +1210,283 @@ const highestFilePath = (
     : (layers.find((layer) => layer.layer === best)?.path ?? null);
 };
 
+// ---------------------------------------------------------------------------
+// The round-cap decision: `review.extensions.capDecision` and `capDecider`
+//
+// Both live in the review role's extensions, where a reader that ignores them
+// asks the user at the round cap, which is stricter, so 0.32.0 and 0.33.0
+// keep reading a sidecar that holds them. A sidecar read never fails on
+// them: a value this runtime cannot read is reported and leaves the stricter
+// reading in force. A setup answer or a request holding one is refused.
+
+export const CAP_DECISION_KEY = "capDecision";
+export const CAP_DECIDER_KEY = "capDecider";
+// The recommended decider effort: the rubric does most of the work.
+export const CAP_DECIDER_EFFORT: AuthoringEffort = "medium";
+const CAP_DECISION_SETTINGS: readonly CapDecisionSetting[] = ["ask", "decide"];
+const CAP_DECIDER_KEYS = ["effort", "harness", "model"];
+
+/** The round-cap decision when nothing sets it: ask the user. */
+export const ASK_CAP_DECISION: ResolvedCapDecision = {
+  decider: null,
+  problems: [],
+  setting: "ask",
+  source: { capDecider: "default", capDecision: "default" },
+};
+
+const capSettingErrors = (value: unknown, path: string): string[] =>
+  (CAP_DECISION_SETTINGS as readonly unknown[]).includes(value)
+    ? []
+    : [`${path} must be ask or decide`];
+
+const capDeciderErrors = (value: unknown, path: string): string[] => {
+  if (!isRecord(value)) {
+    return [`${path} must be an object`];
+  }
+  const errors = [
+    ...missingKeys(value, ["harness", "model"], path),
+    ...unknownKeys(value, CAP_DECIDER_KEYS, path),
+  ];
+  if (
+    Object.hasOwn(value, "harness") &&
+    !(isHarnessId(value.harness) && value.harness !== RUNNING_HARNESS)
+  ) {
+    errors.push(`${path}.harness must be a harness id, never "running"`);
+  }
+  if (Object.hasOwn(value, "model")) {
+    errors.push(...modelErrors(value.model, `${path}.model`));
+  }
+  errors.push(...effortErrors(value.effort, `${path}.effort`));
+  return errors;
+};
+
+interface CapSettings {
+  // Absent: the role names no capDecider; null: it names one this runtime
+  // cannot read.
+  decider?: CapDeciderEntry | null;
+  problems: string[];
+  setting?: CapDecisionSetting;
+}
+
+// The two members of one review role's extensions, read for this runtime;
+// an unreadable capDecision counts as `ask`.
+const capSettings = (
+  entry: AuthoringRoleEntry | undefined,
+  path: string
+): CapSettings => {
+  const extensions = entry?.extensions;
+  if (!isRecord(extensions)) {
+    return { problems: [] };
+  }
+  const settings: CapSettings = { problems: [] };
+  if (Object.hasOwn(extensions, CAP_DECISION_KEY)) {
+    const errors = capSettingErrors(
+      extensions[CAP_DECISION_KEY],
+      `${path}.${CAP_DECISION_KEY}`
+    );
+    settings.problems.push(...errors);
+    settings.setting =
+      errors.length === 0
+        ? (extensions[CAP_DECISION_KEY] as CapDecisionSetting)
+        : "ask";
+  }
+  if (Object.hasOwn(extensions, CAP_DECIDER_KEY)) {
+    const errors = capDeciderErrors(
+      extensions[CAP_DECIDER_KEY],
+      `${path}.${CAP_DECIDER_KEY}`
+    );
+    settings.problems.push(...errors);
+    settings.decider =
+      errors.length === 0
+        ? (extensions[CAP_DECIDER_KEY] as CapDeciderEntry)
+        : null;
+  }
+  return settings;
+};
+
+/**
+ * The errors in an answer's or a request's capDecision and capDecider, which
+ * this runtime writes and reads: setup refuses an answer holding one, and
+ * `--authoring-request` refuses a request.
+ */
+export const capDecisionErrors = (value: unknown): string[] => {
+  if (!(isRecord(value) && isRecord(value.roles))) {
+    return [];
+  }
+  const { review } = value.roles;
+  return isRecord(review)
+    ? capSettings(
+        review as unknown as AuthoringRoleEntry,
+        `roles.review.${EXTENSIONS_KEY}`
+      ).problems
+    : [];
+};
+
+const deciderStatus = (
+  harness: string | null,
+  model: string
+): ResolvedCapDecider["status"] => {
+  if (harness === null) {
+    return "unresolved";
+  }
+  if (model === FAST_CAPABLE) {
+    return "fast-capable";
+  }
+  return model === MOST_CAPABLE ? "most-capable" : "resolved";
+};
+
+/**
+ * The decider when none is configured, by the onboarding recommendation:
+ * with two or more agents, the first that is not the author's (another
+ * vendor's model is least likely to share its blind spots); with one, that
+ * agent as a separate instance; at `fast-capable` and `medium`. `agents`
+ * are the recorded agents in data-file order, then unknown ids
+ * alphabetically, with the running one included.
+ */
+export const recommendedCapDecider = (
+  agents: readonly string[],
+  authorHarness: string | null
+): ResolvedCapDecider => {
+  const unique = [...new Set(agents)];
+  const harness =
+    unique.length >= 2
+      ? (unique.find((id) => id !== authorHarness) ?? null)
+      : (unique[0] ?? null);
+  return {
+    effort: CAP_DECIDER_EFFORT,
+    harness: harness ?? UNKNOWN_HARNESS,
+    model: FAST_CAPABLE,
+    origin: "recommended",
+    status: deciderStatus(harness, FAST_CAPABLE),
+  };
+};
+
+const configuredDecider = (
+  entry: CapDeciderEntry | null
+): ResolvedCapDecider =>
+  entry === null
+    ? {
+        effort: CAP_DECIDER_EFFORT,
+        harness: UNKNOWN_HARNESS,
+        model: FAST_CAPABLE,
+        origin: "configured",
+        status: "unresolved",
+      }
+    : {
+        effort: entry.effort ?? CAP_DECIDER_EFFORT,
+        harness: entry.harness,
+        model: entry.model,
+        origin: "configured",
+        status: deciderStatus(entry.harness, entry.model),
+      };
+
+/**
+ * The round-cap decision in force. The review role at the highest file layer
+ * that defines one supplies both members, as roles replace whole. A request
+ * combines by the stricter value: its `ask` turns a saved `decide` into
+ * `ask`, and its `decide` never turns `ask` (or nothing saved) into
+ * `decide`. A request's capDecider replaces the saved one; an omitted one
+ * leaves it. With `decide` and no decider set, the recommendation applies;
+ * a capDecider this runtime cannot read leaves the decider unresolved, never
+ * replaced by the recommendation.
+ */
+export const resolveCapDecision = (input: {
+  agents: readonly string[];
+  authorHarness: string | null;
+  fileLayers: readonly Layer[];
+  request: AuthoringSidecar | null;
+}): ResolvedCapDecision => {
+  const savedLayer = input.fileLayers.find((layer) =>
+    Object.hasOwn(layer.value.roles, "review")
+  );
+  const saved = capSettings(
+    savedLayer?.value.roles.review,
+    `roles.review.${EXTENSIONS_KEY}`
+  );
+  const savedSource: AuthoringLayer = savedLayer?.layer ?? "default";
+  const requestRole =
+    input.request && Object.hasOwn(input.request.roles, "review")
+      ? input.request.roles.review
+      : undefined;
+  const requested = capSettings(
+    requestRole,
+    `request roles.review.${EXTENSIONS_KEY}`
+  );
+  const problems = [...saved.problems, ...requested.problems];
+  const savedSetting = saved.setting ?? "ask";
+  const settingSource: AuthoringLayer =
+    saved.setting === undefined ? "default" : savedSource;
+  if (savedSetting === "ask" || requested.setting === "ask") {
+    const tightened = savedSetting === "decide";
+    return {
+      decider: null,
+      problems,
+      setting: "ask",
+      source: {
+        capDecider: "default",
+        capDecision: tightened ? "request" : settingSource,
+      },
+    };
+  }
+  let decider: ResolvedCapDecider;
+  let deciderSource: AuthoringLayer = "default";
+  if (requested.decider) {
+    decider = configuredDecider(requested.decider);
+    deciderSource = "request";
+  } else if (saved.decider === undefined) {
+    decider = recommendedCapDecider(input.agents, input.authorHarness);
+  } else {
+    decider = configuredDecider(saved.decider);
+    deciderSource = savedSource;
+  }
+  return {
+    decider,
+    problems,
+    setting: "decide",
+    source: { capDecider: deciderSource, capDecision: settingSource },
+  };
+};
+
+/**
+ * Whether the existing-user question is due: the files are valid, the
+ * review role in force keeps a round cap, and it records no capDecision.
+ */
+const capDecisionPending = (
+  fileLayers: readonly Layer[],
+  repairRequired: boolean
+): boolean => {
+  if (repairRequired) {
+    return false;
+  }
+  const review = fileLayers.find((layer) =>
+    Object.hasOwn(layer.value.roles, "review")
+  )?.value.roles.review;
+  if (!review || resolveReviewLoop(review.reviewLoop).roundCap === null) {
+    return false;
+  }
+  return !(
+    isRecord(review.extensions) &&
+    Object.hasOwn(review.extensions, CAP_DECISION_KEY)
+  );
+};
+
+// Known ids in data-file order, then unknown ids alphabetically.
+const orderedAgents = (
+  ids: Iterable<string>,
+  definitions: readonly HarnessDefinition[]
+): string[] => {
+  const unique = new Set(ids);
+  const known = definitions
+    .map((definition) => definition.id)
+    .filter((id) => unique.has(id));
+  return [
+    ...known,
+    ...[...unique]
+      .filter((id) => !known.includes(id))
+      .sort((left, right) => left.localeCompare(right)),
+  ];
+};
+
 /**
  * The 5.1.4 truth table, from validated sidecar contents and current
  * detection only, never from the guidance acknowledgement. Read-only and
@@ -1262,6 +1593,25 @@ export const resolveRepositoryAuthoring = (
     model: proposals.source.model,
     path: proposals.source.path,
   };
+  const repairRequired = [repository, personal].some(
+    (file) => file.state === "malformed"
+  );
+  const capDecision = resolveCapDecision({
+    agents: orderedAgents(
+      [
+        ...layers.flatMap((layer) => Object.keys(layer.value.harnesses)),
+        ...Object.keys(request?.harnesses ?? {}),
+        ...(runningHarness ? [runningHarness] : []),
+      ],
+      definitions
+    ),
+    authorHarness:
+      proposals.effective.status === "unresolved"
+        ? null
+        : proposals.effective.harness,
+    fileLayers: layers,
+    request,
+  });
   return {
     authoringFiles: { personal, repository },
     authoringQuestion: authoringQuestionState({
@@ -1273,12 +1623,14 @@ export const resolveRepositoryAuthoring = (
         : { setupStyle: options.setupStyle }),
       writeCapable: options.writeCapable ?? true,
     }),
+    capDecision,
+    capDecisionQuestionPending:
+      (options.writeCapable ?? true) &&
+      capDecisionPending(layers, repairRequired),
     detectedHarnesses: detected,
     effective: { proposals: proposalsRole, review: review.effective },
     harnessDataError,
-    repairRequired: [repository, personal].some(
-      (file) => file.state === "malformed"
-    ),
+    repairRequired,
     runningHarness,
     source: { proposals: proposalsSource, review: review.source },
   };
@@ -1438,9 +1790,14 @@ export const writeAuthoringSidecar = (
   privateFile: boolean
 ): { path: string; written: boolean } => {
   const validation = validateAuthoringSidecar(value);
-  if (!validation.value) {
+  // The two members this runtime owns are checked too, so it never writes a
+  // round-cap setting it would itself read as `ask`.
+  const errors = validation.value
+    ? capDecisionErrors(validation.value)
+    : validation.errors;
+  if (!validation.value || errors.length > 0) {
     throw new SimpleChangesError(
-      `The authoring answer is invalid: ${validation.errors.join("; ")}`,
+      `The authoring answer is invalid: ${errors.join("; ")}`,
       EXIT_CODES.validation
     );
   }
@@ -1509,9 +1866,12 @@ export const parseAuthoringRequest = (text: string): AuthoringSidecar => {
   const validation = validateAuthoringSidecar(
     parseAuthoringAnswer(text, "--authoring-request")
   );
-  if (!validation.value) {
+  const errors = validation.value
+    ? capDecisionErrors(validation.value)
+    : validation.errors;
+  if (!validation.value || errors.length > 0) {
     throw new SimpleChangesError(
-      `--authoring-request is invalid: ${validation.errors.join("; ")}`,
+      `--authoring-request is invalid: ${errors.join("; ")}`,
       EXIT_CODES.usage
     );
   }

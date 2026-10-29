@@ -54,6 +54,8 @@ export interface InitializationStatus {
       review: AuthoringReviewFieldSource;
     };
   };
+  /** The round-cap question to ask now while it is pending, else null. */
+  authoringCapDecisionQuestion?: GuidanceUpdateQuestion | null;
   /** A missing or malformed harness data file: detection failed, not empty. */
   authoringErrors?: string[];
   authoringFiles?: {

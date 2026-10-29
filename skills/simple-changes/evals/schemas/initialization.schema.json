@@ -731,6 +731,10 @@
       "description": "The independent-review question to ask while authoringQuestion.review is pending, whatever the guidance version.",
       "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/guidanceQuestion" }]
     },
+    "authoringCapDecisionQuestion": {
+      "description": "The round-cap question to ask once in each write-capable run while a valid sidecar's review role keeps a round cap and records no review.extensions.capDecision, whatever the guidance version; until it is answered the setting is ask.",
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/guidanceQuestion" }]
+    },
     "authoring": {
       "description": "Effective authoring roles with each field's layer and the file of the highest layer that supplied any field.",
       "type": "object",
@@ -789,6 +793,9 @@
       "additionalProperties": false,
       "required": [
         "adversarial",
+        "capDecider",
+        "capDecision",
+        "capDecisions",
         "effort",
         "effortSource",
         "harness",
@@ -801,6 +808,45 @@
       ],
       "properties": {
         "adversarial": { "type": "boolean" },
+        "capDecision": {
+          "description": "Who decides at the round cap: ask (the user, the default) or decide (a fresh agent instance by the rubric in references/review-and-merge.md), from review.extensions.capDecision combined with the request by the stricter value.",
+          "enum": ["ask", "decide"]
+        },
+        "capDecider": {
+          "description": "The decider under decide, null under ask. origin is configured (review.extensions.capDecider) or recommended (none set); model may be a sentinel the agent resolves at run time.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["effort", "harness", "model", "origin", "status"],
+              "properties": {
+                "effort": {
+                  "enum": ["low", "medium", "high", "xhigh", "max"]
+                },
+                "harness": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+                },
+                "model": { "type": "string", "minLength": 1 },
+                "origin": { "enum": ["configured", "recommended"] },
+                "status": {
+                  "enum": [
+                    "resolved",
+                    "fast-capable",
+                    "most-capable",
+                    "unresolved"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "capDecisions": {
+          "description": "The proposal's recorded round-cap decisions, oldest first (review-ledger.schema.json $defs.capDecision); empty before a proposal is named.",
+          "type": "array",
+          "items": { "type": "object" }
+        },
         "effort": {
           "anyOf": [
             { "type": "null" },

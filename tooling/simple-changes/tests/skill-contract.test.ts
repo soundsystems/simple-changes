@@ -63,6 +63,10 @@ const setupAndPolicyPath = new URL(
   "../../../skills/simple-changes/references/setup-and-policy.md",
   import.meta.url
 );
+const reviewAndMergePath = new URL(
+  "../../../skills/simple-changes/references/review-and-merge.md",
+  import.meta.url
+);
 const harnessPushPath = new URL(
   "../../../skills/simple-changes/references/harness-push-authorization.md",
   import.meta.url
@@ -837,6 +841,61 @@ describe("Simple Changes skill contract", () => {
     );
     expect(onboarding).toContain("Update global personal defaults");
     expect(onboarding).toContain("updated and overwritten");
+  });
+
+  test("Round-cap decisions judge findings against the goal and grant no authority", async () => {
+    const [reviewAndMerge, setupAndPolicy, onboarding] = (
+      await Promise.all(
+        [reviewAndMergePath, setupAndPolicyPath, onboardingPath].map((path) =>
+          readFile(path, "utf8")
+        )
+      )
+    ).map((text) => text.replace(/\s+/g, " "));
+    // The rubric's one home is review-and-merge.md, "Review rounds".
+    for (const rule of [
+      "Findings inside the goal are part of the work: fix them without asking, at any round.",
+      "**`ask`** (the default, also when the setting is absent or unreadable): stop and ask the user whether to ship with the open findings filed as issues, change the design, or keep reviewing.",
+      "**`decide`**: a fresh agent instance decides by the rubric below. Carry the decision out in the same turn and report it with a one-line override",
+      "It is never a blocking question.",
+      "an agent instance that wrote none of the proposal's commits and is not the run's controller",
+      "Brief it with the change's goal, the open findings with their severities, a summary of the diff, the repository's threat model when it has one, and this rubric.",
+      "**Ask the user** (`ask-user`) when the choice would ship with a blocking finding open (`blocking-open`); the fix needs wider scope or new authority (`wider-scope`); a redesign failed at its own job, meaning its new findings are the same kind of bug it was meant to remove (`redesign-failed`); or the decider is not confident (`not-confident`).",
+      "New, narrower findings with clear fixes after a redesign mean the work is converging: keep fixing.",
+      "**Fix** (`fix`, or `redesign` at most once per proposal) when the findings are inside the change's goal (`inside-goal`)",
+      "**Ship with the findings filed as issues** (`ship-with-issues`) only for findings outside the goal (`outside-goal`): out-of-scope edge cases, nits, defects already on the target, or a fix larger than the change itself.",
+      "File issues only under the authority the run already has to open proposals on that provider; otherwise list them in the report.",
+      "It never grants push, merge, deploy, migration, or install authority, never skips or waives a review, and never counts as approval.",
+    ]) {
+      expect(reviewAndMerge).toContain(rule);
+    }
+    expect(reviewAndMerge).not.toContain(
+      "When the cap is reached, stop and ask the user"
+    );
+    // The fields' home is setup-and-policy.md, "Authoring preferences".
+    for (const rule of [
+      "`capDecision`: `ask`, the default, asks the user at the round cap as before; `decide` has a fresh agent instance decide",
+      '`capDecider`: `{ "harness": "<agent id>", "model": "<model ID or sentinel>", "effort": "medium" }`',
+      "The model may be `fast-capable`, which the agent resolves at run time to its fastest model that is still strong at reasoning, recording the model ID that actually ran",
+      "`ask` beats `decide`, so a request can turn `decide` into `ask` and never the reverse",
+      "They sit in `extensions`, not in `reviewLoop` or a new role, because a reader that ignores them asks the user, which is stricter: 0.32.0 and 0.33.0 keep reading a sidecar that holds them",
+      "Setup writes exactly two members itself, the review role's `capDecision` and `capDecider`, spelled as `JSON.stringify` spells them, and no other.",
+      "A block written before 0.34.0 always asks the user at the cap and reads as `stale`.",
+      "`authoringCapDecisionQuestion`; until it is answered the setting is `ask`.",
+    ]) {
+      expect(setupAndPolicy).toContain(rule);
+    }
+    expect(setupAndPolicy).not.toContain("setup never writes one itself");
+    // The question's home is onboarding.md.
+    for (const rule of [
+      "Only when that answer keeps a round cap (not **Never; review until clean**), ask **When reviews reach the round cap, who should decide what to do next?**",
+      "**A fast model decides, then tells you (Recommended)**",
+      '**Ask me every time**: records `capDecision: "ask"`, today\'s behavior.',
+      "**A specific model**: ask for the agent, the model ID",
+      "With no agent identified, offer only options 2 and 3.",
+      '"This chooses who makes the call at the round cap. It grants no push, merge, deploy or migration authority and never skips a review. You see the decision and the reason before merge."',
+    ]) {
+      expect(onboarding).toContain(rule);
+    }
   });
 
   test("Completed-work handoff requires the configured readiness gate", async () => {

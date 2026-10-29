@@ -2072,10 +2072,61 @@ describe("finalize never closes over an edit Git is told to look away from", () 
       );
 
       expect({ flag, ...summary(result) }).toEqual({ flag, ...OPEN });
-      expect(result.receipt.cleanup.removedWorktrees).not.toContainEqual(
-        expect.objectContaining({ path: run.author })
-      );
+      expect(result.receipt.cleanup.removedWorktrees).not.toContain(run.author);
       expectKept(run.author);
+    }
+  });
+
+  test("a run author's empty file marked after `add --intent-to-add` is kept, records nothing and never closes verified", () => {
+    // The target never got the file. Its entry holds only the empty blob as
+    // a placeholder, which an empty file hashes to, and a mark hides it from
+    // status, diff and their exit codes; an absent one also looks like a
+    // path a sparse checkout left out. Unmarked, status lists it (control).
+    const NAME = "empty-unshipped.txt";
+    const cases = [
+      { marks: [], present: true },
+      { marks: ["--assume-unchanged"], present: true },
+      { marks: ["--skip-worktree"], present: true },
+      { marks: ["--assume-unchanged", "--skip-worktree"], present: true },
+      { marks: ["--skip-worktree"], present: false },
+    ] as const;
+    for (const { marks, present } of cases) {
+      const run = authorRun();
+      review(run.author, run.head, "clean");
+      merge(run.root, run.head);
+      writeFixture(run.author, NAME, "");
+      git(run.author, ["add", "--intent-to-add", NAME]);
+      // One mark per call: update-index applies only the first it is given.
+      for (const mark of marks) {
+        git(run.author, ["update-index", mark, NAME]);
+      }
+      if (!present) {
+        rmSync(join(run.author, NAME));
+      }
+      // ` A`, trimmed, for the unmarked one.
+      expect(git(run.author, ["status", "--porcelain"])).toBe(
+        marks.length === 0 ? `A ${NAME}` : ""
+      );
+
+      const result = finalizeLoop(
+        run.root,
+        run.lease.runId,
+        CONTROLLER,
+        "Merged."
+      );
+
+      expect({
+        marks,
+        present,
+        recording: result.receipt.outcomeRecording?.status,
+        ...summary(result),
+      }).toEqual({ marks, present, recording: "not-recorded", ...OPEN });
+      expect(
+        archived(result.receiptPath).lease.shipmentOutcome
+      ).toBeUndefined();
+      expect(result.receipt.cleanup.removedWorktrees).not.toContain(run.author);
+      expect(existsSync(join(run.author, NAME))).toBe(present);
+      expect(git(run.author, ["ls-files", "--", NAME])).toBe(NAME);
     }
   });
 

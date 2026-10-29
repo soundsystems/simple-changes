@@ -497,12 +497,14 @@ Git keeps for that checkout (`git rev-parse --git-path index`) stores, as
 many as its header counts, each with the same name, mode, object ID, stage,
 and tag (in a sparse checkout Git clears skip-worktree from a file back on
 disk, so that entry may list as cached); a listing that differs is asked
-once more and then refused. Every marked entry must then be at stage 0 and
-either a skip-worktree path absent from disk, as a sparse checkout leaves
-it, or a present path of the entry's type and executable bit holding its
-object: a file whose bytes, filtered as `git add` would filter them
-(`git hash-object --stdin-paths`), are that object, or a symbolic link
-whose target bytes are, read between two matching lstat calls. A split
+once more and then refused. Every marked entry must then be at stage 0,
+not intent-to-add (`git add --intent-to-add`), whose object only stands in
+for a file never added, and either a skip-worktree path absent from disk,
+as a sparse checkout leaves it, or a present path of the entry's type and
+executable bit holding its object: a file whose bytes, filtered as `git add`
+would filter them (`git hash-object --stdin-paths`), are that object, or a
+symbolic link whose target bytes are, read between two matching lstat
+calls. A split
 index, an index version other than 2, 3, or 4, a required index extension
 Simple Changes does not read, and a sparse directory entry present on disk
 are never proven to hide nothing; turn the split index off (set

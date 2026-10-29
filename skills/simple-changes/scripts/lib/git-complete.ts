@@ -510,6 +510,8 @@ export const SPARSE_DIRECTORY_MODE = "040000";
 export interface IndexEntry {
   /** Stored as assume-unchanged. */
   assumeUnchanged: boolean;
+  /** Stored as intent-to-add, whose object ID is only a placeholder. */
+  intentToAdd: boolean;
   mode: string;
   /** The name as Git lists it, decoded as text. */
   name: string;
@@ -742,6 +744,7 @@ export const completeIndex = (cwd: string): CompleteIndex => {
       return {
         entries: stored.entries.map((entry, index) => ({
           assumeUnchanged: entry.assumeUnchanged,
+          intentToAdd: entry.intentToAdd,
           mode: entry.mode,
           name: listed[index]?.[5] ?? "",
           objectId: entry.objectId,
@@ -834,13 +837,15 @@ const flaggedEntryProof = (
   entry: IndexEntry,
   seen: Map<string, boolean>
 ): FileToHash | true | null => {
+  // An intent-to-add entry's empty blob stands in for a file never added,
+  // so neither its absence nor any bytes can show it shipped.
+  if (entry.stage !== 0 || entry.intentToAdd) {
+    return null;
+  }
   let status: BigIntStats | null;
   try {
     status = entryStatus(cwd, entry.storedName, seen);
   } catch {
-    return null;
-  }
-  if (entry.stage !== 0) {
     return null;
   }
   if (status === null) {
@@ -873,7 +878,8 @@ const flaggedEntryProof = (
  * with its file, by `update-index --assume-unchanged` or by skip-worktree as
  * a sparse checkout sets it, that is not proven to match it. Status, diff
  * and their exit codes all look away from such an entry, so each one stored
- * is proven here: it is at stage 0, and either its path is absent and it is
+ * is proven here: it is at stage 0 and not intent-to-add, whose object only
+ * stands in for a file never added, and either its path is absent and it is
  * skip-worktree, which is how a sparse checkout leaves a path out, or its
  * path holds what the entry records: a regular file with the entry's
  * executable bit whose bytes, filtered as `git add` would filter them at

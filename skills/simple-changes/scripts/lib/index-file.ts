@@ -13,6 +13,11 @@
 export interface StoredIndexEntry {
   /** `update-index --assume-unchanged`: the entry's assume-valid bit. */
   assumeUnchanged: boolean;
+  /**
+   * `add --intent-to-add`: a path recorded before its file is added, whose
+   * object ID is only a placeholder, the empty blob's.
+   */
+  intentToAdd: boolean;
   /** The entry's mode, as six octal digits. */
   mode: string;
   /** The entry's name, byte for byte. */
@@ -183,6 +188,7 @@ const readEntry = (
   return {
     entry: {
       assumeUnchanged: hasBit(flags, ASSUME_VALID),
+      intentToAdd: hasBit(extendedFlags, INTENT_TO_ADD),
       mode: bytes
         .readUInt32BE(entryAt + MODE_OFFSET)
         .toString(8)

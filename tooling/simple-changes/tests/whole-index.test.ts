@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -219,6 +220,58 @@ describe("a checkout's whole index, read once and checked against its index file
     expect(stored.includes(Buffer.from("IEOT"))).toBe(true);
 
     expect(asListed(root)).toEqual(listed(root));
+  });
+
+  test("keeps the intent-to-add bit in versions 3 and 4, and a version 2 entry has none", () => {
+    for (const [init, hashBytes] of [
+      [[], 20],
+      [["--object-format=sha256"], 32],
+    ] as const) {
+      const { root } = repository([...init]);
+      writeFixture(root, "added.txt", "");
+      git(root, ["add", "--intent-to-add", "added.txt"]);
+      const stored = () => {
+        const bytes = readFileSync(join(root, ".git", "index"));
+        const index = parseIndexFile(bytes, hashBytes);
+        if ("unreadable" in index) {
+          throw new Error(index.unreadable);
+        }
+        return {
+          intents: index.entries.map((entry) => [
+            entry.name.toString(),
+            entry.intentToAdd,
+          ]),
+          version: bytes.readUInt32BE(4),
+        };
+      };
+      const read = () => {
+        const index = completeIndex(root);
+        if ("unreadable" in index) {
+          throw new Error(index.unreadable);
+        }
+        return index.entries.map((entry) => [entry.name, entry.intentToAdd]);
+      };
+      const intents = [
+        ["README.md", false],
+        ["added.txt", true],
+      ];
+      for (const version of [3, 4]) {
+        git(root, ["update-index", "--index-version", String(version)]);
+        expect([hashBytes, stored(), read()]).toEqual([
+          hashBytes,
+          { intents, version },
+          intents,
+        ]);
+      }
+      // Only an extended entry, which version 2 cannot store, has the bit.
+      git(root, ["rm", "-q", "--cached", "added.txt"]);
+      git(root, ["update-index", "--index-version", "2"]);
+      expect([hashBytes, stored(), read()]).toEqual([
+        hashBytes,
+        { intents: [["README.md", false]], version: 2 },
+        [["README.md", false]],
+      ]);
+    }
   });
 
   test("a sparse index lists its sparse directories as stored", () => {
@@ -503,5 +556,201 @@ describe("an index entry Git is told not to compare with its file", () => {
     ]);
     writeFixture(root, "docs/guide.md", "changed\n");
     expect(checkoutIsClean(root)).toBe(false);
+  });
+});
+
+// Git's status, by bytes, which is empty while an index entry hides its file.
+const statusOf = (root: string): string =>
+  spawnSync(
+    [
+      "git",
+      "-C",
+      root,
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+    ],
+    { stdout: "pipe" }
+  ).stdout.toString();
+
+describe("an intent-to-add entry Git is told not to compare with its file", () => {
+  // `add --intent-to-add` records a path with the empty blob as a
+  // placeholder, and an empty file hashes to it. Marked, the entry hides
+  // the file, which the target never got, from status, diff and their exit
+  // codes, so no bytes or absence can prove it shipped.
+  const MARKS: readonly (readonly string[])[] = [
+    ["--assume-unchanged"],
+    ["--skip-worktree"],
+    // One mark per call: update-index applies only the first it is given.
+    ["--assume-unchanged", "--skip-worktree"],
+  ];
+  const KINDS: [string, (root: string) => void][] = [
+    ["empty file", (root) => writeFixture(root, "added.txt", "")],
+    [
+      "empty executable",
+      (root) => {
+        writeFixture(root, "added.txt", "");
+        chmodSync(join(root, "added.txt"), 0o755);
+      },
+    ],
+    // Its placeholder is never a target's bytes, so this was never proven.
+    ["link", (root) => symlinkSync("README.md", join(root, "added.txt"))],
+  ];
+  const intended = (
+    marks: readonly string[],
+    make: (root: string) => void
+  ): string => {
+    const { root } = repository();
+    make(root);
+    git(root, ["add", "--intent-to-add", "added.txt"]);
+    for (const mark of marks) {
+      git(root, ["update-index", mark, "added.txt"]);
+    }
+    return root;
+  };
+  // What each proof answers, with an untracked file beside it that the
+  // last two exclude, one of them with the marked path too.
+  const proofs = (root: string) => {
+    const hidden = hiddenIndexChange(root);
+    const clean = checkoutIsClean(root);
+    writeFixture(root, "personal.txt", "kept\n");
+    return [
+      hidden,
+      clean,
+      checkoutIsCleanOutside(root, ["personal.txt"]),
+      checkoutIsCleanOutside(root, ["added.txt", "personal.txt"]),
+    ];
+  };
+  const UNPROVEN = ["added.txt", false, false, false];
+
+  test("an unmarked intent-to-add file is a change status and diff see (control)", () => {
+    const root = intended([], (path) => writeFixture(path, "added.txt", ""));
+    expect(statusOf(root)).toBe(" A added.txt\0");
+    expect(proofs(root)).toEqual([null, false, false, true]);
+  });
+
+  test("a marked one is never proven clean, whatever it holds or is excluded", () => {
+    for (const marks of MARKS) {
+      for (const [kind, make] of KINDS) {
+        const root = intended(marks, make);
+        expect([marks, kind, statusOf(root), ...proofs(root)]).toEqual([
+          marks,
+          kind,
+          "",
+          ...UNPROVEN,
+        ]);
+      }
+    }
+  });
+
+  test("an absent skip-worktree one is not a path a sparse checkout left out", () => {
+    for (const marks of MARKS.filter((item) =>
+      item.includes("--skip-worktree")
+    )) {
+      const root = intended(marks, (path) =>
+        writeFixture(path, "added.txt", "")
+      );
+      rmSync(join(root, "added.txt"));
+      expect([marks, statusOf(root), ...proofs(root)]).toEqual([
+        marks,
+        "",
+        ...UNPROVEN,
+      ]);
+    }
+  });
+});
+
+// Each entry named `name` in a version 2 SHA-1 index marked assume-unchanged,
+// as `update-index` never marks an unmerged entry, with the checksum
+// renewed. Such an entry is 62 bytes before its name, then padded with NULs
+// to a multiple of eight.
+const markUnmerged = (root: string, name: string): void => {
+  const path = join(root, ".git", "index");
+  const bytes = readFileSync(path);
+  expect(bytes.readUInt32BE(4)).toBe(2);
+  let at = 12;
+  for (let entry = 0; entry < bytes.readUInt32BE(8); entry += 1) {
+    const flags = bytes.readUInt16BE(at + 60);
+    const length = flags % 0x10_00;
+    if (bytes.subarray(at + 62, at + 62 + length).toString() === name) {
+      bytes.writeUInt16BE(flags + 0x80_00, at + 60);
+    }
+    at += Math.floor((62 + length + 8) / 8) * 8;
+  }
+  const end = bytes.length - 20;
+  createHash("sha1").update(bytes.subarray(0, end)).digest().copy(bytes, end);
+  writeFileSync(path, bytes);
+};
+
+describe("other marked entries keep the meaning Git gives them", () => {
+  test("a marked unmerged entry, a present gitlink and a present sparse directory are never proven", () => {
+    const unmerged = repository().root;
+    const blob = gitWithInput(
+      unmerged,
+      ["hash-object", "-w", "--stdin"],
+      Buffer.from("z\n")
+    );
+    writeFixture(unmerged, "z.txt", "z\n");
+    gitWithInput(
+      unmerged,
+      ["update-index", "--add", "--index-info"],
+      Buffer.from(`100644 ${blob} 1\tz.txt\n100644 ${blob} 2\tz.txt\n`)
+    );
+    git(unmerged, ["update-index", "--index-version", "2"]);
+    markUnmerged(unmerged, "z.txt");
+    expect(listed(unmerged).map((entry) => entry.slice(0, 2))).toEqual([
+      "H ",
+      "m ",
+      "m ",
+    ]);
+    expect([hiddenIndexChange(unmerged), checkoutIsClean(unmerged)]).toEqual([
+      "z.txt",
+      false,
+    ]);
+
+    for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+      const { root } = repository();
+      const head = git(root, ["rev-parse", "HEAD"]);
+      git(root, [
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        `160000,${head},module`,
+      ]);
+      git(root, ["commit", "-q", "-m", "Module"]);
+      mkdirSync(join(root, "module"));
+      git(root, ["update-index", flag, "module"]);
+      expect([flag, hiddenIndexChange(root), checkoutIsClean(root)]).toEqual([
+        flag,
+        "module",
+        false,
+      ]);
+    }
+
+    // Status and diff store the index Git expands a sparse directory
+    // present on disk into, so each proof reads a fresh checkout.
+    const sparse = (present: boolean): string => {
+      const { root } = repository();
+      writeFixture(root, "docs/guide.md", "guide\n");
+      git(root, ["add", "."]);
+      git(root, ["commit", "-q", "-m", "Docs"]);
+      git(root, ["sparse-checkout", "set", "--cone", "--sparse-index", "src"]);
+      if (present) {
+        writeFixture(root, "docs/guide.md", "guide\n");
+      }
+      return root;
+    };
+    expect([
+      hiddenIndexChange(sparse(false)),
+      checkoutIsClean(sparse(false)),
+    ]).toEqual([null, true]);
+    expect([
+      hiddenIndexChange(sparse(true)),
+      checkoutIsCleanOutside(sparse(true), ["docs"]),
+    ]).toEqual([
+      expect.stringContaining('"docs/" may be present on disk'),
+      false,
+    ]);
   });
 });

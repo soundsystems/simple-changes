@@ -107,6 +107,8 @@ const BLOCKERS: Record<
   "emergency-shipping":
     "Emergency Shipping remains incomplete: record the deployment.",
   "held-target-moved": `Every scoped unit of ${RUN} is held, so it delivered nothing, but the target moved from a to b.`,
+  "independence-unproven":
+    "Manually approved preserved source /work/author is not shown to be independently reviewed: reviewer independent-reviewer is the controller's own instance",
   "legacy-remote-inventory":
     "Cannot end a legacy GitLab loop without its opening remote inventory; only approved post-cleanup recovery may close it.",
   "manifest-violations":
@@ -157,6 +159,19 @@ describe("finalization blocker kinds", () => {
     ]) {
       expect(finalizationBlockerKind(line)).toBe("outcome-stale");
     }
+  });
+
+  test("a preserved source's unproven reviewer independence is not a changed source", () => {
+    expect(
+      finalizationBlockerKind(
+        `independence-unproven: the shipment outcome of ${RUN} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it, so the reviewers of its preserved-source overrides and handoffs cannot be shown to be other agent instances than the controller that recorded it and the authors.`
+      )
+    ).toBe("independence-unproven");
+    expect(
+      finalizationBlockerKind(
+        "Manually approved preserved source /work/author tree changed after recording: the claim changed"
+      )
+    ).toBe("preserved-source-changed");
   });
 });
 
@@ -272,6 +287,28 @@ describe("the next step", () => {
       finalizationNextStep(lease, [BLOCKERS["delivery-unverified"]], context())
         ?.summary
     ).toStartWith("A delivered unit's source checkout is not proven shipped");
+  });
+
+  test("resumes the run for a preserved-source review not shown independent, the remedy first", () => {
+    const reason = `the shipment outcome of ${RUN} was recorded without agent-instance evidence, ${"as a runtime before 0.34.0 records it, ".repeat(10)}so get a new review and approval.`;
+    const step = finalizationNextStep(
+      lease,
+      [
+        BLOCKERS["delivery-unverified"],
+        BLOCKERS["preserved-source-changed"],
+        `independence-unproven: ${reason}`,
+      ],
+      context()
+    );
+    expect(step).toEqual({
+      command: `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`,
+      kind: "independence-unproven",
+      summary: expect.stringContaining(
+        "get a new review from another agent instance and the user's approval and record the outcome again with `loop record-outcome`"
+      ),
+    });
+    expect(step?.summary).toContain(`Why: the shipment outcome of ${RUN}`);
+    expect(step?.summary).not.toContain("Why: independence-unproven:");
   });
 
   test("treats cleanup errors as their own kind", () => {

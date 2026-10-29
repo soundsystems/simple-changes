@@ -1346,6 +1346,7 @@ console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outc
         );
         expect(result.outcome).toBe("relinquished");
         expect(result.blockers.join(" ")).toContain(expected);
+        expect(result.receipt.nextStep?.kind).toBe("independence-unproven");
         expectPreserved(fixture);
       }
     );
@@ -1561,6 +1562,10 @@ console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outc
       );
       expect(result.outcome).toBe("relinquished");
       expect(result.blockers.join(" ")).toContain(UNPROVEN);
+      expect(result.receipt.nextStep).toMatchObject({
+        command: expect.stringContaining("loop start --mode resume"),
+        kind: "independence-unproven",
+      });
       expectPreserved(fixture);
     });
 

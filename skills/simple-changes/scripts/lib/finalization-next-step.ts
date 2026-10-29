@@ -17,6 +17,7 @@ export type FinalizationBlockerKind =
   | "delivery-unverified"
   | "emergency-shipping"
   | "held-target-moved"
+  | "independence-unproven"
   | "legacy-remote-inventory"
   | "manifest-violations"
   | "other"
@@ -49,6 +50,11 @@ export const FINALIZATION_BLOCKER_PATTERNS: ReadonlyArray<
     /^Shipment outcome (?:targets|entry changed after review|reports held unit|omits scoped unit)/u,
   ],
   ["held-target-moved", /^Every scoped unit of \S+ is held/u],
+  // Before a changed preserved source, whose line starts the same way.
+  [
+    "independence-unproven",
+    /^(?:independence-unproven: |Manually approved preserved source .+ is not shown to be independently reviewed: )/u,
+  ],
   ["preserved-source-changed", /^Manually approved preserved source/u],
   ["delivery-unverified", /^Reconcile delivered source worktrees/u],
   ["emergency-shipping", /^Emergency Shipping remains incomplete/u],
@@ -106,6 +112,7 @@ const PRIORITY: readonly FinalizationBlockerKind[] = [
   "manifest-violations",
   "cleanup-error",
   "held-target-moved",
+  "independence-unproven",
   "preserved-source-changed",
   "delivery-unverified",
   "emergency-shipping",
@@ -156,6 +163,10 @@ export interface NextStepContext {
 }
 
 const SHOWN_LIMIT = 300;
+
+// How an instance-evidence blocker starts when the record itself is missing,
+// unreadable or another outcome's.
+const INDEPENDENCE_PREFIX = "independence-unproven: ";
 
 const shortened = (text: string): string =>
   text.length > SHOWN_LIMIT ? `${text.slice(0, SHOWN_LIMIT - 3)}...` : text;
@@ -282,6 +293,14 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
   "held-target-moved": ({ repo }) => [
     "Every scoped unit is held, but the target moved, so this run can no longer close. Replan it with the user's approval.",
     `simple-changes loop replan-status --json --repo ${repo}`,
+  ],
+  // The remedy leads, since a long reason is shortened. Instance evidence is
+  // never attached to a recorded outcome afterwards, so a review that is not
+  // shown independent is replaced, and an author's identity is attested by
+  // that author.
+  "independence-unproven": ({ blocker, resume }) => [
+    `The recorded outcome's preserved-source review is not shown to come from another agent instance than the controller and the source's authors. Resume the run, since finalize released the controller; then get a new review from another agent instance and the user's approval and record the outcome again with \`loop record-outcome\`, or, when an author's identity is what is missing, have that author attest its commit from its own session. Why: ${shortened(blocker.startsWith(INDEPENDENCE_PREFIX) ? blocker.slice(INDEPENDENCE_PREFIX.length) : blocker)}`,
+    resume,
   ],
   "legacy-remote-inventory": ({ agent, repo, run }) => [
     "This GitLab run started without an opening remote inventory, so only approved recovery can close it. Use post-cleanup recovery when cleanup is already complete, or `loop close-equivalent` when the target already contains the work.",

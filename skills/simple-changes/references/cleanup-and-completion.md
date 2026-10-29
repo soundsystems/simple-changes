@@ -818,4 +818,9 @@ replan-status` for a replan with the user's approval, or `loop
 close-equivalent` when the target already contains the work. A missing
 outcome's step leads with the first reason finalization gave. Its command
 resumes the run with `--authoring-request` while finalization kept author
-checkouts for that retry, and otherwise drafts the outcome.
+checkouts for that retry, and otherwise drafts the outcome. A recorded
+override or handoff whose reviewer is not shown to be another agent instance
+than the controller and the source's authors is its own kind,
+`independence-unproven`, never a changed source: resume the run, then record
+the outcome again after a new review and approval, or have the author the
+reason names attest its commit from its own session.

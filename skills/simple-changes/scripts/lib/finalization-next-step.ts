@@ -163,7 +163,16 @@ interface StepInput {
 /** A step's summary and its command. */
 type Step = readonly [summary: string, command: string | null];
 
-const manifestStep = ({ context, lease, repo, run }: StepInput): Step => {
+// Finalization relinquishes the controller whenever a step remains, and a
+// manifest repair is a controller command, so the step resumes the run first
+// and its summary names the repair that follows.
+const manifestStep = ({
+  context,
+  lease,
+  repo,
+  resume,
+  run,
+}: StepInput): Step => {
   const [fix] = violationGuidanceCommands(
     lease,
     context.verification.violations
@@ -174,8 +183,8 @@ const manifestStep = ({ context, lease, repo, run }: StepInput): Step => {
     ) || "manifest violations";
   return fix?.startsWith("simple-changes ")
     ? [
-        `The run's worktrees no longer match its records (${codes}). This is the first fix \`loop status\` suggests; check the others there.`,
-        fix,
+        `The run's worktrees no longer match its records (${codes}). Finalize has released the controller, so resume the run first, then run the first fix \`loop status\` suggests, \`${fix}\`, and check the others there.`,
+        resume,
       ]
     : [
         `The run's worktrees no longer match its records (${codes}).${fix ? ` ${fix}` : ""} Verify again to see each violation.`,
@@ -275,9 +284,11 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
     "Worktrees this run created are still there. Finalize removes each one once it is clean, the target contains its head, and no one else still claims it; the inventory shows which of those is missing.",
     inventory,
   ],
+  // Finalization froze the scope, so no resumed controller can record a
+  // first one; only approved recovery closes the run.
   "scope-missing": ({ agent, repo, run }) => [
-    "This Ship run has no recorded shipment scope. Resume the run, then record the scope from the reviewed plan.",
-    `simple-changes loop record-scope --run-id ${run} --agent-id ${agent} --receipt <plan.json> --repo ${repo}`,
+    `This Ship run never recorded its shipment scope, and finalize froze it, so no resumed run can record one. If the target already contains the work, close the run with \`simple-changes loop close-equivalent --run-id ${run} --agent-id ${agent} --approved-by <user> --reason <why> --repo ${repo}\`; otherwise replan it with the user's approval: replan status gives the digests \`loop replan\` needs.`,
+    `simple-changes loop replan-status --json --repo ${repo}`,
   ],
   "target-behind": targetBehindStep,
   "target-missing": ({ context, inventory, primary }) => [

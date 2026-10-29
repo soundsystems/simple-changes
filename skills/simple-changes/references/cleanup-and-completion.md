@@ -674,5 +674,10 @@ this order: a pause for the user's answer, a missing scope, the shipment
 outcome, manifest violations, a cleanup error, the rest of delivery, local
 cleanup (worktrees, the primary checkout, the local target branch, contained
 branches), and last the provider's branches, whose inventory is taken after
-every other change. Most fixes need the run resumed first with `loop start
---mode resume`; the summary says so.
+every other change. Finalization releases the controller whenever a step
+remains, so a step whose fix is a controller command, such as a manifest
+repair, names `loop start --mode resume` as its command and the repair in its
+summary; other summaries say when to resume. A run that never recorded its
+scope cannot record one once finalization froze it, so its step names `loop
+replan-status` for a replan with the user's approval, or `loop
+close-equivalent` when the target already contains the work.

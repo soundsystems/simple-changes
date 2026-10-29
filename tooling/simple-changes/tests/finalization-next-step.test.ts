@@ -1,4 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   FINALIZATION_BLOCKER_PATTERNS,
   type FinalizationBlockerKind,
@@ -6,10 +8,58 @@ import {
   finalizationNextStep,
   type NextStepContext,
 } from "../../../skills/simple-changes/scripts/lib/finalization-next-step.ts";
+import {
+  captureInventory,
+  compareSnapshots,
+} from "../../../skills/simple-changes/scripts/lib/inventory.ts";
+import {
+  finalizeLoop,
+  grantLoopOverride,
+  loopLeasePath,
+  loopReplanStatus,
+  recordShipmentScope,
+  startLoop,
+  verifyLoop,
+} from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
 import type {
   LoopLease,
   LoopVerification,
 } from "../../../skills/simple-changes/scripts/lib/types.ts";
+import {
+  createTestRepository,
+  git,
+  type TestRepository,
+  writeFixture,
+} from "./helpers.ts";
+
+// The finalized-run tests spawn Git; the runner's `--timeout` bounds each.
+setDefaultTimeout(60_000);
+
+let fixtures: TestRepository[] = [];
+afterEach(() => {
+  for (const fixture of fixtures) {
+    fixture.cleanup();
+  }
+  fixtures = [];
+});
+
+const repository = (): TestRepository => {
+  const fixture = createTestRepository();
+  fixtures.push(fixture);
+  return fixture;
+};
+
+// Marks the run as having mutated, so finalization relinquishes it instead
+// of closing it as untouched.
+const stampFirstMutation = (root: string): void => {
+  const path = loopLeasePath(
+    captureInventory(root).repository.commonGitDirectory
+  );
+  const stored = JSON.parse(readFileSync(path, "utf8")) as LoopLease;
+  stored.firstMutationAt = new Date().toISOString();
+  writeFileSync(path, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
+};
 
 const RUN = "run-mvsabcde-12345678";
 const PRIMARY = "/work/repo";
@@ -147,7 +197,7 @@ describe("the next step", () => {
     );
   });
 
-  test("names the first violation fix loop status suggests", () => {
+  test("resumes the run before the first violation fix loop status suggests", () => {
     const step = finalizationNextStep(
       lease,
       [BLOCKERS["manifest-violations"], BLOCKERS["primary-dirty"]],
@@ -164,6 +214,9 @@ describe("the next step", () => {
     );
     expect(step?.kind).toBe("manifest-violations");
     expect(step?.command).toBe(
+      `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`
+    );
+    expect(step?.summary).toContain(
       `simple-changes loop allow --run-id ${RUN} --agent-id controller --worktree ${PRIMARY} --status-digest ${"d".repeat(64)} --approved-by <user> --reason <why>`
     );
   });
@@ -244,5 +297,102 @@ describe("the next step", () => {
       expect(step?.summary.length).toBeGreaterThan(0);
       expect(step?.command).toBeTruthy();
     }
+  });
+});
+
+describe("the next step from the state finalization leaves", () => {
+  test("names an approved recovery, never record-scope, for a run finalize froze without a scope", () => {
+    const { root } = repository();
+    writeFixture(root, "opening.txt", "opening shipment work\n");
+    const opening = captureInventory(root);
+    const started = startLoop(root, "controller", "ship");
+    stampFirstMutation(root);
+
+    const result = finalizeLoop(
+      root,
+      started.runId,
+      "controller",
+      "Ended before recording the scope."
+    );
+
+    expect(result.outcome).toBe("relinquished");
+    expect(result.lease?.shipmentScopeFrozenAt).toEqual(expect.any(String));
+    const step = result.receipt.nextStep;
+    expect(step?.kind).toBe("scope-missing");
+    expect(step?.command).toBe(
+      `simple-changes loop replan-status --json --repo ${root}`
+    );
+    expect(step?.summary).toContain(
+      `simple-changes loop close-equivalent --run-id ${started.runId} --agent-id controller --approved-by <user> --reason <why> --repo ${root}`
+    );
+    expect(JSON.stringify(step)).not.toContain("record-scope");
+    // The named command works on the frozen lease and leads to the replan.
+    expect(loopReplanStatus(root).nextCommand).toStartWith(
+      `simple-changes loop replan --run-id ${started.runId} --agent-id controller`
+    );
+    // What it replaces stays impossible, even after a resume.
+    startLoop(root, "controller", "resume");
+    const current = captureInventory(root);
+    expect(() =>
+      recordShipmentScope(
+        root,
+        started.runId,
+        "controller",
+        buildPreviewPlan(opening, current, compareSnapshots(opening, current))
+      )
+    ).toThrow("cannot record a first scope");
+  });
+
+  test("resumes the released controller before the manifest repair it names", () => {
+    const fixture = repository();
+    const { root } = fixture;
+    const preserved = join(fixture.base, "preserved");
+    git(root, ["worktree", "add", "-q", "-b", "preserved-work", preserved]);
+    const started = startLoop(root, "controller", "integrate");
+    stampFirstMutation(root);
+    writeFixture(preserved, "outside.ts", "export const outside = true;\n");
+
+    const result = finalizeLoop(
+      root,
+      started.runId,
+      "controller",
+      "A preserved checkout changed."
+    );
+
+    expect(result.outcome).toBe("relinquished");
+    const digest = result.verification.violations.find(
+      (violation) =>
+        violation.code === "preserved-worktree-changed" &&
+        violation.path === preserved
+    )?.changeDigest;
+    expect(digest).toEqual(expect.any(String));
+    const step = result.receipt.nextStep;
+    expect(step?.kind).toBe("manifest-violations");
+    expect(step?.command).toBe(
+      `simple-changes loop start --mode resume --agent-id controller --repo ${root}`
+    );
+    expect(step?.summary).toContain(
+      `simple-changes loop allow --run-id ${started.runId} --agent-id controller --worktree ${preserved} --status-digest ${digest}`
+    );
+    const allow = () =>
+      grantLoopOverride(
+        root,
+        started.runId,
+        "controller",
+        preserved,
+        digest as string,
+        "user",
+        "Keep the exact change."
+      );
+    // The repair alone is refused while finalization has the controller
+    // released, and runs once the named command resumed it.
+    expect(allow).toThrow();
+    startLoop(root, "controller", "resume");
+    allow();
+    expect(
+      verifyLoop(root).violations.filter(
+        (violation) => violation.path === preserved
+      )
+    ).toEqual([]);
   });
 });

@@ -1,4 +1,11 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import {
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  type Stats,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { completeLine, completeObjectId } from "./git-complete.ts";
 import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
@@ -14,15 +21,20 @@ import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
  *   (`merge-base --is-ancestor` exit codes under `REAL_HISTORY_ENVIRONMENT`,
  *   so no replacement ref or graft can fake one), and every revision is read
  *   whole, so a lost answer leaves it;
- * - no checkout holds the branch: Git's own worktree records are read from
- *   disk, not from a listing a lost answer could cut, and a rebase or bisect
- *   started from the branch counts as holding it; and
- * - the update is a compare-and-swap (`git update-ref <ref> <new> <old>`),
- *   so a branch that changed after the checks keeps its commit.
+ * - the branch is a real ref, not a symbolic ref, which an update would
+ *   follow to the ref it names;
+ * - no checkout holds the branch, by every source Git's own branch.c
+ *   (`prepare_checked_out_branches`) counts, read from Git's worktree
+ *   records on disk, not from a listing a lost answer could cut (see
+ *   `holdsBranch`); a record that cannot be read whole leaves it; and
+ * - the update is a compare-and-swap that never follows a symbolic ref
+ *   (`git update-ref --no-deref <ref> <new> <old>`), so a branch that
+ *   changed after the checks keeps its commit.
  *
  * A branch the clean primary checkout holds is fast-forwarded with the
- * primary's files by the primary synchronization, never here. A branch any
- * other checkout holds is never touched.
+ * primary's files by the primary synchronization, never here, and only when
+ * the primary's HEAD names it directly. A branch any other checkout holds is
+ * never touched.
  */
 
 export type LocalTargetSyncResult = "created" | "fast-forwarded" | "left";
@@ -34,6 +46,7 @@ export type LocalTargetLeftKind =
   | "held"
   | "not-behind"
   | "primary-unproven"
+  | "symbolic"
   | "unknown";
 
 /**
@@ -106,6 +119,100 @@ export const localBranchCommit = (
 };
 
 const LINE_END = /\r?\n$/u;
+// Git trims every trailing line break from a record it reads as a name.
+const LINE_ENDS = /[\r\n]+$/u;
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+
+// A path's own status, or null only when it does not exist: any other
+// failure, such as a directory that cannot be searched, throws, so a record
+// that may be there never reads as absent.
+const presence = (path: string): Stats | null => {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+};
+
+/**
+ * The ref `refs/heads/<branch>` names when it is a symbolic ref, or null
+ * when it is not. Git's own answer (`symbolic-ref -q`, by exit code: 0 with
+ * one whole line is, 1 is not) must say it is not, and so must the loose
+ * ref file the files backend keeps, a `ref:` line or a symbolic link; a
+ * packed ref is never symbolic. Any other answer throws.
+ */
+export const symbolicBranchTarget = (
+  cwd: string,
+  commonGitDirectory: string,
+  branch: string
+): string | null => {
+  const ref = `refs/heads/${branch}`;
+  const answer = completeLine(cwd, ["symbolic-ref", "-q", ref]);
+  if (answer.line !== null) {
+    return answer.line;
+  }
+  if (answer.exitCode !== 1) {
+    throw new Error(
+      `git symbolic-ref ${ref} failed: ${answer.stderr.trim() || `exit ${answer.exitCode}`}`
+    );
+  }
+  const path = join(commonGitDirectory, ...ref.split("/"));
+  const loose = presence(path);
+  if (loose?.isSymbolicLink()) {
+    return readlinkSync(path);
+  }
+  if (loose?.isFile()) {
+    const text = readFileSync(path, "utf8");
+    if (text.startsWith("ref:")) {
+      return text.slice("ref:".length).trim();
+    }
+  }
+  return null;
+};
+
+// How a Git older than 2.39 refuses `--no-recurse`, by name.
+const NO_RECURSE_REFUSAL = /no-recurse/u;
+
+/**
+ * Whether the HEAD of the checkout at `checkout`, whose Git directory is
+ * `gitDirectory`, names `refs/heads/<branch>` itself, not through another
+ * symbolic ref: `git symbolic-ref --no-recurse HEAD` (Git 2.39). An older
+ * Git refuses the option, and predates the reftable backend (Git 2.45), so
+ * its HEAD file is the whole answer. A detached HEAD is false; any other
+ * failure throws.
+ */
+export const headNamesBranchDirectly = (
+  checkout: string,
+  gitDirectory: string,
+  branch: string
+): boolean => {
+  const ref = `refs/heads/${branch}`;
+  const answer = completeLine(checkout, [
+    "symbolic-ref",
+    "-q",
+    "--no-recurse",
+    "HEAD",
+  ]);
+  if (answer.line !== null) {
+    return answer.line === ref;
+  }
+  if (answer.exitCode === 1) {
+    return false;
+  }
+  if (answer.exitCode !== 129 || !NO_RECURSE_REFUSAL.test(answer.stderr)) {
+    throw new Error(
+      `git symbolic-ref --no-recurse HEAD failed in ${checkout}: ${answer.stderr.trim() || `exit ${answer.exitCode}`}`
+    );
+  }
+  const head = join(gitDirectory, "HEAD");
+  return (
+    presence(head)?.isFile() === true &&
+    readFileSync(head, "utf8") === `ref: ${ref}\n`
+  );
+};
 
 const realOrResolved = (path: string): string => {
   try {
@@ -135,7 +242,7 @@ const checkoutDirectories = (commonGitDirectory: string): BranchHolder[] => {
     },
   ];
   const records = join(commonGitDirectory, "worktrees");
-  if (!existsSync(records)) {
+  if (presence(records) === null) {
     return directories;
   }
   for (const name of readdirSync(records)) {
@@ -143,7 +250,7 @@ const checkoutDirectories = (commonGitDirectory: string): BranchHolder[] => {
     const gitFile = join(gitDirectory, "gitdir");
     // `gitdir` names the checkout's `.git` file, relative to the record when
     // Git writes relative worktree paths.
-    const checkout = existsSync(gitFile)
+    const checkout = presence(gitFile)
       ? resolve(
           gitDirectory,
           readFileSync(gitFile, "utf8").replace(LINE_END, ""),
@@ -155,15 +262,67 @@ const checkoutDirectories = (commonGitDirectory: string): BranchHolder[] => {
   return directories;
 };
 
-// Whether a checkout's Git directory holds `branch`: its HEAD names it, or a
-// rebase or bisect there started from it. Any of those files that cannot
-// be read throws, so the caller leaves the branch.
-const holdsBranch = (
-  cwd: string,
-  gitDirectory: string,
-  branch: string
-): boolean => {
-  const ref = `refs/heads/${branch}`;
+// A record's text; one that cannot be read throws, naming it.
+const readRecord = (path: string): string => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    throw new Error(
+      `${path} cannot be read (${error instanceof Error ? error.message : String(error)})`,
+      { cause: error }
+    );
+  }
+};
+
+// The branch a `head-name` or `BISECT_START` record names, as Git's
+// worktree.c (`get_branch`) reads it: trailing line breaks trimmed, then
+// `refs/heads/` dropped. An empty record throws.
+const recordNamesBranch = (path: string, branch: string): boolean => {
+  const named = readRecord(path).replace(LINE_ENDS, "");
+  if (named === "") {
+    throw new Error(`${path} is empty, so which branch it names is unknown`);
+  }
+  return named === `refs/heads/${branch}` || named === branch;
+};
+
+// The refs a `rebase --update-refs` reserves, from `rebase-merge/update-refs`
+// as Git's sequencer.c (`sequencer_get_update_refs_state`) writes it: for
+// each ref, its full name, the object ID before, and the one after, each on
+// a line of its own. Git drops a malformed file and reserves nothing; here
+// it throws.
+const reservedRefs = (path: string): string[] => {
+  const text = readRecord(path);
+  if (text === "") {
+    return [];
+  }
+  const lines = text.split("\n");
+  // A whole file ends with a line break, which leaves one empty item.
+  if (lines.pop() !== "" || lines.length % 3 !== 0) {
+    throw new Error(
+      `${path} is not whole records of a ref and two object IDs, so what it reserves is unknown`
+    );
+  }
+  const refs: string[] = [];
+  for (let index = 0; index < lines.length; index += 3) {
+    const [ref, before, after] = lines.slice(index, index + 3);
+    if (
+      !(
+        ref?.startsWith("refs/") &&
+        OBJECT_ID.test(before ?? "") &&
+        OBJECT_ID.test(after ?? "")
+      )
+    ) {
+      throw new Error(
+        `${path} holds a record that is not a ref and two object IDs, so what it reserves is unknown`
+      );
+    }
+    refs.push(ref);
+  }
+  return refs;
+};
+
+// Whether the checkout's HEAD, fully resolved, names `ref`.
+const headHolds = (cwd: string, gitDirectory: string, ref: string): boolean => {
   const head = completeLine(cwd, [
     `--git-dir=${gitDirectory}`,
     "symbolic-ref",
@@ -171,28 +330,86 @@ const holdsBranch = (
     "HEAD",
   ]);
   if (head.line !== null) {
-    if (head.line === ref) {
-      return true;
-    }
-  } else if (head.exitCode !== 1) {
+    return head.line === ref;
+  }
+  if (head.exitCode !== 1) {
     throw new Error(
       `git symbolic-ref HEAD failed in ${gitDirectory}: ${head.stderr.trim() || `exit ${head.exitCode}`}`
     );
   }
-  for (const file of [
-    "rebase-merge/head-name",
-    "rebase-apply/head-name",
-    "BISECT_START",
-  ]) {
-    const path = join(gitDirectory, file);
-    if (existsSync(path)) {
-      const named = readFileSync(path, "utf8").replace(LINE_END, "");
-      if (named === ref || named === branch) {
+  return false;
+};
+
+// Whether a rebase or a bisect in the Git directory started from `branch`.
+const startedFromBranch = (gitDirectory: string, branch: string): boolean => {
+  for (const backend of ["rebase-merge", "rebase-apply"]) {
+    const directory = join(gitDirectory, backend);
+    if (presence(directory) === null) {
+      continue;
+    }
+    const headName = join(directory, "head-name");
+    if (presence(headName) !== null) {
+      if (recordNamesBranch(headName, branch)) {
         return true;
       }
+    } else if (
+      // `git am` keeps its state in `rebase-apply`, marked by `applying`,
+      // and starts from no branch.
+      !(
+        backend === "rebase-apply" &&
+        presence(join(directory, "applying")) !== null
+      )
+    ) {
+      throw new Error(
+        `${directory} has no head-name, so which branch its rebase started from is unknown`
+      );
     }
   }
+  const bisectStart = join(gitDirectory, "BISECT_START");
+  if (presence(bisectStart) !== null) {
+    return recordNamesBranch(bisectStart, branch);
+  }
+  if (presence(join(gitDirectory, "BISECT_LOG")) !== null) {
+    throw new Error(
+      `${gitDirectory} has a BISECT_LOG without BISECT_START, so which branch its bisect started from is unknown`
+    );
+  }
   return false;
+};
+
+// Whether a checkout's Git directory holds `branch`, by every source Git's
+// branch.c (`prepare_checked_out_branches`, Git 2.38) counts as a branch in
+// use:
+//
+// - HEAD, fully resolved, as Git's worktree records it (Git 2.5);
+// - `rebase-merge/head-name` and `rebase-apply/head-name`, the branch a
+//   rebase started from, and `BISECT_START`, the one a bisect did (both
+//   Git 2.9, counted by the same check since Git 2.38); and
+// - `rebase-merge/update-refs`, the refs a `rebase --update-refs` will move
+//   (Git 2.38).
+//
+// It is stricter than Git where Git cannot tell. A `BISECT_START` counts
+// without the `BISECT_LOG` Git also asks for, and a `rebase-apply`
+// head-name even when an `applying` file says `git am`. A rebase directory
+// without its head-name, a bisect log without its start record, an empty
+// record, a malformed update-refs file, which Git ignores, or any record
+// that cannot be read throws, so the caller leaves the branch.
+const holdsBranch = (
+  cwd: string,
+  gitDirectory: string,
+  branch: string
+): boolean => {
+  const ref = `refs/heads/${branch}`;
+  if (
+    headHolds(cwd, gitDirectory, ref) ||
+    startedFromBranch(gitDirectory, branch)
+  ) {
+    return true;
+  }
+  const updateRefs = join(gitDirectory, "rebase-merge", "update-refs");
+  return (
+    presence(updateRefs) !== null && reservedRefs(updateRefs).includes(ref)
+  );
 };
 
 /**
@@ -231,8 +448,10 @@ const crossesTestSeam = (runId: string, ref: string, cwd: string): void => {
 
 /**
  * Moves `branch`, which no checkout holds, from `from` (null: create it) to
- * `to` by compare-and-swap, and reads it back whole. Returns null when it
- * moved, or why it did not.
+ * `to` by compare-and-swap, and reads it back whole. `--no-deref` makes Git
+ * update `refs/heads/<branch>` itself even if it became a symbolic ref after
+ * the checks, never the ref it names. Returns null when it moved, or why it
+ * did not.
  */
 export const swapLocalTarget = (
   cwd: string,
@@ -248,7 +467,7 @@ export const swapLocalTarget = (
   const old = from ?? "0".repeat(to.length);
   const swapped = runGit(
     cwd,
-    ["update-ref", "-m", message, ref, to, old],
+    ["update-ref", "--no-deref", "-m", message, ref, to, old],
     true
   );
   if (swapped.exitCode !== 0) {

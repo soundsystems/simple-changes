@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
@@ -7,6 +7,7 @@ import {
   captureInventory,
   compareSnapshots,
 } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
+import { checkoutsHoldingBranch } from "../../../skills/simple-changes/scripts/lib/local-target-sync.ts";
 import {
   finalizeLoop,
   holdScopedUnit,
@@ -20,6 +21,7 @@ import type { ChangeUnit } from "../../../skills/simple-changes/scripts/lib/type
 import { claimWorktree } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { runWithFakeGit } from "./fake-git.ts";
 import {
+  commitWithFile,
   createTestRepository,
   git,
   type TestRepository,
@@ -438,6 +440,286 @@ describe("a local target missing", () => {
   });
 });
 
+describe("a symbolic local target", () => {
+  test("main naming a branch dirty in another checkout: left, and neither branch nor checkout moves", () => {
+    let other = "";
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      // Another agent's checkout on `linked`, with an edit to a tracked file.
+      other = join(fixture.base, "other");
+      git(fixture.root, ["worktree", "add", "-q", "-b", "linked", other]);
+      writeFixture(other, "README.md", "# Fixture, edited elsewhere\n");
+      git(fixture.root, ["branch", "-q", "-D", "main"]);
+      git(fixture.root, [
+        "symbolic-ref",
+        "refs/heads/main",
+        "refs/heads/linked",
+      ]);
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      branch: "main",
+      left: { kind: "symbolic" },
+      result: "left",
+      to: run.target,
+    });
+    expect(result.cleanup.localTarget?.left?.reason).toContain(
+      "refs/heads/main is a symbolic ref to refs/heads/linked"
+    );
+    expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
+      "refs/heads/linked"
+    );
+    expect(branchAt(run.root, "linked")).toBe(run.opening);
+    expect(git(other, ["rev-parse", "HEAD"])).toBe(run.opening);
+    expect(git(other, ["diff", "--name-only"])).toBe("README.md");
+  });
+
+  test("main naming a branch already at the target: nothing to do and nothing recorded", () => {
+    let other = "";
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      other = join(fixture.base, "other");
+      git(fixture.root, [
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "linked",
+        other,
+        fixture.target,
+      ]);
+      writeFixture(other, "untracked-work.txt", "Work in progress\n");
+      git(fixture.root, ["branch", "-q", "-D", "main"]);
+      git(fixture.root, [
+        "symbolic-ref",
+        "refs/heads/main",
+        "refs/heads/linked",
+      ]);
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toBeUndefined();
+    expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
+      "refs/heads/linked"
+    );
+    expect(branchAt(run.root, "linked")).toBe(run.target);
+  });
+
+  test("main naming a branch no checkout holds, with a clean primary elsewhere: neither switched to nor moved", () => {
+    let parked = "";
+    const run = behindRun(({ root }) => {
+      git(root, ["switch", "-q", "-c", "side"]);
+      // Work of its own keeps `parked` through finalize's branch cleanup.
+      parked = commitOn(root, "main", "Parked");
+      git(root, ["branch", "-q", "parked", parked]);
+      git(root, ["branch", "-q", "-D", "main"]);
+      git(root, ["symbolic-ref", "refs/heads/main", "refs/heads/parked"]);
+    }, true);
+    const result = finalize(run, run.root);
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "symbolic" },
+      result: "left",
+    });
+    expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+    expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
+      "refs/heads/parked"
+    );
+    expect(branchAt(run.root, "parked")).toBe(parked);
+  });
+
+  test("main missing, its name a symbolic ref to a missing branch: never created through it", () => {
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      git(fixture.root, ["branch", "-q", "-D", "main"]);
+      git(fixture.root, [
+        "symbolic-ref",
+        "refs/heads/main",
+        "refs/heads/elsewhere",
+      ]);
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "symbolic" },
+      result: "left",
+    });
+    expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
+      "refs/heads/elsewhere"
+    );
+    expect(
+      gitExitCode(run.root, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "refs/heads/elsewhere",
+      ])
+    ).toBe(1);
+  });
+
+  test("a clean primary whose HEAD reaches main only through a symbolic ref: left, with nothing merged", () => {
+    const run = behindRun(({ root }) => {
+      // Outside refs/heads, so no cleanup takes it for a branch.
+      git(root, ["symbolic-ref", "refs/aliases/main", "refs/heads/main"]);
+      git(root, ["symbolic-ref", "HEAD", "refs/aliases/main"]);
+    }, true);
+    const result = finalize(run, run.root);
+    expect(result.cleanup.primaryUpdated).toBe(false);
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "symbolic" },
+      result: "left",
+    });
+    expect(result.cleanup.localTarget?.left?.reason).toContain(
+      "reaches main only through a symbolic ref"
+    );
+    expect(branchAt(run.root)).toBe(run.opening);
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+  });
+});
+
+describe("a branch Git counts as in use", () => {
+  test("reserved by a conflicted `git rebase --update-refs` in another checkout: left, and the rebase can still finish", () => {
+    let other = "";
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      other = join(fixture.base, "other");
+      git(fixture.root, ["worktree", "add", "-q", "-b", "feature", other]);
+      writeFixture(other, "feature.txt", "Feature\n");
+      git(other, ["add", "feature.txt"]);
+      git(other, ["commit", "-q", "-m", "Feature"]);
+      // A new root whose README.md conflicts with main's, so the rebase
+      // of main's commit and the feature onto it stops at once, with main
+      // reserved for an update and HEAD detached.
+      const upstream = commitWithFile(
+        fixture.root,
+        fixture.base,
+        fixture.opening,
+        "README.md",
+        "# Upstream\n",
+        []
+      );
+      expect(
+        gitExitCode(other, ["rebase", "-q", "--update-refs", upstream])
+      ).toBe(1);
+      const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
+      expect(
+        readFileSync(join(gitDirectory, "rebase-merge/update-refs"), "utf8")
+      ).toStartWith(`refs/heads/main\n${fixture.opening}\n`);
+      expect(gitExitCode(other, ["symbolic-ref", "-q", "HEAD"])).toBe(1);
+      // Git's own branch move refuses.
+      expect(
+        gitExitCode(fixture.root, ["branch", "-f", "main", fixture.target])
+      ).toBe(128);
+    });
+    expect(
+      checkoutsHoldingBranch(run.root, join(run.root, ".git"), "main").map(
+        ({ checkout }) => checkout
+      )
+    ).toEqual([other]);
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "checked-out" },
+      result: "left",
+    });
+    expect(result.cleanup.localTarget?.left?.reason).toContain(
+      `it is checked out in ${other}`
+    );
+    expect(branchAt(run.root)).toBe(run.opening);
+    // The rebase finishes, and moves main as it planned to.
+    writeFixture(other, "README.md", "# Resolved\n");
+    git(other, ["add", "README.md"]);
+    expect(
+      spawnSync(
+        ["git", "-C", other, "-c", "core.editor=true", "rebase", "--continue"],
+        {
+          stderr: "pipe",
+          stdout: "pipe",
+        }
+      ).exitCode
+    ).toBe(0);
+    expect(branchAt(run.root)).not.toBe(run.opening);
+  });
+
+  const reservation =
+    (contents: string | null) => (fixture: Omit<Run, "runId">) => {
+      dirtyOnSide(fixture);
+      const other = join(fixture.base, "other");
+      git(fixture.root, ["worktree", "add", "-q", "--detach", other]);
+      // Work of its own keeps the checkout through finalize's cleanup.
+      writeFixture(other, "untracked-work.txt", "Work in progress\n");
+      const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
+      writeFixture(gitDirectory, "rebase-merge/head-name", "detached HEAD\n");
+      if (contents === null) {
+        // A directory where the record should be: it cannot be read.
+        mkdirSync(join(gitDirectory, "rebase-merge/update-refs"));
+      } else {
+        writeFixture(gitDirectory, "rebase-merge/update-refs", contents);
+      }
+    };
+
+  test.each([
+    ["a record cut short", "refs/heads/main\n"],
+    [
+      "an object ID that is not one",
+      "refs/heads/other\nnot-an-id\nnot-an-id\n",
+    ],
+    ["a last line without its line break", null],
+    ["a record that cannot be read", null],
+  ] as const)(
+    "an update-refs file with %s: left as unknown",
+    (shape, given) => {
+      const id = "0".repeat(40);
+      const contents =
+        shape === "a last line without its line break"
+          ? `refs/heads/other\n${id}\n${id}`
+          : given;
+      const run = behindRun(reservation(contents));
+      const result = finalize(run);
+      expect(result.cleanup.localTarget).toMatchObject({
+        left: { kind: "unknown" },
+        result: "left",
+      });
+      expect(result.cleanup.localTarget?.left?.reason).toContain("update-refs");
+      expect(branchAt(run.root)).toBe(run.opening);
+    }
+  );
+
+  test("an update-refs file reserving only other branches: main is fast-forwarded", () => {
+    const id = "0".repeat(40);
+    const run = behindRun(reservation(`refs/heads/other\n${id}\n${id}\n`));
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      method: "update-ref",
+      result: "fast-forwarded",
+    });
+    expect(branchAt(run.root)).toBe(run.target);
+  });
+
+  test.each([
+    ["a bisect started from main", "BISECT_START", "main\n", true],
+    [
+      "a rebase record without its head-name",
+      "rebase-merge/msgnum",
+      "1\n",
+      false,
+    ],
+    ["a bisect log without its start record", "BISECT_LOG", "# bad\n", false],
+    ["an empty head-name", "rebase-apply/head-name", "\n", false],
+  ] as const)("%s in another checkout: left", (_, file, contents, held) => {
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      const other = join(fixture.base, "other");
+      git(fixture.root, ["worktree", "add", "-q", "--detach", other]);
+      writeFixture(other, "untracked-work.txt", "Work in progress\n");
+      const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
+      writeFixture(gitDirectory, file, contents);
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: held ? "checked-out" : "unknown" },
+      result: "left",
+    });
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+});
+
 describe("held units", () => {
   const CONTROLLER = "controller";
   const commitAll = (root: string, message: string): string => {
@@ -600,14 +882,16 @@ describe("a lost or failed Git answer", () => {
     flag: string,
     lost: number,
     failFlag = "",
-    from = run.author
+    from = run.author,
+    failure?: { exitCode: number; stderr: string }
   ) => {
     const body = `import { finalizeLoop } from ${JSON.stringify(libraryPath("loop-lease.ts"))};
 const result = finalizeLoop(${JSON.stringify(from)}, ${JSON.stringify(run.runId)}, "controller", "Delivered the change.");
 console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.errors, localTarget: result.cleanup.localTarget ?? null }));
 `;
-    return runWithFakeGit({ body, failFlag, flag, lost }, (cleanup) =>
-      cleanups.push(cleanup)
+    return runWithFakeGit(
+      { body, failFlag, flag, lost, ...(failure ? { failure } : {}) },
+      (cleanup) => cleanups.push(cleanup)
     );
   };
 
@@ -657,6 +941,44 @@ console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.e
     );
     expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
   });
+
+  test("whether the branch is a symbolic ref lost twice: left as unknown", () => {
+    const run = behindRun(dirtyOnSide);
+    const { reply } = finalizeInChild(
+      run,
+      "symbolic-ref -q refs/heads/main",
+      2
+    );
+    expect(reply).toMatchObject({
+      localTarget: { left: { kind: "unknown" }, result: "left" },
+    });
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+
+  test.each([
+    ["names main", true],
+    ["reaches main through a symbolic ref", false],
+  ] as const)(
+    "a Git older than 2.39, without --no-recurse, and a clean primary whose HEAD file %s: the HEAD file decides",
+    (_, direct) => {
+      const run = behindRun(({ root }) => {
+        if (!direct) {
+          git(root, ["symbolic-ref", "refs/aliases/main", "refs/heads/main"]);
+          git(root, ["symbolic-ref", "HEAD", "refs/aliases/main"]);
+        }
+      }, true);
+      const { reply } = finalizeInChild(run, "", 0, "--no-recurse", run.root, {
+        exitCode: 129,
+        stderr: "error: unknown option `no-recurse'",
+      });
+      expect(reply).toMatchObject({
+        localTarget: direct
+          ? { method: "merge-ff-only", result: "fast-forwarded" }
+          : { left: { kind: "symbolic" }, result: "left" },
+      });
+      expect(branchAt(run.root)).toBe(direct ? run.target : run.opening);
+    }
+  );
 
   test("which checkout holds the branch lost twice: left as unknown", () => {
     const run = behindRun(dirtyOnSide);

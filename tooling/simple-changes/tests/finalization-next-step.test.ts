@@ -353,7 +353,7 @@ describe("the next step", () => {
 
   test("says why finalize left a behind or missing target, and never runs Git in another checkout", () => {
     const left = (
-      kind: "checked-out" | "primary-unproven",
+      kind: "checked-out" | "primary-unproven" | "symbolic",
       reason: string,
       from: string | null = "b"
     ) =>
@@ -399,6 +399,27 @@ describe("the next step", () => {
     expect(unborn?.command).toBe(
       `simple-changes inventory --json --repo ${PRIMARY}`
     );
+    // A Git command run through a symbolic ref would move the ref it names.
+    for (const [blocker, from] of [
+      ["target-behind", "b"],
+      ["target-missing", null],
+    ] as const) {
+      const symbolic = finalizationNextStep(
+        lease,
+        [BLOCKERS[blocker]],
+        left(
+          "symbolic",
+          "refs/heads/main is a symbolic ref to refs/heads/side",
+          from
+        )
+      );
+      expect(symbolic?.summary).toContain(
+        "Finalize left it: refs/heads/main is a symbolic ref to refs/heads/side. Git commands follow a symbolic ref"
+      );
+      expect(symbolic?.command).toBe(
+        `simple-changes inventory --json --repo ${PRIMARY}`
+      );
+    }
     // A record for another target says nothing about this one.
     const stale = finalizationNextStep(lease, [BLOCKERS["target-behind"]], {
       ...left("checked-out", "it is checked out in /work/other"),

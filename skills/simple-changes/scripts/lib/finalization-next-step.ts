@@ -328,6 +328,14 @@ const localTargetLeft = (context: NextStepContext): string => {
 const heldElsewhere = (context: NextStepContext): boolean =>
   context.localTarget?.left?.kind === "checked-out";
 
+// A Git command run through a symbolic ref moves the ref it names, so the
+// step names no command for a target reached through one.
+const symbolicTarget = (context: NextStepContext): boolean =>
+  context.localTarget?.left?.kind === "symbolic";
+
+const SYMBOLIC_STEP =
+  "Git commands follow a symbolic ref to the ref it names, so make the branch, and the primary checkout's HEAD, name the branch itself, then finalize again. The inventory shows each branch.";
+
 const targetBehindStep = ({ context, inventory, primary }: StepInput): Step => {
   const { primaryBranch, targetBranch, targetRevision } = context;
   if (!(targetBranch && targetRevision)) {
@@ -337,6 +345,12 @@ const targetBehindStep = ({ context, inventory, primary }: StepInput): Step => {
     ];
   }
   const why = localTargetLeft(context);
+  if (symbolicTarget(context)) {
+    return [
+      `The local target branch ${targetBranch} is behind the target.${why} ${SYMBOLIC_STEP}`,
+      inventory,
+    ];
+  }
   if (heldElsewhere(context)) {
     return [
       `The local target branch ${targetBranch} is behind the target.${why} Ask that checkout's owner to fast-forward it to ${targetRevision} there, or to switch off it, then finalize again. The inventory shows who holds it.`,
@@ -572,8 +586,11 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
   ],
   "target-behind": targetBehindStep,
   "target-missing": ({ context, inventory, primary }) => [
-    `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist.${localTargetLeft(context)} Create it at the target.`,
-    context.targetBranch && context.targetRevision && !heldElsewhere(context)
+    `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist.${localTargetLeft(context)} ${symbolicTarget(context) ? SYMBOLIC_STEP : "Create it at the target."}`,
+    context.targetBranch &&
+    context.targetRevision &&
+    !heldElsewhere(context) &&
+    !symbolicTarget(context)
       ? `git -C ${primary} branch ${commandWord(context.targetBranch)} ${context.targetRevision}`
       : inventory,
   ],

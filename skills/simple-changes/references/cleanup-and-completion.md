@@ -941,22 +941,33 @@ branch behind the target moves only when all of these hold:
 - no held unit's source branch is the target branch, and the run did not
   hold every unit while the target moved, since such a run closes only at
   its pinned target;
-- no checkout holds it, read from Git's own worktree records on disk, with
-  a rebase or bisect started from it counted as holding it. The branch then
-  moves by compare-and-swap (`git update-ref refs/heads/<branch> <target>
-  <old>`), so a branch changed after the checks keeps its commit; or the
-  only checkout holding it is the run's primary, which the primary
-  synchronization above fast-forwards with its files (`git merge
-  --ff-only`) only when it is [proven clean](#complete-and-finalize),
-  whole-index proof included, not a held unit's source, and not changed
-  from its baseline, then reads its HEAD and the branch back at the target.
+- `refs/heads/<branch>` is a real ref, not a symbolic ref, which any update,
+  switch, or merge would follow to the ref it names, such as another
+  agent's branch: Git's `symbolic-ref -q` exit code and the loose ref file
+  must both say so;
+- no checkout holds it, by every source Git's own `branch.c` counts as a
+  branch in use, read from Git's worktree records on disk: each checkout's
+  HEAD; the branch a rebase (`rebase-merge/head-name`,
+  `rebase-apply/head-name`) or a bisect (`BISECT_START`) started from; and
+  every ref a `rebase --update-refs` reserves (`rebase-merge/update-refs`).
+  A record that cannot be read, or is empty or malformed, leaves the
+  branch, where Git would ignore it. The branch then moves by
+  compare-and-swap that never follows a symbolic ref (`git update-ref
+  --no-deref refs/heads/<branch> <target> <old>`), so a branch changed
+  after the checks keeps its commit; or the only checkout holding it is the
+  run's primary, which the primary synchronization above fast-forwards with
+  its files (`git merge --ff-only`) only when it is
+  [proven clean](#complete-and-finalize), whole-index proof included, not a
+  held unit's source, not changed from its baseline, and its HEAD names the
+  branch itself rather than through a symbolic ref, then reads its HEAD and
+  the branch back at the target.
 
 A branch any other checkout holds, such as another agent's, is never
 touched, and neither is a primary with preserved changes. A missing local
 target branch is created at the target the same way: by the clean
 primary's switch, or by compare-and-swap creation, which refuses if the
 ref appeared, when no checkout holds the name (a checkout on the unborn
-branch does). The receipt's `cleanup.localTarget` says what finalization
+branch does) and the name is not a symbolic ref. The receipt's `cleanup.localTarget` says what finalization
 did: the `branch`, `from` (null when it was missing or unreadable), `to`,
 and `result`, `fast-forwarded` or `created` with the `method`
 (`update-ref`, `merge-ff-only`, or `switch-create`), or `left` with its

@@ -41,10 +41,12 @@ import {
   checkoutGitDirectory,
   checkoutsHoldingBranch,
   type FinalizationLocalTarget,
+  headNamesBranchDirectly,
   type LocalTargetLeftKind,
   localBranchCommit,
   realAncestry,
   swapLocalTarget,
+  symbolicBranchTarget,
 } from "./local-target-sync.ts";
 import {
   assertControllerActive,
@@ -978,6 +980,39 @@ const removeTargetContainedBranches = (
   );
 };
 
+// Whether the local target branch is a real ref, not a symbolic ref that a
+// switch, a merge, or a branch creation would follow to the ref it names,
+// and, when `throughHead`, whether the primary's HEAD names it directly. A
+// failed or lost answer is false, and the local target synchronization says
+// why the branch stayed.
+const primaryReachesRealTarget = (
+  lease: LoopLease,
+  targetBranch: string,
+  throughHead: boolean
+): boolean => {
+  try {
+    if (
+      symbolicBranchTarget(
+        lease.primaryCheckout,
+        lease.commonGitDirectory,
+        targetBranch
+      ) !== null
+    ) {
+      return false;
+    }
+    if (!throughHead) {
+      return true;
+    }
+    const gitDirectory = checkoutGitDirectory(lease.primaryCheckout);
+    return (
+      gitDirectory !== null &&
+      headNamesBranchDirectly(lease.primaryCheckout, gitDirectory, targetBranch)
+    );
+  } catch {
+    return false;
+  }
+};
+
 const switchCleanPrimaryToTarget = (
   lease: LoopLease,
   inventory: RepositoryInventory,
@@ -991,7 +1026,8 @@ const switchCleanPrimaryToTarget = (
   if (
     !primary ||
     primary.branch === targetBranch ||
-    !provenCleanWorktree(primary)
+    !provenCleanWorktree(primary) ||
+    !primaryReachesRealTarget(lease, targetBranch, false)
   ) {
     return;
   }
@@ -1540,6 +1576,11 @@ const fastForwardCleanPrimary = (
   if (hidden !== null) {
     return;
   }
+  // The merge moves whatever ref HEAD resolves to, so HEAD must name the
+  // real target branch itself.
+  if (!primaryReachesRealTarget(lease, targetBranch, true)) {
+    return;
+  }
   const result = runGit(
     lease.primaryCheckout,
     // Autostash would stash and rewrite carried policy bytes.
@@ -1603,6 +1644,18 @@ const primaryHolderLeft = (
     return {
       kind: "held",
       reason: `${where}, a held unit's source, which keeps its branch and bytes as held`,
+    };
+  }
+  const gitDirectory = checkoutGitDirectory(lease.primaryCheckout);
+  if (
+    !(
+      gitDirectory &&
+      headNamesBranchDirectly(lease.primaryCheckout, gitDirectory, targetBranch)
+    )
+  ) {
+    return {
+      kind: "symbolic",
+      reason: `${where}, whose HEAD reaches ${targetBranch} only through a symbolic ref, and a merge there would move the ref HEAD names, so finalize does not merge there`,
     };
   }
   const primary = captureInventory(repositoryPath).worktrees.find(
@@ -1670,7 +1723,26 @@ const synchronizeLocalTarget = (
     };
   };
   try {
+    const symbolic = symbolicBranchTarget(
+      repositoryPath,
+      lease.commonGitDirectory,
+      targetBranch
+    );
+    // Read through a symbolic ref, so one already at the target is left
+    // with nothing to say.
     const current = localBranchCommit(repositoryPath, targetBranch);
+    if (current === targetRevision) {
+      return;
+    }
+    // An update would follow a symbolic ref to the ref it names, such as
+    // another agent's branch, so finalize never moves or creates one.
+    if (symbolic !== null) {
+      leave(
+        "symbolic",
+        `refs/heads/${targetBranch} is a symbolic ref to ${symbolic}, and updating it would move ${symbolic} instead, so finalize never moves or creates it`
+      );
+      return;
+    }
     if (current === "not-commit") {
       leave(
         "unknown",
@@ -1679,9 +1751,6 @@ const synchronizeLocalTarget = (
       return;
     }
     from = current;
-    if (from === targetRevision) {
-      return;
-    }
     // A held unit's branch, and the pinned target of a run that held every
     // unit, never move under it.
     if (protection.branches.has(targetBranch)) {
@@ -1766,7 +1835,7 @@ const synchronizeLocalTarget = (
   } catch (error) {
     leave(
       "unknown",
-      `a Git answer it rests on was lost or failed (${error instanceof Error ? error.message : String(error)})`
+      `a Git answer or record it rests on was lost, failed, or could not be read whole (${error instanceof Error ? error.message : String(error)})`
     );
   }
 };

@@ -264,4 +264,3 @@ installed release commit. Forks in a linked worktree are skipped, since they
 update in their primary checkout, and only Simple Changes forks are listed,
 since discovery finds no others. A pending fork sync never counts against
 delivery.
-

@@ -173,6 +173,33 @@ describe("finalization blocker kinds", () => {
       )
     ).toBe("preserved-source-changed");
   });
+
+  // A source path is printed as Git and the filesystem give it, so it may
+  // hold a line terminator, which a plain `.` does not match.
+  test.each([
+    ["U+2028", "\u2028"],
+    ["U+2029", "\u2029"],
+    ["a line feed", "\n"],
+    ["a carriage return", "\r"],
+  ])("a source path holding %s keeps its kind", (_case, separator) => {
+    const source = `/work/author${separator}checkout`;
+    expect(
+      finalizationBlockerKind(
+        `Manually approved preserved source ${source} is not shown to be independently reviewed: reviewer independent-reviewer is the controller's own instance`
+      )
+    ).toBe("independence-unproven");
+    expect(
+      finalizationBlockerKind(
+        `Manually approved preserved source ${source} changed after recording: the claim changed`
+      )
+    ).toBe("preserved-source-changed");
+  });
+
+  test("every pattern's `.` matches a line terminator", () => {
+    for (const [, pattern] of FINALIZATION_BLOCKER_PATTERNS) {
+      expect(pattern.dotAll).toBe(true);
+    }
+  });
 });
 
 describe("the next step", () => {

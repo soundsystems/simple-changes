@@ -36,47 +36,49 @@ export type FinalizationBlockerKind =
 
 /**
  * Each kind with the start of the blocker line finalization writes for it.
- * Order matters only where two could match; the first match wins.
+ * Order matters only where two could match; the first match wins. A line
+ * can name a path or branch that holds a line terminator, U+2028 or U+2029
+ * among them, so every pattern is dotAll (`s`): its `.` matches those too.
  */
 export const FINALIZATION_BLOCKER_PATTERNS: ReadonlyArray<
   readonly [FinalizationBlockerKind, RegExp]
 > = [
-  ["awaiting-user", /^Paused for the user's answer/u],
-  ["scope-missing", /^Record the comprehensive shipment scope/u],
-  ["manifest-violations", /^manifest violations:/u],
-  ["outcome-missing", /^Record the exact reviewed shipment outcome/u],
+  ["awaiting-user", /^Paused for the user's answer/su],
+  ["scope-missing", /^Record the comprehensive shipment scope/su],
+  ["manifest-violations", /^manifest violations:/su],
+  ["outcome-missing", /^Record the exact reviewed shipment outcome/su],
   [
     "outcome-stale",
-    /^Shipment outcome (?:targets|entry changed after review|reports held unit|omits scoped unit)/u,
+    /^Shipment outcome (?:targets|entry changed after review|reports held unit|omits scoped unit)/su,
   ],
-  ["held-target-moved", /^Every scoped unit of \S+ is held/u],
+  ["held-target-moved", /^Every scoped unit of \S+ is held/su],
   // Before a changed preserved source, whose line starts the same way.
   [
     "independence-unproven",
-    /^(?:independence-unproven: |Manually approved preserved source .+ is not shown to be independently reviewed: )/u,
+    /^(?:independence-unproven: |Manually approved preserved source .+ is not shown to be independently reviewed: )/su,
   ],
-  ["preserved-source-changed", /^Manually approved preserved source/u],
-  ["delivery-unverified", /^Reconcile delivered source worktrees/u],
-  ["emergency-shipping", /^Emergency Shipping remains incomplete/u],
-  ["target-unresolved", /^Refresh unresolved target ref/u],
-  ["legacy-remote-inventory", /^Cannot end a legacy GitLab loop/u],
-  ["run-created-worktrees", /^Remove run-created worktrees/u],
-  ["primary-off-target", /^Restore primary checkout/u],
-  ["primary-dirty", /^Clean primary checkout/u],
-  ["target-missing", /^Create local target branch/u],
-  ["target-behind", /^Update local target branch/u],
+  ["preserved-source-changed", /^Manually approved preserved source/su],
+  ["delivery-unverified", /^Reconcile delivered source worktrees/su],
+  ["emergency-shipping", /^Emergency Shipping remains incomplete/su],
+  ["target-unresolved", /^Refresh unresolved target ref/su],
+  ["legacy-remote-inventory", /^Cannot end a legacy GitLab loop/su],
+  ["run-created-worktrees", /^Remove run-created worktrees/su],
+  ["primary-off-target", /^Restore primary checkout/su],
+  ["primary-dirty", /^Clean primary checkout/su],
+  ["target-missing", /^Create local target branch/su],
+  ["target-behind", /^Update local target branch/su],
   [
     "contained-worktrees",
-    /^Remove clean worktrees whose branches are contained/u,
+    /^Remove clean worktrees whose branches are contained/su,
   ],
-  ["contained-branches", /^Delete local branches contained in/u],
+  ["contained-branches", /^Delete local branches contained in/su],
   [
     "remote-reconciliation-missing",
-    /^Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt/u,
+    /^Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt/su,
   ],
   [
     "remote-reconciliation-stale",
-    /^Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt/u,
+    /^Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt/su,
   ],
 ];
 

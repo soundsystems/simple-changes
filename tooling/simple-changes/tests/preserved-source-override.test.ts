@@ -366,9 +366,11 @@ describe("loop record-outcome with a preserved-source override", () => {
   // `options.staged` stages the source's change, with Git ignoring files'
   // own modes. `options.source` adds to the source before the run starts,
   // `options.authorSession` is the Codex thread the author claims its
-  // checkout in, and `options.start` starts the run.
+  // checkout in, `options.authorDirectory` names the author's checkout, and
+  // `options.start` starts the run.
   const equivalentFixture = (
     options: {
+      authorDirectory?: string;
       authorSession?: string;
       source?: (author: string) => void;
       staged?: boolean;
@@ -377,7 +379,7 @@ describe("loop record-outcome with a preserved-source override", () => {
   ) => {
     const fixture = createTestRepository();
     repositories.push(fixture);
-    const author = join(fixture.base, "author");
+    const author = join(fixture.base, options.authorDirectory ?? "author");
     git(fixture.root, ["worktree", "add", "-b", "author-feature", author]);
     writeFixture(author, "feature.ts", "export const value = 1;\n");
     if (options.staged) {
@@ -1347,6 +1349,45 @@ console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outc
         expect(result.outcome).toBe("relinquished");
         expect(result.blockers.join(" ")).toContain(expected);
         expect(result.receipt.nextStep?.kind).toBe("independence-unproven");
+        expectPreserved(fixture);
+      }
+    );
+
+    // The unit's blocker line names the source path as Git gives it, and a
+    // line terminator in it must not turn the step into a changed source.
+    test.each([
+      ["U+2028", "\u2028"],
+      ["U+2029", "\u2029"],
+    ])(
+      "a source path holding %s keeps an unproven reviewer's next step",
+      (_case, separator) => {
+        const fixture = equivalentFixture({
+          authorDirectory: `author${separator}checkout`,
+          authorSession: S_A,
+        });
+        record(fixture);
+        const path = instancesPath(fixture);
+        const stored = JSON.parse(readFileSync(path, "utf8"));
+        stored.units[0].reviewer.identity.session = S_K;
+        writeFileSync(path, JSON.stringify(stored));
+        const result = finalizeLoop(
+          fixture.root,
+          fixture.lease.runId,
+          "controller",
+          "Instance evidence changed."
+        );
+        expect(result.outcome).toBe("relinquished");
+        expect(
+          result.blockers.some((blocker) =>
+            blocker.startsWith(
+              `Manually approved preserved source ${fixture.author} is not shown to be independently reviewed: `
+            )
+          )
+        ).toBe(true);
+        expect(result.receipt.nextStep).toMatchObject({
+          command: expect.stringContaining("loop start --mode resume"),
+          kind: "independence-unproven",
+        });
         expectPreserved(fixture);
       }
     );

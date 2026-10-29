@@ -247,14 +247,16 @@ one. After the tag is created and the user approves the install:
 
 `release-install` writes nothing to the install. It refuses, and records
 nothing, unless the local tag names a commit the run's target contains, the
-installed copy outside this checkout holds exactly the files of the tag's
-`--skill-path` directory, byte for byte, with no file missing or extra, and the
-`--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves
+installed copy holds exactly the files of the tag's `--skill-path` directory,
+byte for byte, with no file missing or extra, and the `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves
 the copy unchanged. For example, `["bun","scripts/simple-changes.ts","skill","check"]`.
 The command runs as given, but the receipt, the output, and any refusal
 show it with likely credentials redacted: a `password=`, `token=`, or similar
 value, the argument after an option such as `--token`, URL credentials, and
-`Authorization` or `Cookie` headers.
+`Authorization` or `Cookie` headers. The install, followed through any
+link, must lie outside every worktree of this repository and its Git
+directory, whose files are the repository's, not an install's; finalization
+checks that again.
 `--approved-by` names who approved the install; it records that approval and
 grants none. The receipt goes in the run's history as
 `release-install-<digest>.json`, validated by

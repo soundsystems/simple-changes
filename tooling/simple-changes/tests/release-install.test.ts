@@ -5,6 +5,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,7 +18,7 @@ import {
   recordReleaseInstall,
 } from "../../../skills/simple-changes/scripts/lib/release-install.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
-import { runWithFakeGit } from "./fake-git.ts";
+import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
 import {
   createTestRepository,
   git,
@@ -390,9 +391,14 @@ describe("release install receipt", () => {
 });
 
 describe("release install Git answers lost or cut short", () => {
-  // Each answer is cut to its first twelve bytes, as seen under heavy load;
-  // `lost` of them are cut, then Git answers truthfully.
-  const inChild = (body: string, flag: string, lost: number) =>
+  // `lost` answers are cut short (by default to their first twelve bytes),
+  // as seen under heavy load, then Git answers truthfully.
+  const inChild = (
+    body: string,
+    flag: string,
+    lost: number,
+    mode: FakeGitLoss = "bytes:12"
+  ) =>
     runWithFakeGit(
       {
         body: `import * as install from ${JSON.stringify(releaseInstallModule)};
@@ -404,7 +410,7 @@ try {
 `,
         flag,
         lost,
-        mode: "bytes:12",
+        mode,
       },
       (cleanup) => cleanups.push(cleanup)
     );
@@ -448,5 +454,65 @@ try {
         reply: { value: { commit: fixture.release, tree } },
       });
     }
+  });
+
+  test("an install inside another worktree or the Git directory is refused", () => {
+    const fixture = skillReleaseFixture();
+    const sibling = join(fixture.base, "sibling");
+    git(fixture.root, ["worktree", "add", "-q", "-b", "sibling", sibling]);
+    const inSibling = join(sibling, "skills", "demo");
+    // A path through a link that resolves into the worktree.
+    const via = join(fixture.base, "via");
+    symlinkSync(join(sibling, "skills"), via);
+    const linked = join(via, "demo");
+    const refusal = `is inside this repository's checkout or Git directory at ${sibling}`;
+    const attempt = (installPath: string, lost = 0) =>
+      inChild(
+        `install.recordReleaseInstall(${JSON.stringify({
+          agentId: "controller",
+          approvedBy: "user",
+          installPath,
+          repositoryPath: fixture.root,
+          runId: fixture.lease.runId,
+          skillPath: "skills/demo",
+          smoke: passingSmoke,
+          tag: "v1.0.0",
+        })}).then(() => "recorded")`,
+        "list --porcelain",
+        lost,
+        "lines:4"
+      ).reply;
+    expect(attempt(inSibling)).toMatchObject({
+      error: expect.stringContaining(refusal),
+    });
+    expect(attempt(linked)).toMatchObject({
+      error: expect.stringContaining(refusal),
+    });
+    // Git's listing cut after the primary checkout's record still parses
+    // as whole; the worktree's own record under the Git directory names it.
+    expect(attempt(inSibling, 20)).toMatchObject({
+      error: expect.stringContaining(refusal),
+    });
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+  });
+
+  test("an install inside a bare common Git directory is refused", async () => {
+    const fixture = skillReleaseFixture();
+    const bare = join(fixture.base, "bare.git");
+    git(fixture.base, ["clone", "-q", "--bare", fixture.root, bare]);
+    const checkout = join(fixture.base, "checkout");
+    git(bare, ["worktree", "add", "-q", checkout, "main"]);
+    const lease = startLoop(checkout, "controller", "ship");
+    const copy = join(bare, "copy");
+    installCopy(copy);
+    await expect(
+      record(fixture, {
+        installPath: copy,
+        repositoryPath: checkout,
+        runId: lease.runId,
+      })
+    ).rejects.toThrow(
+      `is inside this repository's checkout or Git directory at ${bare}`
+    );
   });
 });

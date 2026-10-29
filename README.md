@@ -747,18 +747,19 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   finalize` in a run that recorded one or whose repository policy names
   `repositoryKind: "skill"`.
 - Can touch: `release-install` reads every file of the installed copy named
-  by `--install`, outside the checkout, and runs the `--smoke` argv once in
-  that directory with the CLI's environment, so the command reaches whatever
-  the user's credentials reach. It writes only its receipt under
+  by `--install`, outside every checkout and the Git directory, and runs the
+  `--smoke` argv once in that directory with the CLI's environment, so the
+  command reaches whatever the user's credentials reach. It writes only its receipt under
   `.git/simple-changes/`, never the install, and records and prints the
   smoke argv with likely credentials redacted. Finalization reads the
   installed copy again to confirm it is unchanged.
 - Opt out: do not run `release-install`; without `repositoryKind: "skill"`,
   delivery never depends on it.
 - Enforced by: `recordReleaseInstall` and `releaseInstallDelivery` in
-  `release-install.ts`. It refuses an install inside the checkout, runs the
-  smoke command without a shell in its own process group, and records nothing
-  unless the copy matched the tag both before and after the smoke command.
+  `release-install.ts`. It refuses an install inside any worktree of the
+  repository or its Git directory, runs the smoke command without a shell
+  in its own process group, and records nothing unless the copy matched the
+  tag both before and after the smoke command.
 
 **Harness transcripts for subagent status.**
 

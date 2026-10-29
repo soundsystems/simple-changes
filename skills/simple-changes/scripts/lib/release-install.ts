@@ -16,6 +16,7 @@ import {
   LostGitAnswerError,
 } from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
+import { parseWorktreeList } from "./inventory.ts";
 import {
   readImmutableRecoveryEvent,
   recoveryHistoryDirectory,
@@ -96,6 +97,7 @@ const TREE_ENTRY_PATTERN =
 const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u;
 const SKILL_NAME_PATTERN = /^name:[ \t]*["']?([A-Za-z0-9._-]+)["']?[ \t]*$/mu;
 const TRAILING_SLASHES_PATTERN = /\/+$/u;
+const LINE_END_PATTERN = /\r?\n$/u;
 const OBJECT_FORMAT_PATTERN = /^(?:sha1|sha256)$/u;
 const OBJECT_TYPE_PATTERN = /^(?:blob|tree|commit|tag)$/u;
 const FORKED_SKILL = "simple-changes";
@@ -146,6 +148,70 @@ const isInside = (parent: string, child: string): boolean => {
     path === "" ||
     !(path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path))
   );
+};
+
+const realOrResolved = (path: string): string =>
+  existsSync(path) ? realpathSync(path) : resolve(path);
+
+/**
+ * Every place that holds this repository's files or Git data: its common
+ * Git directory and each checkout that shares it, real paths. Git's
+ * worktree listing is read whole per record, and each linked worktree's
+ * record under the common directory's `worktrees/` is read too, so a
+ * listing cut at a record's end still leaves no checkout out.
+ */
+const repositoryPlaces = (
+  lease: Pick<LoopLease, "commonGitDirectory" | "primaryCheckout">,
+  invokedFrom: string[]
+): string[] => {
+  const places = new Set(
+    [lease.commonGitDirectory, lease.primaryCheckout, ...invokedFrom].map(
+      realOrResolved
+    )
+  );
+  const listing = completeListing(
+    lease.primaryCheckout,
+    ["worktree", "list", "--porcelain"],
+    "\n\n",
+    false
+  );
+  for (const worktree of parseWorktreeList(listing.stdout)) {
+    places.add(worktree.path);
+  }
+  const records = join(lease.commonGitDirectory, "worktrees");
+  if (existsSync(records)) {
+    for (const name of readdirSync(records)) {
+      // `gitdir` names the checkout's `.git` file, relative to the record
+      // when Git writes relative worktree paths.
+      const gitFile = join(records, name, "gitdir");
+      if (existsSync(gitFile)) {
+        const link = readFileSync(gitFile, "utf8").replace(
+          LINE_END_PATTERN,
+          ""
+        );
+        places.add(realOrResolved(resolve(join(records, name), link, "..")));
+      }
+    }
+  }
+  return [...places];
+};
+
+/**
+ * Why `installPath`, a real path, cannot be an install: it lies inside a
+ * checkout or the Git directory of this repository, whose contents are
+ * the repository's, not an install's. Null when it lies outside them all.
+ */
+const installInsideRepository = (
+  lease: Pick<LoopLease, "commonGitDirectory" | "primaryCheckout">,
+  installPath: string,
+  invokedFrom: string[] = []
+): string | null => {
+  const place = repositoryPlaces(lease, invokedFrom).find((path) =>
+    isInside(path, installPath)
+  );
+  return place
+    ? `The install ${installPath} is inside this repository's checkout or Git directory at ${place}, so comparing it with the tag would prove nothing about an install.`
+    : null;
 };
 
 type ObjectHasher = (type: "blob" | "tree", bytes: Buffer) => string;
@@ -581,13 +647,11 @@ export const recordReleaseInstall = async (
     );
   }
   const installPath = realpathSync(input.installPath);
-  if (
-    isInside(realpathSync(cwd), installPath) ||
-    isInside(realpathSync(input.repositoryPath), installPath)
-  ) {
-    throw refused(
-      `The install ${installPath} is inside this repository's checkout, so comparing it with the tag would prove nothing about an install.`
-    );
+  const inside = installInsideRepository(lease, installPath, [
+    input.repositoryPath,
+  ]);
+  if (inside) {
+    throw refused(inside);
   }
   const commit = releaseTagCommit(cwd, tag);
   if (!commit) {
@@ -735,6 +799,13 @@ const installMismatch = (
   const target = currentTarget(lease);
   if (!(target && targetContainsRevision(cwd, target, receipt.tag.commit))) {
     return `Tag ${receipt.tag.name} is no longer on ${lease.targetRef}.`;
+  }
+  const inside = installInsideRepository(
+    lease,
+    realOrResolved(receipt.install.path)
+  );
+  if (inside) {
+    return inside;
   }
   const copy = inspectInstalledCopy(
     cwd,

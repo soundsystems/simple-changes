@@ -469,7 +469,7 @@ Exit codes are stable: `0` success, `2` usage, `3` invalid input or contract,
 older than the installed window (a link was printed instead; not an error).
 
 Every refused command that may write appends one line to the repository's
-local refusal log, `.git/simple-changes/refusals.jsonl`, when that state
+local refusal log, `.git/simple-changes/refusals.<n>.jsonl`, when that state
 directory exists, naming the command,
 the stable ID of the guard that refused, the time, the run, and
 repository-relative paths, never message text. `report refusals` reads it,
@@ -782,10 +782,12 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   [refusal log](skills/simple-changes/references/setup-and-policy.md#refusal-log)
   section lists.
 - Can touch: when `.git/simple-changes/` already exists, it appends one line
-  to `refusals.jsonl` there, never creating the directory, and renames that
-  file to `refusals.1.jsonl` once it reaches 512 KiB, so the two stay near
-  1 MiB. A line holds the command and subcommand words, the guard
-  ID, the time, the exit code, the run ID, the runtime version, and the paths
+  to the newest `refusals.<n>.jsonl` there, never creating the directory.
+  Once that file reaches 512 KiB, the next refusal creates
+  `refusals.<n+1>.jsonl` and removes `refusals.<n-1>.jsonl`, so the two
+  newest stay near 1 MiB; it never renames a file. A line holds the command
+  and subcommand words, the guard ID, the time, the exit code, the run ID,
+  the runtime version, and the paths
   the command named that lie inside its checkout, made repository-relative.
   It never records message text, file contents, environment values, or
   absolute paths. It reads the primary checkout's `.simple-changes.json` and
@@ -800,8 +802,9 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   registered, never read from the message, and the command is recorded only
   by its registered words. It runs each kept string through
   `redactSecrets`, drops any path `redactArgv` would redact, writes into its
-  directory only when it is already a plain directory, and opens the file
-  with `O_NOFOLLOW`, refusing a file with a second link.
+  directory only when it is already a plain directory, and opens each
+  generation with `O_NOFOLLOW`, creating one only with `O_EXCL`, and refuses
+  a file with a second link.
 
 **Harness transcripts for subagent status.**
 

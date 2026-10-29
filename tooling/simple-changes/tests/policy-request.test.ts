@@ -641,9 +641,9 @@ describe("run-only setup and --policy-request", () => {
     }
     expect(claimStates(current)).not.toContain("released");
     expect(existsSync(activeLoopPath(current.repository))).toBe(false);
-    // The refusal log counts the refusals; it is no state. Only the one
-    // canonical log file is exempt.
-    const refusalLog = refusalLogPath(join(current.repository.root, ".git"));
+    // The refusal log counts the refusals; it is no state. Only its first
+    // generation, which these refusals start, is exempt.
+    const refusalLog = refusalLogPath(join(current.repository.root, ".git"), 1);
     expect(
       [
         ...listPaths(current.configuration),

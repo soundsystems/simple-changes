@@ -1,22 +1,25 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
+  appendFileSync,
   chmodSync,
+  closeSync,
   existsSync,
   linkSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   rmdirSync,
   rmSync,
+  statSync,
   symlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
-import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sleep, spawn, spawnSync } from "bun";
+import { spawn, spawnSync } from "bun";
 import {
   EXIT_CODES,
   SimpleChangesError,
@@ -43,15 +46,16 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/refusal-guards.ts";
 import {
   locateRefusalLog,
-  REFUSAL_LOG_FILE,
+  REFUSAL_LOG_GENERATIONS,
   REFUSAL_LOG_MAX_BYTES,
-  REFUSAL_LOG_PREVIOUS_FILE,
   REFUSAL_LOG_ROTATE_BYTES,
-  REFUSAL_ROTATION_LOCK,
   type RefusalEntry,
+  type RefusalLogSteps,
   readRefusalLog,
   recordRefusal,
   refusalGuard,
+  refusalLogGeneration,
+  refusalLogGenerations,
   refusalLogSetting,
 } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
@@ -115,12 +119,16 @@ const cli = (
   };
 };
 
-const logLines = (state: string, name = REFUSAL_LOG_FILE): string[] => {
-  const path = join(state, name);
-  return existsSync(path)
-    ? readFileSync(path, "utf8").split("\n").filter(Boolean)
-    : [];
-};
+// Every generation's text, oldest first.
+const logText = (state: string): string =>
+  refusalLogGenerations(state)
+    .map((generation) =>
+      readFileSync(join(state, refusalLogGeneration(generation)), "utf8")
+    )
+    .join("");
+
+const logLines = (state: string): string[] =>
+  logText(state).split("\n").filter(Boolean);
 
 const entries = (state: string): RefusalEntry[] =>
   logLines(state).map((line) => JSON.parse(line) as RefusalEntry);
@@ -200,7 +208,7 @@ describe("refusal log entries", () => {
       version: "9.9.9",
     });
     expect(outcome).toBe("recorded");
-    const text = readFileSync(join(repository.state, REFUSAL_LOG_FILE), "utf8");
+    const text = logText(repository.state);
     expect(text).not.toContain(token);
     expect(text).not.toContain("Refused with");
     expect(text).not.toContain(repository.base);
@@ -585,7 +593,7 @@ describe("real refusal paths", () => {
   });
 });
 
-describe("size cap", () => {
+describe("generations", () => {
   const filler = (bytes: number, guard = "old-entry"): string => {
     const line = `${JSON.stringify({
       at: "2026-01-01T00:00:00.000Z",
@@ -600,211 +608,472 @@ describe("size cap", () => {
     return line.repeat(Math.ceil(bytes / line.length));
   };
 
-  // A rotation lock as a writer takes one, owned by `pid` on this host.
-  const rotationLock = (state: string, pid: number): string => {
-    const lock = join(state, REFUSAL_ROTATION_LOCK);
-    mkdirSync(lock);
-    writeFileSync(
-      join(lock, "owner"),
-      JSON.stringify({ host: hostname(), pid, token: `token-${pid}` })
-    );
-    return lock;
-  };
+  const generationPath = (state: string, generation: number): string =>
+    join(state, refusalLogGeneration(generation));
 
-  // The ID of a process that has exited.
-  const exitedPid = (): number => {
-    const child = spawnSync(["true"]);
-    expect(child.exitCode).toBe(0);
-    return child.pid;
-  };
-
-  const record = (repository: TestRepository) =>
-    recordRefusal({
-      command: "loop guard",
-      paths: [],
-      refusal: named("state-lock-busy"),
-      repository: repository.root,
-      runId: null,
-      version: "0.0.0",
-    });
-
-  test("a full generation is renamed over the previous one on the next write", () => {
-    const repository = usedRepository();
-    writeFileSync(
-      join(repository.state, REFUSAL_LOG_PREVIOUS_FILE),
-      filler(1000, "oldest")
-    );
-    const full = filler(REFUSAL_LOG_ROTATE_BYTES);
-    writeFileSync(join(repository.state, REFUSAL_LOG_FILE), full);
-    expect(record(repository)).toBe("recorded");
-    expect(
-      readFileSync(join(repository.state, REFUSAL_LOG_PREVIOUS_FILE), "utf8")
-    ).toBe(full);
-    expect(entries(repository.state)).toEqual([
-      expect.objectContaining({ guard: "state-lock-busy" }),
-    ]);
-    expect(readdirSync(repository.state).sort()).toEqual([
-      REFUSAL_LOG_PREVIOUS_FILE,
-      REFUSAL_LOG_FILE,
-    ]);
-    const { entries: all, skipped } = readRefusalLog(
-      join(repository.root, ".git")
-    );
-    expect(skipped).toBe(0);
-    expect(all.filter((entry) => entry.guard === "oldest")).toEqual([]);
-    expect(all.at(-1)?.guard).toBe("state-lock-busy");
-  });
-
-  test("while another writer rotates, a generation at the hard cap takes no more entries; a lock whose owner is gone is cleared", () => {
-    const repository = usedRepository();
-    const current = join(repository.state, REFUSAL_LOG_FILE);
-    const huge = filler(REFUSAL_LOG_MAX_BYTES);
-    writeFileSync(current, huge);
-    // A live writer's lock, held for as long as it takes.
-    const lock = rotationLock(repository.state, process.pid);
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(lock, old, old);
-    expect(record(repository)).toBe("full");
-    expect(readFileSync(current, "utf8")).toBe(huge);
-    expect(existsSync(lock)).toBe(true);
-    // A lock whose owner process is gone was left by a crash: the writer
-    // clears it, and the next one rotates.
-    rmSync(lock, { recursive: true });
-    rotationLock(repository.state, exitedPid());
-    expect(record(repository)).toBe("full");
-    expect(existsSync(lock)).toBe(false);
-    expect(record(repository)).toBe("recorded");
-    expect(logLines(repository.state)).toHaveLength(1);
-    expect(readdirSync(repository.state).sort()).toEqual([
-      REFUSAL_LOG_PREVIOUS_FILE,
-      REFUSAL_LOG_FILE,
-    ]);
-  });
-
-  test("a writer clearing a lock whose owner is gone never removes the lock a later writer took, so no generation is lost", async () => {
-    const repository = usedRepository();
-    const seed = filler(REFUSAL_LOG_ROTATE_BYTES);
-    const seeded = seed.split("\n").filter(Boolean).length;
-    writeFileSync(join(repository.state, REFUSAL_LOG_FILE), seed);
-    rotationLock(repository.state, exitedPid());
-    const signals = join(repository.base, "signals");
-    mkdirSync(signals);
-    const script = join(repository.base, "paused-writer.ts");
-    // A writer that stops at one step of the rotation until told to go on.
-    writeFileSync(
-      script,
-      `import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { SimpleChangesError } from ${JSON.stringify(errorsModule)};
-import { recordRefusal } from ${JSON.stringify(refusalLogModule)};
-const [name, step, repository, signals] = process.argv.slice(2);
-const pause = () => {
-  writeFileSync(join(signals, \`\${name}-paused\`), "");
-  const go = join(signals, \`\${name}-go\`);
-  const deadline = Date.now() + 30_000;
-  while (!existsSync(go) && Date.now() < deadline) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-  }
-};
-const outcome = recordRefusal(
-  {
-    command: "loop guard",
-    paths: [],
-    refusal: new SimpleChangesError("x", 5, { guard: "state-lock-busy" }),
-    repository,
-    runId: \`run-\${name}\`,
-    version: "0.0.0",
-  },
-  { [step]: pause }
-);
-if (outcome !== "recorded") throw new Error(outcome);
-`
-    );
-    const paused = (name: string, step: string) =>
-      spawn([process.execPath, script, name, step, repository.root, signals], {
-        stderr: "pipe",
-        stdout: "pipe",
-      });
-    const reached = async (
-      name: string,
-      deadline = Date.now() + 30_000
-    ): Promise<void> => {
-      if (existsSync(join(signals, `${name}-paused`))) {
-        return;
-      }
-      expect(Date.now()).toBeLessThan(deadline);
-      await sleep(10);
-      await reached(name, deadline);
-    };
-    const go = (name: string) => writeFileSync(join(signals, `${name}-go`), "");
-    const plain = (name: string) =>
-      recordRefusal({
+  const record = (
+    repository: TestRepository,
+    runId: string | null = null,
+    steps: RefusalLogSteps = {}
+  ) =>
+    recordRefusal(
+      {
         command: "loop guard",
         paths: [],
         refusal: named("state-lock-busy"),
         repository: repository.root,
-        runId: `run-${name}`,
+        runId,
         version: "0.0.0",
-      });
-    // a reads the abandoned lock and stops before clearing it.
-    const a = paused("a", "afterReadingHeldLock");
-    await reached("a");
-    // b clears it; c takes a new lock and stops before its rename.
-    expect(plain("b")).toBe("recorded");
-    const c = paused("c", "beforeRename");
-    await reached("c");
-    // a goes on and must leave c's lock; d then finds the lock held.
-    go("a");
-    expect(await a.exited).toBe(0);
-    expect(plain("d")).toBe("recorded");
-    go("c");
-    expect(await c.exited).toBe(0);
-    const { entries: all, skipped } = readRefusalLog(
-      join(repository.root, ".git")
+      },
+      steps
     );
+
+  // Fills the newest generation to the rotation size, as many entries would.
+  const fillNewest = (state: string): void => {
+    const newest = refusalLogGenerations(state).at(-1);
+    if (newest === undefined) {
+      return;
+    }
+    const path = generationPath(state, newest);
+    const { size } = statSync(path);
+    if (size < REFUSAL_LOG_ROTATE_BYTES) {
+      appendFileSync(path, filler(REFUSAL_LOG_ROTATE_BYTES - size));
+    }
+  };
+
+  test("a refusal starts the first generation, and a full newest one is followed by the next, removing the one two below", () => {
+    const repository = usedRepository();
+    expect(record(repository)).toBe("recorded");
+    expect(readdirSync(repository.state)).toEqual([refusalLogGeneration(1)]);
+    writeFileSync(generationPath(repository.state, 1), filler(1000, "oldest"));
+    const full = filler(REFUSAL_LOG_ROTATE_BYTES);
+    writeFileSync(generationPath(repository.state, 2), full);
+    expect(record(repository)).toBe("recorded");
+    expect(readdirSync(repository.state).sort()).toEqual([
+      refusalLogGeneration(2),
+      refusalLogGeneration(3),
+    ]);
+    expect(readFileSync(generationPath(repository.state, 2), "utf8")).toBe(
+      full
+    );
+    const {
+      entries: all,
+      generations,
+      skipped,
+    } = readRefusalLog(join(repository.root, ".git"));
+    expect(generations).toEqual([2, 3]);
     expect(skipped).toBe(0);
-    expect(all).toHaveLength(seeded + 4);
-    expect(
-      all.flatMap((entry) => (entry.runId === null ? [] : [entry.runId])).sort()
-    ).toEqual(["run-a", "run-b", "run-c", "run-d"]);
-    expect(existsSync(join(repository.state, REFUSAL_ROTATION_LOCK))).toBe(
-      false
-    );
+    expect(all.filter((entry) => entry.guard === "oldest")).toEqual([]);
+    expect(all.at(-1)?.guard).toBe("state-lock-busy");
+    // Generations are ordered by number, not by name: 10 follows 9.
+    rmSync(generationPath(repository.state, 2));
+    rmSync(generationPath(repository.state, 3));
+    writeFileSync(generationPath(repository.state, 9), full);
+    expect(record(repository, "run-tenth")).toBe("recorded");
+    const tenth = readRefusalLog(join(repository.root, ".git"));
+    expect(tenth.generations).toEqual([9, 10]);
+    expect(tenth.entries.at(-1)?.runId).toBe("run-tenth");
   });
 
-  test("concurrent writers never interleave or lose a line, across a rotation", async () => {
+  test("an append never creates a generation, so one removed under a writer stays removed, and a writer overtaken twice gives up", () => {
     const repository = usedRepository();
-    // Start just below the rotation size so the writers cross it.
-    const start = filler(REFUSAL_LOG_ROTATE_BYTES - 20_000);
-    writeFileSync(join(repository.state, REFUSAL_LOG_FILE), start);
-    const startLines = start.split("\n").filter(Boolean).length;
+    const { state } = repository;
+    writeFileSync(generationPath(state, 1), filler(1000));
+    // Two writers rotate while this one holds after listing generation 1
+    // as the newest, and the second removes it.
+    let rotated = false;
+    const opened: [number, boolean][] = [];
+    expect(
+      record(repository, "run-a", {
+        afterOpen: (generation, created) => opened.push([generation, created]),
+        afterScan: () => {
+          if (!rotated) {
+            rotated = true;
+            fillNewest(state);
+            expect(record(repository, "run-b")).toBe("recorded");
+            fillNewest(state);
+            expect(record(repository, "run-c")).toBe("recorded");
+          }
+        },
+      })
+    ).toBe("recorded");
+    // It never opened generation 1 again, so never made it again.
+    expect(opened).toEqual([[3, false]]);
+    expect(refusalLogGenerations(state)).toEqual([2, 3]);
+    expect(
+      readFileSync(generationPath(state, 3), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as RefusalEntry).runId)
+    ).toEqual(["run-c", "run-a"]);
+    // Overtaken at both listings, it records nothing and makes nothing.
+    let listings = 0;
+    expect(
+      record(repository, "run-d", {
+        afterScan: () => {
+          listings += 1;
+          for (const name of ["e", "f"]) {
+            fillNewest(state);
+            expect(record(repository, `run-${name}${listings}`)).toBe(
+              "recorded"
+            );
+          }
+        },
+      })
+    ).toBe("overtaken");
+    expect(listings).toBe(2);
+    expect(refusalLogGenerations(state)).toEqual([6, 7]);
+    expect(logText(state)).not.toContain("run-d");
+  });
+
+  test("a writer held while three generations followed may create a removed number, but removes it, empty, and writes to the newest", () => {
+    const repository = usedRepository();
+    const { state } = repository;
+    writeFileSync(generationPath(state, 1), filler(REFUSAL_LOG_ROTATE_BYTES));
+    const created: Array<{ generation: number; size: number }> = [];
+    let held = false;
+    expect(
+      record(repository, "run-a", {
+        afterOpen: (generation, made) => {
+          if (made) {
+            created.push({
+              generation,
+              size: statSync(generationPath(state, generation)).size,
+            });
+          }
+        },
+        // It found generation 1 full; before it creates 2, three others
+        // create 2, 3, and 4, and remove 1 and 2.
+        beforeCreate: () => {
+          if (!held) {
+            held = true;
+            for (const name of ["b", "c", "d"]) {
+              fillNewest(state);
+              expect(record(repository, `run-${name}`)).toBe("recorded");
+            }
+            expect(refusalLogGenerations(state)).toEqual([3, 4]);
+          }
+        },
+      })
+    ).toBe("recorded");
+    expect(created).toEqual([{ generation: 2, size: 0 }]);
+    expect(refusalLogGenerations(state)).toEqual([3, 4]);
+    expect(
+      readFileSync(generationPath(state, 4), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as RefusalEntry).runId)
+    ).toEqual(["run-d", "run-a"]);
+  });
+
+  test("a next generation another writer already filled to the hard cap takes no more entries", () => {
+    const repository = usedRepository();
+    const { state } = repository;
+    writeFileSync(generationPath(state, 1), filler(REFUSAL_LOG_ROTATE_BYTES));
+    const huge = filler(REFUSAL_LOG_MAX_BYTES);
+    expect(
+      record(repository, "run-a", {
+        beforeCreate: () => writeFileSync(generationPath(state, 2), huge),
+      })
+    ).toBe("full");
+    expect(readFileSync(generationPath(state, 2), "utf8")).toBe(huge);
+  });
+
+  // Every point a writer can be held at, to run other writers there.
+  const POINTS = [
+    "afterScan",
+    "beforeCreate",
+    "afterOpen",
+    "beforeWrite",
+  ] as const;
+  type Point = (typeof POINTS)[number];
+
+  interface Run {
+    // Checks the generations; returns those seen again after their removal.
+    check: (where: string) => number[];
+    outcomes: Map<string, string>;
+    problems: string[];
+    repository: TestRepository & { state: string };
+    // The generation each writer wrote to.
+    targets: Map<string, number>;
+  }
+
+  interface Program {
+    label: string;
+    run: (context: Run) => void;
+  }
+
+  // A writer recording run-<name>, held once at `hold.at` to run
+  // `hold.program`.
+  const writer = (
+    name: string,
+    hold?: { at: Point; program: Program }
+  ): Program => ({
+    label: hold
+      ? `${name} held at ${hold.at} for [${hold.program.label}]`
+      : name,
+    run: (context) => {
+      let held = false;
+      const reach = (
+        at: Point,
+        generation?: number,
+        created?: boolean
+      ): void => {
+        const remade = context.check(`${name} at ${at}`);
+        // A removed number is made again only by an exclusive create, which
+        // the writer that made it reports first; never by an append.
+        if (
+          at === "afterOpen" &&
+          created === false &&
+          generation !== undefined &&
+          remade.includes(generation)
+        ) {
+          context.problems.push(`${name}'s append made ${generation} again`);
+        }
+        if (at === "beforeWrite" && generation !== undefined) {
+          context.targets.set(name, generation);
+        }
+        if (hold?.at === at && !held) {
+          held = true;
+          hold.program.run(context);
+          context.check(`${name} resumes at ${at}`);
+        }
+      };
+      context.outcomes.set(
+        name,
+        record(context.repository, `run-${name}`, {
+          afterOpen: (generation, created) =>
+            reach("afterOpen", generation, created),
+          afterScan: () => reach("afterScan"),
+          beforeCreate: () => reach("beforeCreate"),
+          beforeWrite: (generation) => reach("beforeWrite", generation),
+        })
+      );
+      context.check(`${name} returned`);
+    },
+  });
+
+  const fill: Program = {
+    label: "fill",
+    run: (context) => {
+      fillNewest(context.repository.state);
+      context.check("filled");
+    },
+  };
+
+  const inTurn = (...programs: Program[]): Program => ({
+    label: programs.map((program) => program.label).join(", "),
+    run: (context) => {
+      for (const program of programs) {
+        program.run(context);
+      }
+    },
+  });
+
+  const rotation = (name: string): Program => inTurn(fill, writer(name));
+
+  const STARTS: Record<string, number[]> = {
+    empty: [],
+    full: [REFUSAL_LOG_ROTATE_BYTES],
+    "full and full": [REFUSAL_LOG_ROTATE_BYTES, REFUSAL_LOG_ROTATE_BYTES],
+    "full and partial": [REFUSAL_LOG_ROTATE_BYTES, 1000],
+    partial: [1000],
+  };
+
+  // Each generation's inode, size, and last bytes, checked at every step: a
+  // generation is never replaced or cut, is removed only once two newer ones
+  // exist, and one made again after its removal is empty.
+  const watch = (state: string) => {
+    const known = new Map<
+      number,
+      { ino: number; size: number; tail: string }
+    >();
+    const removed = new Set<number>();
+    const problems: string[] = [];
+    const remade: number[] = [];
+    const tailOf = (path: string, size: number): string => {
+      const tail = Buffer.alloc(Math.min(256, size));
+      const descriptor = openSync(path, "r");
+      try {
+        readSync(descriptor, tail, 0, tail.length, size - tail.length);
+      } finally {
+        closeSync(descriptor);
+      }
+      return tail.toString("latin1");
+    };
+    const check = (where: string): number[] => {
+      const again: number[] = [];
+      const present = refusalLogGenerations(state);
+      const newest = present.at(-1) ?? 0;
+      for (const generation of [...known.keys()]) {
+        if (!present.includes(generation)) {
+          if (generation >= newest - 1) {
+            problems.push(`${where}: ${generation} removed under ${newest}`);
+          }
+          known.delete(generation);
+          removed.add(generation);
+        }
+      }
+      for (const generation of present) {
+        const path = generationPath(state, generation);
+        const { ino, size } = statSync(path);
+        const before = known.get(generation);
+        if (before === undefined && removed.has(generation)) {
+          again.push(generation);
+          remade.push(generation);
+          if (size !== 0) {
+            problems.push(`${where}: ${generation} made again with entries`);
+          }
+        }
+        if (
+          before &&
+          (before.ino !== ino ||
+            size < before.size ||
+            tailOf(path, before.size) !== before.tail)
+        ) {
+          problems.push(`${where}: ${generation} replaced or cut`);
+        }
+        known.set(generation, { ino, size, tail: tailOf(path, size) });
+      }
+      return again;
+    };
+    return { check, problems, remade };
+  };
+
+  test("held at every step while others write and rotate, no writer loses a line in the two newest generations or brings one back", () => {
+    const repository = usedRepository();
+    const { state } = repository;
+    const programs: Program[] = [
+      writer("b"),
+      rotation("b"),
+      inTurn(rotation("b"), rotation("c")),
+      inTurn(rotation("b"), rotation("c"), rotation("d")),
+      ...POINTS.flatMap((at) => [
+        writer("b", { at, program: rotation("c") }),
+        writer("b", {
+          at,
+          program: inTurn(rotation("c"), rotation("d"), rotation("e")),
+        }),
+      ]),
+    ];
+    const failures: string[] = [];
+    let remade = 0;
+    const heldAt = new Map<Point, number>();
+    for (const [start, sizes] of Object.entries(STARTS)) {
+      for (const at of POINTS) {
+        for (const program of programs) {
+          for (const name of readdirSync(state)) {
+            rmSync(join(state, name));
+          }
+          for (const [index, size] of sizes.entries()) {
+            writeFileSync(generationPath(state, index + 1), filler(size));
+          }
+          const watched = watch(state);
+          const context: Run = {
+            check: watched.check,
+            outcomes: new Map(),
+            problems: watched.problems,
+            repository,
+            targets: new Map(),
+          };
+          let reached = false;
+          const marker: Program = {
+            label: program.label,
+            run: (inner) => {
+              reached = true;
+              program.run(inner);
+            },
+          };
+          watched.check("start");
+          writer("a", { at, program: marker }).run(context);
+          const label = `${start}: a held at ${at} for [${program.label}]`;
+          if (reached) {
+            heldAt.set(at, (heldAt.get(at) ?? 0) + 1);
+          }
+          remade += watched.remade.length;
+          const generations = refusalLogGenerations(state);
+          const newest = generations.at(-1) ?? 0;
+          const lines = logLines(state);
+          const problems = [...watched.problems];
+          if (
+            generations.length > 2 ||
+            generations.some((generation) => generation < newest - 1)
+          ) {
+            problems.push(`left ${generations.join(", ")}`);
+          }
+          for (const generation of watched.remade) {
+            if (generations.includes(generation)) {
+              problems.push(`kept ${generation}, made again`);
+            }
+          }
+          for (const [name, outcome] of context.outcomes) {
+            const target = context.targets.get(name) ?? 0;
+            const kept = lines.filter((line) =>
+              line.includes(`"run-${name}"`)
+            ).length;
+            if (outcome !== "recorded") {
+              problems.push(`${name} ${outcome}`);
+            } else if (kept !== (target >= newest - 1 ? 1 : 0)) {
+              problems.push(
+                `${name} wrote to ${target} under ${newest}, and ${kept} kept`
+              );
+            }
+          }
+          if (problems.length > 0) {
+            failures.push(`${label}: ${problems.join("; ")}`);
+          }
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+    // Every step was held at, and some writer made a removed number again.
+    for (const at of POINTS) {
+      expect(heldAt.get(at) ?? 0).toBeGreaterThan(0);
+    }
+    expect(remade).toBeGreaterThan(0);
+  }, 300_000);
+
+  test("concurrent writers never interleave or lose a line in the two newest generations, across several rotations", async () => {
+    const repository = usedRepository();
+    writeFileSync(
+      generationPath(repository.state, 1),
+      filler(REFUSAL_LOG_ROTATE_BYTES - 20_000)
+    );
     const script = join(repository.base, "writer.ts");
+    // Each entry carries about 3.7 KiB of blocker kinds, so a few hundred
+    // fill several generations.
     writeFileSync(
       script,
       `import { SimpleChangesError } from ${JSON.stringify(errorsModule)};
 import { recordRefusal } from ${JSON.stringify(refusalLogModule)};
 const [writer, count, repository] = process.argv.slice(2);
+const blockers = Array.from({ length: 55 }, (_, index) => \`kind-\${index}-\${"x".repeat(52)}\`);
 for (let index = 0; index < Number(count); index += 1) {
-  const outcome = recordRefusal({
-    command: "loop guard",
-    refusal: new SimpleChangesError("x", 5, { guard: "state-lock-busy" }),
-    paths: [],
-    repository,
-    runId: \`run-w\${writer}-\${index}\`,
-    version: "0.0.0",
-  });
-  if (outcome !== "recorded") throw new Error(outcome);
+  const runId = \`run-w\${writer}-\${index}\`;
+  let generation = 0;
+  const outcome = recordRefusal(
+    {
+      command: "loop guard",
+      refusal: new SimpleChangesError("x", 5, { blockers, guard: "outcome-missing" }),
+      paths: [],
+      repository,
+      runId,
+      version: "0.0.0",
+    },
+    { beforeWrite: (target) => { generation = target; } }
+  );
+  console.log(JSON.stringify({ generation, outcome, runId }));
 }
 `
     );
     const writers = 12;
     const perWriter = 40;
-    const processes = Array.from({ length: writers }, (_, writer) =>
+    const processes = Array.from({ length: writers }, (_, index) =>
       spawn(
         [
           process.execPath,
           script,
-          String(writer),
+          String(index),
           String(perWriter),
           repository.root,
         ],
@@ -813,19 +1082,46 @@ for (let index = 0; index < Number(count); index += 1) {
     );
     const exits = await Promise.all(processes.map((child) => child.exited));
     expect(exits).toEqual(Array.from({ length: writers }, () => 0));
-    expect(existsSync(join(repository.state, REFUSAL_LOG_PREVIOUS_FILE))).toBe(
-      true
-    );
-    const { entries: all, skipped } = readRefusalLog(
-      join(repository.root, ".git")
-    );
+    const written = (
+      await Promise.all(
+        processes.map((child) => new Response(child.stdout).text())
+      )
+    )
+      .join("")
+      .split("\n")
+      .filter(Boolean)
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            generation: number;
+            outcome: string;
+            runId: string;
+          }
+      );
+    expect(written).toHaveLength(writers * perWriter);
+    const {
+      entries: all,
+      generations,
+      skipped,
+    } = readRefusalLog(join(repository.root, ".git"));
     expect(skipped).toBe(0);
-    expect(all).toHaveLength(startLines + writers * perWriter);
-    const runs = new Set(
-      all.flatMap((entry) => (entry.runId === null ? [] : [entry.runId]))
+    const newest = generations.at(-1) ?? 0;
+    expect(generations).toEqual([newest - 1, newest]);
+    expect(newest).toBeGreaterThanOrEqual(4);
+    const kept = all.flatMap((entry) =>
+      entry.runId === null ? [] : [entry.runId]
     );
-    expect(runs.size).toBe(writers * perWriter);
-  });
+    expect(new Set(kept).size).toBe(kept.length);
+    const expected = written
+      .filter(
+        ({ generation, outcome }) =>
+          outcome === "recorded" && generation >= newest - 1
+      )
+      .map(({ runId }) => runId)
+      .sort();
+    expect([...kept].sort()).toEqual(expected);
+    expect(expected.length).toBeGreaterThan(100);
+  }, 120_000);
 });
 
 describe("opt-out", () => {
@@ -1091,19 +1387,19 @@ describe("logging never changes the refusal", () => {
     const linkedLog = usedRepository();
     const target = join(linkedLog.base, "target.txt");
     writeFileSync(target, "");
-    symlinkSync(target, join(linkedLog.state, REFUSAL_LOG_FILE));
+    symlinkSync(target, join(linkedLog.state, refusalLogGeneration(1)));
     expect(refusal(linkedLog.root)).toEqual(expected);
     expect(readFileSync(target, "utf8")).toBe("");
 
     const hardLinked = usedRepository();
     const other = join(hardLinked.base, "other.txt");
     writeFileSync(other, "");
-    linkSync(other, join(hardLinked.state, REFUSAL_LOG_FILE));
+    linkSync(other, join(hardLinked.state, refusalLogGeneration(1)));
     expect(refusal(hardLinked.root)).toEqual(expected);
     expect(readFileSync(other, "utf8")).toBe("");
 
     const directoryLog = usedRepository();
-    mkdirSync(join(directoryLog.state, REFUSAL_LOG_FILE));
+    mkdirSync(join(directoryLog.state, refusalLogGeneration(1)));
     expect(refusal(directoryLog.root)).toEqual(expected);
   });
 });
@@ -1141,7 +1437,7 @@ describe("report refusals", () => {
       named("decider-is-author"),
       "2026-10-04T00:00:00.000Z"
     );
-    const path = join(repository.state, REFUSAL_LOG_FILE);
+    const path = join(repository.state, refusalLogGeneration(1));
     writeFileSync(
       path,
       `${readFileSync(path, "utf8")}{"cut":\nnot json\n{"schemaVersion":2}\n`
@@ -1171,6 +1467,7 @@ describe("report refusals", () => {
       enabled: true,
       entries: 4,
       firstAt: "2026-10-01T00:00:00.000Z",
+      generations: [1],
       guards: [
         {
           count: 2,
@@ -1181,7 +1478,12 @@ describe("report refusals", () => {
         { count: 1, guard: "outcome-missing" },
       ],
       lastAt: "2026-10-04T00:00:00.000Z",
-      log: join(repository.root, ".git", "simple-changes", REFUSAL_LOG_FILE),
+      log: join(
+        repository.root,
+        ".git",
+        "simple-changes",
+        REFUSAL_LOG_GENERATIONS
+      ),
       skipped: 3,
     });
 

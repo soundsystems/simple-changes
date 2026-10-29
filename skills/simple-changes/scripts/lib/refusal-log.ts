@@ -1,22 +1,17 @@
-import { randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
   fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   realpathSync,
-  renameSync,
-  rmdirSync,
   type Stats,
   unlinkSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
-import { hostname } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EXIT_CODES } from "./errors.ts";
 import { isCommonGitDirectory } from "./git-location.ts";
@@ -40,47 +35,41 @@ import { RUN_ID_PATTERN } from "./run-id.ts";
 // fired. The CLI, after it has reported a refusal, hands the refusal's
 // registered guard ID here (`refusal-guards.ts`), and one line naming the
 // command, that ID, the time, the run, and repository-relative paths is
-// appended to `<common Git directory>/simple-changes/refusals.jsonl`. No
+// appended to the log in `<common Git directory>/simple-changes/`. No
 // message text, file contents, environment values, or credentials are
 // recorded, and the ID comes only from the refusal site, never from the
-// message or the stack. The file is outside every strictly validated state
+// message or the stack. The log is outside every strictly validated state
 // file and nothing but `report refusals` reads it. It is written only where
 // that state directory already exists, so a repository that holds no Simple
 // Changes state is left without any. Logging is best effort: every failure
 // is swallowed by the caller, and the refusal it would have recorded was
 // already written and keeps its exit code.
 //
-// Concurrency: each entry is one `write` of one line under 4 KiB to a file
-// opened with O_APPEND, so lines from concurrent writers never interleave.
-// Once the file reaches ROTATE_BYTES, the next writer renames it to
-// `refusals.1.jsonl`, replacing the generation before it, while it holds the
-// rotation lock, a directory holding its owner's token that only rotation
-// takes, so one writer at a time checks the size and renames. A writer that
-// opened the file just before the rename appends to the renamed generation,
-// so no entry is lost or cut, and no writer ever waits.
+// Concurrency: the log is a run of generations, `refusals.<n>.jsonl`,
+// numbered from 1, that are never renamed. Each entry is one `write` of one
+// line under 4 KiB to the newest generation, opened with O_APPEND, so lines
+// from concurrent writers never interleave. A generation is created only
+// with O_EXCL, as the first or as the one after a full newest one, so exactly
+// one writer creates each, and an append never creates one, so no writer
+// brings back a generation another removed. Generations two or more below
+// the newest a writer has seen are removed, so two remain. Nothing is
+// locked, and no writer ever waits (see Generations below).
 
-/** The current generation of the log, inside the state directory. */
-export const REFUSAL_LOG_FILE = "refusals.jsonl";
-/** The generation before it, replaced at each rotation. */
-export const REFUSAL_LOG_PREVIOUS_FILE = "refusals.1.jsonl";
-/** The rotation lock, inside the state directory. */
-export const REFUSAL_ROTATION_LOCK = "refusals.rotate.lock";
 const STATE_DIRECTORY = "simple-changes";
+/** How the documentation and `report refusals` name the generations. */
+export const REFUSAL_LOG_GENERATIONS = "refusals.<n>.jsonl";
+const GENERATION_NAME = /^refusals\.([1-9]\d{0,14})\.jsonl$/u;
 
-/** The current generation is rotated once it reaches this size. */
+/** Once the newest generation reaches this size, the next one is created. */
 export const REFUSAL_LOG_ROTATE_BYTES = 512 * 1024;
 /**
- * A current generation this large, which only a rotation that keeps failing
- * leaves behind, takes no more entries, so the two files stay near 1 MiB.
+ * A generation this large takes no more entries, whatever left it so, so
+ * the two stay near 1 MiB.
  */
 export const REFUSAL_LOG_MAX_BYTES = 1024 * 1024;
 // Linux keeps one write of this size to an O_APPEND file in one piece.
 const MAX_LINE_BYTES = 4096;
-// A rotation takes one rename. A lock whose owner on this host is gone was
-// left by a crash; one older than this is taken as abandoned even when its
-// owner cannot be checked, as on another host.
-const STALE_ROTATION_LOCK_MS = 10 * 60 * 1000;
-// `report refusals` reads at most this much of either generation.
+// `report refusals` reads at most this much of each generation.
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 
 const MAX_PATHS = 8;
@@ -267,9 +256,25 @@ export const locateRefusalLog = (
   return null;
 };
 
-/** The log's current generation for a repository. */
-export const refusalLogPath = (commonGitDirectory: string): string =>
-  join(commonGitDirectory, STATE_DIRECTORY, REFUSAL_LOG_FILE);
+/** The file name of one generation of the log. */
+export const refusalLogGeneration = (generation: number): string =>
+  `refusals.${generation}.jsonl`;
+
+/** The path of one generation of a repository's log. */
+export const refusalLogPath = (
+  commonGitDirectory: string,
+  generation: number
+): string =>
+  join(commonGitDirectory, STATE_DIRECTORY, refusalLogGeneration(generation));
+
+/** The numbers of the generations in a state directory, oldest first. */
+export const refusalLogGenerations = (stateDirectory: string): number[] =>
+  readdirSync(stateDirectory)
+    .flatMap((name) => {
+      const match = GENERATION_NAME.exec(name);
+      return match ? [Number(match[1])] : [];
+    })
+    .sort((left, right) => left - right);
 
 // ---------------------------------------------------------------------------
 // The opt-out
@@ -406,6 +411,8 @@ export type RefusalRecordOutcome =
   | "full"
   | "no-repository"
   | "no-state-directory"
+  // Other writers removed the generations it opened, twice.
+  | "overtaken"
   | "recorded"
   | "unsafe-destination";
 
@@ -424,197 +431,169 @@ const serialized = (entry: RefusalEntry): Buffer | null => {
 };
 
 // ---------------------------------------------------------------------------
-// Rotation
+// Generations
 //
-// The lock is a directory named REFUSAL_ROTATION_LOCK holding one file, its
-// owner's host, process, and a token no other acquisition shares. It is
-// made complete under a name of its own, then renamed into place, and a
-// rename never replaces a directory that holds a file, so it is taken by
-// one writer at a time and never seen empty. It is removed only by moving it
-// to a name of the remover's own, after which the remover reads whose it
-// moved: the holder releasing its own, or a writer clearing one whose owner
-// is gone; any other is moved back. The holder checks it still holds the
-// lock before the size check and again before the rename.
+// A writer lists the generations and opens the newest to append, without
+// O_CREAT. Once that one has reached ROTATE_BYTES, it creates the next number
+// with O_EXCL instead, or appends to it when another writer created it first;
+// with none, it creates the first. Before it writes, it lists the
+// generations again and removes, oldest first, every one two or more below
+// the newest it has seen; when that is the one it opened, it starts again,
+// once. So a generation is removed only once two newer ones exist, which no
+// later removal undoes, and no file is ever replaced or renamed: a line
+// written to either of the two newest generations stays until two newer ones
+// exist. O_EXCL cannot also check that no newer number exists, so a writer
+// that paused while the next two generations filled may create a number that
+// was already removed; its second listing shows two newer ones, so it removes
+// that empty file before anything is written to it.
 
-const LOCK_OWNER_FILE = "owner";
-
-interface RotationLockOwner {
-  host: string;
-  pid: number;
-  token: string;
+/** Pauses a test can hold a writer at, to run other writers there. */
+export interface RefusalLogSteps {
+  /**
+   * After it opened `generation` to append, having created it when
+   * `created`, before it lists the generations again.
+   */
+  afterOpen?: (generation: number, created: boolean) => void;
+  /** After it listed the generations to find the newest. */
+  afterScan?: () => void;
+  /** After it found the newest generation full, before it creates the next. */
+  beforeCreate?: () => void;
+  /** After it found `generation` among the two newest, before it writes. */
+  beforeWrite?: (generation: number) => void;
 }
 
-/** Pauses a test can hold the rotation at, to run another writer there. */
-export interface RotationSteps {
-  /** After a writer found the lock held and read its owner. */
-  afterReadingHeldLock?: () => void;
-  /** After the holder checked the size, before it renames. */
-  beforeRename?: () => void;
+// Appends, never through a symbolic link, and never waits on a FIFO.
+const APPEND =
+  // biome-ignore lint/suspicious/noBitwiseOperators: open(2) flags.
+  constants.O_WRONLY |
+  constants.O_APPEND |
+  constants.O_NOFOLLOW |
+  constants.O_NONBLOCK;
+// biome-ignore lint/suspicious/noBitwiseOperators: open(2) flags.
+const CREATE = APPEND | constants.O_CREAT | constants.O_EXCL;
+
+interface OpenedGeneration {
+  created: boolean;
+  descriptor: number;
+  generation: number;
+  size: number;
 }
 
-const readLockOwner = (directory: string): RotationLockOwner | null => {
-  try {
-    const owner = JSON.parse(
-      readFileSync(join(directory, LOCK_OWNER_FILE), "utf8")
-    ) as Partial<RotationLockOwner>;
-    return typeof owner.host === "string" &&
-      typeof owner.pid === "number" &&
-      typeof owner.token === "string"
-      ? (owner as RotationLockOwner)
-      : null;
-  } catch {
-    return null;
-  }
-};
+// "again" when another writer removed what this one was about to open.
+type Target = OpenedGeneration | "again" | "unsafe-destination";
 
-const removeLockDirectory = (directory: string): void => {
-  try {
-    unlinkSync(join(directory, LOCK_OWNER_FILE));
-  } catch {
-    // An ownerless directory is removed all the same.
-  }
-  try {
-    rmdirSync(directory);
-  } catch {
-    // Left for no one: nothing reads it.
-  }
-};
-
-// Takes the lock, returning the token that proves it, or null when another
-// writer holds it.
-const acquireRotationLock = (stateDirectory: string): string | null => {
-  const token = randomUUID();
-  const staged = join(stateDirectory, `${REFUSAL_ROTATION_LOCK}.${token}`);
-  try {
-    mkdirSync(staged, { mode: 0o700 });
-    writeFileSync(
-      join(staged, LOCK_OWNER_FILE),
-      JSON.stringify({ host: hostname(), pid: process.pid, token }),
-      { flag: "wx", mode: 0o600 }
-    );
-    renameSync(staged, join(stateDirectory, REFUSAL_ROTATION_LOCK));
-    return token;
-  } catch {
-    removeLockDirectory(staged);
-    return null;
-  }
-};
-
-const holdsRotationLock = (stateDirectory: string, token: string): boolean =>
-  readLockOwner(join(stateDirectory, REFUSAL_ROTATION_LOCK))?.token === token;
-
-// Moves the lock aside and removes it when it is the one `token` names, as
-// read before; a lock another writer took since is moved back.
-const removeRotationLock = (stateDirectory: string, token: string): void => {
-  const lock = join(stateDirectory, REFUSAL_ROTATION_LOCK);
-  const moved = join(
-    stateDirectory,
-    `${REFUSAL_ROTATION_LOCK}.${randomUUID()}`
-  );
-  try {
-    renameSync(lock, moved);
-  } catch {
-    return;
-  }
-  if (readLockOwner(moved)?.token === token) {
-    removeLockDirectory(moved);
-    return;
-  }
-  try {
-    renameSync(moved, lock);
-  } catch {
-    // A third writer took the lock meanwhile; the one moved aside still
-    // names its holder, which finds it no longer holds the lock.
-  }
-};
-
-const processIsGone = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
-  }
-};
-
-// Whether the held lock was left by a writer that cannot release it: its
-// owner on this host is gone, or it is too old to belong to a rotation.
-const abandoned = (owner: RotationLockOwner, held: Stats): boolean =>
-  Date.now() - held.mtimeMs > STALE_ROTATION_LOCK_MS ||
-  (owner.host === hostname() && processIsGone(owner.pid));
-
-/**
- * Renames a current generation of at least ROTATE_BYTES over the previous
- * one. Only the writer that takes the lock rotates; the others go on
- * appending, and a lock whose owner is gone is cleared for the next one.
- */
-export const rotateRefusalLog = (
+// Opens `generation` to append. With `create`, it is created with O_EXCL,
+// or opened when another writer created it first; otherwise it is opened only
+// if it exists.
+const openGeneration = (
   stateDirectory: string,
-  steps: RotationSteps = {}
-): void => {
-  const token = acquireRotationLock(stateDirectory);
-  if (token === null) {
-    const lock = join(stateDirectory, REFUSAL_ROTATION_LOCK);
-    const owner = readLockOwner(lock);
-    const held = lstatOrNull(lock);
-    steps.afterReadingHeldLock?.();
-    if (owner && held && abandoned(owner, held)) {
-      removeRotationLock(stateDirectory, owner.token);
-    }
-    return;
-  }
-  try {
-    const current = join(stateDirectory, REFUSAL_LOG_FILE);
-    const entry = lstatOrNull(current);
-    if (
-      !(
-        holdsRotationLock(stateDirectory, token) &&
-        entry?.isFile() &&
-        entry.size >= REFUSAL_LOG_ROTATE_BYTES
-      )
-    ) {
-      return;
-    }
-    steps.beforeRename?.();
-    if (holdsRotationLock(stateDirectory, token)) {
-      renameSync(current, join(stateDirectory, REFUSAL_LOG_PREVIOUS_FILE));
-    }
-  } finally {
-    removeRotationLock(stateDirectory, token);
-  }
-};
-
-const appendLine = (
-  path: string,
-  line: Buffer
-): "full" | "recorded" | "unsafe-destination" => {
+  generation: number,
+  create: boolean
+): Target => {
+  const path = join(stateDirectory, refusalLogGeneration(generation));
   const existing = lstatOrNull(path);
   if (existing && !existing.isFile()) {
     return "unsafe-destination";
   }
-  if (existing && existing.size >= REFUSAL_LOG_MAX_BYTES) {
-    return "full";
-  }
-  const descriptor = openSync(
-    path,
-    // biome-ignore lint/suspicious/noBitwiseOperators: open(2) flags.
-    constants.O_WRONLY |
-      constants.O_APPEND |
-      constants.O_CREAT |
-      constants.O_NOFOLLOW,
-    0o600
-  );
+  let descriptor: number;
   try {
-    const opened = fstatSync(descriptor);
-    // A second link would carry the entry to another file.
-    if (!opened.isFile() || opened.nlink !== 1) {
-      return "unsafe-destination";
+    descriptor = openSync(
+      path,
+      create && existing === null ? CREATE : APPEND,
+      0o600
+    );
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "EEXIST") {
+      return openGeneration(stateDirectory, generation, false);
     }
-    writeSync(descriptor, line);
-    return "recorded";
-  } finally {
-    closeSync(descriptor);
+    if (code === "ENOENT") {
+      return "again";
+    }
+    throw error;
   }
+  const opened = fstatSync(descriptor);
+  // A second link would carry the entry to another file.
+  if (!opened.isFile() || opened.nlink !== 1) {
+    closeSync(descriptor);
+    return "unsafe-destination";
+  }
+  return {
+    created: create && existing === null,
+    descriptor,
+    generation,
+    size: opened.size,
+  };
+};
+
+// The generation to append to: the newest, the next one once the newest is
+// full, or the first when there is none.
+const openNewest = (stateDirectory: string, steps: RefusalLogSteps): Target => {
+  const newest = refusalLogGenerations(stateDirectory).at(-1);
+  steps.afterScan?.();
+  if (newest === undefined) {
+    return openGeneration(stateDirectory, 1, true);
+  }
+  const target = openGeneration(stateDirectory, newest, false);
+  if (typeof target === "string" || target.size < REFUSAL_LOG_ROTATE_BYTES) {
+    return target;
+  }
+  closeSync(target.descriptor);
+  steps.beforeCreate?.();
+  return openGeneration(stateDirectory, newest + 1, true);
+};
+
+// Removes, oldest first, every generation in `seen` two or more below
+// `newest`, which this writer has seen exist.
+const removeOldGenerations = (
+  stateDirectory: string,
+  seen: readonly number[],
+  newest: number
+): void => {
+  for (const generation of seen) {
+    if (generation >= newest - 1) {
+      return;
+    }
+    try {
+      unlinkSync(join(stateDirectory, refusalLogGeneration(generation)));
+    } catch {
+      // Another writer removed it first.
+    }
+  }
+};
+
+const appendToNewest = (
+  stateDirectory: string,
+  line: Buffer,
+  steps: RefusalLogSteps
+): RefusalRecordOutcome => {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const target = openNewest(stateDirectory, steps);
+    if (target === "unsafe-destination") {
+      return target;
+    }
+    if (target === "again") {
+      continue;
+    }
+    try {
+      steps.afterOpen?.(target.generation, target.created);
+      const seen = refusalLogGenerations(stateDirectory);
+      const newest = Math.max(target.generation, seen.at(-1) ?? 0);
+      removeOldGenerations(stateDirectory, seen, newest);
+      if (target.generation < newest - 1) {
+        continue;
+      }
+      if (target.size >= REFUSAL_LOG_MAX_BYTES) {
+        return "full";
+      }
+      steps.beforeWrite?.(target.generation);
+      writeSync(target.descriptor, line);
+      return "recorded";
+    } finally {
+      closeSync(target.descriptor);
+    }
+  }
+  return "overtaken";
 };
 
 /**
@@ -623,7 +602,7 @@ const appendLine = (
  */
 export const recordRefusal = (
   input: RefusalInput,
-  steps: RotationSteps = {}
+  steps: RefusalLogSteps = {}
 ): RefusalRecordOutcome => {
   const location = locateRefusalLog(input.repository);
   if (location === null) {
@@ -662,11 +641,7 @@ export const recordRefusal = (
   if (line === null) {
     return "full";
   }
-  const path = join(stateDirectory, REFUSAL_LOG_FILE);
-  if ((lstatOrNull(path)?.size ?? 0) >= REFUSAL_LOG_ROTATE_BYTES) {
-    rotateRefusalLog(stateDirectory, steps);
-  }
-  return appendLine(path, line);
+  return appendToNewest(stateDirectory, line, steps);
 };
 
 // ---------------------------------------------------------------------------
@@ -730,22 +705,29 @@ const generationText = (path: string): string | null => {
   }
 };
 
-/** Every entry both generations hold, oldest first. */
+/** Every entry the generations hold, oldest generation first. */
 export interface RefusalLogContents {
   entries: RefusalEntry[];
+  /** The numbers of the generations read, oldest first. */
+  generations: number[];
   /** Lines that are not a valid entry: cut, foreign, or from a newer schema. */
   skipped: number;
 }
 
-/** Reads both generations; a line that is not a valid entry is skipped. */
+/** Reads every generation; a line that is not a valid entry is skipped. */
 export const readRefusalLog = (
   commonGitDirectory: string
 ): RefusalLogContents => {
   const directory = join(commonGitDirectory, STATE_DIRECTORY);
+  const generations = lstatOrNull(directory)?.isDirectory()
+    ? refusalLogGenerations(directory)
+    : [];
   const entries: RefusalEntry[] = [];
   let skipped = 0;
-  for (const name of [REFUSAL_LOG_PREVIOUS_FILE, REFUSAL_LOG_FILE]) {
-    const text = generationText(join(directory, name));
+  for (const generation of generations) {
+    const text = generationText(
+      join(directory, refusalLogGeneration(generation))
+    );
     for (const line of text?.split("\n") ?? []) {
       if (line.trim() === "") {
         continue;
@@ -758,7 +740,7 @@ export const readRefusalLog = (
       }
     }
   }
-  return { entries, skipped };
+  return { entries, generations, skipped };
 };
 
 export interface RefusalCount {
@@ -773,8 +755,11 @@ export interface RefusalReport {
   enabled: boolean;
   entries: number;
   firstAt: string | null;
+  /** The numbers of the generations read, oldest first. */
+  generations: number[];
   guards: Array<RefusalCount & { guard: string }>;
   lastAt: string | null;
+  /** Where the generations are, as `<state directory>/refusals.<n>.jsonl`. */
   log: string;
   reason: string;
   skipped: number;
@@ -814,7 +799,7 @@ export const summarizeRefusals = (
   contents: RefusalLogContents,
   location: Pick<RefusalLogLocation, "commonGitDirectory" | "primaryCheckout">
 ): RefusalReport => {
-  const { entries, skipped } = contents;
+  const { entries, generations, skipped } = contents;
   const times = entries.map((entry) => entry.at).sort(byCodeUnit);
   const setting = refusalLogSetting(location.primaryCheckout);
   return {
@@ -827,11 +812,16 @@ export const summarizeRefusals = (
     enabled: setting.enabled,
     entries: entries.length,
     firstAt: times[0] ?? null,
+    generations,
     guards: counted(entries, (entry) => [entry.guard]).map(
       ({ key, ...count }) => ({ guard: key, ...count })
     ),
     lastAt: times.at(-1) ?? null,
-    log: refusalLogPath(location.commonGitDirectory),
+    log: join(
+      location.commonGitDirectory,
+      STATE_DIRECTORY,
+      REFUSAL_LOG_GENERATIONS
+    ),
     reason: setting.reason,
     skipped,
   };
@@ -848,7 +838,7 @@ const countLines = (
 export const renderRefusalReport = (report: RefusalReport): string => {
   const lines = [
     "Simple Changes refusals",
-    `Log: ${report.log}`,
+    `Log: ${report.log}${report.generations.length > 0 ? ` (generations ${report.generations.join(", ")})` : ""}`,
     `Logging: ${report.enabled ? "on" : "off"} (${report.reason})`,
     `Entries: ${report.entries}${report.firstAt ? `, ${report.firstAt} to ${report.lastAt}` : ""}`,
   ];

@@ -382,18 +382,18 @@ forks, runs 0.34.0 or later.
 ## Refusal log
 
 A refused command leaves the repository as it was, but the CLI counts the
-refusal: after it prints the refusal, it appends one JSON line to
-`.git/simple-changes/refusals.jsonl` in the common Git directory. The line
-holds `schemaVersion` 1, the time `at`, the `command` and subcommand words,
-the `guard` ID, the `exitCode`, the `runId` (`--run-id`, or else the active
-loop's), the runtime `version`, the `paths` the command named that lie
-inside its checkout, made repository-relative, and, for an unfinished
-`loop finalize` or `loop end`, the `blockers` kinds that stood. It never
-holds message text, file contents, environment values, credentials, or
-absolute paths, and every string passes through the same redaction as
-reported errors. The log is no state file: no command reads it but `report
-refusals`, so it never changes what a command decides, and a refusal that
-says nothing was written means no state changed.
+refusal: after it prints the refusal, it appends one JSON line to the newest
+generation of the log, `.git/simple-changes/refusals.<n>.jsonl` in the
+common Git directory. The line holds `schemaVersion` 1, the time `at`, the
+`command` and subcommand words, the `guard` ID, the `exitCode`, the `runId`
+(`--run-id`, or else the active loop's), the runtime `version`, the `paths`
+the command named that lie inside its checkout, made repository-relative,
+and, for an unfinished `loop finalize` or `loop end`, the `blockers` kinds
+that stood. It never holds message text, file contents, environment values,
+credentials, or absolute paths, and every string passes through the same
+redaction as reported errors. The log is no state file: no command reads it
+but `report refusals`, so it never changes what a command decides, and a
+refusal that says nothing was written means no state changed.
 
 - **Never logged:** a command that only displays, checks input, or
   previews never writes, so its refusals are not logged: `preview`,
@@ -427,15 +427,17 @@ says nothing was written means no state changed.
   subcommand words; a subcommand that is not registered is recorded as
   `<command> unknown`, and a command that is not registered as `unknown`,
   never as typed.
-- **Size:** once the file reaches 512 KiB, the next refusal renames it to
-  `refusals.1.jsonl`, replacing the generation before it, so the two stay
-  near 1 MiB, about 2,000 to 4,000 entries. Concurrent agents each append
-  one line in one write, so lines never interleave, and an append that
-  races a rotation lands in the renamed generation. One writer at a time
-  rotates, holding a lock that names it; a writer removes only its own lock,
-  or one whose owner process is gone or that is older than any rotation,
-  and only after checking it is still that lock. `report refusals` skips any
-  line that is not a valid entry.
+- **Size:** generations are numbered from 1 and never renamed. Once the
+  newest reaches 512 KiB, the next refusal creates the next number, and a
+  writer removes every generation two or more below the newest it has seen,
+  so the two newest stay near 1 MiB, about 2,000 to 4,000 entries; removing
+  the oldest is the cap. Concurrent agents each append one line in one write
+  to the newest generation, so lines never interleave, and nothing is
+  locked. A generation is created only with an exclusive create, so exactly
+  one writer creates each number, and an append never creates one, so a
+  removed generation is never brought back with entries in it. A line in
+  either of the two newest generations stays until two newer ones exist.
+  `report refusals` skips any line that is not a valid entry.
 - **Opt-out:** `"refusalLog": "off"` in the repository's
   `.simple-changes.json` stops the log; absent or `"on"` keeps it. Only the
   primary checkout's own file decides: personal preferences never do, and a
@@ -449,9 +451,10 @@ says nothing was written means no state changed.
   after every Simple Changes copy that reads the repository, including
   repository forks, runs 0.34.0 or later.
 
-`simple-changes report refusals [--json] [--repo PATH]` reads both
-generations and prints counts by guard ID, by finalization blocker, and by
-command, each with its latest time, and whether logging is on.
+`simple-changes report refusals [--json] [--repo PATH]` reads every
+generation, oldest first, and prints counts by guard ID, by finalization
+blocker, and by command, each with its latest time, the generations it read,
+and whether logging is on.
 
 ### Guard IDs
 

@@ -3850,7 +3850,17 @@ export const endLoop = (
             "loop end"
           );
           onClosed?.();
-          return { ...verification, closedWithoutMutation };
+          // Expiry follows every close, this early one included.
+          return {
+            ...verification,
+            closedWithoutMutation,
+            ...expiredEvidenceFields(
+              repositoryPath,
+              lease.commonGitDirectory,
+              lease.runId,
+              inventory
+            ),
+          };
         }
         const blockers = loopCompletionBlockers(lease, inventory, verification);
         if (blockers.length > 0) {

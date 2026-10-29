@@ -4513,6 +4513,15 @@ export const renderExpiredExternalDeletionPins = (
     ...(expired?.errors ?? []).map((error) => `Pin expiry: ${error}\n`),
   ].join("");
 
+// What a close removed when pins and records of earlier runs expired.
+const renderExpiredRemoteBranchEvidence = (
+  result: Pick<
+    LoopFinalizationResult,
+    "expiredExternalDeletionPins" | "expiredExternalDeletionRecords"
+  >
+): string =>
+  `${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderExpiredExternalDeletionRecords(result.expiredExternalDeletionRecords)}`;
+
 type GatheredPages = Exclude<FinalRemoteInventory, { kind: "skipped" }>;
 
 const DECISIONS_REMINDER =
@@ -4878,7 +4887,7 @@ const runLoopFinalizationAction = (
         ended.closedWithoutMutation
           ? `Closed ${runId} without changing anything; it owed no shipment scope, reconciliation, or cleanup. Start a fresh loop for a new baseline.\nReceipt: ${ended.closedWithoutMutation.receiptPath}\n`
           : `Ended ${runId} after a clean manifest verification.\n`
-      }${renderRemovedWorkDirectories(removedWorkDirectories)}`
+      }${renderExpiredRemoteBranchEvidence(ended)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
     );
     return true;
   }
@@ -4925,7 +4934,7 @@ const runLoopFinalizationAction = (
       writeOutput(
         { ...result, manifestDigest: null, removedWorkDirectories },
         options.json,
-        `Closed ${runId} without changing the repository's work: it changed after the loop started, so the loop's shipment scope could not be recorded. Start a fresh loop for a new baseline.\nReceipt: ${result.closedWithoutMutation.receiptPath}\n${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
+        `Closed ${runId} without changing the repository's work: it changed after the loop started, so the loop's shipment scope could not be recorded. Start a fresh loop for a new baseline.\nReceipt: ${result.closedWithoutMutation.receiptPath}\n${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredRemoteBranchEvidence(result)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
       );
       return true;
     }
@@ -5281,7 +5290,7 @@ const runLoopCloseEquivalent = (options: CliOptions): void => {
   writeOutput(
     result,
     options.json,
-    `Closed ${result.runId} as target-equivalent: the registered work is already contained in the target, so nothing shipped and only proven-safe local cleanup ran.\n`
+    `Closed ${result.runId} as target-equivalent: the registered work is already contained in the target, so nothing shipped and only proven-safe local cleanup ran.\n${renderExpiredRemoteBranchEvidence(result)}`
   );
 };
 
@@ -5347,7 +5356,7 @@ const runLoopRecoveryAction = (
     writeOutput(
       result,
       options.json,
-      "Cleanup was already complete; Simple Changes repaired and closed its old bookkeeping record.\n"
+      `Cleanup was already complete; Simple Changes repaired and closed its old bookkeeping record.\n${renderExpiredRemoteBranchEvidence(result)}`
     );
     return true;
   }

@@ -29,6 +29,7 @@ import { buildRemoteInventory } from "../../../skills/simple-changes/scripts/lib
 import { observeWorktreeClaims } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { runWithFakeGit } from "./fake-git.ts";
 import { branchRow, fakeGet } from "./fake-glab.ts";
+import { runCli } from "./gitlab-run-fixture.ts";
 import {
   createTestRepository,
   git,
@@ -254,18 +255,34 @@ console.log(JSON.stringify(pruneExpiredRemoteBranchEvidence(${JSON.stringify(roo
     ).toBe(fortnight);
   });
 
-  test("finalize, close-equivalent, and loop end prune with the policy's retention; a close-equivalent replay prunes nothing again", () => {
-    for (const close of ["finalize", "close-equivalent", "end"] as const) {
+  test("finalize, close-equivalent, and loop end prune with the policy's retention, untouched Ship closes included; a close-equivalent replay prunes nothing again", () => {
+    for (const close of [
+      "finalize",
+      "finalize-untouched",
+      "close-equivalent",
+      "end",
+      "end-untouched",
+    ] as const) {
       const { common, root } = repository(3);
-      const lease = startLoop(root, "controller", "integrate");
+      const untouched = close.endsWith("-untouched");
+      if (untouched) {
+        // A Ship run that starts dirty and changes nothing closes early.
+        writeFixture(root, "contact.ts", "export const email = 1;\n");
+      }
+      const lease = startLoop(
+        root,
+        "controller",
+        untouched ? "ship" : "integrate"
+      );
       const old = pin(root, "run-old-0001", 4);
       const young = pin(root, "run-young-0002", 2);
       const oldRecord = record(common, "run-old-0001", 4);
       let result: {
+        closedWithoutMutation?: unknown;
         expiredExternalDeletionPins?: { removed: string[] };
         expiredExternalDeletionRecords?: { removed: string[] };
       };
-      if (close === "finalize") {
+      if (close.startsWith("finalize")) {
         result = finalizeLoop(root, lease.runId, "controller", "Done.");
       } else if (close === "close-equivalent") {
         result = closeLoopTargetEquivalent(
@@ -278,6 +295,7 @@ console.log(JSON.stringify(pruneExpiredRemoteBranchEvidence(${JSON.stringify(roo
       } else {
         result = endLoop(root, lease.runId, "controller");
       }
+      expect(Boolean(result.closedWithoutMutation)).toBe(untouched);
       expect(result.expiredExternalDeletionPins?.removed).toEqual([old]);
       expect(result.expiredExternalDeletionRecords?.removed).toEqual([
         oldRecord,
@@ -309,6 +327,33 @@ console.log(JSON.stringify(pruneExpiredRemoteBranchEvidence(${JSON.stringify(roo
             .sort()
         ).toEqual([later, young].sort());
       }
+    }
+  });
+
+  test("17b. loop end and finalize report what an untouched close pruned", () => {
+    for (const action of ["end", "finalize"] as const) {
+      const { common, root } = repository(3);
+      writeFixture(root, "contact.ts", "export const email = 1;\n");
+      const lease = startLoop(root, "controller", "ship");
+      const old = pin(root, "run-old-0001", 4);
+      const oldRecord = record(common, "run-old-0001", 4);
+      const closed = runCli(root, [
+        "loop",
+        action,
+        "--run-id",
+        lease.runId,
+        "--agent-id",
+        "controller",
+        "--reason",
+        "Nothing was changed.",
+      ]);
+      expect(closed.stderr).toBe("");
+      expect(closed.exitCode).toBe(0);
+      expect(closed.stdout).toContain(`Closed ${lease.runId} without changing`);
+      expect(closed.stdout).toContain(`Removed expired pin ${old}`);
+      expect(closed.stdout).toContain(
+        `Removed expired remote-branch record ${oldRecord}.`
+      );
     }
   });
 

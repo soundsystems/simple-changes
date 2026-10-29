@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { fetchGitLabRemoteInventory } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
 import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import {
@@ -26,6 +27,7 @@ import {
 import { externalDeletionPinRef } from "../../../skills/simple-changes/scripts/lib/remote-branch-prune.ts";
 import { buildRemoteInventory } from "../../../skills/simple-changes/scripts/lib/remote-inventory.ts";
 import { observeWorktreeClaims } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import { runWithFakeGit } from "./fake-git.ts";
 import { branchRow, fakeGet } from "./fake-glab.ts";
 import {
   createTestRepository,
@@ -37,11 +39,16 @@ import {
 setDefaultTimeout(120_000);
 
 let repositories: TestRepository[] = [];
+let cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const fixture of repositories) {
     fixture.cleanup();
   }
   repositories = [];
+  for (const cleanup of cleanups.reverse()) {
+    cleanup();
+  }
+  cleanups = [];
 });
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -170,6 +177,60 @@ describe("17. pins and records expire together", () => {
         .split("\n")
         .sort()
     ).toEqual([own, young].sort());
+  });
+
+  test("17a. a pin listing lost or cut short never removes a record while its run's pin remains", () => {
+    const library = (name: string) =>
+      JSON.stringify(
+        fileURLToPath(
+          new URL(
+            `../../../skills/simple-changes/scripts/lib/${name}`,
+            import.meta.url
+          )
+        )
+      );
+    for (const mode of ["empty", "bytes:20"] as const) {
+      for (const lost of [2, 4]) {
+        const { common, root } = repository();
+        const kept = record(common, "run-pinned-0001", 30);
+        const young = pin(root, "run-pinned-0001", 1);
+        const { reply } = runWithFakeGit(
+          {
+            body: `import { pruneExpiredRemoteBranchEvidence } from ${library("loop-lease-remote.ts")};
+import { archiveRetentionPolicy } from ${library("policy.ts")};
+const retention = archiveRetentionPolicy({ archiveRetention: { days: 3 } });
+console.log(JSON.stringify(pruneExpiredRemoteBranchEvidence(${JSON.stringify(root)}, ${JSON.stringify(common)}, "run-current-0002", retention)));
+`,
+            flag: "for-each-ref",
+            lost,
+            mode,
+          },
+          (cleanup) => cleanups.push(cleanup)
+        );
+        const result = reply as ReturnType<
+          typeof pruneExpiredRemoteBranchEvidence
+        >;
+        expect(existsSync(kept)).toBe(true);
+        expect(result.records.removed).toEqual([]);
+        expect(result.pins.removed).toEqual([]);
+        expect(
+          git(root, [
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/simple-changes/external/",
+          ])
+        ).toBe(young);
+        // An answer lost twice is refused and reported, never read as none.
+        expect(result.pins.errors.join("\n")).toContain(
+          "Refusing to act on a partial answer"
+        );
+        if (lost === 4) {
+          expect(result.records.errors.join("\n")).toContain(
+            "Kept the records of run-pinned-0001"
+          );
+        }
+      }
+    }
   });
 
   test("18. an invalid archiveRetention.days falls back to 14 days, with a note", () => {

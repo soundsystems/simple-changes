@@ -40,13 +40,13 @@ import {
 import { runGit } from "./process.ts";
 import { redactSecrets } from "./redact.ts";
 import {
-  EXTERNAL_DELETION_REF_PREFIX,
   type ExternalDeletionPin,
   externalDeletionPinRef,
   listExternalDeletionPins,
   liveExternalDeletionPin,
   remoteBranchHolds,
   retentionMs,
+  runPinsRemain,
 } from "./remote-branch-prune.ts";
 import {
   externalDeletionsForReceipt,
@@ -1609,13 +1609,8 @@ const pruneRunRecords = (
   }
 };
 
-const runHasPins = (repositoryPath: string, runId: string): boolean =>
-  listExternalDeletionPins(
-    repositoryPath,
-    `${EXTERNAL_DELETION_REF_PREFIX}${runId}/`
-  ).length > 0;
-
-// One record folder: each run folder of a run that is over and has no pin.
+// One record folder: each run folder of a run that is over, with nothing
+// left under its pin prefix by a whole listing.
 const pruneRecordDirectory = (
   repositoryPath: string,
   base: string,
@@ -1641,7 +1636,7 @@ const pruneRecordDirectory = (
       continue;
     }
     try {
-      if (!runHasPins(repositoryPath, runId)) {
+      if (!runPinsRemain(repositoryPath, runId)) {
         pruneRunRecords(folder, cutoff, result);
       }
     } catch (error) {
@@ -1655,8 +1650,10 @@ const pruneRecordDirectory = (
 /**
  * Removes the per-receipt records of runs that are over: not the run being
  * closed, not the run of the lease file present now (a relinquished run
- * keeps its lease, so its records stay), with no pin of that run left, and
- * older than the retention. Callers hold the state lock.
+ * keeps its lease, so its records stay), with no ref of that run left under
+ * its pin prefix, and older than the retention. A pin listing that cannot be
+ * shown whole keeps the run's records and is reported. Callers hold the
+ * state lock.
  */
 const pruneExpiredRemoteBranchRecords = (
   repositoryPath: string,

@@ -343,6 +343,39 @@ export const completeListing = (
   );
 };
 
+const GLOB_CHARACTERS = /[*?[\\]/u;
+
+/**
+ * Whether any ref under `prefix` (which ends with `/`) names a commit, by a
+ * count Git prints apart from any ref listing: `rev-list --count
+ * --max-count=1 --glob=<prefix>*` prints 0 or 1 and a line break, so a
+ * count lost or cut short is asked once more and then refused. A listing
+ * that names no ref under the prefix is whole only when this says none
+ * does. A ref there that names no commit makes Git fail, which throws.
+ */
+export const refUnderPrefixExists = (cwd: string, prefix: string): boolean => {
+  if (!prefix.endsWith("/") || GLOB_CHARACTERS.test(prefix)) {
+    throw new SimpleChangesError(
+      `Cannot count refs under ${quoted(prefix)}: a prefix ends with a slash and holds no glob character.`,
+      EXIT_CODES.inventory
+    );
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const counted = runGit(cwd, [
+      "rev-list",
+      "--count",
+      "--max-count=1",
+      `--glob=${prefix}*`,
+    ]).stdout;
+    if (COUNT_ANSWER.test(counted)) {
+      return counted !== "0\n";
+    }
+  }
+  throw new LostGitAnswerError(
+    `git rev-list --count --glob=${prefix}* twice printed no whole count, so its answer was lost ${LOST_IN_TRANSIT}`
+  );
+};
+
 export interface ConfigEntry {
   /** As Git prints it: section and variable lowercased, subsection as is. */
   key: string;

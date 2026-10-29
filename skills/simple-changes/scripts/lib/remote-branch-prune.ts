@@ -5,9 +5,11 @@ import {
   type ConfigEntry,
   completeConfigListing,
   completeLine,
+  completeListing,
   completeMergeBase,
   completeRemoteNames,
   LostGitAnswerError,
+  refUnderPrefixExists,
 } from "./git-complete.ts";
 import { runGit } from "./process.ts";
 import {
@@ -656,29 +658,62 @@ export const parseExternalDeletionPin = (
 };
 
 /**
- * The pins under a prefix of `refs/simple-changes/external/`. It throws when
- * Git cannot list them, so a failed listing never reads as no pin.
+ * Every ref under a prefix of `refs/simple-changes/external/`, one
+ * `<refname> <objectname>` line each, read as a whole answer
+ * (lib/git-complete.ts). A listing cut inside a line is asked once more and
+ * then refused. Git gives no count of refs, so a listing lost entirely could
+ * read as no pin: an empty one counts only when Git's own count of the
+ * commits those refs name agrees, and is otherwise asked once more and then
+ * refused. A listing that names some refs can still leave others out, so a
+ * caller removes only a pin it lists, and any listed ref means the prefix
+ * still holds something. A failed listing throws, so it never reads as none.
+ */
+const refsUnderPinPrefix = (
+  repositoryPath: string,
+  prefix: string
+): string[] => {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const listed = completeListing(
+      repositoryPath,
+      ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+      "\n"
+    );
+    if (listed.exitCode !== 0) {
+      throw new Error(
+        `cannot list pins under ${prefix}: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`
+      );
+    }
+    const lines = listed.stdout.split("\n").filter(Boolean);
+    if (lines.length > 0 || !refUnderPrefixExists(repositoryPath, prefix)) {
+      return lines;
+    }
+  }
+  throw new LostGitAnswerError(
+    `git for-each-ref ${prefix} twice listed nothing while Git counts a commit a ref there names, so the listing was lost on its way to this process (seen under heavy load).`
+  );
+};
+
+/**
+ * The pins under a prefix of `refs/simple-changes/external/`, from a whole
+ * listing (see `refsUnderPinPrefix`): no pin means none is there, and a
+ * listing lost or cut short throws.
  */
 export const listExternalDeletionPins = (
   repositoryPath: string,
   prefix: string = EXTERNAL_DELETION_REF_PREFIX
-): ExternalDeletionPin[] => {
-  const listed = runGit(
-    repositoryPath,
-    ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
-    true
-  );
-  if (listed.exitCode !== 0) {
-    throw new Error(
-      `cannot list pins under ${prefix}: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`
-    );
-  }
-  return listed.stdout
-    .split("\n")
-    .filter(Boolean)
+): ExternalDeletionPin[] =>
+  refsUnderPinPrefix(repositoryPath, prefix)
     .map(parseExternalDeletionPin)
     .filter((pin): pin is ExternalDeletionPin => pin !== null);
-};
+
+/**
+ * Whether a run's pin prefix still holds any ref, one of its pins or not,
+ * from a whole listing. A run's records stay while this is true, and a
+ * listing that cannot be shown whole throws, so they stay then too.
+ */
+export const runPinsRemain = (repositoryPath: string, runId: string): boolean =>
+  refsUnderPinPrefix(repositoryPath, `${EXTERNAL_DELETION_REF_PREFIX}${runId}/`)
+    .length > 0;
 
 /** The newest pin that exists now for this run and head, if any. */
 export const liveExternalDeletionPin = (

@@ -2,16 +2,20 @@
 
 **Date:** 2026-10-28
 
-**Status:** Design, revised after review round 3. No code yet. Round 1, an
-independent review by GPT-6.1 Sol at xhigh, found two blocking and three
-should-fix problems in the first draft (`01104a1`); `6586c64` resolved them.
-Round 2, at the same level, confirmed all five resolved and agreed with the
-recommendations on owner questions A and B. It found one blocking problem,
-one should-fix, and one nit, which `501c62c` resolved. Round 3, at the same
-level, confirmed all three resolved. It found one should-fix, in the recovery
-fallback that `501c62c` added, and no other defect. This revision resolves it
-(see "Changes since review round 3"). The fix needs a re-check at xhigh
-before anyone builds 2b, because it touches deletion safety.
+**Status:** Being built on `feat/0-34-0-reconcile-in-finalize`, on top of
+wave 2a-i (`85ce3ff`). Round 1, an independent review by GPT-6.1 Sol at
+xhigh, found two blocking and three should-fix problems in the first draft
+(`01104a1`); `6586c64` resolved them. Round 2, at the same level, confirmed
+all five resolved and agreed with the recommendations on owner questions A
+and B. It found one blocking problem, one should-fix, and one nit, which
+`501c62c` resolved. Round 3, at the same level, confirmed all three
+resolved. It found one should-fix, in the recovery fallback that `501c62c`
+added, which `6201e18` resolved (see "Changes since review round 3"). Round
+4, at the same level, confirmed every earlier finding resolved, found one
+nit (R4-1: the round-2 summary still promised a merge request ref GitLab
+"keeps"), and judged the design sufficiently complete to build. The round-2
+summary now uses the conditional route wording and the exact fetched-commit
+check.
 
 **Scope:** #22 item 2 (finalize builds and records the final remote-branch
 reconciliation) and #25 items 2 to 5: an open merge request that lost a
@@ -43,8 +47,10 @@ are written `!12`, as GitLab does.
 |---|---|---|
 | R3-1, should-fix: the recovery fallback could promise an expired ref or the wrong revision. It named `refs/merge-requests/IID/head` whenever the receipt recorded a merge request from the branch at the last head X. GitLab deletes that ref 14 days after the merge request merges or closes. A record at X can also be history, marked `observedFinally: false`, while the ref now holds a later head Y | The report picks a merge request for X only from that merge request's final observation in this run, at exactly X. A record marked `observedFinally: false` never qualifies. A merge request that was open in that observation is named as a likely route. One that was merged or closed is named as a possible route whose availability is unknown, because finalize never reads the ref. Every route, including the `source` and branchless recoveries, tells the agent to fetch the ref and restore the branch only if the fetched commit is exactly the expected head. No note says GitLab "keeps" or "pins" a merge request ref. A probe against the pinned 0.33.0 builder confirmed both record shapes. GitLab's documentation confirms the 14 days. Test 30b gains expired-ref and changed-head cases | "Provider deletion stays a guarded step" item 3, "Report" (the branchless note, the last-head table, "Merge request head refs are routes to check", and the recovery per relation), "Pins", invariant 14, "Failure modes", "Implementation map", the risk table, "Docs and guidance", test 30b |
 
-This also replaces "which GitLab keeps" in the resolution of R2-2 below,
-whose table is kept as `501c62c` wrote it. The reviewer's build note is now
+This also replaces "which GitLab keeps" in the resolution of R2-2 below.
+Round 4 (R4-1) found that phrase still in the R2-2 row, so the row now uses
+the same conditional route wording and fetched-commit check; the rest of that
+table is kept as `501c62c` wrote it. The reviewer's build note is now
 under "Notes for the builder" in "Implementation map". Everything else is
 unchanged from `501c62c`, including the round-1 and round-2 resolutions, the
 ten recorded decisions, and owner questions A and B. The approach is
@@ -56,7 +62,7 @@ check of the fetched commit.
 | Finding | Resolution | Where |
 |---|---|---|
 | R2-1, blocking: matching counts could hide an open MR dropped by the fork filter. A missing `source_project_id` made a same-project MR read as a fork, so a present branch it needed was proposed for deletion and a deleted one recorded as `deleted-merged` | Each read first gets the project's own ID. Then the fetcher checks every raw row before any filter, count, or normalization. A merge request needs a positive integer `iid` and a known `state`. Its `target_project_id` must equal the project's ID, and its `source_project_id` must be a positive integer or an explicit `null` (GitLab's mark for a deleted source project). A missing or invalid field refuses the whole fetch at once (`incomplete-listing`) and names the merge request and the field. Supported nulls are handled separately: a deleted source project is set aside for its own reason, and a null `sha` never proves a head. Each set-aside row is named in the pages, so the builder's per-page check becomes an equality. A sweep applies the same rule to every raw field that a safety decision reads. A probe against the pinned 0.33.0 code reproduced the finding and found four more silent paths. The F2 count rules stay. New fixtures keep the totals and open counts matching while a field is missing, with the source branch present and with it deleted. | Gap 5 under "The GitLab fetcher", "Raw rows are checked before anything filters them", "Pages file additions and the builder's re-checks", "Open merge request count", "Stable reads", "Builder" under "#25 item 2", "Compatibility", "Failure modes", invariant 11, the risk table, tests 8 and 29 |
-| R2-2, should-fix: the report promised a pin that may not exist | For `deletedWithOpenProposal`, the report checks pins live, through one helper it shares with `deletedExternally`. `pinRef` is null without a live pin, and `pinExpiresAt` appears only with a pin. The note says whether the last head is pinned, in this clone but unpinned, not in this clone, or could not be checked. Recovery depends on the relation. A `source` dependent can be restored at its merge request's own head, which GitLab keeps. A `target` dependent is restored from the deleted branch's own last head, never from the dependent merge request's head. | "Report", "Pins", "What finalize does automatically", invariant 14, "Failure modes", the risk table, "Implementation map", "Docs and guidance", test 30 |
+| R2-2, should-fix: the report promised a pin that may not exist | For `deletedWithOpenProposal`, the report checks pins live, through one helper it shares with `deletedExternally`. `pinRef` is null without a live pin, and `pinExpiresAt` appears only with a pin. The note says whether the last head is pinned, in this clone but unpinned, not in this clone, or could not be checked. Recovery depends on the relation. A `source` dependent's recovery names its merge request's own head Y and `refs/merge-requests/IID/head` only as a route to check: likely while the merge request is open, and of unknown availability once it merges or closes. The agent fetches that ref and restores the branch only if the fetched commit is exactly Y. A `target` dependent is restored from the deleted branch's own last head, never from the dependent merge request's head. | "Report", "Pins", "What finalize does automatically", invariant 14, "Failure modes", the risk table, "Implementation map", "Docs and guidance", test 30 |
 | R2-3, nit: test 26 applied the missing-record refusal to the target-only receipt | Test 26 is split in three. A missing required record for a branchless or `source` entry refuses. A target-only external deletion without its optional record stays valid and pending. A record that exists but does not re-join refuses for every shape. Rule 3, the report's missing-evidence rule, and the compatibility table now say the same. | "Validator" rule 3, "Report", "How each runtime reads these receipts", tests 26a to 26c |
 
 Everything else is unchanged from `6586c64`, including the five round-1

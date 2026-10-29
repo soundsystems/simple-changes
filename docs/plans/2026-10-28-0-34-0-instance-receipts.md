@@ -2,9 +2,13 @@
 
 **Date:** 2026-10-28
 
-**Status:** Design for review; not implemented. A builder (Claude Opus 5.5 at
-high effort) implements it after the xhigh review and the owner's answers to
-the open questions below.
+**Status:** Implemented by the builder (Claude Opus 5.5 at high effort) with
+the owner's answers as recommended for all seven open questions. Deviations:
+completion reports instance failures as their own blockers beside
+`preservedSourceIssue` rather than inside it; the record-outcome test proves
+the unchanged lease and override sidecar against 0.33.0's readers and exact
+shapes instead of a stubbed recording; and the shared comparison's matrix
+test drives `instanceIndependence`, which all three paths call.
 
 **Scope:** Issue #24 (0.34.0, wave 3, branch `fix/0-34-0-instance-receipts`):
 the reviewed replacement-lineage receipt, the preserved-source override

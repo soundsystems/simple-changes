@@ -1567,4 +1567,49 @@ describe("Simple Changes skill contract", () => {
     expect(parsed.policy).toBeUndefined();
     expect(skill).not.toContain("disable-model-invocation");
   });
+  test("reviewed receipts judge their reviewer by agent instance", async () => {
+    const reference = (name: string): Promise<string> =>
+      readFile(
+        new URL(
+          `../../../skills/simple-changes/references/${name}`,
+          import.meta.url
+        ),
+        "utf8"
+      ).then((text) => text.replace(/\s+/g, " "));
+    const [lineage, units, review] = await Promise.all([
+      reference("replacement-lineage.md"),
+      reference("focused-units.md"),
+      reference("review-and-merge.md"),
+    ]);
+    expect(review).toContain(
+      "The same rule decides the reviewer of a [reviewed replacement lineage](replacement-lineage.md#remove-a-reviewed-replaced-checkout) and of a [preserved-source override](focused-units.md#preserved-source-override) or handoff, where the controller counts as well as the authors."
+    );
+    expect(lineage).toContain(
+      "Pass `--reviewer-instance <json|@file>` with the identity the reviewer reported"
+    );
+    expect(lineage).toContain(
+      "The same instance under another agent ID refuses with `reviewer-not-independent`."
+    );
+    expect(lineage).toContain(
+      "The declared author, an unattested commit, and a claim made with no session carry no identity record and stay under the agent-ID rules alone."
+    );
+    expect(lineage).toContain(
+      "The approver is the user, who has no agent instance, so only the agent-ID rules apply to it."
+    );
+    expect(units).toContain(
+      "Each unit with an override or a handoff also carries `reviewerInstance`"
+    );
+    expect(units).toContain(
+      "An outcome recorded with an override or handoff before 0.34.0 has no record and blocks completion until it is attached"
+    );
+    expect(units).toContain(
+      "That keeps the recorded time and approval and writes only the record; after a controller handoff, record the outcome again instead."
+    );
+    expect(units).toContain(
+      "an approval given after the review, by someone other than either or the reviewer"
+    );
+    expect(units).toContain(
+      "a reviewer who is neither the controller, the owner, nor an attested author of the copy commit"
+    );
+  });
 });

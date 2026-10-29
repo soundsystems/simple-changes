@@ -139,8 +139,9 @@ Recording requires a dirty, actively claimed, non-primary author checkout still
 at its frozen branch, head, and status digest, with no rename originals, whose
 claim and owner are unchanged; every scoped path covered exactly once, with
 unchanged source bytes and the exact target entries; a reviewer who is neither
-the controller nor the author; and an approval given after the review, by
-someone other than either, no more than one hour before recording.
+the controller nor the author, by agent ID and by agent instance (below); and
+an approval given after the review, by someone other than either or the
+reviewer, no more than one hour before recording.
 The runtime keeps the overrides out of the lease, in
 `<common-git-dir>/simple-changes/preserved-source-override/<run-id>.json`, so
 older clients can still read the lease; that file is left in place afterward
@@ -156,6 +157,35 @@ evidence; it never substitutes for them. Finish, end, or archive a run that
 recorded an override only with Simple Changes 0.25.0 or later: an older runtime
 still reads its lease but ignores the override file, so it cannot enforce these
 checks.
+
+Each unit with an override or a handoff also carries `reviewerInstance`, the
+identity the reviewer reported, in the review ledger's shape `{"agent",
+"harness", "instance", "session"}`, `null` where it reported nothing; it is
+refused on any other unit and is not part of the recorded digest.
+`loop record-outcome` judges the reviewer as the review ledger does
+([review identity](review-and-merge.md#review-identity-and-the-review-ledger)),
+comparing it with its own executing identity (its harness session or
+`--instance`; `--harness` or `--identity-receipt` names the harness when the
+environment names two), with the run's bound controller session when that
+is another one, and with every session that held the source's claim (and,
+for a handoff, the copy commit's attested authors). The same instance under
+another agent ID refuses (`reviewer-not-independent`); a missing identity,
+one that shows neither instance nor session, or a pair that cannot be
+compared refuses (`independence-unproven`). A claim made with no session
+carries no identity record and stays under the agent-ID rules. The runtime
+writes what it compared once, to
+`<common-git-dir>/simple-changes/preserved-source-instances/<run-id>/<outcome digest>.json`
+(`evals/schemas/preserved-source-instances.schema.json`): a retry that says
+the same writes nothing, and another identity for that outcome refuses.
+`loop finalize` and `loop end` require that record for the exact outcome and
+recheck the reviewer against the recording controller and the authors as they
+are then; archiving does not. An outcome recorded with an override or handoff
+before 0.34.0 has no record and blocks completion until it is attached: run
+`loop record-outcome` again with the identical receipt plus `reviewerInstance`
+on each such unit. That keeps the recorded time and approval and writes only
+the record; after a controller handoff, record the outcome again instead.
+Simple Changes 0.33.0 refuses a receipt carrying `reviewerInstance`, and
+finishes an outcome 0.34.0 recorded without rechecking instances.
 
 ## Preserved-source handoff
 
@@ -211,9 +241,10 @@ Recording requires:
   commit holding exactly those bytes, and the exact final target entries;
 - a copy commit with one parent that changes only this unit's scoped paths,
   is in the final target, and was not in the run's opening target;
-- a reviewer who is neither the controller nor the owner, and an approval given
-  after the review, by someone other than either, no more than one hour before
-  recording.
+- a reviewer who is neither the controller, the owner, nor an attested author
+  of the copy commit, by agent ID and by agent instance (as for an override,
+  above), and an approval given after the review, by someone other than any of
+  them or the reviewer, no more than one hour before recording.
 
 The runtime keeps handoffs out of the lease, in
 `<common-git-dir>/simple-changes/preserved-source-handoff/<run-id>.json`, a

@@ -1,4 +1,7 @@
-import type { FinalizationLocalTarget } from "./local-target-sync.ts";
+import type {
+  FinalizationLocalTarget,
+  LocalTargetLeft,
+} from "./local-target-sync.ts";
 import { commandWord, controllerRepo } from "./loop-lease-verify.ts";
 import type { LoopLease, LoopVerification } from "./types.ts";
 import { violationGuidanceCommands } from "./violation-guidance.ts";
@@ -312,44 +315,88 @@ const manifestStep = ({
       ];
 };
 
-// Why finalize left the local target branch, as a sentence, when it tried
-// this target; empty otherwise.
-const localTargetLeft = (context: NextStepContext): string => {
+// What finalize recorded when it left the local target branch: only a
+// record of this branch and target revision whose result is `left`, so one
+// for another branch or target, or a receipt from before the record
+// existed, says nothing about this target.
+const localTargetRefusal = (
+  context: NextStepContext
+): LocalTargetLeft | null => {
   const sync = context.localTarget;
-  return sync?.left &&
+  return sync?.result === "left" &&
+    sync.left &&
     sync.branch === context.targetBranch &&
     sync.to === context.targetRevision
-    ? ` Finalize left it: ${shortened(sync.left.reason)}.`
-    : "";
+    ? sync.left
+    : null;
 };
 
-// Finalize never changes a checkout other than the run's primary, so a
-// branch another checkout holds is that checkout's owner's to move.
-const heldElsewhere = (context: NextStepContext): boolean =>
-  context.localTarget?.left?.kind === "checked-out";
+// Why finalize left the local target branch, as a sentence, when it
+// recorded why for this target; empty otherwise.
+const localTargetLeft = (context: NextStepContext): string => {
+  const refusal = localTargetRefusal(context);
+  return refusal ? ` Finalize left it: ${shortened(refusal.reason)}.` : "";
+};
+
+// Finalize never changes a checkout other than the run's primary, nor moves
+// a branch Git counts as in use, so a branch a checkout holds or reserves
+// is that checkout's owner's to release.
+const RELEASE_STEP =
+  "Ask that checkout's owner to finish or abort the rebase or bisect that reserves it, or to switch off it, then finalize again. The inventory shows who holds it.";
 
 // A Git command run through a symbolic ref moves the ref it names, so the
 // step names no command for a target reached through one.
-const symbolicTarget = (context: NextStepContext): boolean =>
-  context.localTarget?.left?.kind === "symbolic";
-
 const SYMBOLIC_STEP =
   "Git commands follow a symbolic ref to the ref it names, so make the branch, and the primary checkout's HEAD, name the branch itself, then finalize again. The inventory shows each branch.";
 
+// The held-unit rules keep the branch where it is, so the step names no
+// command that would move it.
+const HELD_STEP =
+  "The held-unit rules keep it where it is, so only the user can decide it moves: replan the run with their approval; replan status gives the digests `loop replan` needs.";
+
 // Finalize could not settle whether the move is safe: a Git answer was lost
 // or failed, or a record could not be read whole, which a retry may settle.
-const unsettledTarget = (context: NextStepContext): boolean =>
-  context.localTarget?.left?.kind === "unknown";
-
 const RETRY_STEP =
   "Resume the run and finalize again to retry; if it is left again, settle what the reason names first.";
 
-const targetBehindStep = ({
-  context,
-  inventory,
-  primary,
-  resume,
-}: StepInput): Step => {
+// The step for a local target branch finalize left for a reason no Git
+// command here may override, shared by every blocker that would otherwise
+// switch the primary to it, fast-forward it, or create it: a branch a
+// checkout holds or reserves is released by that checkout's owner; one
+// reached through a symbolic ref is corrected first; one the held-unit
+// rules keep is the user's to replan; and one finalize could not settle is
+// retried. `lead` says what blocks, and `name` names the branch in the
+// sentence that follows it. Null for any other reason, or none recorded
+// for this branch and target revision.
+const refusedTargetStep = (
+  lead: string,
+  name: string,
+  { context, inventory, repo, resume }: StepInput
+): Step | null => {
+  const refusal = localTargetRefusal(context);
+  if (refusal === null) {
+    return null;
+  }
+  const why = `${lead} Finalize left ${name}: ${shortened(refusal.reason)}.`;
+  switch (refusal.kind) {
+    case "checked-out":
+      return [`${why} ${RELEASE_STEP}`, inventory];
+    case "held":
+      return [
+        `${why} ${HELD_STEP}`,
+        `simple-changes loop replan-status --json --repo ${repo}`,
+      ];
+    case "symbolic":
+      return [`${why} ${SYMBOLIC_STEP}`, inventory];
+    case "unknown":
+      return [`${why} ${RETRY_STEP}`, resume];
+    default:
+      return null;
+  }
+};
+
+const targetBehindStep = (input: StepInput): Step => {
+  const { context, inventory, primary } = input;
   const { primaryBranch, targetBranch, targetRevision } = context;
   if (!(targetBranch && targetRevision)) {
     return [
@@ -357,31 +404,15 @@ const targetBehindStep = ({
       inventory,
     ];
   }
-  const why = localTargetLeft(context);
-  if (unsettledTarget(context)) {
-    return [
-      `The local target branch ${targetBranch} is behind the target.${why} ${RETRY_STEP}`,
-      resume,
-    ];
-  }
-  if (symbolicTarget(context)) {
-    return [
-      `The local target branch ${targetBranch} is behind the target.${why} ${SYMBOLIC_STEP}`,
-      inventory,
-    ];
-  }
-  if (heldElsewhere(context)) {
-    return [
-      `The local target branch ${targetBranch} is behind the target.${why} Ask that checkout's owner to fast-forward it to ${targetRevision} there, or to switch off it, then finalize again. The inventory shows who holds it.`,
-      inventory,
-    ];
-  }
-  return [
-    `The local target branch ${targetBranch} is behind the target.${why} Fast-forward it to ${targetRevision}; Git refuses if it is not a fast-forward.`,
-    primaryBranch === targetBranch
-      ? `git -C ${primary} merge --ff-only ${targetRevision}`
-      : `git -C ${primary} fetch . ${targetRevision}:refs/heads/${commandWord(targetBranch)}`,
-  ];
+  const lead = `The local target branch ${targetBranch} is behind the target.`;
+  return (
+    refusedTargetStep(lead, "it", input) ?? [
+      `${lead}${localTargetLeft(context)} Fast-forward it to ${targetRevision}; Git refuses if it is not a fast-forward.`,
+      primaryBranch === targetBranch
+        ? `git -C ${primary} merge --ff-only ${targetRevision}`
+        : `git -C ${primary} fetch . ${targetRevision}:refs/heads/${commandWord(targetBranch)}`,
+    ]
+  );
 };
 
 const TRAILING_STOP = /[.\s]+$/u;
@@ -567,12 +598,22 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
     "The primary checkout has changes no proof covers. Classify each one against the target: ship newer work, preserve or exclude what is unrelated, and prune what is proven obsolete.",
     inventory,
   ],
-  "primary-off-target": ({ context, inventory, primary }) => [
-    `The primary checkout is not on ${context.targetBranch ?? "the target branch"}. Once its work is shipped, preserved, or excluded, switch it back.`,
-    context.targetBranch
-      ? `git -C ${primary} switch ${commandWord(context.targetBranch)}`
-      : inventory,
-  ],
+  // A switch to a branch finalize left for a refusal would put the primary
+  // on a branch it may not use, so the refusal's step comes first.
+  "primary-off-target": (input) => {
+    const { context, inventory, primary } = input;
+    const lead = `The primary checkout is not on ${context.targetBranch ?? "the target branch"}.`;
+    return (
+      (context.targetBranch
+        ? refusedTargetStep(lead, context.targetBranch, input)
+        : null) ?? [
+        `${lead} Once its work is shipped, preserved, or excluded, switch it back.`,
+        context.targetBranch
+          ? `git -C ${primary} switch ${commandWord(context.targetBranch)}`
+          : inventory,
+      ]
+    );
+  },
   "remote-reconciliation-decisions": (input) =>
     remoteAttemptStep("carry-forward-incomplete", input),
   "remote-reconciliation-invalid": ({ blocker, resume }) => [
@@ -604,20 +645,17 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
     `simple-changes loop replan-status --json --repo ${repo}`,
   ],
   "target-behind": targetBehindStep,
-  "target-missing": ({ context, inventory, primary, resume }) => {
-    const missing = `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist.${localTargetLeft(context)}`;
-    if (unsettledTarget(context)) {
-      return [`${missing} ${RETRY_STEP}`, resume];
-    }
-    return [
-      `${missing} ${symbolicTarget(context) ? SYMBOLIC_STEP : "Create it at the target."}`,
-      context.targetBranch &&
-      context.targetRevision &&
-      !heldElsewhere(context) &&
-      !symbolicTarget(context)
-        ? `git -C ${primary} branch ${commandWord(context.targetBranch)} ${context.targetRevision}`
-        : inventory,
-    ];
+  "target-missing": (input) => {
+    const { context, inventory, primary } = input;
+    const lead = `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist.`;
+    return (
+      refusedTargetStep(lead, "it", input) ?? [
+        `${lead}${localTargetLeft(context)} Create it at the target.`,
+        context.targetBranch && context.targetRevision
+          ? `git -C ${primary} branch ${commandWord(context.targetBranch)} ${context.targetRevision}`
+          : inventory,
+      ]
+    );
   },
   "target-unresolved": ({ lease, primary }) => [
     `The target ${lease.targetRef} cannot be resolved. Fetch it, then resume and finalize again.`,

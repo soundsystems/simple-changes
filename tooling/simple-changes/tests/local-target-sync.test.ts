@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +15,11 @@ import {
   captureInventory,
   compareSnapshots,
 } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
-import { checkoutsHoldingBranch } from "../../../skills/simple-changes/scripts/lib/local-target-sync.ts";
+import {
+  branchReservation,
+  checkoutsHoldingBranch,
+  checkoutsHoldingBranches,
+} from "../../../skills/simple-changes/scripts/lib/local-target-sync.ts";
 import {
   finalizeLoop,
   holdScopedUnit,
@@ -83,6 +88,10 @@ const REFTABLE_TITLE = reftableSupported
 
 const BEHIND = "Update local target branch main";
 const MISSING = "Create local target branch main";
+
+/** What a real `rebase --update-refs` that will move `branch` holds it by. */
+const updateRefsHold = (branch: string, checkout: string): string =>
+  `reserved by a rebase --update-refs that will move refs/heads/${branch} (rebase-merge/update-refs) in ${checkout}`;
 
 interface Run {
   author: string;
@@ -774,7 +783,7 @@ describe("a branch Git counts as in use", () => {
       result: "left",
     });
     expect(result.cleanup.localTarget?.left?.reason).toContain(
-      `it is checked out in ${other}`
+      `it is ${updateRefsHold("main", other)}, which is not the run's primary checkout`
     );
     expect(branchAt(run.root)).toBe(run.opening);
     // The rebase finishes, and moves main as it planned to.
@@ -865,6 +874,467 @@ describe("a branch Git counts as in use", () => {
   });
 });
 
+describe("reservation records read whole and in Git's own formats", () => {
+  const ID = "0".repeat(40);
+
+  /**
+   * A detached checkout, `name`, with work of its own, so finalize's cleanup
+   * keeps it, and `records` written into its Git directory, as bytes when
+   * given so.
+   */
+  const checkoutWithRecords = (
+    fixture: { base: string; root: string },
+    name: string,
+    records: Readonly<Record<string, string | Uint8Array>>
+  ): { checkout: string; gitDirectory: string } => {
+    const checkout = join(fixture.base, name);
+    git(fixture.root, ["worktree", "add", "-q", "--detach", checkout]);
+    writeFixture(checkout, "untracked-work.txt", "Work in progress\n");
+    const gitDirectory = git(checkout, ["rev-parse", "--absolute-git-dir"]);
+    for (const [record, contents] of Object.entries(records)) {
+      if (typeof contents === "string") {
+        writeFixture(gitDirectory, record, contents);
+      } else {
+        mkdirSync(join(gitDirectory, record, ".."), { recursive: true });
+        writeFileSync(join(gitDirectory, record), contents);
+      }
+    }
+    return { checkout, gitDirectory };
+  };
+
+  // Records Git never writes: each leaves every branch, and its reason
+  // names the record and what is wrong with it.
+  const REFUSED = [
+    [
+      "a head-name with an extra line",
+      { "rebase-merge/head-name": "refs/heads/main\nmalformed\n" },
+      "rebase-merge/head-name holds more than one line",
+    ],
+    [
+      "a head-name with an empty extra line",
+      { "rebase-merge/head-name": "refs/heads/main\n\n" },
+      "rebase-merge/head-name holds more than one line",
+    ],
+    [
+      "a head-name cut short before its line break",
+      { "rebase-merge/head-name": "refs/heads/mai" },
+      "rebase-merge/head-name does not end with its line break",
+    ],
+    [
+      "an empty head-name",
+      { "rebase-merge/head-name": "" },
+      "rebase-merge/head-name is empty",
+    ],
+    [
+      "a head-name of only a line break",
+      { "rebase-apply/head-name": "\n" },
+      "rebase-apply/head-name is empty",
+    ],
+    [
+      "a head-name ending in a carriage return",
+      { "rebase-merge/head-name": "refs/heads/main\r\n" },
+      'rebase-merge/head-name names "refs/heads/main\\r"',
+    ],
+    [
+      "a head-name naming a branch's short name",
+      { "rebase-apply/head-name": "main\n" },
+      'rebase-apply/head-name names "main"',
+    ],
+    [
+      "a head-name naming a tag",
+      { "rebase-merge/head-name": "refs/tags/v1\n" },
+      'rebase-merge/head-name names "refs/tags/v1"',
+    ],
+    [
+      "a head-name naming a branch Git's rules refuse",
+      { "rebase-merge/head-name": "refs/heads/ma..in\n" },
+      'rebase-merge/head-name names "refs/heads/ma..in"',
+    ],
+    [
+      "a head-name that is not UTF-8",
+      {
+        "rebase-merge/head-name": new Uint8Array([
+          ...new TextEncoder().encode("refs/heads/ma"),
+          0xff,
+          0x0a,
+        ]),
+      },
+      "rebase-merge/head-name is not UTF-8 text",
+    ],
+    [
+      "a BISECT_START naming no valid branch",
+      { BISECT_LOG: "# bad\n", BISECT_START: "main malformed\n" },
+      'BISECT_START names "main malformed"',
+    ],
+    [
+      "a BISECT_START with an extra line",
+      { BISECT_LOG: "# bad\n", BISECT_START: "main\nmalformed\n" },
+      "BISECT_START holds more than one line",
+    ],
+    [
+      "a BISECT_START cut short before its line break",
+      { BISECT_LOG: "# bad\n", BISECT_START: "mai" },
+      "BISECT_START does not end with its line break",
+    ],
+    [
+      "a BISECT_START naming a branch Git's rules refuse",
+      { BISECT_LOG: "# bad\n", BISECT_START: "main.lock\n" },
+      'BISECT_START names "main.lock"',
+    ],
+    [
+      "an empty BISECT_START",
+      { BISECT_LOG: "# bad\n", BISECT_START: "" },
+      "BISECT_START is empty",
+    ],
+    [
+      "an update-refs naming no valid ref",
+      {
+        "rebase-merge/head-name": "detached HEAD\n",
+        "rebase-merge/update-refs": `refs/heads/main malformed\n${ID}\n${ID}\n`,
+      },
+      'rebase-merge/update-refs names "refs/heads/main malformed"',
+    ],
+    [
+      "an update-refs naming a ref Git's rules refuse",
+      {
+        "rebase-merge/head-name": "detached HEAD\n",
+        "rebase-merge/update-refs": `refs/heads/ma..in\n${ID}\n${ID}\n`,
+      },
+      'rebase-merge/update-refs names "refs/heads/ma..in"',
+    ],
+    [
+      "an update-refs naming a ref outside refs/",
+      {
+        "rebase-merge/head-name": "detached HEAD\n",
+        "rebase-merge/update-refs": `heads/main\n${ID}\n${ID}\n`,
+      },
+      'rebase-merge/update-refs names "heads/main"',
+    ],
+    [
+      "an update-refs with object IDs of two kinds",
+      {
+        "rebase-merge/head-name": "detached HEAD\n",
+        "rebase-merge/update-refs": `refs/heads/main\n${ID}\n${"0".repeat(64)}\n`,
+      },
+      "rebase-merge/update-refs holds a record for refs/heads/main without two object IDs of one kind",
+    ],
+    [
+      "an empty update-refs, which Git removes instead",
+      {
+        "rebase-merge/head-name": "detached HEAD\n",
+        "rebase-merge/update-refs": "",
+      },
+      "rebase-merge/update-refs is empty",
+    ],
+  ] as const;
+
+  // Records as Git writes them, and the branches each reserves of main and
+  // other.
+  const ACCEPTED = [
+    [
+      "a rebase started detached",
+      { "rebase-merge/head-name": "detached HEAD\n" },
+      [],
+    ],
+    [
+      "a rebase started from another branch",
+      { "rebase-merge/head-name": "refs/heads/other\n" },
+      [["other", "a rebase that started from other (rebase-merge/head-name)"]],
+    ],
+    [
+      "an apply-backend rebase started from main",
+      { "rebase-apply/head-name": "refs/heads/main\n" },
+      [["main", "a rebase that started from main (rebase-apply/head-name)"]],
+    ],
+    [
+      "a `git am`, which keeps no head-name",
+      { "rebase-apply/applying": "" },
+      [],
+    ],
+    [
+      "a bisect started detached",
+      { BISECT_LOG: "# bad\n", BISECT_START: `${ID}\n` },
+      [],
+    ],
+    [
+      "a bisect started from another branch",
+      { BISECT_LOG: "# bad\n", BISECT_START: "other\n" },
+      [["other", "a bisect that started from other (BISECT_START)"]],
+    ],
+    [
+      "a bisect start record Git itself reads without refs/heads/",
+      { BISECT_LOG: "# bad\n", BISECT_START: "refs/heads/main\n" },
+      [["main", "a bisect that started from main (BISECT_START)"]],
+    ],
+    [
+      "an update-refs reserving another branch",
+      {
+        "rebase-merge/head-name": "detached HEAD\n",
+        "rebase-merge/update-refs": `refs/heads/other\n${ID}\n${ID}\n`,
+      },
+      [
+        [
+          "other",
+          "a rebase --update-refs that will move refs/heads/other (rebase-merge/update-refs)",
+        ],
+      ],
+    ],
+  ] as const;
+
+  describe("the scan of every checkout's records", () => {
+    test.each(REFUSED)(
+      "%s: refused, naming the record",
+      (_, records, expected) => {
+        const { base, root } = repository();
+        checkoutWithRecords({ base, root }, "other", records);
+        expect(() =>
+          checkoutsHoldingBranches(root, join(root, ".git"), ["main", "other"])
+        ).toThrow(expected);
+      }
+    );
+
+    test.each(ACCEPTED)("%s: read as Git does", (_, records, reserved) => {
+      const { base, root } = repository();
+      const { checkout } = checkoutWithRecords(
+        { base, root },
+        "other",
+        records
+      );
+      const holders = checkoutsHoldingBranches(root, join(root, ".git"), [
+        "main",
+        "other",
+      ]);
+      // The primary's HEAD names main.
+      expect(
+        [...holders.entries()].flatMap(([branch, found]) =>
+          found
+            .filter((holder) => holder.checkout === checkout)
+            .map((holder) => [branch, holder.by])
+        )
+      ).toEqual(reserved.map(([branch, by]) => [branch, by]));
+    });
+
+    test.each([
+      [
+        "its HEAD on main",
+        { BISECT_LOG: "# bad\n", BISECT_START: "main malformed\n" },
+        'BISECT_START names "main malformed"',
+      ],
+      [
+        "a rebase's head-name, beside a bisect record cut short,",
+        {
+          BISECT_LOG: "# bad\n",
+          BISECT_START: "mai",
+          "rebase-merge/head-name": "refs/heads/main\n",
+        },
+        "BISECT_START does not end with its line break",
+      ],
+      [
+        "a rebase's head-name, beside a malformed update-refs,",
+        {
+          "rebase-merge/head-name": "refs/heads/main\n",
+          "rebase-merge/update-refs": `refs/heads/main malformed\n${ID}\n${ID}\n`,
+        },
+        'rebase-merge/update-refs names "refs/heads/main malformed"',
+      ],
+    ] as const)(
+      "a checkout holding main by %s never hides a malformed record of its own",
+      (shape, records, expected) => {
+        const { base, root } = repository();
+        // Main moves off the primary, so the other checkout may hold it.
+        git(root, ["switch", "-q", "-c", "side"]);
+        const other = join(base, "other");
+        git(
+          root,
+          shape === "its HEAD on main"
+            ? ["worktree", "add", "-q", other, "main"]
+            : ["worktree", "add", "-q", "--detach", other]
+        );
+        const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
+        for (const [record, contents] of Object.entries(records)) {
+          writeFixture(gitDirectory, record, contents);
+        }
+        expect(() =>
+          checkoutsHoldingBranch(root, join(root, ".git"), "main")
+        ).toThrow(expected);
+        expect(() => branchReservation(gitDirectory, "main")).toThrow(expected);
+      }
+    );
+  });
+
+  /**
+   * Each path finalize moves main by, from a run whose target holds a commit
+   * main lacks, with `parked`, at main's commit and held by no checkout, a
+   * branch finalize deletes once the scan is whole: the primary with work
+   * of its own on `side`, so main moves by compare-and-swap; a clean primary
+   * on `side`, switched to main and fast-forwarded; a clean primary on
+   * `side` without main, switched to a new one; and a clean primary on
+   * main, fast-forwarded.
+   */
+  const PATHS = [
+    {
+      fromPrimary: false,
+      moved: { method: "update-ref", result: "fast-forwarded" },
+      name: "the compare-and-swap",
+      primaryAfter: "refs/heads/side",
+      primaryBefore: "refs/heads/side",
+      setup: dirtyOnSide,
+    },
+    {
+      fromPrimary: true,
+      moved: { method: "merge-ff-only", result: "fast-forwarded" },
+      name: "the clean primary's switch and fast-forward",
+      primaryAfter: "refs/heads/main",
+      primaryBefore: "refs/heads/side",
+      setup: ({ root }: { root: string }) => {
+        git(root, ["switch", "-q", "-c", "side"]);
+      },
+    },
+    {
+      fromPrimary: true,
+      moved: { method: "switch-create", result: "created" },
+      name: "the clean primary's switch to a new main",
+      primaryAfter: "refs/heads/main",
+      primaryBefore: "refs/heads/side",
+      setup: ({ root }: { root: string }) => {
+        git(root, ["switch", "-q", "-c", "side"]);
+        git(root, ["branch", "-q", "-D", "main"]);
+      },
+    },
+    {
+      fromPrimary: true,
+      moved: { method: "merge-ff-only", result: "fast-forwarded" },
+      name: "the clean primary's fast-forward",
+      primaryAfter: "refs/heads/main",
+      primaryBefore: "refs/heads/main",
+      setup: () => undefined,
+    },
+  ] as const;
+
+  const MALFORMED = [
+    "a head-name with an extra line",
+    "a head-name cut short before its line break",
+    "a BISECT_START naming no valid branch",
+    "an update-refs naming no valid ref",
+  ] as const;
+
+  const resume = (root: string): string =>
+    `simple-changes loop start --mode resume --agent-id controller --repo ${root}`;
+
+  for (const path of PATHS) {
+    for (const shape of MALFORMED) {
+      const [, records, expected] =
+        REFUSED.find(([name]) => name === shape) ?? [];
+      eachBackend(
+        `${path.name}, with ${shape} in another checkout: unknown, nothing moves, no branch is deleted, and the reason names the record`,
+        (initArguments) => {
+          const run = behindRun(
+            (fixture) => {
+              git(fixture.root, ["branch", "-q", "parked", fixture.opening]);
+              path.setup(fixture);
+              checkoutWithRecords(fixture, "other", records ?? {});
+            },
+            path.fromPrimary,
+            initArguments
+          );
+          const mainBefore = gitExitCode(run.root, [
+            "rev-parse",
+            "--verify",
+            "-q",
+            "refs/heads/main",
+          ]);
+          const from = path.fromPrimary ? run.root : run.author;
+          const result = finalize(run, from);
+          expect(result.cleanup.localTarget).toMatchObject({
+            branch: "main",
+            left: { kind: "unknown" },
+            result: "left",
+            to: run.target,
+          });
+          const reason = result.cleanup.localTarget?.left?.reason ?? "";
+          expect(reason).toContain(expected ?? "");
+          expect(reason).not.toContain("checked out in");
+          // Main is where it was, or still missing.
+          if (mainBefore === 0) {
+            expect(branchAt(run.root)).toBe(run.opening);
+          } else {
+            expect(
+              gitExitCode(run.root, [
+                "rev-parse",
+                "--verify",
+                "-q",
+                "refs/heads/main",
+              ])
+            ).toBe(1);
+          }
+          // The primary keeps its branch and commit.
+          expect(result.cleanup.primaryUpdated).toBe(false);
+          expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe(
+            path.primaryBefore
+          );
+          expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+          // No branch is deleted while the scan is unsettled.
+          expect(
+            result.cleanup.removedBranches.map(({ branch }) => branch)
+          ).toEqual([]);
+          expect(branchAt(run.root, "parked")).toBe(run.opening);
+          expect(result.cleanup.notes).toContainEqual(
+            expect.stringContaining(
+              "Deleted no target-contained branch: which branches a checkout holds could not be read whole ("
+            )
+          );
+          expect(result.cleanup.notes.join("\n")).toContain(expected ?? "");
+          expect(result.receipt.nextStep?.command).toBe(resume(from));
+        }
+      );
+    }
+
+    eachBackend(
+      `${path.name}, with records Git writes for detached and unrelated-branch rebases and bisects in other checkouts: main moves, and parked is deleted`,
+      (initArguments) => {
+        const run = behindRun(
+          (fixture) => {
+            git(fixture.root, ["branch", "-q", "parked", fixture.opening]);
+            path.setup(fixture);
+            checkoutWithRecords(fixture, "detached", {
+              BISECT_LOG: "# bad\n",
+              BISECT_START: `${fixture.opening}\n`,
+              "rebase-merge/head-name": "detached HEAD\n",
+              "rebase-merge/update-refs": `refs/heads/unrelated\n${ID}\n${ID}\n`,
+            });
+            checkoutWithRecords(fixture, "unrelated", {
+              BISECT_LOG: "# bad\n",
+              BISECT_START: "unrelated\n",
+              "rebase-apply/head-name": "refs/heads/unrelated\n",
+            });
+          },
+          path.fromPrimary,
+          initArguments
+        );
+        const result = finalize(run, path.fromPrimary ? run.root : run.author);
+        expect(result.cleanup.localTarget).toMatchObject({
+          branch: "main",
+          ...path.moved,
+          to: run.target,
+        });
+        expect(branchAt(run.root)).toBe(run.target);
+        expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe(path.primaryAfter);
+        expect(
+          result.cleanup.removedBranches.map(({ branch }) => branch)
+        ).toContain("parked");
+        expect(
+          gitExitCode(run.root, [
+            "rev-parse",
+            "--verify",
+            "-q",
+            "refs/heads/parked",
+          ])
+        ).toBe(1);
+      }
+    );
+  }
+});
+
 describe("one holder scan before every move of a branch", () => {
   eachBackend(
     "a clean primary on another branch while a real `rebase --update-refs` in another checkout reserves main: neither switched to nor merged, and the rebase still finishes",
@@ -891,11 +1361,11 @@ describe("one holder scan before every move of a branch", () => {
         to: run.target,
       });
       expect(result.cleanup.localTarget?.left?.reason).toContain(
-        `it is checked out in ${other}, which is not the run's primary checkout`
+        `it is ${updateRefsHold("main", other)}, which is not the run's primary checkout`
       );
       expect(result.cleanup.notes).toContainEqual(
         expect.stringContaining(
-          `Did not switch primary checkout ${run.root} to main: it is checked out in ${other}, which is not the run's primary checkout`
+          `Did not switch primary checkout ${run.root} to main: it is ${updateRefsHold("main", other)}, which is not the run's primary checkout`
         )
       );
       expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
@@ -904,6 +1374,51 @@ describe("one holder scan before every move of a branch", () => {
       // The rebase finishes, and moves main as it planned to.
       expect(finishRebase(other)).toBe(0);
       expect(branchAt(run.root)).not.toBe(run.opening);
+    }
+  );
+
+  eachBackend(
+    "a clean primary on side, main behind, and a real `rebase --update-refs` in another checkout reserving main: both blockers stay, and the next step names the reservation and its owner, never a switch",
+    (initArguments) => {
+      let other = "";
+      const run = behindRun(
+        (fixture) => {
+          git(fixture.root, ["switch", "-q", "-c", "side"]);
+          other = stopRebaseReservingMain(fixture);
+        },
+        true,
+        initArguments
+      );
+      const result = finalize(run, run.root);
+      expect(result.cleanup.localTarget).toMatchObject({
+        branch: "main",
+        from: run.opening,
+        left: { kind: "checked-out" },
+        result: "left",
+        to: run.target,
+      });
+      expect(
+        blockerFor(
+          result.blockers,
+          `Restore primary checkout ${run.root} to local target branch main`
+        )
+      ).toBeDefined();
+      expect(blockerFor(result.blockers, BEHIND)).toBeDefined();
+      const step = result.receipt.nextStep;
+      expect(step?.kind).toBe("primary-off-target");
+      expect(step?.summary).toContain(
+        `The primary checkout is not on main. Finalize left main: it is ${updateRefsHold("main", other)}, which is not the run's primary checkout`
+      );
+      expect(step?.summary).toContain(
+        "Ask that checkout's owner to finish or abort the rebase or bisect that reserves it"
+      );
+      expect(step?.command).toBe(
+        `simple-changes inventory --json --repo ${run.root}`
+      );
+      expect(step?.command).not.toContain("switch");
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(branchAt(run.root)).toBe(run.opening);
+      expect(finishRebase(other)).toBe(0);
     }
   );
 
@@ -1003,7 +1518,7 @@ describe("one holder scan before every move of a branch", () => {
       expect(branchAt(run.root, "parked")).toBe(run.opening);
       expect(result.cleanup.notes).toContainEqual(
         expect.stringContaining(
-          `Kept branch parked, which origin/main contains: it is checked out in ${other}`
+          `Kept branch parked, which origin/main contains: it is ${updateRefsHold("parked", other)}, and finalize never deletes a branch Git counts as in use.`
         )
       );
       expect(
@@ -1197,17 +1712,28 @@ describe.skipIf(!reftableSupported)(REFTABLE_TITLE, () => {
 
   const id = "0".repeat(40);
   test.each([
-    ["its HEAD", null, ""],
-    ["a rebase's head-name", "rebase-merge/head-name", "refs/heads/main\n"],
+    ["its HEAD", null, "", null],
+    [
+      "a rebase's head-name",
+      "rebase-merge/head-name",
+      "refs/heads/main\n",
+      "a rebase that started from main (rebase-merge/head-name)",
+    ],
     [
       "a rebase's update-refs",
       "rebase-merge/update-refs",
       `refs/heads/main\n${id}\n${id}\n`,
+      "a rebase --update-refs that will move refs/heads/main (rebase-merge/update-refs)",
     ],
-    ["a bisect's start record", "BISECT_START", "main\n"],
+    [
+      "a bisect's start record",
+      "BISECT_START",
+      "main\n",
+      "a bisect that started from main (BISECT_START)",
+    ],
   ] as const)(
     "held by another checkout through %s, records Git keeps as files: left",
-    (_, record, contents) => {
+    (_, record, contents, by) => {
       let other = "";
       const run = reftableRun((fixture) => {
         dirtyOnSide(fixture);
@@ -1234,16 +1760,18 @@ describe.skipIf(!reftableSupported)(REFTABLE_TITLE, () => {
       });
       expect(
         checkoutsHoldingBranch(run.root, join(run.root, ".git"), "main").map(
-          ({ checkout }) => checkout
+          (holder) => [holder.checkout, holder.by]
         )
-      ).toEqual([other]);
+      ).toEqual([[other, by]]);
       const result = finalize(run);
       expect(result.cleanup.localTarget).toMatchObject({
         left: { kind: "checked-out" },
         result: "left",
       });
       expect(result.cleanup.localTarget?.left?.reason).toContain(
-        `it is checked out in ${other}`
+        by === null
+          ? `it is checked out in ${other}`
+          : `it is reserved by ${by} in ${other}`
       );
       expect(branchAt(run.root)).toBe(run.opening);
     }
@@ -1581,7 +2109,7 @@ describe("a lost or failed Git answer", () => {
   ) => {
     const body = `import { finalizeLoop } from ${JSON.stringify(libraryPath("loop-lease.ts"))};
 const result = finalizeLoop(${JSON.stringify(from)}, ${JSON.stringify(run.runId)}, "controller", "Delivered the change.");
-console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.errors, localTarget: result.cleanup.localTarget ?? null, nextStep: result.receipt.nextStep ?? null }));
+console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.errors, localTarget: result.cleanup.localTarget ?? null, nextStep: result.receipt.nextStep ?? null, notes: result.cleanup.notes, removed: result.cleanup.removedBranches.map(({ branch }) => branch) }));
 `;
     return runWithFakeGit(
       {
@@ -1911,30 +2439,75 @@ console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "
     }
   );
 
-  test.each(["lost twice", "failing"] as const)(
-    "whether a bare repository's common directory is bare %s: its HEAD counts, as before, and main is left as checked out there",
-    (how) => {
-      const run = bareRun([], true);
-      const question = `--git-dir=${run.bare} rev-parse --is-bare-repository`;
-      const { remaining, reply } =
-        how === "lost twice"
-          ? finalizeInChild(run, question, 2)
-          : finalizeInChild(run, "", 0, question, run.author, {
-              exitCode: 128,
-              stderr: "fatal: simulated failure",
-            });
-      expect(remaining).toBe(0);
-      const { localTarget } = reply as Left;
-      expect(localTarget).toMatchObject({
-        left: { kind: "checked-out" },
-        result: "left",
-      });
-      expect(localTarget.left.reason).toContain(
-        `it is checked out in ${run.bare}`
-      );
-      expect(branchAt(run.bare)).toBe(run.opening);
-    }
-  );
+  // Each question loses both its answers, so no scan settles bareness.
+  const LOST_ANSWERS = 200;
+
+  for (const how of ["lost twice", "failing with exit 128"] as const) {
+    eachBackend(
+      `whether a bare repository's common directory is bare ${how} at every question: main is left as unknown with that failure, nothing moves or is deleted, and the next step retries`,
+      (initArguments) => {
+        const run = bareRun(initArguments, true, ({ bare }) => {
+          // At main's commit, which the target contains, and held by no
+          // checkout, so a whole scan lets finalize delete it.
+          git(bare, ["branch", "-q", "parked", "main"]);
+        });
+        const question = `--git-dir=${run.bare} rev-parse --is-bare-repository`;
+        const { remaining, reply } =
+          how === "lost twice"
+            ? finalizeInChild(run, question, LOST_ANSWERS)
+            : finalizeInChild(run, "", 0, question, run.author, {
+                exitCode: 128,
+                stderr: "fatal: simulated failure",
+              });
+        if (how === "lost twice") {
+          // Asked, and every answer lost: each question lost two.
+          expect(remaining).toBeGreaterThan(0);
+          expect(remaining).toBeLessThan(LOST_ANSWERS);
+          expect((LOST_ANSWERS - remaining) % 2).toBe(0);
+        }
+        const { localTarget, nextStep, notes, removed } = reply as Left & {
+          notes: string[];
+          removed: string[];
+        };
+        expect(localTarget).toMatchObject({
+          branch: "main",
+          from: run.opening,
+          left: { kind: "unknown" },
+          result: "left",
+          to: run.target,
+        });
+        const detail =
+          how === "lost twice"
+            ? `lost Git's answer (git "${question}" exited 0 without printing its answer, twice`
+            : `failed (git ${question} exited 128: fatal: simulated failure)`;
+        expect(localTarget.left.reason).toContain(
+          `reading whether ${run.bare} is a bare repository ${detail}`
+        );
+        expect(localTarget.left.reason).not.toContain("checked out in");
+        // Nothing moves.
+        expect(branchAt(run.bare)).toBe(run.opening);
+        expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+        expect(readFileSync(join(run.root, "personal.txt"), "utf8")).toBe(
+          "Unrelated work\n"
+        );
+        // Nothing is deleted.
+        expect(removed).toEqual([]);
+        expect(branchAt(run.bare, "parked")).toBe(run.opening);
+        expect(notes).toContainEqual(
+          expect.stringContaining(
+            `Deleted no target-contained branch: which branches a checkout holds could not be read whole (reading whether ${run.bare} is a bare repository ${detail}`
+          )
+        );
+        // The next step retries.
+        expect(nextStep.summary).toContain(
+          "Resume the run and finalize again to retry"
+        );
+        expect(nextStep.command).toBe(
+          `simple-changes loop start --mode resume --agent-id controller --repo ${run.root}`
+        );
+      }
+    );
+  }
 
   test("reading the primary back after its switch to a new main lost twice: left as unknown, never created", () => {
     const run = behindRun(({ root }) => {

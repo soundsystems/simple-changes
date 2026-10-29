@@ -28,10 +28,12 @@ import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
  * - no checkout holds the branch, by every source Git's own branch.c
  *   (`prepare_checked_out_branches`) counts, read from Git's worktree
  *   records on disk, not from a listing a lost answer could cut (see
- *   `checkoutsHoldingBranches`); a record that cannot be read whole leaves
- *   it. Those records stay files when refs are kept in reftable, and each
- *   checkout's HEAD is asked of Git, never read from its file; a bare
- *   repository's HEAD names no checkout, and does not count; and
+ *   `checkoutsHoldingBranches`); a record that cannot be read whole, or is
+ *   not in the format Git writes it in, leaves it. Those records stay files
+ *   when refs are kept in reftable, and each checkout's HEAD is asked of
+ *   Git, never read from its file; a bare repository's HEAD names no
+ *   checkout, and does not count once Git proves it bare, while an answer
+ *   lost or failed on the way leaves it; and
  * - the update is a compare-and-swap that never follows a symbolic ref
  *   (`git update-ref --no-deref <ref> <new> <old>`), so a branch that
  *   changed after the checks keeps its commit.
@@ -186,8 +188,6 @@ export const localBranchCommit = (
 };
 
 const LINE_END = /\r?\n$/u;
-// Git trims every trailing line break from a record it reads as a name.
-const LINE_ENDS = /[\r\n]+$/u;
 
 // A path's own status, or null only when it does not exist: any other
 // failure, such as a directory that cannot be searched, throws, so a record
@@ -343,13 +343,34 @@ const realOrResolved = (path: string): string => {
   }
 };
 
-/** A checkout's Git directory and, as far as its record says, its path. */
+/**
+ * A checkout that holds a branch: its Git directory, its path as far as its
+ * record says, and what holds the branch there, its HEAD (`by` null) or,
+ * in words with the record that says so, a rebase or bisect that reserves
+ * it.
+ */
 export interface BranchHolder {
+  by: string | null;
   checkout: string;
   gitDirectory: string;
 }
 
-interface CheckoutDirectory extends BranchHolder {
+/**
+ * Where and how each checkout holds a branch, in words: `checked out in
+ * <checkout>` by its HEAD, or `reserved by <what> in <checkout>`.
+ */
+export const holderWords = (holders: readonly BranchHolder[]): string =>
+  holders
+    .map(({ by, checkout }) =>
+      by === null
+        ? `checked out in ${checkout}`
+        : `reserved by ${by} in ${checkout}`
+    )
+    .join(", and ");
+
+interface CheckoutDirectory {
+  checkout: string;
+  gitDirectory: string;
   /** Whether its HEAD names a checkout's branch: not a bare repository's. */
   headCounts: boolean;
 }
@@ -357,39 +378,61 @@ interface CheckoutDirectory extends BranchHolder {
 const IS_BARE_ANSWER = /^(?:true|false)$/u;
 
 /**
- * Whether the common Git directory is a bare repository's, whose HEAD
- * names no checkout's branch: `rev-parse --is-bare-repository` asked of
- * that directory itself (`--git-dir`), so Git settles it from the
+ * Whether the common Git directory is a bare repository's, whose HEAD names
+ * no checkout's branch: `proven` by `rev-parse --is-bare-repository` asked
+ * of that directory itself (`--git-dir`), so Git settles it from the
  * repository's own `core.bare` rather than from the checkout `cwd` is in,
- * read whole. Null when the answer is lost or Git fails.
+ * read whole; or `failed`, with the lost answer or Git's own error, which
+ * never reads as either.
  */
-const commonDirectoryIsBare = (
+type Bareness =
+  | { bare: boolean; state: "proven" }
+  | { reason: string; state: "failed" };
+
+const commonDirectoryBareness = (
   cwd: string,
   commonGitDirectory: string
-): boolean | null => {
+): Bareness => {
+  const args = [
+    `--git-dir=${commonGitDirectory}`,
+    "rev-parse",
+    "--is-bare-repository",
+  ];
+  let answer: LineAnswer;
   try {
-    const answer = completeLine(
-      cwd,
-      [`--git-dir=${commonGitDirectory}`, "rev-parse", "--is-bare-repository"],
-      IS_BARE_ANSWER
-    );
-    return answer.line === null ? null : answer.line === "true";
-  } catch {
-    return null;
+    answer = completeLine(cwd, args, IS_BARE_ANSWER);
+  } catch (error) {
+    return {
+      reason: `lost Git's answer (${error instanceof Error ? error.message : String(error)})`,
+      state: "failed",
+    };
   }
+  return answer.line === null
+    ? {
+        reason: `failed (git ${args.join(" ")} exited ${answer.exitCode}${answer.stderr.trim() ? `: ${answer.stderr.trim()}` : ""})`,
+        state: "failed",
+      }
+    : { bare: answer.line === "true", state: "proven" };
 };
 
 // Every Git directory a checkout of this repository can use: the common
 // directory, whose HEAD is the main checkout's unless the repository is
 // bare, as Git's worktree.c (`is_shared_symref`) and branch.c skip a bare
 // main worktree, and each linked record Git keeps under `worktrees/`, with
-// the checkout it names. A bareness answer lost or failed counts the
-// common directory's HEAD, as for a checkout. Its rebase and bisect
-// records count either way, stricter than Git.
+// the checkout it names. Bareness must be proven: an answer lost or failed
+// throws, so the common directory's HEAD never reads as holding the branch
+// it names, nor as holding none. Its rebase and bisect records count either
+// way, stricter than Git.
 const checkoutDirectories = (
   cwd: string,
   commonGitDirectory: string
 ): CheckoutDirectory[] => {
+  const bareness = commonDirectoryBareness(cwd, commonGitDirectory);
+  if (bareness.state === "failed") {
+    throw new Error(
+      `reading whether ${commonGitDirectory} is a bare repository ${bareness.reason}, so whether its HEAD holds a branch is unknown`
+    );
+  }
   const directories = [
     {
       checkout:
@@ -397,7 +440,7 @@ const checkoutDirectories = (
           ? dirname(commonGitDirectory)
           : commonGitDirectory,
       gitDirectory: commonGitDirectory,
-      headCounts: commonDirectoryIsBare(cwd, commonGitDirectory) !== true,
+      headCounts: !bareness.bare,
     },
   ];
   const records = join(commonGitDirectory, "worktrees");
@@ -421,58 +464,172 @@ const checkoutDirectories = (
   return directories;
 };
 
-// A record's text; one that cannot be read throws, naming it.
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+// A record's text, decoded exactly. One that cannot be read throws, naming
+// it, and so does one whose bytes are not UTF-8, which no branch name
+// compares with exactly.
 const readRecord = (path: string): string => {
+  let bytes: Uint8Array;
   try {
-    return readFileSync(path, "utf8");
+    bytes = readFileSync(path);
   } catch (error) {
     throw new Error(
       `${path} cannot be read (${error instanceof Error ? error.message : String(error)})`,
       { cause: error }
     );
   }
+  try {
+    return UTF8.decode(bytes);
+  } catch (error) {
+    throw new Error(
+      `${path} is not UTF-8 text, so no branch name compares with it exactly`,
+      { cause: error }
+    );
+  }
 };
 
-// The branch a `head-name` or `BISECT_START` record names, as Git's
-// worktree.c (`get_branch`) reads it: trailing line breaks trimmed, then
-// `refs/heads/` dropped. An empty record throws.
-const recordNamesBranch = (path: string, branch: string): boolean => {
-  const named = readRecord(path).replace(LINE_ENDS, "");
-  if (named === "") {
-    throw new Error(`${path} is empty, so which branch it names is unknown`);
+// What Git's refs.c (`refname_disposition`) refuses anywhere in a ref name,
+// apart from ASCII control characters and DEL.
+const REF_NAME_REFUSED = new Set([" ", "*", ":", "?", "[", "\\", "^", "~"]);
+
+/**
+ * Whether `name` is a full ref name by Git's own rules, as `git
+ * check-ref-format <name>` judges it without options (refs.c,
+ * `check_refname_format`): two or more components split by `/`, none
+ * empty, starting with `.`, or ending with `.lock`; no `..` or `@{`; no
+ * ASCII control character, DEL, space, `*`, `:`, `?`, `[`, `\`, `^`, or
+ * `~`; not ending with `.`; and not `@`.
+ */
+export const validRefName = (name: string): boolean => {
+  for (const character of name) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f || REF_NAME_REFUSED.has(character)) {
+      return false;
+    }
   }
-  return named === `refs/heads/${branch}` || named === branch;
+  const components = name.split("/");
+  return (
+    name !== "@" &&
+    !name.endsWith(".") &&
+    !name.includes("..") &&
+    !name.includes("@{") &&
+    components.length >= 2 &&
+    components.every(
+      (component) =>
+        component !== "" &&
+        !component.startsWith(".") &&
+        !component.endsWith(".lock")
+    )
+  );
+};
+
+const BRANCH_PREFIX = "refs/heads/";
+
+// The one line a record Git writes whole holds: its text, then a line
+// break (`write_file`). An empty record, one cut short before its line
+// break, or one of more lines throws, saying that `unknown` is unknown.
+const recordLine = (path: string, unknown: string): string => {
+  const text = readRecord(path);
+  if (!text.endsWith("\n")) {
+    throw new Error(
+      text === ""
+        ? `${path} is empty, so ${unknown} is unknown`
+        : `${path} does not end with its line break, so it may be cut short, and ${unknown} is unknown`
+    );
+  }
+  const line = text.slice(0, -1);
+  if (line === "") {
+    throw new Error(`${path} is empty, so ${unknown} is unknown`);
+  }
+  if (line.includes("\n")) {
+    throw new Error(
+      `${path} holds more than one line, so ${unknown} is unknown`
+    );
+  }
+  return line;
+};
+
+const DETACHED_REBASE = "detached HEAD";
+
+// The branch ref a rebase's `head-name` names, as Git's builtin/rebase.c
+// (`write_basic_state`) writes it: `refs/heads/<branch>`, or `detached
+// HEAD` (null) for a rebase that started detached, which reserves nothing.
+// Any other line, or a branch Git's rules refuse, throws.
+const rebaseStartRef = (path: string): string | null => {
+  const unknown = "which branch its rebase started from";
+  const line = recordLine(path, unknown);
+  if (line === DETACHED_REBASE) {
+    return null;
+  }
+  if (line.startsWith(BRANCH_PREFIX) && validRefName(line)) {
+    return line;
+  }
+  throw new Error(
+    `${path} names ${JSON.stringify(line)}, neither a valid branch ref nor "${DETACHED_REBASE}", so ${unknown} is unknown`
+  );
+};
+
+// The branch refs `BISECT_START` names, as Git's builtin/bisect.c
+// (`bisect_start`) writes it: a branch's short name, or the full object ID
+// of a HEAD that was detached, which reserves nothing. Git's own reading
+// also drops a leading `refs/heads/`, so a name that starts with it
+// reserves that ref too. Any other line, or a name Git's rules refuse,
+// throws.
+const bisectStartRefs = (path: string): string[] => {
+  const unknown = "which branch its bisect started from";
+  const line = recordLine(path, unknown);
+  if (OBJECT_ID.test(line)) {
+    return [];
+  }
+  const ref = `${BRANCH_PREFIX}${line}`;
+  if (!validRefName(ref)) {
+    throw new Error(
+      `${path} names ${JSON.stringify(line)}, neither a valid branch name nor an object ID, so ${unknown} is unknown`
+    );
+  }
+  return line.startsWith(BRANCH_PREFIX) ? [ref, line] : [ref];
 };
 
 // The refs a `rebase --update-refs` reserves, from `rebase-merge/update-refs`
-// as Git's sequencer.c (`sequencer_get_update_refs_state`) writes it: for
-// each ref, its full name, the object ID before, and the one after, each on
-// a line of its own. Git drops a malformed file and reserves nothing; here
-// it throws.
+// as Git's sequencer.c (`write_update_refs_state`) writes it, replacing the
+// whole file at once: for each ref, its full name, the object ID before,
+// and the one after, each on a line of its own. Git removes the file rather
+// than leave it empty, and drops a malformed one and reserves nothing; here
+// an empty file, one that is not whole records, a ref Git's rules refuse,
+// or object IDs that are not two of one kind throw.
 const reservedRefs = (path: string): string[] => {
+  const unknown = "what its rebase reserves";
   const text = readRecord(path);
   if (text === "") {
-    return [];
+    throw new Error(
+      `${path} is empty, which Git never leaves it, so ${unknown} is unknown`
+    );
   }
   const lines = text.split("\n");
   // A whole file ends with a line break, which leaves one empty item.
   if (lines.pop() !== "" || lines.length % 3 !== 0) {
     throw new Error(
-      `${path} is not whole records of a ref and two object IDs, so what it reserves is unknown`
+      `${path} is not whole records of a ref and two object IDs, so ${unknown} is unknown`
     );
   }
   const refs: string[] = [];
   for (let index = 0; index < lines.length; index += 3) {
-    const [ref, before, after] = lines.slice(index, index + 3);
+    const [ref = "", before = "", after = ""] = lines.slice(index, index + 3);
+    if (!(ref.startsWith("refs/") && validRefName(ref))) {
+      throw new Error(
+        `${path} names ${JSON.stringify(ref)}, not a valid full ref name, so ${unknown} is unknown`
+      );
+    }
     if (
       !(
-        ref?.startsWith("refs/") &&
-        OBJECT_ID.test(before ?? "") &&
-        OBJECT_ID.test(after ?? "")
+        OBJECT_ID.test(before) &&
+        OBJECT_ID.test(after) &&
+        before.length === after.length
       )
     ) {
       throw new Error(
-        `${path} holds a record that is not a ref and two object IDs, so what it reserves is unknown`
+        `${path} holds a record for ${ref} without two object IDs of one kind, so ${unknown} is unknown`
       );
     }
     refs.push(ref);
@@ -512,12 +669,25 @@ export const headResolvesTo = (
   ref: string
 ): boolean => resolvedHead(cwd, gitDirectory) === ref;
 
-// The rebase or bisect in the Git directory that started from `branch`, in
-// words with the record that says so, or null when none did.
-const startedFromBranch = (
-  gitDirectory: string,
-  branch: string
-): string | null => {
+/** A ref a rebase or bisect reserves, and what reserves it, in words. */
+interface Reservation {
+  by: string;
+  ref: string;
+}
+
+const branchName = (ref: string): string => ref.slice(BRANCH_PREFIX.length);
+
+// Every ref the rebases and the bisect in the Git directory reserve, from
+// every record there, each read whole and checked against the format Git
+// writes it in before any is compared, so a match never hides a malformed
+// record: the branch a rebase (`rebase-merge/head-name`,
+// `rebase-apply/head-name`) or a bisect (`BISECT_START`) started from, and
+// each ref a `rebase --update-refs` will move (`rebase-merge/update-refs`).
+// A rebase directory without its head-name, unless `git am` marks it, a
+// bisect log without its start record, or a record that is not whole and
+// valid throws.
+const reservationsIn = (gitDirectory: string): Reservation[] => {
+  const reservations: Reservation[] = [];
   for (const backend of ["rebase-merge", "rebase-apply"]) {
     const directory = join(gitDirectory, backend);
     if (presence(directory) === null) {
@@ -525,8 +695,12 @@ const startedFromBranch = (
     }
     const headName = join(directory, "head-name");
     if (presence(headName) !== null) {
-      if (recordNamesBranch(headName, branch)) {
-        return `a rebase that started from ${branch} (${backend}/head-name)`;
+      const ref = rebaseStartRef(headName);
+      if (ref !== null) {
+        reservations.push({
+          by: `a rebase that started from ${branchName(ref)} (${backend}/head-name)`,
+          ref,
+        });
       }
     } else if (
       // `git am` keeps its state in `rebase-apply`, marked by `applying`,
@@ -543,16 +717,27 @@ const startedFromBranch = (
   }
   const bisectStart = join(gitDirectory, "BISECT_START");
   if (presence(bisectStart) !== null) {
-    return recordNamesBranch(bisectStart, branch)
-      ? `a bisect that started from ${branch} (BISECT_START)`
-      : null;
-  }
-  if (presence(join(gitDirectory, "BISECT_LOG")) !== null) {
+    for (const ref of bisectStartRefs(bisectStart)) {
+      reservations.push({
+        by: `a bisect that started from ${branchName(ref)} (BISECT_START)`,
+        ref,
+      });
+    }
+  } else if (presence(join(gitDirectory, "BISECT_LOG")) !== null) {
     throw new Error(
       `${gitDirectory} has a BISECT_LOG without BISECT_START, so which branch its bisect started from is unknown`
     );
   }
-  return null;
+  const updateRefs = join(gitDirectory, "rebase-merge", "update-refs");
+  if (presence(updateRefs) !== null) {
+    for (const ref of reservedRefs(updateRefs)) {
+      reservations.push({
+        by: `a rebase --update-refs that will move ${ref} (rebase-merge/update-refs)`,
+        ref,
+      });
+    }
+  }
+  return reservations;
 };
 
 /**
@@ -560,29 +745,24 @@ const startedFromBranch = (
  * with the record that says so, or null when nothing does: the branch a
  * rebase (`rebase-merge/head-name`, `rebase-apply/head-name`) or a bisect
  * (`BISECT_START`) started from, or a ref a `rebase --update-refs` will
- * move (`rebase-merge/update-refs`). A record that cannot be read whole
- * throws (see `checkoutsHoldingBranches`).
+ * move (`rebase-merge/update-refs`). Every record there is read and checked
+ * first, so one that is not whole and valid throws even when another names
+ * the branch (see `checkoutsHoldingBranches`).
  */
 export const branchReservation = (
   gitDirectory: string,
   branch: string
-): string | null => {
-  const started = startedFromBranch(gitDirectory, branch);
-  if (started !== null) {
-    return started;
-  }
-  const ref = `refs/heads/${branch}`;
-  const updateRefs = join(gitDirectory, "rebase-merge", "update-refs");
-  return presence(updateRefs) !== null && reservedRefs(updateRefs).includes(ref)
-    ? `a rebase --update-refs that will move ${ref} (rebase-merge/update-refs)`
-    : null;
-};
+): string | null =>
+  reservationsIn(gitDirectory).find(
+    ({ ref }) => ref === `${BRANCH_PREFIX}${branch}`
+  )?.by ?? null;
 
 /**
  * For each of `branches`, the checkouts that hold it, with real Git
- * directory paths, from one read of every checkout's HEAD and records. A
- * checkout holds a branch by every source Git's branch.c
- * (`prepare_checked_out_branches`, Git 2.38) counts as a branch in use:
+ * directory paths and what holds it there, from one read of every
+ * checkout's HEAD and records. A checkout holds a branch by every source
+ * Git's branch.c (`prepare_checked_out_branches`, Git 2.38) counts as a
+ * branch in use:
  *
  * - HEAD, fully resolved, as Git's worktree records it (Git 2.5), unless it
  *   is a bare repository's (see `checkoutDirectories`);
@@ -592,13 +772,23 @@ export const branchReservation = (
  * - `rebase-merge/update-refs`, the refs a `rebase --update-refs` will move
  *   (Git 2.38).
  *
+ * Each record must be whole and in the format Git writes it in, naming
+ * branches Git's own rules accept (`validRefName`): a head-name is one line
+ * of `refs/heads/<branch>` or `detached HEAD`, a `BISECT_START` one line of
+ * a branch's short name or a detached HEAD's object ID, each ending in its
+ * line break, and an update-refs file whole records of a full ref name and
+ * two object IDs. Every record of every checkout is read and checked before
+ * any is compared, whatever its HEAD names, so a match never hides a
+ * malformed one.
+ *
  * It is stricter than Git where Git cannot tell. A `BISECT_START` counts
  * without the `BISECT_LOG` Git also asks for, and a `rebase-apply`
  * head-name even when an `applying` file says `git am`. A rebase directory
- * without its head-name, a bisect log without its start record, an empty
- * record, a malformed update-refs file, which Git ignores, or any record or
- * answer that cannot be read whole throws, so the caller leaves every
- * branch where it is.
+ * without its head-name, a bisect log without its start record, a record
+ * that is empty, cut short, more than one line, or names what Git's rules
+ * refuse, a malformed update-refs file, all of which Git ignores, a
+ * bareness answer lost or failed, or any record or answer that cannot be
+ * read whole throws, so the caller leaves every branch where it is.
  */
 export const checkoutsHoldingBranches = (
   cwd: string,
@@ -612,12 +802,16 @@ export const checkoutsHoldingBranches = (
     const head = directory.headCounts
       ? resolvedHead(cwd, directory.gitDirectory)
       : null;
+    const reservations = reservationsIn(directory.gitDirectory);
     for (const branch of branches) {
-      if (
-        head === `refs/heads/${branch}` ||
-        branchReservation(directory.gitDirectory, branch) !== null
-      ) {
+      const ref = `${BRANCH_PREFIX}${branch}`;
+      const by =
+        head === ref
+          ? null
+          : reservations.find((reservation) => reservation.ref === ref)?.by;
+      if (by !== undefined) {
         holders.get(branch)?.push({
+          by,
           checkout: directory.checkout,
           gitDirectory: realOrResolved(directory.gitDirectory),
         });
@@ -629,7 +823,8 @@ export const checkoutsHoldingBranches = (
 
 /**
  * The checkouts that hold `branch` (see `checkoutsHoldingBranches`). Throws
- * when a record cannot be read, which leaves the branch where it is.
+ * when a record cannot be read whole and valid, or an answer is lost or
+ * failed, which leaves the branch where it is.
  */
 export const checkoutsHoldingBranch = (
   cwd: string,

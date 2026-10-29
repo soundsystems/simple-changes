@@ -959,8 +959,22 @@ branch behind the target moves only when all of these hold:
   A bare repository's HEAD names no checkout and does not count, as in
   Git, when Git's `rev-parse --is-bare-repository`, asked of the common
   Git directory and read whole, says the repository is bare; a lost or
-  failed answer counts it. A record that cannot be read, or is empty or
-  malformed, leaves the branch, where Git would ignore it. This scan runs
+  failed answer proves neither, so the scan leaves the branch as `unknown`
+  with that failure, never as checked out in the bare directory. Each
+  record must be whole and in the format Git writes it in: a head-name is
+  one line, `refs/heads/<branch>` or `detached HEAD`; `BISECT_START` is one
+  line, a branch's short name or a detached HEAD's object ID; each ends
+  with its line break and is UTF-8; and `update-refs` is whole records of a
+  full ref name and two object IDs of one kind. Every name must pass Git's
+  own ref-name rules (those of `git check-ref-format`). A record that
+  cannot be read, is empty, is cut short before its line break, holds
+  extra lines, or names what those rules refuse leaves the branch as
+  `unknown` with the record and what is wrong with it, where Git would
+  ignore it. Every record of every checkout is read and checked before any
+  is compared, whatever its HEAD names, so a match never hides a malformed
+  record. A holder's reason says what holds the branch: `checked out in
+  <checkout>` by its HEAD, or `reserved by <the rebase or bisect and its
+  record> in <checkout>`. This scan runs
   immediately before every move, whichever path makes it: the clean
   primary's `git switch` to the branch or `git switch -c` to a new one,
   which in Git count no update-refs reservation and, for a new branch, no
@@ -988,7 +1002,8 @@ touched, and neither is a primary with preserved changes. Finalize's
 deletion of target-contained branches passes the same scan first: a branch
 a checkout holds by a rebase, a bisect, or a `rebase --update-refs`, which
 Git's own `branch -d` refuses, is kept with a note and is not asked to be
-deleted, and a scan that cannot be read whole deletes none. A missing local
+deleted, and a scan that cannot be read whole and valid, or whose bareness
+answer was lost or failed, deletes none, with a note giving why. A missing local
 target branch is created at the target the same way: by the clean
 primary's switch, or by compare-and-swap creation, which refuses if the
 ref appeared, when no checkout holds the name (a checkout on the unborn
@@ -1003,10 +1018,20 @@ with that failure as the reason. The branch is missing only when `rev-parse
 --verify --quiet` exits 1; any other failure, such as exit 128, or a read
 back after the compare-and-swap that fails, is `unknown`, never `changed`. The field is absent when the branch was
 already at the target or automatic cleanup did not run. When the branch
-was left, its blocker line ends with why, and the next step says it; for
-a branch another checkout holds, the step names the inventory and that
-checkout's owner, never a Git command in their checkout, and for
-`unknown` it resumes the run to finalize again. The field is new in 0.34.0
+was left, its blocker line ends with why, and the next step says it. The
+steps for the primary off the target branch, the branch behind, and the
+branch missing share how they treat a refusal, and use one only when
+`cleanup.localTarget` records `left` for this branch and target revision:
+a receipt for another branch or target, or a 0.33.0 receipt without the
+field, keeps the step as before. A branch a checkout holds or reserves
+(`checked-out`) names the reason and the inventory, and asks that
+checkout's owner to finish or abort the rebase or bisect that reserves it,
+or to switch off it; a symbolic ref names the inventory and asks that the
+branch, and the primary's HEAD, name the branch itself; a branch the
+held-unit rules keep (`held`) names replan status, since only the user can
+decide it moves; and `unknown` resumes the run to finalize again. None of
+these names a Git command that would switch to, move, or create the
+branch, even where Git itself would allow it. The field is new in 0.34.0
 and lives only in the finalization receipt, which no schema closes, so the
 lease an older runtime reads is unchanged.
 

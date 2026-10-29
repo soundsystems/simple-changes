@@ -51,6 +51,7 @@ import {
   type FinalizationLocalTarget,
   headNames,
   headResolvesTo,
+  holderWords,
   type LocalTargetLeft,
   localBranchCommit,
   readRef,
@@ -1016,7 +1017,7 @@ const removeTargetContainedBranches = (
   }).removed) {
     noteOnce(
       cleanup,
-      `Kept branch ${branch}, which ${lease.targetRef} contains: it is checked out in ${checkoutList(holders.get(branch) ?? [])}, and finalize never deletes a branch Git counts as in use.`
+      `Kept branch ${branch}, which ${lease.targetRef} contains: it is ${holderWords(holders.get(branch) ?? [])}, and finalize never deletes a branch Git counts as in use.`
     );
   }
   const deletion = deleteTargetContainedBranches({
@@ -1036,9 +1037,6 @@ const noteOnce = (cleanup: FinalizationCleanupResult, note: string): void => {
     cleanup.notes.push(note);
   }
 };
-
-const checkoutList = (holders: readonly BranchHolder[]): string =>
-  holders.map((holder) => holder.checkout).join(", ");
 
 // Why finalize left the local target branch when a Git answer or record a
 // check rests on was lost, failed, or could not be read whole: never another
@@ -1205,7 +1203,7 @@ const localTargetGate = (
       return {
         left: {
           kind: "unknown",
-          reason: `it is checked out in ${checkoutList(holders)}, and Git did not name the primary checkout's Git directory, so whether that is the primary is unknown`,
+          reason: `it is ${holderWords(holders)}, and Git did not name the primary checkout's Git directory, so whether that is the primary is unknown`,
         },
       };
     }
@@ -1216,7 +1214,7 @@ const localTargetGate = (
       ? {
           left: {
             kind: "checked-out",
-            reason: `it is checked out in ${checkoutList(others)}, which is not the run's primary checkout, and finalize never changes another checkout`,
+            reason: `it is ${holderWords(others)}, which ${others.length === 1 ? "is" : "are"} not the run's primary checkout, and finalize never changes another checkout`,
           },
         }
       : { primaryHolds: true };

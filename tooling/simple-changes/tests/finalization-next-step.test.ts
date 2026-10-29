@@ -12,6 +12,7 @@ import {
   captureInventory,
   compareSnapshots,
 } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
+import type { FinalizationLocalTarget } from "../../../skills/simple-changes/scripts/lib/local-target-sync.ts";
 import {
   finalizeLoop,
   grantLoopOverride,
@@ -457,6 +458,149 @@ describe("the next step", () => {
         `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`
       );
     }
+  });
+
+  describe("the step for a local target branch finalize left, shared by the switch, the fast-forward, and the creation", () => {
+    const INVENTORY = `simple-changes inventory --json --repo ${PRIMARY}`;
+    const RESUME = `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`;
+    const REPLAN = `simple-changes loop replan-status --json --repo ${PRIMARY}`;
+    const RESERVED =
+      "it is reserved by a rebase --update-refs that will move refs/heads/main (rebase-merge/update-refs) in /work/other, which is not the run's primary checkout, and finalize never changes another checkout";
+
+    // Each blocker, the context finalize writes it in, how its step leads,
+    // and the command it names without a refusal.
+    const SITUATIONS = [
+      {
+        blocker: "primary-off-target",
+        command: `git -C ${PRIMARY} switch main`,
+        from: "b",
+        lead: "The primary checkout is not on main. Finalize left main:",
+        primaryBranch: "side",
+      },
+      {
+        blocker: "target-behind",
+        command: `git -C ${PRIMARY} merge --ff-only ${REVISION}`,
+        from: "b",
+        lead: "The local target branch main is behind the target. Finalize left it:",
+        primaryBranch: "main",
+      },
+      {
+        blocker: "target-missing",
+        command: `git -C ${PRIMARY} branch main ${REVISION}`,
+        from: null,
+        lead: "The local target branch main does not exist. Finalize left it:",
+        primaryBranch: "side",
+      },
+    ] as const;
+
+    // Each refusal no Git command here may override, and what its step
+    // says next and names instead.
+    const REFUSALS = [
+      {
+        command: INVENTORY,
+        kind: "checked-out",
+        next: "Ask that checkout's owner to finish or abort the rebase or bisect that reserves it, or to switch off it, then finalize again. The inventory shows who holds it.",
+        reason: RESERVED,
+      },
+      {
+        command: INVENTORY,
+        kind: "symbolic",
+        next: "Git commands follow a symbolic ref to the ref it names",
+        reason: "refs/heads/main is a symbolic ref to refs/heads/side",
+      },
+      {
+        command: REPLAN,
+        kind: "held",
+        next: "The held-unit rules keep it where it is, so only the user can decide it moves",
+        reason:
+          "main is a held unit's source branch, which keeps its commit as held",
+      },
+      {
+        command: RESUME,
+        kind: "unknown",
+        next: "Resume the run and finalize again to retry",
+        reason:
+          "a Git answer or record it rests on was lost, failed, or could not be read whole (retry the command)",
+      },
+    ] as const;
+
+    const stepWith = (
+      situation: (typeof SITUATIONS)[number],
+      localTarget?: Partial<FinalizationLocalTarget>
+    ) =>
+      finalizationNextStep(
+        lease,
+        [BLOCKERS[situation.blocker]],
+        context({
+          primaryBranch: situation.primaryBranch,
+          ...(localTarget
+            ? {
+                localTarget: {
+                  branch: "main",
+                  from: situation.from,
+                  result: "left",
+                  to: REVISION,
+                  ...localTarget,
+                } as FinalizationLocalTarget,
+              }
+            : {}),
+        })
+      );
+
+    for (const situation of SITUATIONS) {
+      for (const refusal of REFUSALS) {
+        test(`${situation.blocker}, left as ${refusal.kind}: the refusal's step, never a Git command`, () => {
+          const step = stepWith(situation, {
+            left: { kind: refusal.kind, reason: refusal.reason },
+          });
+          expect(step?.kind).toBe(situation.blocker);
+          expect(step?.summary).toContain(
+            `${situation.lead} ${refusal.reason}. ${refusal.next}`
+          );
+          expect(step?.command).toBe(refusal.command);
+          expect(step?.command?.startsWith("git ")).toBe(false);
+        });
+      }
+
+      test(`${situation.blocker}: a record of another target revision, another branch, or a move says nothing, and the step is as before`, () => {
+        for (const stale of [
+          {
+            left: { kind: "checked-out", reason: RESERVED },
+            to: "f".repeat(40),
+          },
+          { branch: "trunk", left: { kind: "held", reason: "held" } },
+          {
+            left: { kind: "unknown", reason: "lost" },
+            method: "update-ref",
+            result: "fast-forwarded",
+          },
+        ] as const) {
+          const step = stepWith(
+            situation,
+            stale as Partial<FinalizationLocalTarget>
+          );
+          expect(step?.summary).not.toContain("Finalize left");
+          expect(step?.command).toBe(situation.command);
+        }
+      });
+
+      test(`${situation.blocker}: a 0.33.0 receipt without the record keeps its step`, () => {
+        const step = stepWith(situation);
+        expect(step?.summary).not.toContain("Finalize left");
+        expect(step?.command).toBe(situation.command);
+      });
+    }
+
+    test("a reason no command overrides, such as a branch ahead of the target, keeps the switch", () => {
+      const [offTarget] = SITUATIONS;
+      const step = stepWith(offTarget, {
+        left: {
+          kind: "not-behind",
+          reason: "its commit b is not an ancestor of the target",
+        },
+      });
+      expect(step?.command).toBe(offTarget.command);
+    });
   });
 
   test("a line finalize appended its reason to keeps its kind", () => {

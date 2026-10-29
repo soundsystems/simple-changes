@@ -31,6 +31,11 @@ export interface FakeGitRun {
    */
   failure?: { exitCode: number; stderr: string; stdout?: string };
   /**
+   * When given, only this many `failFlag` calls fail, the first ones; the
+   * rest answer truthfully. Every one fails otherwise.
+   */
+  failures?: number;
+  /**
    * Calls whose arguments contain this (one argument, or several in a row)
    * lose their answer while lost answers remain.
    */
@@ -55,7 +60,8 @@ export interface FakeGitRun {
 // token and answers truthfully, then, while loss tokens remain, claims one
 // and loses its answer (FAKE_GIT_EMPTY_MODE); a call whose arguments
 // contain FAKE_GIT_FAIL_FLAG fails with exit 3 (or FAKE_GIT_FAIL_EXIT,
-// printing FAKE_GIT_FAIL_STDERR, and FAKE_GIT_FAIL_STDOUT when set); and
+// printing FAKE_GIT_FAIL_STDERR, and FAKE_GIT_FAIL_STDOUT when set), only
+// while it can claim a failure token when FAKE_GIT_FAIL_TOKENS is set; and
 // `git version` prints FAKE_GIT_VERSION when it is set. A claim moves the
 // token into the `-taken` folder beside its own: a rename succeeds for
 // exactly one of several Git processes racing for the same token, while
@@ -81,6 +87,13 @@ fi
 if [ -n "$FAKE_GIT_FAIL_FLAG" ]; then
   case " $* " in
     *" $FAKE_GIT_FAIL_FLAG "*)
+      if [ -n "$FAKE_GIT_FAIL_TOKENS" ]; then
+        claimed=
+        for token in "$FAKE_GIT_FAIL_TOKENS"/*; do
+          mv "$token" "$FAKE_GIT_FAIL_TOKENS-taken/" 2>/dev/null && claimed=1 && break
+        done
+        [ -n "$claimed" ] || exec "$real" "$@"
+      fi
       if [ -n "$FAKE_GIT_FAIL_STDOUT" ]; then
         printf '%s\\n' "$FAKE_GIT_FAIL_STDOUT"
       fi
@@ -141,6 +154,10 @@ export const runWithFakeGit = (
   };
   const tokens = tokenDirectory("simple-changes-lost-", run.lost);
   const skips = tokenDirectory("simple-changes-skip-", run.skip ?? 0);
+  const failures =
+    run.failures === undefined
+      ? ""
+      : tokenDirectory("simple-changes-fail-", run.failures);
   const script = join(bin, "child.ts");
   writeFileSync(script, run.body);
   const result = spawnSync([process.execPath, script], {
@@ -153,6 +170,7 @@ export const runWithFakeGit = (
       FAKE_GIT_FAIL_FLAG: run.failFlag ?? "",
       FAKE_GIT_FAIL_STDERR: run.failure?.stderr ?? "error: simulated failure",
       FAKE_GIT_FAIL_STDOUT: run.failure?.stdout ?? "",
+      FAKE_GIT_FAIL_TOKENS: failures,
       FAKE_GIT_SKIP_TOKENS: skips,
       FAKE_GIT_VERSION: run.version ?? "",
       PATH: `${bin}:${process.env.PATH ?? ""}`,

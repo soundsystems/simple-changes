@@ -488,6 +488,8 @@ describe("a symbolic local target", () => {
     const result = finalize(run);
     expect(result.cleanup.localTarget).toMatchObject({
       branch: "main",
+      // Read whole through the symbolic ref, so recorded.
+      from: run.opening,
       left: { kind: "symbolic" },
       result: "left",
       to: run.target,
@@ -567,6 +569,8 @@ describe("a symbolic local target", () => {
     });
     const result = finalize(run);
     expect(result.cleanup.localTarget).toMatchObject({
+      // Git says by exit 1 that the branch it names does not exist.
+      from: null,
       left: { kind: "symbolic" },
       result: "left",
     });
@@ -604,6 +608,34 @@ describe("a symbolic local target", () => {
 });
 
 describe("a branch Git counts as in use", () => {
+  test("a primary detached by a bisect started from main, with preserved work: left as checked out by the bisect, never as symbolic", () => {
+    const run = behindRun(({ root }) => {
+      git(root, ["bisect", "start"]);
+      git(root, ["switch", "-q", "--detach"]);
+      writeFixture(root, "personal.txt", "Preserved work\n");
+    });
+    expect(gitExitCode(run.root, ["symbolic-ref", "-q", "HEAD"])).toBe(1);
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      from: run.opening,
+      left: { kind: "checked-out" },
+      result: "left",
+    });
+    const reason = result.cleanup.localTarget?.left?.reason ?? "";
+    expect(reason).toContain(
+      `reserved in the primary checkout ${run.root} by a bisect that started from main (BISECT_START), whose HEAD is detached`
+    );
+    expect(reason).not.toContain("symbolic");
+    expect(branchAt(run.root)).toBe(run.opening);
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+    expect(readFileSync(join(run.root, ".git", "BISECT_START"), "utf8")).toBe(
+      "main\n"
+    );
+    expect(readFileSync(join(run.root, "personal.txt"), "utf8")).toBe(
+      "Preserved work\n"
+    );
+  });
+
   test("reserved by a conflicted `git rebase --update-refs` in another checkout: left, and the rebase can still finish", () => {
     let other = "";
     const run = behindRun((fixture) => {
@@ -847,6 +879,7 @@ describe.skipIf(!reftableSupported)(REFTABLE_TITLE, () => {
     });
     const result = finalize(run);
     expect(result.cleanup.localTarget).toMatchObject({
+      from: run.opening,
       left: { kind: "symbolic" },
       result: "left",
     });
@@ -1078,14 +1111,22 @@ describe("a lost or failed Git answer", () => {
     lost: number,
     failFlag = "",
     from = run.author,
-    failure?: { exitCode: number; stderr: string; stdout?: string }
+    failure?: { exitCode: number; stderr: string; stdout?: string },
+    failures?: number
   ) => {
     const body = `import { finalizeLoop } from ${JSON.stringify(libraryPath("loop-lease.ts"))};
 const result = finalizeLoop(${JSON.stringify(from)}, ${JSON.stringify(run.runId)}, "controller", "Delivered the change.");
 console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.errors, localTarget: result.cleanup.localTarget ?? null, nextStep: result.receipt.nextStep ?? null }));
 `;
     return runWithFakeGit(
-      { body, failFlag, flag, lost, ...(failure ? { failure } : {}) },
+      {
+        body,
+        failFlag,
+        flag,
+        lost,
+        ...(failure ? { failure } : {}),
+        ...(failures === undefined ? {} : { failures }),
+      },
       (cleanup) => cleanups.push(cleanup)
     );
   };
@@ -1260,6 +1301,75 @@ console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "
     );
     // The swap itself ran.
     expect(branchAt(run.root)).toBe(run.target);
+  });
+
+  const READ_MAIN = "rev-parse --verify --quiet refs/heads/main";
+  const READ_FAILURE = {
+    exitCode: 128,
+    stderr: "fatal: simulated ref read failure",
+  };
+
+  test("one read of main failing with exit 128 while no checkout holds it: left as unknown with Git's error, never created and never changed", () => {
+    const run = behindRun(dirtyOnSide);
+    const { reply } = finalizeInChild(
+      run,
+      "",
+      0,
+      READ_MAIN,
+      run.author,
+      READ_FAILURE,
+      1
+    );
+    const { localTarget } = reply as Left;
+    expect(localTarget).toMatchObject({
+      from: null,
+      left: { kind: "unknown" },
+      result: "left",
+    });
+    expect(localTarget.left.reason).toContain(
+      `exited 128: ${READ_FAILURE.stderr}`
+    );
+    expect(localTarget.left.reason).not.toContain("appeared");
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+
+  const swapInChild = (run: Run, from: string) =>
+    runWithFakeGit(
+      {
+        body: `import { swapLocalTarget } from ${JSON.stringify(libraryPath("local-target-sync.ts"))};
+console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "main", ${JSON.stringify(from)}, ${JSON.stringify(run.target)}, "test swap")));
+`,
+        failFlag: READ_MAIN,
+        failure: READ_FAILURE,
+        flag: "",
+        lost: 0,
+      },
+      (cleanup) => cleanups.push(cleanup)
+    ).reply as { kind: string; reason: string };
+
+  test("reading main back failing with exit 128 after the compare-and-swap ran: unknown, never changed or missing", () => {
+    const run = behindRun(dirtyOnSide);
+    const left = swapInChild(run, run.opening);
+    expect(left.kind).toBe("unknown");
+    expect(left.reason).toContain(
+      `the compare-and-swap ran, but reading main back failed (git ${READ_MAIN} exited 128: ${READ_FAILURE.stderr})`
+    );
+    expect(left.reason).not.toContain("missing");
+    // The swap itself ran, and main reached the target.
+    expect(branchAt(run.root)).toBe(run.target);
+  });
+
+  test("reading main back failing with exit 128 after Git refused the compare-and-swap: unknown, never changed or missing", () => {
+    const run = behindRun(dirtyOnSide);
+    // An old value main is not at, so Git refuses.
+    const left = swapInChild(run, "1".repeat(run.target.length));
+    expect(left.kind).toBe("unknown");
+    expect(left.reason).toContain("Git refused the compare-and-swap");
+    expect(left.reason).toContain(
+      `reading main back failed (git ${READ_MAIN} exited 128: ${READ_FAILURE.stderr})`
+    );
+    expect(left.reason).not.toContain("missing");
+    expect(branchAt(run.root)).toBe(run.opening);
   });
 
   test("the ref storage format lost twice: left as unknown", () => {

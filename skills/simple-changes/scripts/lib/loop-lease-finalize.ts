@@ -27,9 +27,9 @@ import {
   recordProvenShipmentOutcome,
 } from "./finalize-outcome.ts";
 import {
+  type CompleteIndex,
   checkoutIsClean,
   completeIndex,
-  completeObjectId,
   hiddenIndexChange,
 } from "./git-complete.ts";
 import { sha256, sha256Json } from "./hash.ts";
@@ -43,12 +43,15 @@ import {
   provenCleanWorktree,
 } from "./inventory.ts";
 import {
+  branchReservation,
   checkoutGitDirectory,
   checkoutsHoldingBranch,
   type FinalizationLocalTarget,
-  headNamesBranchDirectly,
+  headNames,
+  headResolvesTo,
   type LocalTargetLeft,
   localBranchCommit,
+  readRef,
   realAncestry,
   swapLocalTarget,
   symbolicBranchTarget,
@@ -1010,9 +1013,13 @@ const inPrimary = (lease: LoopLease): string =>
   `it is checked out in the primary checkout ${lease.primaryCheckout}`;
 
 // Why a merge in the primary would not move the local target branch itself,
-// or null when the primary's HEAD names it directly. A HEAD that reaches it
-// through another symbolic ref is `symbolic`; a Git directory Git does not
-// name is `unknown`; a lost or failed answer throws.
+// or null when the primary's HEAD names it directly, each kind from its own
+// evidence: a HEAD that names another ref resolving to the branch is
+// `symbolic`; a HEAD detached or on another branch while a rebase or bisect
+// there reserves the branch is `checked-out` by that reservation; a HEAD
+// that neither reaches nor reserves it, though the branch was found checked
+// out there, or a Git directory Git does not name, is `unknown`. A lost or
+// failed answer throws.
 const primaryHeadRefusal = (
   lease: LoopLease,
   targetBranch: string
@@ -1024,16 +1031,38 @@ const primaryHeadRefusal = (
       reason: `${inPrimary(lease)}, whose Git directory Git did not name, so whether its HEAD names ${targetBranch} itself is unknown`,
     };
   }
-  return headNamesBranchDirectly(
-    lease.primaryCheckout,
-    gitDirectory,
-    targetBranch
-  )
-    ? null
-    : {
-        kind: "symbolic",
-        reason: `${inPrimary(lease)}, whose HEAD reaches ${targetBranch} only through a symbolic ref, and a merge there would move the ref HEAD names, so finalize does not merge there`,
-      };
+  const head = headNames(lease.primaryCheckout, gitDirectory, targetBranch);
+  if (head === "branch") {
+    return null;
+  }
+  if (
+    head === "other-ref" &&
+    headResolvesTo(
+      lease.primaryCheckout,
+      gitDirectory,
+      `refs/heads/${targetBranch}`
+    )
+  ) {
+    return {
+      kind: "symbolic",
+      reason: `${inPrimary(lease)}, whose HEAD reaches ${targetBranch} only through a symbolic ref, and a merge there would move the ref HEAD names, so finalize does not merge there`,
+    };
+  }
+  const whose =
+    head === "detached"
+      ? "whose HEAD is detached"
+      : `whose HEAD is on another branch, not ${targetBranch}`;
+  const reservation = branchReservation(gitDirectory, targetBranch);
+  if (reservation !== null) {
+    return {
+      kind: "checked-out",
+      reason: `it is reserved in the primary checkout ${lease.primaryCheckout} by ${reservation}, ${whose}, and finalize never moves a branch Git counts as in use there`,
+    };
+  }
+  return {
+    kind: "unknown",
+    reason: `finalize found it checked out in the primary checkout ${lease.primaryCheckout}, ${whose} and where no rebase or bisect reserves ${targetBranch}, so the primary changed while finalize looked`,
+  };
 };
 
 // Why the clean primary may not switch to or merge the local target branch,
@@ -1067,10 +1096,11 @@ const primaryTargetRefusal = (
 // cannot be read whole, or a lost or failed answer, is `unknown`.
 const primaryIndexRefusal = (
   lease: LoopLease,
-  path: string
+  path: string,
+  whole?: CompleteIndex
 ): LocalTargetLeft | null => {
   try {
-    const index = completeIndex(path);
+    const index = whole ?? completeIndex(path);
     if ("unreadable" in index) {
       return {
         kind: "unknown",
@@ -1673,18 +1703,12 @@ const fastForwardCleanPrimary = (
   );
   if (result.exitCode === 0) {
     cleanup.primaryUpdated = true;
-    // The primary is at the target only when its HEAD and the branch both
-    // read back whole as the target.
-    let verified = false;
-    try {
-      verified =
-        completeObjectId(lease.primaryCheckout, "HEAD") === targetRevision &&
-        localBranchCommit(lease.primaryCheckout, targetBranch) ===
-          targetRevision;
-    } catch {
-      verified = false;
-    }
-    if (verified) {
+    const readBack = primaryReadBack(
+      lease.primaryCheckout,
+      targetBranch,
+      targetRevision
+    );
+    if (readBack === null) {
       cleanup.localTarget = {
         branch: targetBranch,
         from: localTarget.sha,
@@ -1694,7 +1718,7 @@ const fastForwardCleanPrimary = (
       };
       return;
     }
-    const unread = `Fast-forwarded primary checkout ${lease.primaryCheckout}, but it does not read back at ${targetRevision}. Look at it before finalizing again.`;
+    const unread = `Fast-forwarded primary checkout ${lease.primaryCheckout}, but ${readBack}. Look at it before finalizing again.`;
     cleanup.errors.push(unread);
     leave({ kind: "unknown", reason: unread.replace(TRAILING_PERIOD, "") });
     return;
@@ -1702,6 +1726,29 @@ const fastForwardCleanPrimary = (
   const refused = `Could not fast-forward clean primary checkout to ${targetRevision}: ${result.stderr.trim() || result.stdout.trim()}`;
   cleanup.errors.push(refused);
   leave({ kind: "unknown", reason: refused.replace(TRAILING_PERIOD, "") });
+};
+
+// Null when the primary's HEAD and the branch both read back whole as the
+// target after its fast-forward, or what they read instead: a read back
+// lost or failed says so, never that either is elsewhere.
+const primaryReadBack = (
+  primaryCheckout: string,
+  targetBranch: string,
+  targetRevision: string
+): string | null => {
+  try {
+    const head = readRef(primaryCheckout, "HEAD");
+    if (head.state === "failed") {
+      throw new Error(`reading HEAD ${head.reason}`);
+    }
+    const branch = localBranchCommit(primaryCheckout, targetBranch);
+    const headAt = head.state === "present" ? head.objectId : "missing";
+    return headAt === targetRevision && branch === targetRevision
+      ? null
+      : `its HEAD reads ${headAt} and ${targetBranch} reads ${branch ?? "missing"}, not ${targetRevision}`;
+  } catch (error) {
+    return `reading it back failed (${error instanceof Error ? error.message : String(error)}), so whether it reached ${targetRevision} is unknown`;
+  }
 };
 
 // Why the run's registration of the primary keeps it from synchronizing, or
@@ -1786,11 +1833,14 @@ const primaryHolderLeft = (
       `it has ${changed} changed path${changed === 1 ? "" : "s"}, which finalize preserves`
     );
   }
-  const index = primaryIndexRefusal(lease, primary.path);
-  if (index) {
-    return index;
+  // One index read decides both, so an index that cannot be read the
+  // second time is never taken for a change Git shows.
+  const index = completeIndex(primary.path);
+  const indexRefusal = primaryIndexRefusal(lease, primary.path, index);
+  if (indexRefusal) {
+    return indexRefusal;
   }
-  if (!checkoutIsClean(primary.path)) {
+  if (!checkoutIsClean(primary.path, index)) {
     return unproven(
       "Git shows something staged, unstaged, or untracked that the inventory did not"
     );
@@ -1803,6 +1853,42 @@ const primaryHolderLeft = (
     kind: "unknown",
     reason: `${where}, which is clean and unchanged from the run's baseline, yet its synchronization did not fast-forward ${targetBranch}, so a check it rests on was lost or failed`,
   };
+};
+
+// Why a checkout that holds the local target branch keeps it, or null when
+// none holds it: another checkout is `checked-out`; the primary alone says
+// why itself (`primaryHolderLeft`). A lost or failed answer throws.
+const holderLeft = (
+  lease: LoopLease,
+  repositoryPath: string,
+  protection: HeldProtection,
+  targetBranch: string
+): LocalTargetLeft | null => {
+  const holders = checkoutsHoldingBranch(
+    repositoryPath,
+    lease.commonGitDirectory,
+    targetBranch
+  );
+  if (holders.length === 0) {
+    return null;
+  }
+  const primaryGitDirectory = checkoutGitDirectory(lease.primaryCheckout);
+  // Without it, no holder can be told apart from the primary.
+  if (primaryGitDirectory === null) {
+    return {
+      kind: "unknown",
+      reason: `it is checked out in ${holders.map((holder) => holder.checkout).join(", ")}, and Git did not name the primary checkout's Git directory, so whether that is the primary is unknown`,
+    };
+  }
+  const others = holders.filter(
+    (holder) => holder.gitDirectory !== primaryGitDirectory
+  );
+  return others.length > 0
+    ? {
+        kind: "checked-out",
+        reason: `it is checked out in ${others.map((holder) => holder.checkout).join(", ")}, which is not the run's primary checkout, and finalize never changes another checkout`,
+      }
+    : primaryHolderLeft(lease, repositoryPath, protection, targetBranch);
 };
 
 /**
@@ -1845,6 +1931,8 @@ const synchronizeLocalTarget = (
     if (current === targetRevision) {
       return;
     }
+    // The commit it was read at, whenever it was read whole.
+    from = current === "not-commit" ? null : current;
     // An update would follow a symbolic ref to the ref it names, such as
     // another agent's branch, so finalize never moves or creates one.
     if (symbolic !== null) {
@@ -1858,7 +1946,6 @@ const synchronizeLocalTarget = (
       });
       return;
     }
-    from = current;
     // A held unit's branch, and the pinned target of a run that held every
     // unit, never move under it.
     if (protection.branches.has(targetBranch)) {
@@ -1892,32 +1979,9 @@ const synchronizeLocalTarget = (
         return;
       }
     }
-    const holders = checkoutsHoldingBranch(
-      repositoryPath,
-      lease.commonGitDirectory,
-      targetBranch
-    );
-    if (holders.length > 0) {
-      const primaryGitDirectory = checkoutGitDirectory(lease.primaryCheckout);
-      // Without it, no holder can be told apart from the primary.
-      if (primaryGitDirectory === null) {
-        leave({
-          kind: "unknown",
-          reason: `it is checked out in ${holders.map((holder) => holder.checkout).join(", ")}, and Git did not name the primary checkout's Git directory, so whether that is the primary is unknown`,
-        });
-        return;
-      }
-      const others = holders.filter(
-        (holder) => holder.gitDirectory !== primaryGitDirectory
-      );
-      if (others.length > 0) {
-        leave({
-          kind: "checked-out",
-          reason: `it is checked out in ${others.map((holder) => holder.checkout).join(", ")}, which is not the run's primary checkout, and finalize never changes another checkout`,
-        });
-        return;
-      }
-      leave(primaryHolderLeft(lease, repositoryPath, protection, targetBranch));
+    const held = holderLeft(lease, repositoryPath, protection, targetBranch);
+    if (held) {
+      leave(held);
       return;
     }
     const refusal = swapLocalTarget(

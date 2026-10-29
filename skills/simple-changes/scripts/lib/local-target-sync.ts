@@ -7,7 +7,7 @@ import {
   type Stats,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { completeLine, completeObjectId } from "./git-complete.ts";
+import { completeLine, type LineAnswer } from "./git-complete.ts";
 import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
 
 /**
@@ -111,28 +111,79 @@ export const realAncestry = (
   return exitCode === 1 ? "not-ancestor" : "unknown";
 };
 
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const OBJECT_TYPE = /^(?:blob|commit|tag|tree)$/u;
+
 /**
- * A branch's own commit, read whole: null when no such branch exists, and
- * `not-commit` when the ref names some other object. A lost answer throws.
+ * What `rev-parse --verify --quiet` reads a ref as: its object ID, read
+ * whole; `missing` only when Git exits 1, which is how it says no such ref
+ * exists and which a lost answer cannot fake; or `failed`, with Git's own
+ * error or the lost answer, for any other exit or an answer twice lost,
+ * which never reads as missing.
+ */
+export type RefReading =
+  | { objectId: string; state: "present" }
+  | { state: "missing" }
+  | { reason: string; state: "failed" };
+
+export const readRef = (cwd: string, ref: string): RefReading => {
+  const args = ["rev-parse", "--verify", "--quiet", ref];
+  let answer: LineAnswer;
+  try {
+    answer = completeLine(cwd, args, OBJECT_ID);
+  } catch (error) {
+    return {
+      reason: `lost Git's answer (${error instanceof Error ? error.message : String(error)})`,
+      state: "failed",
+    };
+  }
+  if (answer.line !== null) {
+    return { objectId: answer.line, state: "present" };
+  }
+  if (answer.exitCode === 1) {
+    return { state: "missing" };
+  }
+  return {
+    reason: `failed (git ${args.join(" ")} exited ${answer.exitCode}${answer.stderr.trim() ? `: ${answer.stderr.trim()}` : ""})`,
+    state: "failed",
+  };
+};
+
+/**
+ * A branch's own commit, read whole: null only when Git says no such branch
+ * exists (`readRef`), and `not-commit` when the ref names some other object,
+ * by that object's own type, so a branch that moves between the reads is
+ * never taken for one. A lost or failed answer throws, with Git's error.
  */
 export const localBranchCommit = (
   cwd: string,
   branch: string
 ): string | null | "not-commit" => {
   const ref = `refs/heads/${branch}`;
-  const value = completeObjectId(cwd, ref);
-  if (value === null) {
+  const read = readRef(cwd, ref);
+  if (read.state === "failed") {
+    throw new Error(`reading ${ref} ${read.reason}`);
+  }
+  if (read.state === "missing") {
     return null;
   }
-  return completeObjectId(cwd, `${ref}^{commit}`) === value
-    ? value
-    : "not-commit";
+  const type = completeLine(
+    cwd,
+    ["cat-file", "-t", read.objectId],
+    OBJECT_TYPE,
+    REAL_HISTORY_ENVIRONMENT
+  );
+  if (type.line === null) {
+    throw new Error(
+      `git cat-file -t ${read.objectId}, the object ${ref} names, failed: ${type.stderr.trim() || `exit ${type.exitCode}`}`
+    );
+  }
+  return type.line === "commit" ? read.objectId : "not-commit";
 };
 
 const LINE_END = /\r?\n$/u;
 // Git trims every trailing line break from a record it reads as a name.
 const LINE_ENDS = /[\r\n]+$/u;
-const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
 // A path's own status, or null only when it does not exist: any other
 // failure, such as a directory that cannot be searched, throws, so a record
@@ -222,20 +273,26 @@ export const symbolicBranchTarget = (
 // How a Git older than 2.39 refuses `--no-recurse`, by name.
 const NO_RECURSE_REFUSAL = /no-recurse/u;
 
+/** What a checkout's HEAD names itself: the branch, another ref, or no ref. */
+export type HeadNames = "branch" | "detached" | "other-ref";
+
+const HEAD_FILE_REF = /^ref: (.+)\n$/u;
+
 /**
- * Whether the HEAD of the checkout at `checkout`, whose Git directory is
- * `gitDirectory`, names `refs/heads/<branch>` itself, not through another
- * symbolic ref: `git symbolic-ref --no-recurse HEAD` (Git 2.39). An older
- * Git refuses the option, and predates the reftable backend (Git 2.45), so
- * its HEAD file is the whole answer, read only once the repository is
- * shown to keep its refs as files: reftable leaves a placeholder there. A
- * detached HEAD is false; any other failure throws.
+ * What the HEAD of the checkout at `checkout`, whose Git directory is
+ * `gitDirectory`, names itself, not through another symbolic ref: `git
+ * symbolic-ref --no-recurse HEAD` (Git 2.39), whose exit 1 says HEAD is
+ * detached. An older Git refuses the option, and predates the reftable
+ * backend (Git 2.45), so its HEAD file is the whole answer, read only once
+ * the repository is shown to keep its refs as files: reftable leaves a
+ * placeholder there. Any other failure, or a HEAD file that is neither a
+ * ref nor an object ID, throws.
  */
-export const headNamesBranchDirectly = (
+export const headNames = (
   checkout: string,
   gitDirectory: string,
   branch: string
-): boolean => {
+): HeadNames => {
   const ref = `refs/heads/${branch}`;
   const answer = completeLine(checkout, [
     "symbolic-ref",
@@ -244,10 +301,10 @@ export const headNamesBranchDirectly = (
     "HEAD",
   ]);
   if (answer.line !== null) {
-    return answer.line === ref;
+    return answer.line === ref ? "branch" : "other-ref";
   }
   if (answer.exitCode === 1) {
-    return false;
+    return "detached";
   }
   if (answer.exitCode !== 129 || !NO_RECURSE_REFUSAL.test(answer.stderr)) {
     throw new Error(
@@ -261,9 +318,16 @@ export const headNamesBranchDirectly = (
     );
   }
   const head = join(gitDirectory, "HEAD");
-  return (
-    presence(head)?.isFile() === true &&
-    readFileSync(head, "utf8") === `ref: ${ref}\n`
+  const text = readRecord(head);
+  const named = HEAD_FILE_REF.exec(text)?.[1];
+  if (named !== undefined) {
+    return named === ref ? "branch" : "other-ref";
+  }
+  if (OBJECT_ID.test(text.replace(LINE_END, ""))) {
+    return "detached";
+  }
+  throw new Error(
+    `${head} is neither a ref nor an object ID, so what HEAD names is unknown`
   );
 };
 
@@ -374,8 +438,16 @@ const reservedRefs = (path: string): string[] => {
   return refs;
 };
 
-// Whether the checkout's HEAD, fully resolved, names `ref`.
-const headHolds = (cwd: string, gitDirectory: string, ref: string): boolean => {
+/**
+ * Whether the HEAD of the checkout whose Git directory is `gitDirectory`,
+ * fully resolved, names `ref`: `symbolic-ref -q HEAD`, whose exit 1 says
+ * HEAD is detached. Any other failure throws.
+ */
+export const headResolvesTo = (
+  cwd: string,
+  gitDirectory: string,
+  ref: string
+): boolean => {
   const head = completeLine(cwd, [
     `--git-dir=${gitDirectory}`,
     "symbolic-ref",
@@ -393,8 +465,12 @@ const headHolds = (cwd: string, gitDirectory: string, ref: string): boolean => {
   return false;
 };
 
-// Whether a rebase or a bisect in the Git directory started from `branch`.
-const startedFromBranch = (gitDirectory: string, branch: string): boolean => {
+// The rebase or bisect in the Git directory that started from `branch`, in
+// words with the record that says so, or null when none did.
+const startedFromBranch = (
+  gitDirectory: string,
+  branch: string
+): string | null => {
   for (const backend of ["rebase-merge", "rebase-apply"]) {
     const directory = join(gitDirectory, backend);
     if (presence(directory) === null) {
@@ -403,7 +479,7 @@ const startedFromBranch = (gitDirectory: string, branch: string): boolean => {
     const headName = join(directory, "head-name");
     if (presence(headName) !== null) {
       if (recordNamesBranch(headName, branch)) {
-        return true;
+        return `a rebase that started from ${branch} (${backend}/head-name)`;
       }
     } else if (
       // `git am` keeps its state in `rebase-apply`, marked by `applying`,
@@ -420,14 +496,39 @@ const startedFromBranch = (gitDirectory: string, branch: string): boolean => {
   }
   const bisectStart = join(gitDirectory, "BISECT_START");
   if (presence(bisectStart) !== null) {
-    return recordNamesBranch(bisectStart, branch);
+    return recordNamesBranch(bisectStart, branch)
+      ? `a bisect that started from ${branch} (BISECT_START)`
+      : null;
   }
   if (presence(join(gitDirectory, "BISECT_LOG")) !== null) {
     throw new Error(
       `${gitDirectory} has a BISECT_LOG without BISECT_START, so which branch its bisect started from is unknown`
     );
   }
-  return false;
+  return null;
+};
+
+/**
+ * What in the Git directory reserves `branch` apart from HEAD, in words
+ * with the record that says so, or null when nothing does: the branch a
+ * rebase (`rebase-merge/head-name`, `rebase-apply/head-name`) or a bisect
+ * (`BISECT_START`) started from, or a ref a `rebase --update-refs` will
+ * move (`rebase-merge/update-refs`). A record that cannot be read whole
+ * throws (see `holdsBranch`).
+ */
+export const branchReservation = (
+  gitDirectory: string,
+  branch: string
+): string | null => {
+  const started = startedFromBranch(gitDirectory, branch);
+  if (started !== null) {
+    return started;
+  }
+  const ref = `refs/heads/${branch}`;
+  const updateRefs = join(gitDirectory, "rebase-merge", "update-refs");
+  return presence(updateRefs) !== null && reservedRefs(updateRefs).includes(ref)
+    ? `a rebase --update-refs that will move ${ref} (rebase-merge/update-refs)`
+    : null;
 };
 
 // Whether a checkout's Git directory holds `branch`, by every source Git's
@@ -451,19 +552,9 @@ const holdsBranch = (
   cwd: string,
   gitDirectory: string,
   branch: string
-): boolean => {
-  const ref = `refs/heads/${branch}`;
-  if (
-    headHolds(cwd, gitDirectory, ref) ||
-    startedFromBranch(gitDirectory, branch)
-  ) {
-    return true;
-  }
-  const updateRefs = join(gitDirectory, "rebase-merge", "update-refs");
-  return (
-    presence(updateRefs) !== null && reservedRefs(updateRefs).includes(ref)
-  );
-};
+): boolean =>
+  headResolvesTo(cwd, gitDirectory, `refs/heads/${branch}`) ||
+  branchReservation(gitDirectory, branch) !== null;
 
 /**
  * The checkouts that hold `branch`, with real Git directory paths. Throws
@@ -505,8 +596,9 @@ const crossesTestSeam = (runId: string, ref: string, cwd: string): void => {
  * update `refs/heads/<branch>` itself even if it became a symbolic ref after
  * the checks, never the ref it names. Returns null when it moved, or why it
  * did not: `changed` only when the branch reads back whole at a commit other
- * than the one the swap expected, and `unknown` when Git refused while the
- * branch still reads as expected, or a read back was lost.
+ * than the one the swap expected, or as missing by Git's own exit code
+ * (`readRef`), and `unknown` when Git refused while the branch still reads
+ * as expected, or a read back was lost or failed.
  */
 export const swapLocalTarget = (
   cwd: string,
@@ -525,39 +617,38 @@ export const swapLocalTarget = (
     ["update-ref", "--no-deref", "-m", message, ref, to, old],
     true
   );
-  const lost = (error: unknown): string =>
-    `reading ${branch} back lost Git's answer (${error instanceof Error ? error.message : String(error)})`;
+  const reads = (read: RefReading): string =>
+    read.state === "present" ? read.objectId : "missing";
   if (swapped.exitCode !== 0) {
     const refused = `Git refused the compare-and-swap (${swapped.stderr.trim() || `exit ${swapped.exitCode}`})`;
-    let now: string | null;
-    try {
-      now = completeObjectId(cwd, ref);
-    } catch (error) {
-      return { kind: "unknown", reason: `${refused}, and ${lost(error)}` };
+    const now = readRef(cwd, ref);
+    if (now.state === "failed") {
+      return {
+        kind: "unknown",
+        reason: `${refused}, and reading ${branch} back ${now.reason}`,
+      };
     }
-    return now === from
+    return reads(now) === (from ?? "missing")
       ? {
           kind: "unknown",
           reason: `${refused}, though ${branch} still reads ${from ?? "missing"}, so why it refused is unknown`,
         }
       : {
           kind: "changed",
-          reason: `${refused}: ${branch} changed after finalize checked it, and reads ${now ?? "missing"}, not ${from ?? "missing"}`,
+          reason: `${refused}: ${branch} changed after finalize checked it, and reads ${reads(now)}, not ${from ?? "missing"}`,
         };
   }
-  let after: string | null;
-  try {
-    after = completeObjectId(cwd, ref);
-  } catch (error) {
+  const after = readRef(cwd, ref);
+  if (after.state === "failed") {
     return {
       kind: "unknown",
-      reason: `the compare-and-swap ran, but ${lost(error)}`,
+      reason: `the compare-and-swap ran, but reading ${branch} back ${after.reason}, so whether it reached ${to} is unknown`,
     };
   }
-  return after === to
+  return reads(after) === to
     ? null
     : {
         kind: "changed",
-        reason: `${branch} reads ${after ?? "missing"} after the update, not ${to}`,
+        reason: `${branch} reads ${reads(after)} after the update, not ${to}`,
       };
 };

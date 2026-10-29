@@ -965,7 +965,10 @@ branch behind the target moves only when all of these hold:
   [proven clean](#complete-and-finalize), whole-index proof included, not a
   held unit's source, not changed from its baseline, and its HEAD names the
   branch itself rather than through a symbolic ref, then reads its HEAD and
-  the branch back at the target.
+  the branch back at the target. A primary whose HEAD is detached
+  (`symbolic-ref -q HEAD` exit 1), or on another branch, while its own
+  rebase or bisect reserves the branch is left as `checked-out`, naming
+  that reservation, never as symbolic.
 
 A branch any other checkout holds, such as another agent's, is never
 touched, and neither is a primary with preserved changes. A missing local
@@ -973,12 +976,15 @@ target branch is created at the target the same way: by the clean
 primary's switch, or by compare-and-swap creation, which refuses if the
 ref appeared, when no checkout holds the name (a checkout on the unborn
 branch does) and the name is not a symbolic ref. The receipt's `cleanup.localTarget` says what finalization
-did: the `branch`, `from` (null when it was missing or unreadable), `to`,
+did: the `branch`, `from` (the commit it was read at, through a symbolic
+ref too; null when it was missing or unreadable), `to`,
 and `result`, `fast-forwarded` or `created` with the `method`
 (`update-ref`, `merge-ff-only`, or `switch-create`), or `left` with its
 `kind` and `reason`. Each kind comes only from its own evidence; a Git
 answer lost or failed on the way, or a record not read whole, is `unknown`
-with that failure as the reason. The field is absent when the branch was
+with that failure as the reason. The branch is missing only when `rev-parse
+--verify --quiet` exits 1; any other failure, such as exit 128, or a read
+back after the compare-and-swap that fails, is `unknown`, never `changed`. The field is absent when the branch was
 already at the target or automatic cleanup did not run. When the branch
 was left, its blocker line ends with why, and the next step says it; for
 a branch another checkout holds, the step names the inventory and that

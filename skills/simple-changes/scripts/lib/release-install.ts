@@ -29,8 +29,17 @@ import {
 import { readControllerLease } from "./loop-lease-mutation.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { type LoadedPolicy, loadPolicy, repositoryKindOf } from "./policy.ts";
-import { runGit, runGitBytes, runGuardInProcessGroup } from "./process.ts";
-import { redactArgv, redactSecrets } from "./redact.ts";
+import {
+  type CommandResult,
+  runGit,
+  runGitBytes,
+  runInProcessGroup,
+} from "./process.ts";
+import {
+  redactArgv,
+  redactSecrets,
+  URL_CREDENTIALS_PATTERN,
+} from "./redact.ts";
 import { validateSchema } from "./schema.ts";
 import type { LoopLease, RepositoryKind } from "./types.ts";
 
@@ -106,6 +115,10 @@ const OBJECT_TYPE_PATTERN = /^(?:blob|tree|commit|tag)$/u;
 const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const FORKED_SKILL = "simple-changes";
 const LISTED_DIFFERENCES = 20;
+// Each stream of a smoke command's output is kept to its first and last
+// 8 KiB, whatever it writes.
+const SMOKE_OUTPUT_LIMIT = 16 * 1024;
+const LINE_BREAK_PATTERN = /\r?\n/u;
 
 // A fixed order, independent of locale, so a digest never depends on it.
 const byCodeUnit = (left: string, right: string): number => {
@@ -572,39 +585,85 @@ const smokeCommand = (smoke: string[]): string[] => {
 };
 
 /**
- * Runs the smoke command as given, in the installed copy. Only `recorded`,
- * its redacted form, ever reaches a receipt or an error, so a credential in
- * the argv is used but never kept or shown.
+ * `text`, from a smoke command's output or failure, as it may be shown:
+ * every argument `redactArgv` replaced, and each line of one that spans
+ * lines, becomes its recorded form, longest first, so none is left half
+ * replaced inside a longer one; then URL credentials and likely credentials
+ * are removed. It redacts the whole text at once, never chunk by chunk, so a
+ * credential that arrived in two chunks is still removed.
+ */
+const redactSmokeText = (
+  text: string,
+  smoke: string[],
+  recorded: string[]
+): string => {
+  const replaced = smoke
+    .flatMap((part, index) => {
+      const shown = recorded[index] as string;
+      if (part === shown) {
+        return [];
+      }
+      // A line of the argument kept beside the gap in a long output.
+      const lines = part.split(LINE_BREAK_PATTERN).filter(Boolean);
+      return [part, ...(lines.length > 1 ? lines : [])].map((piece) => ({
+        piece,
+        shown,
+      }));
+    })
+    .sort((left, right) => right.piece.length - left.piece.length);
+  let redacted = text;
+  for (const { piece, shown } of replaced) {
+    redacted = redacted.split(piece).join(shown);
+  }
+  return redactSecrets(
+    redacted.replace(URL_CREDENTIALS_PATTERN, "$1[REDACTED]@")
+  );
+};
+
+/**
+ * Runs the smoke command as given, in the installed copy, and refuses unless
+ * it exits 0. Only `recorded`, its redacted form, ever reaches a receipt or
+ * an error. Its output is captured, never passed through: a failing
+ * command's refusal shows each stream's bounded excerpt redacted, and a
+ * passing command's shows nowhere, so a credential in the argv or the output
+ * is used but never kept or shown.
  */
 const runSmoke = async (
   smoke: string[],
   recorded: string[],
   installPath: string
-): Promise<number> => {
+): Promise<void> => {
   const [command, ...args] = smoke as [string, ...string[]];
+  const redacted = (text: string) => redactSmokeText(text, smoke, recorded);
+  let result: CommandResult;
   try {
-    return await runGuardInProcessGroup(
+    result = await runInProcessGroup(
       command,
       args,
       installPath,
       () => undefined,
-      {}
+      {
+        environment: {},
+        outputLimit: SMOKE_OUTPUT_LIMIT,
+        streamOutputToStderr: false,
+      }
     );
   } catch (error) {
-    let { message } = error as Error;
-    // Longest first, so no part is left half replaced inside a longer one.
-    const replaced = smoke
-      .map((part, index) => ({ part, shown: recorded[index] as string }))
-      .filter(({ part, shown }) => part !== shown)
-      .sort((left, right) => right.part.length - left.part.length);
-    for (const { part, shown } of replaced) {
-      message = message.split(part).join(shown);
-    }
-    message = redactSecrets(message);
     // biome-ignore lint/style/useErrorCause: the cause would carry the argv unredacted.
     throw new SimpleChangesError(
-      `The smoke command ${JSON.stringify(recorded)} could not run in ${installPath}: ${message}`,
+      `The smoke command ${JSON.stringify(recorded)} could not run in ${installPath}: ${redacted((error as Error).message)}`,
       error instanceof SimpleChangesError ? error.exitCode : EXIT_CODES.unsafe
+    );
+  }
+  if (result.exitCode !== 0) {
+    const excerpts = (["stdout", "stderr"] as const)
+      .filter((stream) => result[stream].trim() !== "")
+      .map(
+        (stream) =>
+          `\nIts ${stream}, redacted:\n${redacted(result[stream]).trimEnd()}`
+      );
+    throw refused(
+      `The smoke command ${JSON.stringify(recorded)} exited ${result.exitCode} in ${installPath}; no install receipt was recorded.${excerpts.join("")}`
     );
   }
 };
@@ -683,12 +742,7 @@ export const recordReleaseInstall = async (
   }
   const skillName = skillNameAt(cwd, commit, skillPath, objectHasher(cwd));
   const forkSyncs = forkSyncFollowUps(input.forkDiscovery, skillName, commit);
-  const exitCode = await runSmoke(smoke, recordedSmoke, installPath);
-  if (exitCode !== 0) {
-    throw refused(
-      `The smoke command ${JSON.stringify(recordedSmoke)} exited ${exitCode} in ${installPath}; no install receipt was recorded.`
-    );
-  }
+  await runSmoke(smoke, recordedSmoke, installPath);
   const after = inspectInstalledCopy(cwd, tree, installPath);
   if ("reason" in after || after.digest !== before.digest) {
     throw refused(

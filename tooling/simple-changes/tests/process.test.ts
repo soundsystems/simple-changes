@@ -929,3 +929,53 @@ describe("guarded process input", () => {
     expect(closed.stdout).toBe("0");
   });
 });
+
+describe("bounded guarded output", () => {
+  const bounded = (script: string, cwd = tmpdir()) =>
+    runInProcessGroup(process.execPath, ["-e", script], cwd, () => undefined, {
+      environment: {},
+      outputLimit: 64,
+      streamOutputToStderr: false,
+    });
+
+  test("keeps each stream within its bound, whole lines on either side of the gap", async () => {
+    const lines = Array.from({ length: 100 }, (_, index) => `line-${index}`);
+    const long = await bounded(
+      `process.stdout.write(${JSON.stringify(`${lines.join("\n")}\n`)}); process.stderr.write("short\\n")`
+    );
+    // Output within the bound comes back whole.
+    expect(long.stderr).toBe("short\n");
+    // The first and last 32 of 790 bytes, each cut back to whole lines.
+    expect(long.stdout).toBe(
+      "line-0\nline-1\nline-2\nline-3\n[738 bytes left out]\nline-97\nline-98\nline-99\n"
+    );
+    // A line longer than either half is never kept in part.
+    const single = await bounded(`process.stdout.write("x".repeat(200))`);
+    expect(single.stdout).toBe("[200 bytes left out]\n");
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "settles when the command exits, terminating a descendant that holds its output open",
+    async () => {
+      const directory = mkdtempSync(join(tmpdir(), "bounded-group-"));
+      const pidFile = join(directory, "descendant.pid");
+      try {
+        const started = Date.now();
+        await expect(
+          runInProcessGroup(
+            "sh",
+            ["-c", `sleep 30 & echo $! > "${pidFile}"; echo started`],
+            directory,
+            () => undefined,
+            { environment: {}, outputLimit: 1024, streamOutputToStderr: false }
+          )
+        ).rejects.toThrow("left background processes");
+        expect(Date.now() - started).toBeLessThan(15_000);
+        const descendant = Number(readFileSync(pidFile, "utf8").trim());
+        expect(() => process.kill(descendant, 0)).toThrow();
+      } finally {
+        rmSync(directory, { force: true, recursive: true });
+      }
+    }
+  );
+});

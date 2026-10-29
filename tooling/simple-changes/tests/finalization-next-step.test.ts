@@ -428,6 +428,37 @@ describe("the next step", () => {
     expect(stale?.summary).not.toContain("Finalize left it");
   });
 
+  test("a target finalize could not settle, from a lost or failed Git answer: retry by resuming and finalizing again", () => {
+    for (const [blocker, from] of [
+      ["target-behind", "b"],
+      ["target-missing", null],
+    ] as const) {
+      const step = finalizationNextStep(
+        lease,
+        [BLOCKERS[blocker]],
+        context({
+          localTarget: {
+            branch: "main",
+            from,
+            left: {
+              kind: "unknown",
+              reason:
+                "a Git answer or record it rests on was lost, failed, or could not be read whole (retry the command)",
+            },
+            result: "left",
+            to: REVISION,
+          },
+        })
+      );
+      expect(step?.summary).toContain(
+        "Finalize left it: a Git answer or record it rests on was lost, failed, or could not be read whole (retry the command). Resume the run and finalize again to retry; if it is left again, settle what the reason names first."
+      );
+      expect(step?.command).toBe(
+        `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`
+      );
+    }
+  });
+
   test("a line finalize appended its reason to keeps its kind", () => {
     expect(
       finalizationBlockerKind(

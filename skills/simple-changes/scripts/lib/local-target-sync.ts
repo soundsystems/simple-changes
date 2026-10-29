@@ -22,11 +22,15 @@ import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
  *   so no replacement ref or graft can fake one), and every revision is read
  *   whole, so a lost answer leaves it;
  * - the branch is a real ref, not a symbolic ref, which an update would
- *   follow to the ref it names;
+ *   follow to the ref it names: Git's own answer says so and, only where
+ *   refs are kept as files, so does the loose ref file (see
+ *   `symbolicBranchTarget`);
  * - no checkout holds the branch, by every source Git's own branch.c
  *   (`prepare_checked_out_branches`) counts, read from Git's worktree
  *   records on disk, not from a listing a lost answer could cut (see
- *   `holdsBranch`); a record that cannot be read whole leaves it; and
+ *   `holdsBranch`); a record that cannot be read whole leaves it. Those
+ *   records stay files when refs are kept in reftable, and each checkout's
+ *   HEAD is asked of Git, never read from its file; and
  * - the update is a compare-and-swap that never follows a symbolic ref
  *   (`git update-ref --no-deref <ref> <new> <old>`), so a branch that
  *   changed after the checks keeps its commit.
@@ -34,7 +38,8 @@ import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
  * A branch the clean primary checkout holds is fast-forwarded with the
  * primary's files by the primary synchronization, never here, and only when
  * the primary's HEAD names it directly. A branch any other checkout holds is
- * never touched.
+ * never touched. Every answer lost or failed on the way leaves the branch as
+ * `unknown`, with its reason, never as another kind.
  */
 
 export type LocalTargetSyncResult = "created" | "fast-forwarded" | "left";
@@ -49,6 +54,12 @@ export type LocalTargetLeftKind =
   | "symbolic"
   | "unknown";
 
+/** Why finalize left the local target branch, and the evidence, in words. */
+export interface LocalTargetLeft {
+  kind: LocalTargetLeftKind;
+  reason: string;
+}
+
 /**
  * What finalization did about a local target branch that was behind the
  * target or missing, in the receipt's `cleanup.localTarget`. Absent when the
@@ -59,7 +70,7 @@ export interface FinalizationLocalTarget {
   /** The branch's commit before, or null when it did not exist. */
   from: string | null;
   /** Why it was left, when `result` is `left`. */
-  left?: { kind: LocalTargetLeftKind; reason: string };
+  left?: LocalTargetLeft;
   /**
    * How it moved: `update-ref`, a compare-and-swap on a branch no checkout
    * holds; `merge-ff-only`, a fast-forward in the clean primary checkout;
@@ -137,12 +148,44 @@ const presence = (path: string): Stats | null => {
   }
 };
 
+/** How a repository keeps its refs. */
+export type RefStorageFormat = "files" | "reftable";
+
+// What a Git older than 2.45 answers `rev-parse --show-ref-format` with: it
+// echoes a flag it does not know, as it echoes any.
+const UNKNOWN_FORMAT_OPTION = "--show-ref-format";
+
+/**
+ * How the repository at `cwd` keeps its refs, read whole: `rev-parse
+ * --show-ref-format` (Git 2.45, with the reftable backend). A Git older
+ * than that echoes the flag, and knows only the files backend, so that is
+ * the whole answer; such a Git cannot open a reftable repository at all.
+ * Any other answer, or a failure, throws; a lost one is asked once more,
+ * then refused.
+ */
+export const refStorageFormat = (cwd: string): RefStorageFormat => {
+  const answer = completeLine(cwd, ["rev-parse", UNKNOWN_FORMAT_OPTION]);
+  if (answer.line === "files" || answer.line === "reftable") {
+    return answer.line;
+  }
+  if (answer.line === UNKNOWN_FORMAT_OPTION) {
+    return "files";
+  }
+  throw new Error(
+    answer.line === null
+      ? `git rev-parse ${UNKNOWN_FORMAT_OPTION} failed: ${answer.stderr.trim() || `exit ${answer.exitCode}`}`
+      : `git rev-parse ${UNKNOWN_FORMAT_OPTION} answered ${JSON.stringify(answer.line)}, a ref storage format finalize does not know`
+  );
+};
+
 /**
  * The ref `refs/heads/<branch>` names when it is a symbolic ref, or null
  * when it is not. Git's own answer (`symbolic-ref -q`, by exit code: 0 with
- * one whole line is, 1 is not) must say it is not, and so must the loose
- * ref file the files backend keeps, a `ref:` line or a symbolic link; a
- * packed ref is never symbolic. Any other answer throws.
+ * one whole line is, 1 is not) must say it is not and, when the repository
+ * keeps its refs as files (`refStorageFormat`), so must the loose ref file,
+ * a `ref:` line or a symbolic link; a packed ref is never symbolic. Reftable
+ * keeps no loose ref files, and a regular file where `refs/heads` would be,
+ * so there Git's answer is the whole answer. Any other answer throws.
  */
 export const symbolicBranchTarget = (
   cwd: string,
@@ -158,6 +201,9 @@ export const symbolicBranchTarget = (
     throw new Error(
       `git symbolic-ref ${ref} failed: ${answer.stderr.trim() || `exit ${answer.exitCode}`}`
     );
+  }
+  if (refStorageFormat(cwd) !== "files") {
+    return null;
   }
   const path = join(commonGitDirectory, ...ref.split("/"));
   const loose = presence(path);
@@ -181,8 +227,9 @@ const NO_RECURSE_REFUSAL = /no-recurse/u;
  * `gitDirectory`, names `refs/heads/<branch>` itself, not through another
  * symbolic ref: `git symbolic-ref --no-recurse HEAD` (Git 2.39). An older
  * Git refuses the option, and predates the reftable backend (Git 2.45), so
- * its HEAD file is the whole answer. A detached HEAD is false; any other
- * failure throws.
+ * its HEAD file is the whole answer, read only once the repository is
+ * shown to keep its refs as files: reftable leaves a placeholder there. A
+ * detached HEAD is false; any other failure throws.
  */
 export const headNamesBranchDirectly = (
   checkout: string,
@@ -205,6 +252,12 @@ export const headNamesBranchDirectly = (
   if (answer.exitCode !== 129 || !NO_RECURSE_REFUSAL.test(answer.stderr)) {
     throw new Error(
       `git symbolic-ref --no-recurse HEAD failed in ${checkout}: ${answer.stderr.trim() || `exit ${answer.exitCode}`}`
+    );
+  }
+  const format = refStorageFormat(checkout);
+  if (format !== "files") {
+    throw new Error(
+      `git symbolic-ref refused --no-recurse in ${checkout}, whose refs are kept in the ${format} format, where the HEAD file is only a placeholder, so whether HEAD names ${ref} itself is unknown`
     );
   }
   const head = join(gitDirectory, "HEAD");
@@ -451,7 +504,9 @@ const crossesTestSeam = (runId: string, ref: string, cwd: string): void => {
  * `to` by compare-and-swap, and reads it back whole. `--no-deref` makes Git
  * update `refs/heads/<branch>` itself even if it became a symbolic ref after
  * the checks, never the ref it names. Returns null when it moved, or why it
- * did not.
+ * did not: `changed` only when the branch reads back whole at a commit other
+ * than the one the swap expected, and `unknown` when Git refused while the
+ * branch still reads as expected, or a read back was lost.
  */
 export const swapLocalTarget = (
   cwd: string,
@@ -460,7 +515,7 @@ export const swapLocalTarget = (
   from: string | null,
   to: string,
   message: string
-): string | null => {
+): LocalTargetLeft | null => {
   const ref = `refs/heads/${branch}`;
   crossesTestSeam(runId, ref, cwd);
   // A zero ID as the old value means the ref must not exist yet.
@@ -470,16 +525,39 @@ export const swapLocalTarget = (
     ["update-ref", "--no-deref", "-m", message, ref, to, old],
     true
   );
+  const lost = (error: unknown): string =>
+    `reading ${branch} back lost Git's answer (${error instanceof Error ? error.message : String(error)})`;
   if (swapped.exitCode !== 0) {
-    return `Git refused the compare-and-swap, so ${branch} changed after finalize checked it (${swapped.stderr.trim() || `exit ${swapped.exitCode}`})`;
+    const refused = `Git refused the compare-and-swap (${swapped.stderr.trim() || `exit ${swapped.exitCode}`})`;
+    let now: string | null;
+    try {
+      now = completeObjectId(cwd, ref);
+    } catch (error) {
+      return { kind: "unknown", reason: `${refused}, and ${lost(error)}` };
+    }
+    return now === from
+      ? {
+          kind: "unknown",
+          reason: `${refused}, though ${branch} still reads ${from ?? "missing"}, so why it refused is unknown`,
+        }
+      : {
+          kind: "changed",
+          reason: `${refused}: ${branch} changed after finalize checked it, and reads ${now ?? "missing"}, not ${from ?? "missing"}`,
+        };
   }
   let after: string | null;
   try {
     after = completeObjectId(cwd, ref);
   } catch (error) {
-    return `the compare-and-swap ran, but reading ${branch} back lost Git's answer (${error instanceof Error ? error.message : String(error)})`;
+    return {
+      kind: "unknown",
+      reason: `the compare-and-swap ran, but ${lost(error)}`,
+    };
   }
   return after === to
     ? null
-    : `${branch} reads ${after ?? "missing"} after the update, not ${to}`;
+    : {
+        kind: "changed",
+        reason: `${branch} reads ${after ?? "missing"} after the update, not ${to}`,
+      };
 };

@@ -336,7 +336,20 @@ const symbolicTarget = (context: NextStepContext): boolean =>
 const SYMBOLIC_STEP =
   "Git commands follow a symbolic ref to the ref it names, so make the branch, and the primary checkout's HEAD, name the branch itself, then finalize again. The inventory shows each branch.";
 
-const targetBehindStep = ({ context, inventory, primary }: StepInput): Step => {
+// Finalize could not settle whether the move is safe: a Git answer was lost
+// or failed, or a record could not be read whole, which a retry may settle.
+const unsettledTarget = (context: NextStepContext): boolean =>
+  context.localTarget?.left?.kind === "unknown";
+
+const RETRY_STEP =
+  "Resume the run and finalize again to retry; if it is left again, settle what the reason names first.";
+
+const targetBehindStep = ({
+  context,
+  inventory,
+  primary,
+  resume,
+}: StepInput): Step => {
   const { primaryBranch, targetBranch, targetRevision } = context;
   if (!(targetBranch && targetRevision)) {
     return [
@@ -345,6 +358,12 @@ const targetBehindStep = ({ context, inventory, primary }: StepInput): Step => {
     ];
   }
   const why = localTargetLeft(context);
+  if (unsettledTarget(context)) {
+    return [
+      `The local target branch ${targetBranch} is behind the target.${why} ${RETRY_STEP}`,
+      resume,
+    ];
+  }
   if (symbolicTarget(context)) {
     return [
       `The local target branch ${targetBranch} is behind the target.${why} ${SYMBOLIC_STEP}`,
@@ -585,15 +604,21 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
     `simple-changes loop replan-status --json --repo ${repo}`,
   ],
   "target-behind": targetBehindStep,
-  "target-missing": ({ context, inventory, primary }) => [
-    `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist.${localTargetLeft(context)} ${symbolicTarget(context) ? SYMBOLIC_STEP : "Create it at the target."}`,
-    context.targetBranch &&
-    context.targetRevision &&
-    !heldElsewhere(context) &&
-    !symbolicTarget(context)
-      ? `git -C ${primary} branch ${commandWord(context.targetBranch)} ${context.targetRevision}`
-      : inventory,
-  ],
+  "target-missing": ({ context, inventory, primary, resume }) => {
+    const missing = `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist.${localTargetLeft(context)}`;
+    if (unsettledTarget(context)) {
+      return [`${missing} ${RETRY_STEP}`, resume];
+    }
+    return [
+      `${missing} ${symbolicTarget(context) ? SYMBOLIC_STEP : "Create it at the target."}`,
+      context.targetBranch &&
+      context.targetRevision &&
+      !heldElsewhere(context) &&
+      !symbolicTarget(context)
+        ? `git -C ${primary} branch ${commandWord(context.targetBranch)} ${context.targetRevision}`
+        : inventory,
+    ];
+  },
   "target-unresolved": ({ lease, primary }) => [
     `The target ${lease.targetRef} cannot be resolved. Fetch it, then resume and finalize again.`,
     `git -C ${primary} fetch`,

@@ -943,12 +943,17 @@ branch behind the target moves only when all of these hold:
   its pinned target;
 - `refs/heads/<branch>` is a real ref, not a symbolic ref, which any update,
   switch, or merge would follow to the ref it names, such as another
-  agent's branch: Git's `symbolic-ref -q` exit code and the loose ref file
-  must both say so;
+  agent's branch: Git's `symbolic-ref -q` exit code must say so and, where
+  the repository keeps its refs as files (`rev-parse --show-ref-format`,
+  read whole; a Git older than 2.45 knows no other backend), so must the
+  loose ref file. Reftable keeps no loose ref files, and a regular file
+  where `refs/heads` would be, so there Git's answer is the whole answer;
 - no checkout holds it, by every source Git's own `branch.c` counts as a
-  branch in use, read from Git's worktree records on disk: each checkout's
-  HEAD; the branch a rebase (`rebase-merge/head-name`,
-  `rebase-apply/head-name`) or a bisect (`BISECT_START`) started from; and
+  branch in use: each checkout's HEAD, asked of Git in its Git directory,
+  never read from the HEAD file, which reftable leaves as a placeholder;
+  and, from Git's worktree records on disk, which stay files under either
+  backend, the branch a rebase (`rebase-merge/head-name`,
+  `rebase-apply/head-name`) or a bisect (`BISECT_START`) started from, and
   every ref a `rebase --update-refs` reserves (`rebase-merge/update-refs`).
   A record that cannot be read, or is empty or malformed, leaves the
   branch, where Git would ignore it. The branch then moves by
@@ -971,11 +976,14 @@ branch does) and the name is not a symbolic ref. The receipt's `cleanup.localTar
 did: the `branch`, `from` (null when it was missing or unreadable), `to`,
 and `result`, `fast-forwarded` or `created` with the `method`
 (`update-ref`, `merge-ff-only`, or `switch-create`), or `left` with its
-`kind` and `reason`. It is absent when the branch was already at the
-target or automatic cleanup did not run. When the branch was left, its
-blocker line ends with why, and the next step says it; for a branch
-another checkout holds, the step names the inventory and that checkout's
-owner, never a Git command in their checkout. The field is new in 0.34.0
+`kind` and `reason`. Each kind comes only from its own evidence; a Git
+answer lost or failed on the way, or a record not read whole, is `unknown`
+with that failure as the reason. The field is absent when the branch was
+already at the target or automatic cleanup did not run. When the branch
+was left, its blocker line ends with why, and the next step says it; for
+a branch another checkout holds, the step names the inventory and that
+checkout's owner, never a Git command in their checkout, and for
+`unknown` it resumes the run to finalize again. The field is new in 0.34.0
 and lives only in the finalization receipt, which no schema closes, so the
 lease an older runtime reads is unchanged.
 

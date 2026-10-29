@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, readFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
@@ -47,11 +54,32 @@ afterEach(() => {
   cleanups = [];
 });
 
-const repository = (): TestRepository => {
-  const fixture = createTestRepository();
+const repository = (initArguments: readonly string[] = []): TestRepository => {
+  const fixture = createTestRepository(initArguments);
   cleanups.push(fixture.cleanup);
   return fixture;
 };
+
+// Git keeps refs in the reftable format from 2.45 on, with a regular file
+// where `refs/heads` would be. An older Git cannot make such a repository,
+// and the tests that need one are skipped.
+const REFTABLE = ["--ref-format=reftable"];
+const reftableSupported = ((): boolean => {
+  const probe = mkdtempSync(join(tmpdir(), "simple-changes-reftable-"));
+  try {
+    return (
+      spawnSync(["git", "init", "-q", ...REFTABLE, probe], {
+        stderr: "pipe",
+        stdout: "pipe",
+      }).exitCode === 0
+    );
+  } finally {
+    rmSync(probe, { force: true, recursive: true });
+  }
+})();
+const REFTABLE_TITLE = reftableSupported
+  ? "refs kept in the reftable format"
+  : "refs kept in the reftable format (skipped: this Git cannot make a reftable repository, which needs Git 2.45)";
 
 const BEHIND = "Update local target branch main";
 const MISSING = "Create local target branch main";
@@ -71,13 +99,14 @@ interface Run {
  * An Integrate run whose target, origin/main, already holds an author's
  * commit that the local main lacks, as after a fetch. `setup` shapes the
  * primary checkout before the run starts; the controller runs from the
- * author checkout unless `fromPrimary`.
+ * author checkout unless `fromPrimary`. `initArguments` go to `git init`.
  */
 const behindRun = (
   setup: (fixture: Omit<Run, "runId">) => void = () => undefined,
-  fromPrimary = false
+  fromPrimary = false,
+  initArguments: readonly string[] = []
 ): Run => {
-  const { base, root } = repository();
+  const { base, root } = repository(initArguments);
   git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
   git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
   git(root, [
@@ -720,6 +749,172 @@ describe("a branch Git counts as in use", () => {
   });
 });
 
+describe.skipIf(!reftableSupported)(REFTABLE_TITLE, () => {
+  // Git keeps a regular file where the files backend's `refs/heads` folder
+  // would be, so no loose ref path under it can be read.
+  const reftableRun = (
+    setup: (fixture: Omit<Run, "runId">) => void = () => undefined,
+    fromPrimary = false
+  ): Run => {
+    const run = behindRun(setup, fromPrimary, REFTABLE);
+    expect(git(run.root, ["rev-parse", "--show-ref-format"])).toBe("reftable");
+    expect(lstatSync(join(run.root, ".git", "refs", "heads")).isFile()).toBe(
+      true
+    );
+    return run;
+  };
+
+  test("checked out in the clean primary: fast-forwarded with its files, and the run completes", () => {
+    const run = reftableRun(() => undefined, true);
+    const result = finalize(run, run.root);
+    expect(result.blockers).toEqual([]);
+    expect(result.outcome).toBe("completed");
+    expect(result.cleanup.localTarget).toEqual({
+      branch: "main",
+      from: run.opening,
+      method: "merge-ff-only",
+      result: "fast-forwarded",
+      to: run.target,
+    });
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.target);
+    expect(git(run.root, ["branch", "--show-current"])).toBe("main");
+    expect(readFileSync(join(run.root, "delivered.txt"), "utf8")).toBe(
+      "Delivered\n"
+    );
+    expect(readLoopLease(run.root)).toBeNull();
+  });
+
+  test("a clean primary on another branch: switched to main, which is fast-forwarded", () => {
+    const run = reftableRun(({ root }) => {
+      git(root, ["switch", "-q", "-c", "side"]);
+    }, true);
+    const result = finalize(run, run.root);
+    expect(result.cleanup.errors).toEqual([]);
+    expect(result.cleanup.localTarget).toMatchObject({
+      method: "merge-ff-only",
+      result: "fast-forwarded",
+    });
+    expect(git(run.root, ["branch", "--show-current"])).toBe("main");
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.target);
+  });
+
+  test("not checked out anywhere: fast-forwarded by compare-and-swap", () => {
+    const run = reftableRun(dirtyOnSide);
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toEqual({
+      branch: "main",
+      from: run.opening,
+      method: "update-ref",
+      result: "fast-forwarded",
+      to: run.target,
+    });
+    expect(branchAt(run.root)).toBe(run.target);
+    expect(git(run.root, ["branch", "--show-current"])).toBe("side");
+    expect(readFileSync(join(run.root, "personal.txt"), "utf8")).toBe(
+      "Unrelated work\n"
+    );
+  });
+
+  test("missing, and no checkout holding it: created by compare-and-swap", () => {
+    const run = reftableRun((fixture) => {
+      dirtyOnSide(fixture);
+      git(fixture.root, ["branch", "-q", "-D", "main"]);
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toEqual({
+      branch: "main",
+      from: null,
+      method: "update-ref",
+      result: "created",
+      to: run.target,
+    });
+    expect(branchAt(run.root)).toBe(run.target);
+  });
+
+  test("a symbolic ref naming a branch dirty in another checkout: left, and neither moves", () => {
+    let other = "";
+    const run = reftableRun((fixture) => {
+      dirtyOnSide(fixture);
+      other = join(fixture.base, "other");
+      git(fixture.root, ["worktree", "add", "-q", "-b", "linked", other]);
+      writeFixture(other, "README.md", "# Fixture, edited elsewhere\n");
+      git(fixture.root, ["branch", "-q", "-D", "main"]);
+      git(fixture.root, [
+        "symbolic-ref",
+        "refs/heads/main",
+        "refs/heads/linked",
+      ]);
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "symbolic" },
+      result: "left",
+    });
+    expect(result.cleanup.localTarget?.left?.reason).toContain(
+      "refs/heads/main is a symbolic ref to refs/heads/linked"
+    );
+    expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
+      "refs/heads/linked"
+    );
+    expect(branchAt(run.root, "linked")).toBe(run.opening);
+    expect(git(other, ["diff", "--name-only"])).toBe("README.md");
+  });
+
+  const id = "0".repeat(40);
+  test.each([
+    ["its HEAD", null, ""],
+    ["a rebase's head-name", "rebase-merge/head-name", "refs/heads/main\n"],
+    [
+      "a rebase's update-refs",
+      "rebase-merge/update-refs",
+      `refs/heads/main\n${id}\n${id}\n`,
+    ],
+    ["a bisect's start record", "BISECT_START", "main\n"],
+  ] as const)(
+    "held by another checkout through %s, records Git keeps as files: left",
+    (_, record, contents) => {
+      let other = "";
+      const run = reftableRun((fixture) => {
+        dirtyOnSide(fixture);
+        other = join(fixture.base, "other");
+        git(
+          fixture.root,
+          record === null
+            ? ["worktree", "add", "-q", other, "main"]
+            : ["worktree", "add", "-q", "--detach", other]
+        );
+        // Work of its own keeps the checkout through finalize's cleanup.
+        writeFixture(other, "untracked-work.txt", "Work in progress\n");
+        if (record !== null) {
+          const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
+          if (record === "rebase-merge/update-refs") {
+            writeFixture(
+              gitDirectory,
+              "rebase-merge/head-name",
+              "detached HEAD\n"
+            );
+          }
+          writeFixture(gitDirectory, record, contents);
+        }
+      });
+      expect(
+        checkoutsHoldingBranch(run.root, join(run.root, ".git"), "main").map(
+          ({ checkout }) => checkout
+        )
+      ).toEqual([other]);
+      const result = finalize(run);
+      expect(result.cleanup.localTarget).toMatchObject({
+        left: { kind: "checked-out" },
+        result: "left",
+      });
+      expect(result.cleanup.localTarget?.left?.reason).toContain(
+        `it is checked out in ${other}`
+      );
+      expect(branchAt(run.root)).toBe(run.opening);
+    }
+  );
+});
+
 describe("held units", () => {
   const CONTROLLER = "controller";
   const commitAll = (root: string, message: string): string => {
@@ -883,11 +1078,11 @@ describe("a lost or failed Git answer", () => {
     lost: number,
     failFlag = "",
     from = run.author,
-    failure?: { exitCode: number; stderr: string }
+    failure?: { exitCode: number; stderr: string; stdout?: string }
   ) => {
     const body = `import { finalizeLoop } from ${JSON.stringify(libraryPath("loop-lease.ts"))};
 const result = finalizeLoop(${JSON.stringify(from)}, ${JSON.stringify(run.runId)}, "controller", "Delivered the change.");
-console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.errors, localTarget: result.cleanup.localTarget ?? null }));
+console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.errors, localTarget: result.cleanup.localTarget ?? null, nextStep: result.receipt.nextStep ?? null }));
 `;
     return runWithFakeGit(
       { body, failFlag, flag, lost, ...(failure ? { failure } : {}) },
@@ -977,6 +1172,167 @@ console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.e
           : { left: { kind: "symbolic" }, result: "left" },
       });
       expect(branchAt(run.root)).toBe(direct ? run.target : run.opening);
+    }
+  );
+
+  interface Left {
+    localTarget: {
+      from: string | null;
+      left: { kind: string; reason: string };
+    };
+    nextStep: { command: string; summary: string };
+  }
+
+  test("whether main is a symbolic ref lost twice while the clean primary holds it: left as unknown with the lost answer and a retry, never as a baseline change", () => {
+    // The primary is unchanged from its baseline and clean, and every read
+    // after the two lost answers succeeds.
+    const run = behindRun(() => undefined, true);
+    const { reply, remaining } = finalizeInChild(
+      run,
+      "symbolic-ref -q refs/heads/main",
+      2,
+      "",
+      run.root
+    );
+    expect(remaining).toBe(0);
+    const { localTarget, nextStep } = reply as Left;
+    expect(localTarget).toMatchObject({
+      from: run.opening,
+      left: { kind: "unknown" },
+      result: "left",
+    });
+    expect(localTarget.left.reason).toContain(
+      'git "symbolic-ref -q refs/heads/main" exited 0 without printing its answer, twice'
+    );
+    expect(localTarget.left.reason).toContain("retry the command");
+    expect(localTarget.left.reason).not.toContain("baseline");
+    expect(nextStep.summary).toContain(
+      "The local target branch main is behind the target. Finalize left it: "
+    );
+    expect(nextStep.summary).toContain(
+      "Resume the run and finalize again to retry"
+    );
+    expect(nextStep.command).toBe(
+      `simple-changes loop start --mode resume --agent-id controller --repo ${run.root}`
+    );
+    expect(branchAt(run.root)).toBe(run.opening);
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+  });
+
+  test("Git refusing the compare-and-swap while main still reads its old commit: left as unknown, not as changed", () => {
+    const run = behindRun(dirtyOnSide);
+    const { reply } = finalizeInChild(
+      run,
+      "",
+      0,
+      "update-ref --no-deref -m",
+      run.author,
+      { exitCode: 128, stderr: "fatal: cannot lock ref 'refs/heads/main'" }
+    );
+    const { localTarget } = reply as Left;
+    expect(localTarget).toMatchObject({
+      from: run.opening,
+      left: { kind: "unknown" },
+      result: "left",
+    });
+    expect(localTarget.left.reason).toContain(
+      "Git refused the compare-and-swap (fatal: cannot lock ref 'refs/heads/main')"
+    );
+    expect(localTarget.left.reason).toContain(
+      `main still reads ${run.opening}`
+    );
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+
+  test("reading main back after the compare-and-swap lost twice: unknown, not changed", () => {
+    const run = behindRun(dirtyOnSide);
+    const body = `import { swapLocalTarget } from ${JSON.stringify(libraryPath("local-target-sync.ts"))};
+console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "main", ${JSON.stringify(run.opening)}, ${JSON.stringify(run.target)}, "test swap")));
+`;
+    const { reply, remaining } = runWithFakeGit(
+      { body, flag: "rev-parse --verify --quiet refs/heads/main", lost: 2 },
+      (cleanup) => cleanups.push(cleanup)
+    );
+    expect(remaining).toBe(0);
+    expect(reply).toMatchObject({ kind: "unknown" });
+    expect((reply as { reason: string }).reason).toContain(
+      "the compare-and-swap ran, but reading main back lost Git's answer"
+    );
+    // The swap itself ran.
+    expect(branchAt(run.root)).toBe(run.target);
+  });
+
+  test("the ref storage format lost twice: left as unknown", () => {
+    const run = behindRun(dirtyOnSide);
+    const { reply } = finalizeInChild(run, "rev-parse --show-ref-format", 2);
+    const { localTarget } = reply as Left;
+    expect(localTarget.left.kind).toBe("unknown");
+    expect(localTarget.left.reason).toContain("show-ref-format");
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+
+  test("a Git older than 2.45, which echoes --show-ref-format: the files backend, and main is fast-forwarded", () => {
+    const run = behindRun(dirtyOnSide);
+    const { reply } = finalizeInChild(
+      run,
+      "",
+      0,
+      "rev-parse --show-ref-format",
+      run.author,
+      { exitCode: 0, stderr: "", stdout: "--show-ref-format" }
+    );
+    expect(reply).toMatchObject({
+      localTarget: { method: "update-ref", result: "fast-forwarded" },
+    });
+    expect(branchAt(run.root)).toBe(run.target);
+  });
+
+  test("the files backend: a loose ref file naming another ref is symbolic even when Git's answer says it is not", () => {
+    let linked = "";
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      // Work of its own keeps `linked` through finalize's branch cleanup.
+      linked = commitOn(fixture.root, fixture.opening, "Linked work");
+      git(fixture.root, ["branch", "-q", "linked", linked]);
+      git(fixture.root, ["branch", "-q", "-D", "main"]);
+      git(fixture.root, [
+        "symbolic-ref",
+        "refs/heads/main",
+        "refs/heads/linked",
+      ]);
+    });
+    expect(
+      readFileSync(join(run.root, ".git", "refs", "heads", "main"), "utf8")
+    ).toBe("ref: refs/heads/linked\n");
+    const { reply } = finalizeInChild(
+      run,
+      "",
+      0,
+      "symbolic-ref -q refs/heads/main",
+      run.author,
+      { exitCode: 1, stderr: "" }
+    );
+    expect(reply).toMatchObject({
+      localTarget: { left: { kind: "symbolic" }, result: "left" },
+    });
+    expect(branchAt(run.root, "linked")).toBe(linked);
+  });
+
+  test.skipIf(!reftableSupported)(
+    "reftable, and a Git that refuses --no-recurse: the HEAD file, only a placeholder there, is never read",
+    () => {
+      const run = behindRun(() => undefined, true, REFTABLE);
+      expect(readFileSync(join(run.root, ".git", "HEAD"), "utf8")).toBe(
+        "ref: refs/heads/.invalid\n"
+      );
+      const { reply } = finalizeInChild(run, "", 0, "--no-recurse", run.root, {
+        exitCode: 129,
+        stderr: "error: unknown option `no-recurse'",
+      });
+      const { localTarget } = reply as Left;
+      expect(localTarget.left.kind).toBe("unknown");
+      expect(localTarget.left.reason).toContain("reftable");
+      expect(branchAt(run.root)).toBe(run.opening);
     }
   );
 

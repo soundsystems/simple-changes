@@ -26,7 +26,12 @@ import {
   type FinalizationOutcomeRecording,
   recordProvenShipmentOutcome,
 } from "./finalize-outcome.ts";
-import { completeObjectId, hiddenIndexChange } from "./git-complete.ts";
+import {
+  checkoutIsClean,
+  completeIndex,
+  completeObjectId,
+  hiddenIndexChange,
+} from "./git-complete.ts";
 import { sha256, sha256Json } from "./hash.ts";
 import { heldUnitIds, readHeldUnits } from "./held-units.ts";
 import {
@@ -42,7 +47,7 @@ import {
   checkoutsHoldingBranch,
   type FinalizationLocalTarget,
   headNamesBranchDirectly,
-  type LocalTargetLeftKind,
+  type LocalTargetLeft,
   localBranchCommit,
   realAncestry,
   swapLocalTarget,
@@ -980,36 +985,107 @@ const removeTargetContainedBranches = (
   );
 };
 
-// Whether the local target branch is a real ref, not a symbolic ref that a
-// switch, a merge, or a branch creation would follow to the ref it names,
-// and, when `throughHead`, whether the primary's HEAD names it directly. A
-// failed or lost answer is false, and the local target synchronization says
-// why the branch stayed.
-const primaryReachesRealTarget = (
+// Why finalize left the local target branch when a Git answer or record a
+// check rests on was lost, failed, or could not be read whole: never another
+// kind, since nothing was shown.
+const unsettledLocalTarget = (error: unknown): LocalTargetLeft => ({
+  kind: "unknown",
+  reason: `a Git answer or record it rests on was lost, failed, or could not be read whole (${error instanceof Error ? error.message : String(error)})`,
+});
+
+const symbolicLocalTarget = (
+  targetBranch: string,
+  symbolic: string
+): LocalTargetLeft => ({
+  kind: "symbolic",
+  reason: `refs/heads/${targetBranch} is a symbolic ref to ${symbolic}, and updating it would move ${symbolic} instead, so finalize never moves or creates it`,
+});
+
+const ancestryUnsettled = (from: string, to: string): LocalTargetLeft => ({
+  kind: "unknown",
+  reason: `Git could not settle whether ${from} is an ancestor of ${to}`,
+});
+
+const inPrimary = (lease: LoopLease): string =>
+  `it is checked out in the primary checkout ${lease.primaryCheckout}`;
+
+// Why a merge in the primary would not move the local target branch itself,
+// or null when the primary's HEAD names it directly. A HEAD that reaches it
+// through another symbolic ref is `symbolic`; a Git directory Git does not
+// name is `unknown`; a lost or failed answer throws.
+const primaryHeadRefusal = (
+  lease: LoopLease,
+  targetBranch: string
+): LocalTargetLeft | null => {
+  const gitDirectory = checkoutGitDirectory(lease.primaryCheckout);
+  if (gitDirectory === null) {
+    return {
+      kind: "unknown",
+      reason: `${inPrimary(lease)}, whose Git directory Git did not name, so whether its HEAD names ${targetBranch} itself is unknown`,
+    };
+  }
+  return headNamesBranchDirectly(
+    lease.primaryCheckout,
+    gitDirectory,
+    targetBranch
+  )
+    ? null
+    : {
+        kind: "symbolic",
+        reason: `${inPrimary(lease)}, whose HEAD reaches ${targetBranch} only through a symbolic ref, and a merge there would move the ref HEAD names, so finalize does not merge there`,
+      };
+};
+
+// Why the clean primary may not switch to or merge the local target branch,
+// or null when it may: the branch must be a real ref, not a symbolic ref
+// that a switch, a merge, or a branch creation would follow to the ref it
+// names, and, when `throughHead`, the primary's HEAD must name it directly.
+// A lost or failed answer is `unknown`, with its reason.
+const primaryTargetRefusal = (
   lease: LoopLease,
   targetBranch: string,
   throughHead: boolean
-): boolean => {
+): LocalTargetLeft | null => {
   try {
-    if (
-      symbolicBranchTarget(
-        lease.primaryCheckout,
-        lease.commonGitDirectory,
-        targetBranch
-      ) !== null
-    ) {
-      return false;
-    }
-    if (!throughHead) {
-      return true;
-    }
-    const gitDirectory = checkoutGitDirectory(lease.primaryCheckout);
-    return (
-      gitDirectory !== null &&
-      headNamesBranchDirectly(lease.primaryCheckout, gitDirectory, targetBranch)
+    const symbolic = symbolicBranchTarget(
+      lease.primaryCheckout,
+      lease.commonGitDirectory,
+      targetBranch
     );
-  } catch {
-    return false;
+    if (symbolic !== null) {
+      return symbolicLocalTarget(targetBranch, symbolic);
+    }
+    return throughHead ? primaryHeadRefusal(lease, targetBranch) : null;
+  } catch (error) {
+    return unsettledLocalTarget(error);
+  }
+};
+
+// Why the primary's index may hide an edit a merge would overwrite, or null
+// when it cannot: an entry marked assume-unchanged or skip-worktree that is
+// not proven to match its file leaves the primary unproven; an index that
+// cannot be read whole, or a lost or failed answer, is `unknown`.
+const primaryIndexRefusal = (
+  lease: LoopLease,
+  path: string
+): LocalTargetLeft | null => {
+  try {
+    const index = completeIndex(path);
+    if ("unreadable" in index) {
+      return {
+        kind: "unknown",
+        reason: `${inPrimary(lease)}, whose index could not be read whole (${index.unreadable})`,
+      };
+    }
+    const hidden = hiddenIndexChange(path, index);
+    return hidden === null
+      ? null
+      : {
+          kind: "primary-unproven",
+          reason: `${inPrimary(lease)}, which is not proven clean: its index marks ${hidden} assume-unchanged or skip-worktree and cannot be proven to hide nothing`,
+        };
+  } catch (error) {
+    return unsettledLocalTarget(error);
   }
 };
 
@@ -1026,9 +1102,19 @@ const switchCleanPrimaryToTarget = (
   if (
     !primary ||
     primary.branch === targetBranch ||
-    !provenCleanWorktree(primary) ||
-    !primaryReachesRealTarget(lease, targetBranch, false)
+    !provenCleanWorktree(primary)
   ) {
+    return;
+  }
+  // The local target synchronization says why a symbolic target stayed; a
+  // check that could not be made stops the switch with its reason.
+  const refusal = primaryTargetRefusal(lease, targetBranch, false);
+  if (refusal) {
+    if (refusal.kind === "unknown") {
+      cleanup.errors.push(
+        `Could not restore clean primary checkout to ${targetBranch}: ${refusal.reason}`
+      );
+    }
     return;
   }
   const targetExists = inventory.branches.some(
@@ -1509,21 +1595,6 @@ const settleCarriedPolicyPaths = (
   }
 };
 
-// The record of a fast-forward in the primary that Git refused or that did
-// not read back at the target.
-const primaryFastForwardLeft = (
-  from: string,
-  branch: string,
-  to: string,
-  error: string
-): FinalizationLocalTarget => ({
-  branch,
-  from,
-  left: { kind: "unknown", reason: error.replace(TRAILING_PERIOD, "") },
-  result: "left",
-  to,
-});
-
 const TRAILING_PERIOD = /\.$/u;
 
 const fastForwardCleanPrimary = (
@@ -1552,33 +1623,45 @@ const fastForwardCleanPrimary = (
           !change.conflicted
       ) &&
       localTarget &&
-      localTarget.sha !== targetRevision &&
-      // Real history only, so no replacement ref or graft fakes ancestry.
-      targetContainsRevision(
-        inventory.repository.primaryCheckout,
-        targetRevision,
-        localTarget.sha,
-        REAL_HISTORY_ENVIRONMENT
-      )
+      localTarget.sha !== targetRevision
   );
   if (!(canFastForward && localTarget && primary)) {
     return;
   }
-  // The merge overwrites a file whose index entry is marked assume-unchanged
-  // or skip-worktree as if it held no edit, so the whole index must first be
-  // proven to hide nothing.
-  let hidden: string | null;
-  try {
-    hidden = hiddenIndexChange(primary.path);
-  } catch (error) {
-    hidden = error instanceof Error ? error.message : String(error);
-  }
-  if (hidden !== null) {
+  // From here the primary holds the branch behind the target, and every
+  // reason it stays is recorded with its own evidence or the answer lost.
+  const leave = (left: LocalTargetLeft): void => {
+    cleanup.localTarget = {
+      branch: targetBranch,
+      from: localTarget.sha,
+      left,
+      result: "left",
+      to: targetRevision,
+    };
+  };
+  // Real history only, so no replacement ref or graft fakes ancestry. A
+  // branch ahead or diverged is left to the local target synchronization,
+  // which says so.
+  const ancestry = realAncestry(
+    inventory.repository.primaryCheckout,
+    localTarget.sha,
+    targetRevision
+  );
+  if (ancestry !== "ancestor") {
+    if (ancestry === "unknown") {
+      leave(ancestryUnsettled(localTarget.sha, targetRevision));
+    }
     return;
   }
-  // The merge moves whatever ref HEAD resolves to, so HEAD must name the
-  // real target branch itself.
-  if (!primaryReachesRealTarget(lease, targetBranch, true)) {
+  // The merge overwrites a file whose index entry is marked assume-unchanged
+  // or skip-worktree as if it held no edit, so the whole index must first be
+  // proven to hide nothing; and it moves whatever ref HEAD resolves to, so
+  // HEAD must name the real target branch itself.
+  const refusal =
+    primaryIndexRefusal(lease, primary.path) ??
+    primaryTargetRefusal(lease, targetBranch, true);
+  if (refusal) {
+    leave(refusal);
     return;
   }
   const result = runGit(
@@ -1613,50 +1696,76 @@ const fastForwardCleanPrimary = (
     }
     const unread = `Fast-forwarded primary checkout ${lease.primaryCheckout}, but it does not read back at ${targetRevision}. Look at it before finalizing again.`;
     cleanup.errors.push(unread);
-    cleanup.localTarget = primaryFastForwardLeft(
-      localTarget.sha,
-      targetBranch,
-      targetRevision,
-      unread
-    );
+    leave({ kind: "unknown", reason: unread.replace(TRAILING_PERIOD, "") });
     return;
   }
   const refused = `Could not fast-forward clean primary checkout to ${targetRevision}: ${result.stderr.trim() || result.stdout.trim()}`;
   cleanup.errors.push(refused);
-  cleanup.localTarget = primaryFastForwardLeft(
-    localTarget.sha,
-    targetBranch,
-    targetRevision,
-    refused
+  leave({ kind: "unknown", reason: refused.replace(TRAILING_PERIOD, "") });
+};
+
+// Why the run's registration of the primary keeps it from synchronizing, or
+// null when nothing in it does: a claim on it, or a branch, HEAD, or changes
+// other than its baseline.
+const primaryBaselineLeft = (
+  lease: LoopLease,
+  primary: WorktreeInventory
+): LocalTargetLeft | null => {
+  const registered = lease.worktrees.find(
+    (worktree) => worktree.path === lease.primaryCheckout
   );
+  if (registered?.role !== "preserved") {
+    return null;
+  }
+  if (registered.claimId) {
+    return {
+      kind: "checked-out",
+      reason: `${inPrimary(lease)}, which worktree claim ${registered.claimId} holds, and finalize never synchronizes a claimed checkout`,
+    };
+  }
+  const moved = [
+    primary.branch === registered.branch
+      ? null
+      : `its branch was ${registered.branch ?? "none"}`,
+    primary.headSha === registered.baselineHeadSha
+      ? null
+      : `its HEAD was ${registered.baselineHeadSha ?? "unborn"}`,
+    primary.changeDigest === registered.baselineChangeDigest
+      ? null
+      : "its changes were others",
+  ].filter((line) => line !== null);
+  return moved.length > 0
+    ? {
+        kind: "primary-unproven",
+        reason: `${inPrimary(lease)}, which changed from the run's baseline (${moved.join(", ")}), so finalize does not synchronize it`,
+      }
+    : null;
 };
 
 // Why the primary checkout, which holds the local target branch, was left
-// on it unsynchronized.
+// on it unsynchronized, each kind from its own evidence: a held unit's
+// source, a HEAD that names the branch only through a symbolic ref, an
+// inventory that does not show it on the branch, changes or an index entry
+// that may hide one, a claim on it, or a change from the run's baseline.
+// When the primary shows none of these, a check the primary synchronization
+// rests on was lost or failed and did not say so: unknown, so a retry can
+// settle it. A lost or failed answer here throws, and is unknown too.
 const primaryHolderLeft = (
   lease: LoopLease,
   repositoryPath: string,
   protection: HeldProtection,
   targetBranch: string
-): { kind: LocalTargetLeftKind; reason: string } => {
-  const where = `it is checked out in the primary checkout ${lease.primaryCheckout}`;
+): LocalTargetLeft => {
+  const where = inPrimary(lease);
   if (protection.sources.has(lease.primaryCheckout)) {
     return {
       kind: "held",
       reason: `${where}, a held unit's source, which keeps its branch and bytes as held`,
     };
   }
-  const gitDirectory = checkoutGitDirectory(lease.primaryCheckout);
-  if (
-    !(
-      gitDirectory &&
-      headNamesBranchDirectly(lease.primaryCheckout, gitDirectory, targetBranch)
-    )
-  ) {
-    return {
-      kind: "symbolic",
-      reason: `${where}, whose HEAD reaches ${targetBranch} only through a symbolic ref, and a merge there would move the ref HEAD names, so finalize does not merge there`,
-    };
+  const head = primaryHeadRefusal(lease, targetBranch);
+  if (head) {
+    return head;
   }
   const primary = captureInventory(repositoryPath).worktrees.find(
     (worktree) => worktree.path === lease.primaryCheckout
@@ -1667,30 +1776,32 @@ const primaryHolderLeft = (
       reason: `${where}, which the inventory does not show on ${targetBranch}`,
     };
   }
-  if (!provenCleanWorktree(primary)) {
-    let hidden: string | null = null;
-    if (primary.changes.length === 0) {
-      try {
-        hidden = hiddenIndexChange(primary.path);
-      } catch {
-        hidden = null;
-      }
-    }
-    let detail =
-      "Git could not prove it has nothing staged, unstaged, or untracked";
-    if (primary.changes.length > 0) {
-      detail = `it has ${primary.changes.length} changed path${primary.changes.length === 1 ? "" : "s"}, which finalize preserves`;
-    } else if (hidden) {
-      detail = `its index marks ${hidden} assume-unchanged or skip-worktree and cannot be proven to hide nothing`;
-    }
-    return {
-      kind: "primary-unproven",
-      reason: `${where}, which is not proven clean: ${detail}`,
-    };
+  const unproven = (detail: string): LocalTargetLeft => ({
+    kind: "primary-unproven",
+    reason: `${where}, which is not proven clean: ${detail}`,
+  });
+  const changed = primary.changes.length;
+  if (changed > 0) {
+    return unproven(
+      `it has ${changed} changed path${changed === 1 ? "" : "s"}, which finalize preserves`
+    );
+  }
+  const index = primaryIndexRefusal(lease, primary.path);
+  if (index) {
+    return index;
+  }
+  if (!checkoutIsClean(primary.path)) {
+    return unproven(
+      "Git shows something staged, unstaged, or untracked that the inventory did not"
+    );
+  }
+  const baseline = primaryBaselineLeft(lease, primary);
+  if (baseline) {
+    return baseline;
   }
   return {
-    kind: "primary-unproven",
-    reason: `${where}, which changed from the run's baseline, so finalize does not synchronize it`,
+    kind: "unknown",
+    reason: `${where}, which is clean and unchanged from the run's baseline, yet its synchronization did not fast-forward ${targetBranch}, so a check it rests on was lost or failed`,
   };
 };
 
@@ -1713,11 +1824,11 @@ const synchronizeLocalTarget = (
     return;
   }
   let from: string | null = null;
-  const leave = (kind: LocalTargetLeftKind, reason: string): void => {
+  const leave = (left: LocalTargetLeft): void => {
     cleanup.localTarget = {
       branch: targetBranch,
       from,
-      left: { kind, reason },
+      left,
       result: "left",
       to: targetRevision,
     };
@@ -1737,53 +1848,47 @@ const synchronizeLocalTarget = (
     // An update would follow a symbolic ref to the ref it names, such as
     // another agent's branch, so finalize never moves or creates one.
     if (symbolic !== null) {
-      leave(
-        "symbolic",
-        `refs/heads/${targetBranch} is a symbolic ref to ${symbolic}, and updating it would move ${symbolic} instead, so finalize never moves or creates it`
-      );
+      leave(symbolicLocalTarget(targetBranch, symbolic));
       return;
     }
     if (current === "not-commit") {
-      leave(
-        "unknown",
-        `refs/heads/${targetBranch} names an object that is not a commit`
-      );
+      leave({
+        kind: "unknown",
+        reason: `refs/heads/${targetBranch} names an object that is not a commit`,
+      });
       return;
     }
     from = current;
     // A held unit's branch, and the pinned target of a run that held every
     // unit, never move under it.
     if (protection.branches.has(targetBranch)) {
-      leave(
-        "held",
-        `${targetBranch} is a held unit's source branch, which keeps its commit as held`
-      );
+      leave({
+        kind: "held",
+        reason: `${targetBranch} is a held unit's source branch, which keeps its commit as held`,
+      });
       return;
     }
     if (
       allUnitsHeld(lease, protection.holds) &&
       targetRevision !== lease.targetRevision
     ) {
-      leave(
-        "held",
-        `every scoped unit is held and the target moved from ${lease.targetRevision}, so the run closes only at its pinned target`
-      );
+      leave({
+        kind: "held",
+        reason: `every scoped unit is held and the target moved from ${lease.targetRevision}, so the run closes only at its pinned target`,
+      });
       return;
     }
     if (from !== null) {
       const ancestry = realAncestry(repositoryPath, from, targetRevision);
       if (ancestry === "not-ancestor") {
-        leave(
-          "not-behind",
-          `its commit ${from} is not an ancestor of ${targetRevision} on real history, so it is ahead of or diverged from the target, and finalize moves it only by a fast-forward`
-        );
+        leave({
+          kind: "not-behind",
+          reason: `its commit ${from} is not an ancestor of ${targetRevision} on real history, so it is ahead of or diverged from the target, and finalize moves it only by a fast-forward`,
+        });
         return;
       }
       if (ancestry === "unknown") {
-        leave(
-          "unknown",
-          `Git could not settle whether ${from} is an ancestor of ${targetRevision}`
-        );
+        leave(ancestryUnsettled(from, targetRevision));
         return;
       }
     }
@@ -1794,23 +1899,25 @@ const synchronizeLocalTarget = (
     );
     if (holders.length > 0) {
       const primaryGitDirectory = checkoutGitDirectory(lease.primaryCheckout);
+      // Without it, no holder can be told apart from the primary.
+      if (primaryGitDirectory === null) {
+        leave({
+          kind: "unknown",
+          reason: `it is checked out in ${holders.map((holder) => holder.checkout).join(", ")}, and Git did not name the primary checkout's Git directory, so whether that is the primary is unknown`,
+        });
+        return;
+      }
       const others = holders.filter(
         (holder) => holder.gitDirectory !== primaryGitDirectory
       );
       if (others.length > 0) {
-        leave(
-          "checked-out",
-          `it is checked out in ${others.map((holder) => holder.checkout).join(", ")}, which is not the run's primary checkout, and finalize never changes another checkout`
-        );
+        leave({
+          kind: "checked-out",
+          reason: `it is checked out in ${others.map((holder) => holder.checkout).join(", ")}, which is not the run's primary checkout, and finalize never changes another checkout`,
+        });
         return;
       }
-      const why = primaryHolderLeft(
-        lease,
-        repositoryPath,
-        protection,
-        targetBranch
-      );
-      leave(why.kind, why.reason);
+      leave(primaryHolderLeft(lease, repositoryPath, protection, targetBranch));
       return;
     }
     const refusal = swapLocalTarget(
@@ -1822,7 +1929,7 @@ const synchronizeLocalTarget = (
       `simple-changes: finalize ${lease.runId} moves ${targetBranch} to ${lease.targetRef}`
     );
     if (refusal) {
-      leave("changed", refusal);
+      leave(refusal);
       return;
     }
     cleanup.localTarget = {
@@ -1833,10 +1940,7 @@ const synchronizeLocalTarget = (
       to: targetRevision,
     };
   } catch (error) {
-    leave(
-      "unknown",
-      `a Git answer or record it rests on was lost, failed, or could not be read whole (${error instanceof Error ? error.message : String(error)})`
-    );
+    leave(unsettledLocalTarget(error));
   }
 };
 

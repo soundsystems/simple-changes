@@ -44,6 +44,9 @@ const ANSWER_LIMIT = 240;
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
+// An index entry's name, decoded on its own, keeps a leading U+FEFF, as a
+// listing does where the name follows the entry's header.
+const nameDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 const quoted = (value: string): string =>
   value.length > ANSWER_LIMIT
@@ -549,7 +552,7 @@ const listsStored = (
   listed[2] === stored.mode &&
   listed[3] === stored.objectId &&
   Number(listed[4]) === stored.stage &&
-  listed[5] === textDecoder.decode(stored.name) &&
+  listed[5] === nameDecoder.decode(stored.name) &&
   (listed[1] === listedTag(stored) ||
     (stored.stage === 0 && listed[1] === listedTag(stored, false)));
 
@@ -608,7 +611,7 @@ const entryStatus = (
   const names = walkedNames(name);
   if (!names) {
     throw new Error(
-      `index entry ${quoted(textDecoder.decode(name))} cannot be a checkout path`
+      `index entry ${quoted(nameDecoder.decode(name))} cannot be a checkout path`
     );
   }
   let path = Buffer.from(root);
@@ -623,7 +626,7 @@ const entryStatus = (
       const status = lstatOrAbsent(path);
       if (status && !status.isDirectory()) {
         throw new Error(
-          `${quoted(textDecoder.decode(path))} is not a directory`
+          `${quoted(nameDecoder.decode(path))} is not a directory`
         );
       }
       present = status !== null;
@@ -722,7 +725,7 @@ export const completeIndex = (cwd: string): CompleteIndex => {
     );
     if (expanded) {
       return {
-        unreadable: `the sparse directory ${quoted(textDecoder.decode(expanded.name))} may be present on disk, so Git may read the index ${path} otherwise than it is stored`,
+        unreadable: `the sparse directory ${quoted(nameDecoder.decode(expanded.name))} may be present on disk, so Git may read the index ${path} otherwise than it is stored`,
       };
     }
     const listed = nulEntries(

@@ -754,3 +754,61 @@ describe("other marked entries keep the meaning Git gives them", () => {
     ]);
   });
 });
+
+describe("a name that starts with U+FEFF", () => {
+  // Decoded on its own, a name would lose a leading U+FEFF that its listing
+  // keeps after the entry's header. file.txt, beside it, holds the same
+  // bytes, so a proof that dropped the character would read the wrong file.
+  const NAME = "\uFEFFfile.txt";
+  const committed = (): string => {
+    const { root } = repository();
+    writeFixture(root, NAME, "file\n");
+    writeFixture(root, "file.txt", "file\n");
+    git(root, ["add", "."]);
+    git(root, ["commit", "-q", "-m", "Names"]);
+    return root;
+  };
+
+  test("reads whole at its exact bytes in a clean checkout", () => {
+    const root = committed();
+    const index = completeIndex(root);
+    expect(
+      "entries" in index
+        ? index.entries.map((entry) => [entry.name, entry.storedName])
+        : index
+    ).toEqual([
+      ["README.md", Buffer.from("README.md")],
+      ["file.txt", Buffer.from("file.txt")],
+      [NAME, Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from("file.txt")])],
+    ]);
+    expect(asListed(root)).toEqual(listed(root));
+    writeFixture(root, "personal.txt", "kept\n");
+    expect([
+      hiddenIndexChange(root),
+      checkoutIsCleanOutside(root, ["personal.txt"]),
+    ]).toEqual([null, true]);
+    rmSync(join(root, "personal.txt"));
+    expect(checkoutIsClean(root)).toBe(true);
+  });
+
+  test("a marked one is audited at its own path, unchanged and edited", () => {
+    for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+      const root = committed();
+      git(root, ["update-index", flag, NAME]);
+      expect([flag, hiddenIndexChange(root), checkoutIsClean(root)]).toEqual([
+        flag,
+        null,
+        true,
+      ]);
+
+      writeFixture(root, NAME, "edited\n");
+      expect(statusOf(root)).toBe("");
+      expect([
+        flag,
+        hiddenIndexChange(root),
+        checkoutIsClean(root),
+        checkoutIsCleanOutside(root, [NAME]),
+      ]).toEqual([flag, NAME, false, false]);
+    }
+  });
+});

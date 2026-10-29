@@ -662,11 +662,12 @@ export const parseExternalDeletionPin = (
  * `<refname> <objectname>` line each, read as a whole answer
  * (lib/git-complete.ts). A listing cut inside a line is asked once more and
  * then refused. Git gives no count of refs, so a listing lost entirely could
- * read as no pin: an empty one counts only when Git's own count of the
- * commits those refs name agrees, and is otherwise asked once more and then
- * refused. A listing that names some refs can still leave others out, so a
- * caller removes only a pin it lists, and any listed ref means the prefix
- * still holds something. A failed listing throws, so it never reads as none.
+ * read as no pin: an empty one counts only when a second, self-checking
+ * question (`refUnderPrefixExists`) finds no ref there either, whatever
+ * object each names, and is otherwise asked once more and then refused. A
+ * listing that names some refs can still leave others out, so a caller
+ * removes only a pin it lists, and any listed ref means the prefix still
+ * holds something. A failed listing throws, so it never reads as none.
  */
 const refsUnderPinPrefix = (
   repositoryPath: string,
@@ -689,7 +690,7 @@ const refsUnderPinPrefix = (
     }
   }
   throw new LostGitAnswerError(
-    `git for-each-ref ${prefix} twice listed nothing while Git counts a commit a ref there names, so the listing was lost on its way to this process (seen under heavy load).`
+    `git for-each-ref ${prefix} twice listed nothing while Git finds a ref there, so the listing was lost on its way to this process (seen under heavy load).`
   );
 };
 

@@ -27,7 +27,7 @@ import {
 import { externalDeletionPinRef } from "../../../skills/simple-changes/scripts/lib/remote-branch-prune.ts";
 import { buildRemoteInventory } from "../../../skills/simple-changes/scripts/lib/remote-inventory.ts";
 import { observeWorktreeClaims } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
-import { runWithFakeGit } from "./fake-git.ts";
+import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
 import { branchRow, fakeGet } from "./fake-glab.ts";
 import { runCli } from "./gitlab-run-fixture.ts";
 import {
@@ -98,6 +98,17 @@ const record = (
   utimesSync(path, time, time);
   return path;
 };
+
+/** A library module's path, quoted for a child script's import. */
+const library = (name: string) =>
+  JSON.stringify(
+    fileURLToPath(
+      new URL(
+        `../../../skills/simple-changes/scripts/lib/${name}`,
+        import.meta.url
+      )
+    )
+  );
 
 const retention = (days: unknown) =>
   archiveRetentionPolicy({ archiveRetention: { days } } as Parameters<
@@ -181,15 +192,6 @@ describe("17. pins and records expire together", () => {
   });
 
   test("17a. a pin listing lost or cut short never removes a record while its run's pin remains", () => {
-    const library = (name: string) =>
-      JSON.stringify(
-        fileURLToPath(
-          new URL(
-            `../../../skills/simple-changes/scripts/lib/${name}`,
-            import.meta.url
-          )
-        )
-      );
     for (const mode of ["empty", "bytes:20"] as const) {
       for (const lost of [2, 4]) {
         const { common, root } = repository();
@@ -231,6 +233,102 @@ console.log(JSON.stringify(pruneExpiredRemoteBranchEvidence(${JSON.stringify(roo
           );
         }
       }
+    }
+  });
+
+  test("17c. a lost pin listing never removes a record while a ref that names no commit remains under its run", () => {
+    for (const kind of ["blob", "tree"] as const) {
+      for (const lost of [2, 4]) {
+        const { common, root } = repository();
+        const kept = record(common, "run-odd-0001", 30);
+        const object =
+          kind === "blob"
+            ? git(root, ["hash-object", "-w", "--", "README.md"])
+            : git(root, ["rev-parse", "HEAD^{tree}"]);
+        const odd = "refs/simple-changes/external/run-odd-0001/odd";
+        git(root, ["update-ref", odd, object]);
+        const { reply } = runWithFakeGit(
+          {
+            body: `import { pruneExpiredRemoteBranchEvidence } from ${library("loop-lease-remote.ts")};
+import { archiveRetentionPolicy } from ${library("policy.ts")};
+const retention = archiveRetentionPolicy({ archiveRetention: { days: 3 } });
+console.log(JSON.stringify(pruneExpiredRemoteBranchEvidence(${JSON.stringify(root)}, ${JSON.stringify(common)}, "run-current-0002", retention)));
+`,
+            flag: "for-each-ref",
+            lost,
+          },
+          (cleanup) => cleanups.push(cleanup)
+        );
+        const result = reply as ReturnType<
+          typeof pruneExpiredRemoteBranchEvidence
+        >;
+        expect(existsSync(kept)).toBe(true);
+        expect(result.records.removed).toEqual([]);
+        expect(git(root, ["rev-parse", "--verify", "--quiet", odd])).toBe(
+          object
+        );
+        expect(result.pins.errors.join("\n")).toContain(
+          "twice listed nothing while Git finds a ref there"
+        );
+        if (lost === 4) {
+          expect(result.records.errors.join("\n")).toContain(
+            "Kept the records of run-odd-0001"
+          );
+        }
+      }
+    }
+  });
+
+  test("17d. the question that confirms an empty pin listing finds a ref of any object type, and is refused when its own answer is lost or cut short", () => {
+    const { root } = repository();
+    const prefix = "refs/simple-changes/external/run-any-0001/";
+    const head = git(root, ["rev-parse", "HEAD"]);
+    git(root, ["tag", "-a", "-m", "Tag", "v-any"]);
+    const objects = {
+      blob: git(root, ["hash-object", "-w", "--", "README.md"]),
+      commit: head,
+      missing: "1".repeat(head.length),
+      tag: git(root, ["rev-parse", "refs/tags/v-any"]),
+      tree: git(root, ["rev-parse", "HEAD^{tree}"]),
+    };
+    const ask = (lost: number, mode: FakeGitLoss = "empty") =>
+      runWithFakeGit(
+        {
+          body: `import { refUnderPrefixExists } from ${library("git-complete.ts")};
+try {
+  console.log(JSON.stringify(refUnderPrefixExists(${JSON.stringify(root)}, ${JSON.stringify(prefix)})));
+} catch (error) {
+  console.log(JSON.stringify(String(error)));
+}
+`,
+          flag: "rev-parse",
+          lost,
+          mode,
+        },
+        (cleanup) => cleanups.push(cleanup)
+      ).reply;
+    expect(ask(0)).toBe(false);
+    for (const [kind, object] of Object.entries(objects)) {
+      const ref = `${prefix}${kind}/1`;
+      if (kind === "missing") {
+        // A ref whose object this clone lacks, written as Git stores one.
+        const path = join(root, ".git", ref);
+        mkdirSync(join(path, ".."), { recursive: true });
+        writeFileSync(path, `${object}\n`);
+      } else {
+        git(root, ["update-ref", ref, object]);
+      }
+      expect(ask(0)).toBe(true);
+      git(root, ["update-ref", "-d", ref]);
+      expect(ask(0)).toBe(false);
+    }
+    git(root, ["update-ref", `${prefix}blob/1`, objects.blob]);
+    for (const mode of ["empty", "first-line", "bytes:20"] as const) {
+      // Lost once, asked again; lost twice, refused.
+      expect(ask(1, mode)).toBe(true);
+      expect(ask(2, mode)).toContain(
+        "twice gave an answer without the flag that ends it"
+      );
     }
   });
 

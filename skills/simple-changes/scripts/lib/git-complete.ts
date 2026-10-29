@@ -345,13 +345,19 @@ export const completeListing = (
 
 const GLOB_CHARACTERS = /[*?[\\]/u;
 
+// The flag `refUnderPrefixExists` passes to `rev-parse`, which prints a flag
+// it does not know back as is, to mark where Git's answer ends.
+const REF_GLOB_END_FLAG = "--simple-changes-answer-end";
+
 /**
- * Whether any ref under `prefix` (which ends with `/`) names a commit, by a
- * count Git prints apart from any ref listing: `rev-list --count
- * --max-count=1 --glob=<prefix>*` prints 0 or 1 and a line break, so a
- * count lost or cut short is asked once more and then refused. A listing
- * that names no ref under the prefix is whole only when this says none
- * does. A ref there that names no commit makes Git fail, which throws.
+ * Whether any ref under `prefix` (which ends with `/`) exists, whatever
+ * object it names: commit, tag, tree, blob, or one this clone lacks. Git
+ * gives no count of refs, so the question carries its own end: `rev-parse
+ * --glob=<prefix>* <end flag>` prints each matching ref's object ID, one per
+ * line, then the end flag with a fresh value. A whole answer ends with
+ * exactly that flag after nothing but object IDs, and an answer lost or cut
+ * short does not, so it is asked once more and then refused. A listing that
+ * names no ref under the prefix is whole only when this says none is there.
  */
 export const refUnderPrefixExists = (cwd: string, prefix: string): boolean => {
   if (!prefix.endsWith("/") || GLOB_CHARACTERS.test(prefix)) {
@@ -361,18 +367,22 @@ export const refUnderPrefixExists = (cwd: string, prefix: string): boolean => {
     );
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const counted = runGit(cwd, [
-      "rev-list",
-      "--count",
-      "--max-count=1",
+    const end = `${REF_GLOB_END_FLAG}=${crypto.randomUUID()}`;
+    const lines = runGit(cwd, [
+      "rev-parse",
       `--glob=${prefix}*`,
-    ]).stdout;
-    if (COUNT_ANSWER.test(counted)) {
-      return counted !== "0\n";
+      end,
+    ]).stdout.split("\n");
+    if (
+      lines.pop() === "" &&
+      lines.pop() === end &&
+      lines.every((line) => OBJECT_ID.test(line))
+    ) {
+      return lines.length > 0;
     }
   }
   throw new LostGitAnswerError(
-    `git rev-list --count --glob=${prefix}* twice printed no whole count, so its answer was lost ${LOST_IN_TRANSIT}`
+    `git rev-parse --glob=${prefix}* twice gave an answer without the flag that ends it, so the answer was lost or cut short ${LOST_IN_TRANSIT}`
   );
 };
 

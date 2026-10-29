@@ -24,7 +24,9 @@ resolved. It found two more should-fix problems in S3's area, working out
 which GitLab endpoint the target remote names, and one nit. That area had
 now failed twice, so the convergence check replaced the approach with a
 strict identity that refuses anything unusual; "Changes since build review
-round 3" records it.
+round 3" records it. Build review round 4 confirmed every earlier finding
+resolved and found one nit: an empty pin listing was confirmed by a count
+of commits. "Changes since build review round 4" records its resolution.
 
 **Scope:** #22 item 2 (finalize builds and records the final remote-branch
 reconciliation) and #25 items 2 to 5: an open merge request that lost a
@@ -49,6 +51,12 @@ Opus 5.5 at xhigh effort (agent `d2b-reconcile-design`).
 Paths are relative to `skills/simple-changes/` unless they start with a
 repository-level folder such as `tooling/` or `docs/`. GitLab merge requests
 are written `!12`, as GitLab does.
+
+## Changes since build review round 4
+
+| Finding | Resolution | Where |
+|---|---|---|
+| R4-N1, nit: an empty pin listing was confirmed by `rev-list --count --max-count=1 --glob=<prefix>*`, which counts commits. A blob ref under a run's prefix made it print `0` at exit 0, so a lost `for-each-ref` answer removed the run's old record while the ref remained. The comment that such a ref makes Git fail was wrong | The confirmation now asks `rev-parse --glob=<prefix>* --simple-changes-answer-end=<fresh UUID>`. It prints each matching ref's object ID, whatever the object's type and whether this clone has it, then the end flag. An answer counts only when it ends with exactly that flag after nothing but object IDs; otherwise it is asked once more and then refused. The sweep found no other absence check in the prune and pin code: `refsUnderPinPrefix` is the only one, and pin expiry, record pruning, and the live-pin check all go through it. The `cat-file -e <head>^{commit}` checks mean to ask for a commit, so they keep that type | "#25 items 3 to 5" (Records), tests 17c and 17d |
 
 ## Changes since build review round 3
 
@@ -114,7 +122,7 @@ Everything else is unchanged from `cf3d4aa`.
 | Finding | Resolution | Where |
 |---|---|---|
 | S3, should-fix: automatic reads could use another repository's GitLab host. A gitlab.com target passed no `--hostname`, so `glab api` took its host from the checkout it ran in or from `GITLAB_HOST`. Finalize run with `--repo` from a self-managed GitLab's checkout read that GitLab, whose matching project path and target head let its evidence bind | Every call names its host, gitlab.com included: `glab api --hostname H --include ENDPOINT`, and the endpoint names the project. Finalize and `--fetch` take both from the target remote's one URL, read as whole answers: the target's full name, and the configuration as one self-checking listing. They run glab in the target's own checkout, without the variables that select a host, an API host, a project, or another checkout (`GITLAB_HOST`, `GL_HOST`, `GITLAB_URI`, `GITLAB_API_HOST`, `GITLAB_REPO`, `REMOTE_ALIAS`, `GIT_REMOTE_URL_VAR`, and Git's redirecting variables). When the remote, its host, or its project cannot be named exactly, no call is made and the failure is `provider-unavailable`: two GitLab remotes for a target that tracks neither, a URL without a host, or an answer lost twice. The standalone fetcher requires `--hostname`, and the closed-run recovery command always names it. The sweep found no other `glab` call; the fetcher is the only one | "Step by step" Phase A, "Recovery instructions follow the lifecycle", "Reading one response", "Redaction, GET only, and the standalone command", "Failure modes", "Implementation map", "Docs and guidance", tests 23a to 23d |
-| S4, should-fix: a lost pin listing let an audit record go while its pin remained. A `for-each-ref` that answered empty at exit 0 read as "no pin of this run", so the run's records were removed with no error | Pin listings are whole answers (`lib/git-complete.ts`). A listing cut inside a line is asked once more and then refused. An empty one counts only when Git's own count of the commits that refs under that prefix name (`rev-list --count --max-count=1 --glob=<prefix>*`, a number that ends with its line break) is 0; otherwise it is asked once more and then refused. A refusal keeps the records and is reported. Records stay while any ref remains under the run's pin prefix, a pin of this module's shape or not. The sweep: pin expiry removes only listed pins, by exact value, so a short listing keeps pins; the live-pin check that decides pinning and the report's last-head state get the same whole answer; the recorder's Git proofs are exit codes or fail closed; 1A's upstream read was already whole; and the read of the target remote that binds a receipt now shares S3's whole read | "#25 items 3 to 5" (Records), "Failure modes", test 17a |
+| S4, should-fix: a lost pin listing let an audit record go while its pin remained. A `for-each-ref` that answered empty at exit 0 read as "no pin of this run", so the run's records were removed with no error | Pin listings are whole answers (`lib/git-complete.ts`). A listing cut inside a line is asked once more and then refused. An empty one counts only when Git's own count of the commits that refs under that prefix name (`rev-list --count --max-count=1 --glob=<prefix>*`, a number that ends with its line break) is 0; otherwise it is asked once more and then refused. Build review round 4 (R4-N1) replaced that count, which counts no blob or tree ref, with a question that carries its own end. A refusal keeps the records and is reported. Records stay while any ref remains under the run's pin prefix, a pin of this module's shape or not. The sweep: pin expiry removes only listed pins, by exact value, so a short listing keeps pins; the live-pin check that decides pinning and the report's last-head state get the same whole answer; the recorder's Git proofs are exit codes or fail closed; 1A's upstream read was already whole; and the read of the target remote that binds a receipt now shares S3's whole read | "#25 items 3 to 5" (Records), "Failure modes", test 17a |
 | P3, nit: `loop end` closing an untouched Ship run returned before expiry, so old pins and records stayed and went unreported | That close prunes too. "Callers" now lists every closing path and the transitions that are not closes, each closing path has a test, and every closing command's text reports what expired | "#25 items 3 to 5" (Callers), tests 17 and 17b |
 
 Everything else is unchanged from `339b0c6`. The approach is unchanged too:
@@ -1628,12 +1636,15 @@ remove a file only when all of these hold:
   state lock, which every caller holds. A relinquished run keeps its lease, so
   its records stay;
 - no ref of that run remains under `refs/simple-changes/external/<run-id>/`,
-  a pin of this module's shape or not, by a whole listing. Git gives no
-  count of refs, so an empty listing counts only when `rev-list --count
-  --max-count=1 --glob=<prefix>*` prints `0`; a listing that disagrees with
-  that count, or is cut inside a line, is asked once more and then refused.
-  A listing that fails or is refused keeps the run's records and is reported
-  (build review round 2, S4);
+  a pin of this module's shape or not, whatever object it names, by a whole
+  listing. Git gives no count of refs, so an empty listing counts only when
+  `rev-parse --glob=<prefix>* --simple-changes-answer-end=<fresh UUID>`
+  prints nothing before that end flag, which `rev-parse` prints back as it
+  does any flag it does not know. An answer without the end flag, a
+  listing that disagrees with it, or one cut inside a line is asked once
+  more and then refused. A listing that fails or is refused keeps the run's
+  records and is reported (build review round 2, S4; build review round 4,
+  R4-N1);
 - the file is a regular file named `<64 hex>.json` (checked with `lstat`; no
   symbolic link), and its modification time is older than the retention.
 
@@ -1894,8 +1905,8 @@ has not moved since. That removes one resume cycle from that recovery path.
   listing), `targetRemoteFetchUrl` (`git remote get-url` as one whole line),
   `gitLabRemoteForTargetRef` (exactly one URL, of a shape read), and
   `gitLabProjectForTargetRef` (the binding, from the same URL).
-- `scripts/lib/git-complete.ts`: `refUnderPrefixExists`, the count that
-  confirms an empty ref listing.
+- `scripts/lib/git-complete.ts`: `refUnderPrefixExists`, the self-ending
+  `rev-parse --glob` question that confirms an empty ref listing.
 - `scripts/lib/loop-lease-finalize.ts`:
   - the `remoteInventory` option and the call in `finalizeOwnedLoop` (keep
     using the lease it returns);
@@ -2079,6 +2090,15 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
       loses two, then four, `for-each-ref` answers, empty at exit 0 and cut
       after 20 bytes. The record and the pin stay, the pin expiry reports the
       refused answer, and four losses also report the kept records.
+    - 17c. **A ref that names no commit (R4-N1).** A 30-day-old record and
+      a blob, then a tree, ref at `refs/simple-changes/external/<run>/odd`;
+      the fake Git loses two, then four, `for-each-ref` answers, empty at
+      exit 0. The record and the ref stay, the pin expiry reports the
+      refused answer, and four losses also report the kept records.
+    - 17d. **The confirming question itself.** It finds a commit, tag,
+      tree, blob, or missing-object ref under the prefix, and none once each
+      is deleted. Its own answer lost once (empty, first line only, or cut
+      after 20 bytes) is asked again; lost twice, it is refused.
     - 17b. **What an untouched close pruned (P3).** `loop end` and `loop
       finalize` on an untouched Ship run print the expired pin and record
       they removed.

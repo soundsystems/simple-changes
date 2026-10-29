@@ -386,9 +386,9 @@ the file is older than that. `loop end` and `loop finalize` do this after an
 untouched Ship run's close too. The command reports what it removed under
 `expiredExternalDeletionPins` and `expiredExternalDeletionRecords` in its
 result, and its text names each one. The pin listing is a whole answer: an
-empty one counts only when Git's count of the commits under that prefix
-agrees, and one lost or cut short twice keeps the run's records and is
-reported. Anything unexpected in those folders is kept and reported.
+empty one counts only when a second question that carries its own end
+finds no ref of any object type under that prefix, and one lost or cut
+short twice keeps the run's records and is reported. Anything unexpected in those folders is kept and reported.
 
 ### Open merge requests that lost a branch
 

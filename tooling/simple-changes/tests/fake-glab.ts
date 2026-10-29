@@ -28,6 +28,12 @@ export interface FakeGitLabState {
   fail?: { exitCode: number; stderr: string };
   /** Header overrides per page, keyed `branches:1`; null removes one. */
   headers?: Record<string, Record<string, string | string[] | null>>;
+  /**
+   * Another GitLab's listings, by host. A call reads the host glab would:
+   * `--hostname`, else `GITLAB_HOST` or `GL_HOST`, else the host of the
+   * current directory's `origin`, else gitlab.com.
+   */
+  hosts?: Record<string, { branches?: unknown[]; mergeRequests?: unknown[] }>;
   /** The state lock folder; a call made while it exists is logged. */
   lockPath?: string;
   mergeRequests: unknown[];
@@ -203,10 +209,34 @@ const SERVER = `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { serve } from ${JSON.stringify(join(import.meta.dir, "fake-glab.ts"))};
 const [stateFile, ...args] = process.argv.slice(2);
-const state = JSON.parse(readFileSync(stateFile, "utf8"));
+const stored = JSON.parse(readFileSync(stateFile, "utf8"));
 const endpoint = args.at(-1) ?? "";
-const locked = state.lockPath && existsSync(state.lockPath);
-appendFileSync(stateFile + ".log", JSON.stringify({ args, locked }) + "\\n");
+const locked = stored.lockPath && existsSync(stored.lockPath);
+// The host glab would read: the flag, then its environment, then the
+// current checkout's origin, then gitlab.com.
+const hostEnvironment = process.env.GITLAB_HOST || process.env.GL_HOST || "";
+const flagAt = args.indexOf("--hostname");
+const originHost = () => {
+  const url = new TextDecoder()
+    .decode(Bun.spawnSync(["git", "remote", "get-url", "origin"], { stderr: "ignore" }).stdout)
+    .trim();
+  const scp = /^[^@/\\s]+@([^:/\\s]+):/u.exec(url);
+  if (scp) {
+    return scp[1];
+  }
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+};
+const host =
+  (flagAt === -1 ? "" : args[flagAt + 1]) || hostEnvironment || originHost() || "gitlab.com";
+const state = { ...stored, ...(stored.hosts?.[host] ?? {}) };
+appendFileSync(
+  stateFile + ".log",
+  JSON.stringify({ args, cwd: process.cwd(), host, hostEnvironment, locked }) + "\\n"
+);
 if (state.sleepSeconds) {
   Bun.sleepSync(state.sleepSeconds * 1000);
 }
@@ -233,11 +263,22 @@ process.stdout.write(response.body);
 process.exit(state.exitCode ?? (response.status >= 400 ? 1 : 0));
 `;
 
+export interface FakeGlabCall {
+  args: string[];
+  cwd: string;
+  host: string;
+  hostEnvironment: string;
+  locked: boolean;
+}
+
 export interface FakeGlab {
   /** The folder to put first on PATH. */
   bin: string;
-  /** Every call's arguments, and whether the state lock existed. */
-  calls: () => Array<{ args: string[]; locked: boolean }>;
+  /**
+   * Every call: its arguments, its directory, the host it read, any
+   * `GITLAB_HOST` or `GL_HOST` it saw, and whether the state lock existed.
+   */
+  calls: () => FakeGlabCall[];
   /** The executable. */
   glab: string;
   /** Replaces the state for the next calls and resets the read count. */
@@ -273,9 +314,7 @@ export const installFakeGlab = (
             .trim()
             .split("\n")
             .filter(Boolean)
-            .map(
-              (line) => JSON.parse(line) as { args: string[]; locked: boolean }
-            )
+            .map((line) => JSON.parse(line) as FakeGlabCall)
         : [],
     glab,
     update,

@@ -259,6 +259,7 @@ describe("17. pins and records expire together", () => {
       ...buildRemoteInventory(
         fetchGitLabRemoteInventory(
           {
+            hostname: "gitlab.com",
             output: "unused.json",
             project: "group/project",
             targetBranch: "main",

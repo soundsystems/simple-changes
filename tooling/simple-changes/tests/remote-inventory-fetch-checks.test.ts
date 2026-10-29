@@ -25,6 +25,7 @@ const SHA = {
 };
 
 const options = {
+  hostname: "gitlab.com",
   output: "unused.json",
   project: "group/project",
   targetBranch: "main",

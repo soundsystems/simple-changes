@@ -19,6 +19,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
+  completeConfigListing,
   completeObjectId,
   LostGitAnswerError,
   remoteIsConfigured,
@@ -42,6 +43,7 @@ import {
 } from "./inventory.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { runGit } from "./process.ts";
+import { isGitLabHostname } from "./remote-inventory.ts";
 import { RUN_ID_PATTERN } from "./run-id.ts";
 import { validateSchema } from "./schema.ts";
 import type {
@@ -1468,23 +1470,6 @@ const targetUsesGitLab = (inventory: RepositoryInventory): boolean => {
   );
 };
 
-const targetRemoteForRef = (
-  repositoryPath: string,
-  targetRef: string
-): string | null => {
-  const symbolicRef = runGit(repositoryPath, [
-    "rev-parse",
-    "--symbolic-full-name",
-    targetRef,
-  ]).stdout.trim();
-  if (!symbolicRef.startsWith("refs/remotes/")) {
-    return null;
-  }
-  const remoteAndBranch = symbolicRef.slice("refs/remotes/".length);
-  const separator = remoteAndBranch.indexOf("/");
-  return separator === -1 ? null : remoteAndBranch.slice(0, separator);
-};
-
 const projectPathFromRemoteUrl = (remoteUrl: string): string | null => {
   const scpLike = remoteUrl.match(SCP_REMOTE_URL_PATTERN);
   let path: string;
@@ -1501,33 +1486,68 @@ const projectPathFromRemoteUrl = (remoteUrl: string): string | null => {
   return normalized.includes("/") ? normalized : null;
 };
 
+const REMOTE_URL_KEY = /^remote\.(.+)\.url$/u;
+
+/**
+ * The remote the target ref tracks, or else the only remote whose URL names
+ * GitLab, with that remote's URL as `git config --get` reads it (its last
+ * value), or why neither can be named. Every answer is read whole
+ * (lib/git-complete.ts): the configuration as one self-checking listing, so
+ * a remote left out of a lost or cut answer never makes another one look
+ * like the only GitLab remote.
+ */
+const targetRemoteUrl = (
+  repositoryPath: string,
+  targetRef: string
+): { remote: string; url: string } | { failure: string } => {
+  let symbolic: string | null;
+  const urls = new Map<string, string>();
+  try {
+    symbolic = symbolicFullName(repositoryPath, targetRef);
+    for (const { key, value } of completeConfigListing(repositoryPath)) {
+      const remote = REMOTE_URL_KEY.exec(key)?.[1];
+      if (remote !== undefined && value !== null) {
+        urls.set(remote, value);
+      }
+    }
+  } catch (error) {
+    return {
+      failure: `the target remote could not be read (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+  if (symbolic === null) {
+    return { failure: `Git cannot resolve target ${targetRef}` };
+  }
+  const remoteAndBranch = symbolic.startsWith("refs/remotes/")
+    ? symbolic.slice("refs/remotes/".length)
+    : "";
+  const separator = remoteAndBranch.indexOf("/");
+  if (separator > 0) {
+    const remote = remoteAndBranch.slice(0, separator);
+    const url = urls.get(remote);
+    return url
+      ? { remote, url }
+      : {
+          failure: `target ${targetRef} tracks remote ${remote}, which has no URL`,
+        };
+  }
+  const gitLab = [...urls].filter(([, url]) =>
+    url.toLowerCase().includes("gitlab")
+  );
+  const [only] = gitLab;
+  return gitLab.length === 1 && only
+    ? { remote: only[0], url: only[1] }
+    : {
+        failure: `target ${targetRef} tracks no remote, and ${gitLab.length === 0 ? "no remote names" : `${gitLab.length} remotes name`} GitLab`,
+      };
+};
+
 const gitLabProjectForTargetRef = (
   repositoryPath: string,
   targetRef: string
 ): string | null => {
-  const remote = targetRemoteForRef(repositoryPath, targetRef);
-  if (remote) {
-    const remoteUrl = runGit(repositoryPath, [
-      "config",
-      "--get",
-      `remote.${remote}.url`,
-    ]).stdout.trim();
-    return remoteUrl ? projectPathFromRemoteUrl(remoteUrl) : null;
-  }
-  const gitLabProjects = runGit(repositoryPath, ["remote"])
-    .stdout.split("\n")
-    .filter(Boolean)
-    .map((candidate) =>
-      runGit(repositoryPath, [
-        "config",
-        "--get",
-        `remote.${candidate}.url`,
-      ]).stdout.trim()
-    )
-    .filter((remoteUrl) => remoteUrl.toLowerCase().includes("gitlab"))
-    .map(projectPathFromRemoteUrl)
-    .filter((project): project is string => project !== null);
-  return gitLabProjects.length === 1 ? (gitLabProjects[0] ?? null) : null;
+  const target = targetRemoteUrl(repositoryPath, targetRef);
+  return "url" in target ? projectPathFromRemoteUrl(target.url) : null;
 };
 
 const hostFromRemoteUrl = (remoteUrl: string): string | null => {
@@ -1543,30 +1563,32 @@ const hostFromRemoteUrl = (remoteUrl: string): string | null => {
 };
 
 /**
- * The GitLab host of the target remote, for `glab api --hostname`, or null
- * for gitlab.com or a remote whose host cannot be read.
+ * The GitLab host and project of the target remote, both from its one URL,
+ * for every GitLab call a run makes: `glab api --hostname HOST`, gitlab.com
+ * included, on `projects/<project>`. When either cannot be named exactly, it
+ * says why and no call is made, because glab would otherwise choose a host
+ * itself, from the checkout it runs in or from its environment.
  */
-const gitLabHostnameForTargetRef = (
+const gitLabRemoteForTargetRef = (
   repositoryPath: string,
   targetRef: string
-): string | null => {
-  const urlOf = (name: string): string =>
-    runGit(repositoryPath, [
-      "config",
-      "--get",
-      `remote.${name}.url`,
-    ]).stdout.trim();
-  // The same remote gitLabProjectForTargetRef reads the project from.
-  const remote = targetRemoteForRef(repositoryPath, targetRef);
-  const urls = remote
-    ? [urlOf(remote)]
-    : runGit(repositoryPath, ["remote"])
-        .stdout.split("\n")
-        .filter(Boolean)
-        .map(urlOf)
-        .filter((url) => url.toLowerCase().includes("gitlab"));
-  const host = urls.length === 1 && urls[0] ? hostFromRemoteUrl(urls[0]) : null;
-  return host && host.toLowerCase() !== "gitlab.com" ? host : null;
+): { hostname: string; project: string } | { failure: string } => {
+  const target = targetRemoteUrl(repositoryPath, targetRef);
+  if ("failure" in target) {
+    return target;
+  }
+  const host = hostFromRemoteUrl(target.url);
+  const project = projectPathFromRemoteUrl(target.url);
+  if (!(host && isGitLabHostname(host))) {
+    return {
+      failure: `the target remote ${target.remote} names no GitLab host in its URL`,
+    };
+  }
+  return project
+    ? { hostname: host, project }
+    : {
+        failure: `the target remote ${target.remote} names no GitLab project in its URL`,
+      };
 };
 
 const currentTargetRevision = (lease: LoopLease): string => {
@@ -1943,8 +1965,8 @@ export {
   effectiveShipmentScopeFrozenAt,
   exactWorktreeLease,
   forgetLeaseSession,
-  gitLabHostnameForTargetRef,
   gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   HELD_UNITS_DIRECTORY,
   MISSING_OPENING_REMOTE_INVENTORY_BLOCKER,
   MISSING_REMOTE_RECONCILIATION_BLOCKER,

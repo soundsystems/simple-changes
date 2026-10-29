@@ -103,6 +103,17 @@ export interface RemoteInventoryPages {
  */
 export const BRANCH_LISTING_REQUIRES_TOTAL = true;
 
+const GITLAB_HOSTNAME =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/u;
+
+/**
+ * Whether a host name is one every GitLab call can name with `glab api
+ * --hostname`: DNS labels of letters, digits, and inner hyphens, joined by
+ * dots. Nothing else is passed, so no value can read as another option.
+ */
+export const isGitLabHostname = (hostname: string): boolean =>
+  GITLAB_HOSTNAME.test(hostname);
+
 export interface RemoteInventoryDecisions {
   deletedBranches: Array<{
     evidence: string[];

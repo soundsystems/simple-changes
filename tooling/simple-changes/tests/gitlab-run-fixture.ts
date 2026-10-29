@@ -72,6 +72,7 @@ export const pagesFrom = (
   fetchGitLabRemoteInventory(
     {
       confirmAbsent,
+      hostname: "gitlab.com",
       output: "unused.json",
       project: "group/project",
       targetBranch: "main",

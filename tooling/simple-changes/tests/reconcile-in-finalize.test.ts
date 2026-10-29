@@ -14,6 +14,7 @@ import {
   startLoop,
   verifyLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { gitLabRemoteForTargetRef } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import {
   type FinalRemoteInventory,
   reconcileRemoteBranchesFromPages,
@@ -53,7 +54,12 @@ import {
   supplied,
   treeEntry,
 } from "./gitlab-run-fixture.ts";
-import { git, type TestRepository, writeFixture } from "./helpers.ts";
+import {
+  createTestRepository,
+  git,
+  type TestRepository,
+  writeFixture,
+} from "./helpers.ts";
 
 setDefaultTimeout(180_000);
 
@@ -121,7 +127,12 @@ describe("finalize records the final remote-branch reconciliation", () => {
     const calls = fake.calls();
     expect(calls.length).toBeGreaterThan(0);
     for (const call of calls) {
-      expect(call.args.slice(0, 2)).toEqual(["api", "--include"]);
+      expect(call.args.slice(0, 4)).toEqual([
+        "api",
+        "--hostname",
+        "gitlab.com",
+        "--include",
+      ]);
       for (const forbidden of [
         "-X",
         "--method",
@@ -270,8 +281,9 @@ describe("finalize records the final remote-branch reconciliation", () => {
     const next = finalized.receipt.remoteReconciliation?.next;
     expect(next?.summary).toContain("Nothing needs resuming");
     expect(next?.command).toContain("gitlab-remote-inventory.ts");
+    // The host is named even for gitlab.com.
     expect(next?.command).toContain(
-      "--project group/project --target-branch main"
+      "--hostname gitlab.com --project group/project --target-branch main"
     );
     expect(next?.command).not.toContain("loop start");
   });
@@ -1008,6 +1020,146 @@ describe("when finalize reads GitLab, and when it does not", () => {
     }
   });
 
+  test("23a. every call names the target's own host, gitlab.com included, from another GitLab's checkout or with GITLAB_HOST set", async () => {
+    // Another GitLab holds the same project path and target head, and has
+    // already deleted release/1, so its listing would bind and read as
+    // complete cleanup. The target's gitlab.com still has the branch.
+    const other = createTestRepository();
+    repositories.push(other);
+    git(other.root, [
+      "remote",
+      "add",
+      "origin",
+      "git@gitlab.example.com:group/project.git",
+    ]);
+    const finalizeAcrossHosts = async (
+      vector: "checkout" | "environment"
+    ): Promise<void> => {
+      const run = await shipRun();
+      const gone = run.finalState();
+      const fake = installFakeGlab(run.base, {
+        ...gone,
+        branches: [...gone.branches, branchRow("release/1", run.releaseHead)],
+        hosts: { "gitlab.example.com": { branches: gone.branches } },
+      });
+      const finalized = runCli(
+        vector === "checkout" ? other.root : run.root,
+        [
+          "loop",
+          "finalize",
+          "--repo",
+          run.root,
+          "--run-id",
+          run.runId,
+          "--agent-id",
+          "controller",
+          "--reason",
+          "Shipped release/1.",
+          "--json",
+        ],
+        {
+          PATH: `${fake.bin}:${process.env.PATH}`,
+          ...(vector === "environment"
+            ? { GITLAB_HOST: "gitlab.example.com" }
+            : {}),
+        }
+      );
+      expect(finalized.stderr).toBe("");
+      const result = JSON.parse(finalized.stdout) as ReturnType<
+        typeof finalizeLoop
+      >;
+      expect(fake.calls().length).toBeGreaterThan(0);
+      for (const call of fake.calls()) {
+        expect(call.host).toBe("gitlab.com");
+        expect(call.args.slice(0, 4)).toEqual([
+          "api",
+          "--hostname",
+          "gitlab.com",
+          "--include",
+        ]);
+        // glab runs in the target's own checkout, without the variables
+        // that would point it at another host.
+        expect(call.cwd).toBe(run.root);
+        expect(call.hostEnvironment).toBe("");
+      }
+      expect(result.receipt.remoteReconciliation?.result).toBe("recorded");
+      expect(result.receipt.cleanupStatus).toBe("pending");
+      expect(
+        result.receipt.remoteBranches?.pending.map((item) => item.name)
+      ).toEqual(["release/1"]);
+    };
+    await finalizeAcrossHosts("checkout");
+    await finalizeAcrossHosts("environment");
+  });
+
+  test("23b. a target remote whose host cannot be named refuses before any call", async () => {
+    // The project path reads, but no host does: glab would pick one itself.
+    const hostless = await shipRun({ remoteUrl: "gitlab:group/project.git" });
+    const fake = installFakeGlab(hostless.base, hostless.finalState());
+    const refused = cliFinalize(hostless, fake.bin);
+    expect(fake.calls()).toEqual([]);
+    expect(refused.exitCode).toBe(5);
+    const record = finalizationRecord(hostless.root, hostless.runId);
+    expect(record.value.receipt.remoteReconciliation).toMatchObject({
+      failure: { kind: "provider-unavailable" },
+      result: "failed",
+    });
+    expect(
+      record.value.receipt.remoteReconciliation?.failure?.detail
+    ).toContain("names no GitLab host");
+  });
+
+  test("23c. host and project come from the remote the target tracks, else the only GitLab remote, from whole answers", () => {
+    const fixture = createTestRepository();
+    repositories.push(fixture);
+    const { root } = fixture;
+    git(root, ["remote", "add", "origin", "git@gitlab.com:group/project.git"]);
+    git(root, [
+      "remote",
+      "add",
+      "mirror",
+      "https://gitlab.example.com/group/project.git",
+    ]);
+    // A target that tracks no remote, with two GitLab remotes: ambiguous.
+    expect(gitLabRemoteForTargetRef(root, "main")).toEqual({
+      failure: "target main tracks no remote, and 2 remotes name GitLab",
+    });
+    // A target that tracks a remote names that remote's own host.
+    for (const remote of ["origin", "mirror"]) {
+      git(root, ["update-ref", `refs/remotes/${remote}/main`, "HEAD"]);
+    }
+    expect(gitLabRemoteForTargetRef(root, "mirror/main")).toEqual({
+      hostname: "gitlab.example.com",
+      project: "group/project",
+    });
+    expect(gitLabRemoteForTargetRef(root, "refs/remotes/origin/main")).toEqual({
+      hostname: "gitlab.com",
+      project: "group/project",
+    });
+    // A configuration answer lost twice refuses instead of guessing.
+    const core = JSON.stringify(
+      fileURLToPath(
+        new URL(
+          "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts",
+          import.meta.url
+        )
+      )
+    );
+    const { reply } = runWithFakeGit(
+      {
+        body: `import { gitLabRemoteForTargetRef } from ${core};
+console.log(JSON.stringify(gitLabRemoteForTargetRef(${JSON.stringify(root)}, "origin/main")));
+`,
+        flag: "--list",
+        lost: 2,
+      },
+      (cleanup) => cleanups.push(cleanup)
+    );
+    expect((reply as { failure?: string }).failure).toContain(
+      "the target remote could not be read"
+    );
+  });
+
   test("24. reconcile-remote-branches --fetch records, names the decisions file, and a later finalize finds it unchanged", async () => {
     const run = await docsRun();
     const fake = installFakeGlab(run.base, run.finalState());
@@ -1213,6 +1365,7 @@ describe("30. last heads and pins in the report (R2-2, R3-1)", () => {
         const pages = fetchGitLabRemoteInventory(
           {
             confirmAbsent: run.openingNames,
+            hostname: "gitlab.com",
             output: "unused.json",
             project: "group/project",
             targetBranch: "main",

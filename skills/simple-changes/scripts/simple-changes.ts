@@ -129,8 +129,7 @@ import {
 import {
   controllerLifecycle,
   currentTargetRevision,
-  gitLabHostnameForTargetRef,
-  gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   REMOTE_RECONCILIATION_MODES,
   targetBranchForRef,
   targetUsesGitLab,
@@ -4554,7 +4553,10 @@ const gatherFinalRemotePages = (
     if (options.finalRemotePagesPath) {
       pages = readJsonFile(options.finalRemotePagesPath);
     } else {
-      const project = gitLabProjectForTargetRef(
+      // Host and project come from the target remote's one URL, and glab
+      // runs in the target's own checkout, so no other checkout or
+      // environment can choose them.
+      const target = gitLabRemoteForTargetRef(
         lease.primaryCheckout,
         lease.targetRef
       );
@@ -4562,28 +4564,25 @@ const gatherFinalRemotePages = (
         lease.primaryCheckout,
         lease.targetRef
       );
-      if (!(project && targetBranch)) {
+      if ("failure" in target || !targetBranch) {
         return {
           failure: reconciliationFailure(
             "provider-unavailable",
-            `the target ${lease.targetRef} names no GitLab project and branch`
+            `${"failure" in target ? target.failure : `the target ${lease.targetRef} names no GitLab branch`}, so no GitLab call was made`
           ),
           kind: "failed",
           source,
         };
       }
-      const hostname = gitLabHostnameForTargetRef(
-        lease.primaryCheckout,
-        lease.targetRef
-      );
       pages = fetchGitLabRemoteInventory({
         confirmAbsent:
           lease.openingRemoteInventory?.branches.map((branch) => branch.name) ??
           [],
-        ...(hostname ? { hostname } : {}),
+        hostname: target.hostname,
         output: "-",
-        project,
+        project: target.project,
         targetBranch,
+        workingDirectory: lease.primaryCheckout,
       });
     }
   } catch (error) {

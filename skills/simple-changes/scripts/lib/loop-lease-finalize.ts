@@ -42,8 +42,7 @@ import {
   currentTargetRevision,
   effectiveShipmentScopeFrozenAt,
   forgetLeaseSession,
-  gitLabHostnameForTargetRef,
-  gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   loopLeasePath,
   loopManifestDigest,
   MISSING_REMOTE_RECONCILIATION_BLOCKER,
@@ -3157,21 +3156,20 @@ const closedRunRemoteNext = (
   lease: LoopLease,
   failure: RemoteReconciliationFailure
 ): { command: string | null; summary: string } => {
-  let project: string | null = null;
+  let target: { hostname: string; project: string } | null = null;
   let branch: string | null = null;
-  let hostname: string | null = null;
   try {
-    project = gitLabProjectForTargetRef(lease.primaryCheckout, lease.targetRef);
-    branch = targetBranchForRef(lease.primaryCheckout, lease.targetRef);
-    hostname = gitLabHostnameForTargetRef(
+    const remote = gitLabRemoteForTargetRef(
       lease.primaryCheckout,
       lease.targetRef
     );
+    target = "failure" in remote ? null : remote;
+    branch = targetBranchForRef(lease.primaryCheckout, lease.targetRef);
   } catch {
     // The command keeps its placeholders.
   }
   return {
-    command: `bun ${commandWord(resolve(SKILL_DIRECTORY, "scripts/adapters/gitlab-remote-inventory.ts"))} --project ${project ? commandWord(project) : "<project>"} --target-branch ${branch ? commandWord(branch) : "<branch>"}${hostname ? ` --hostname ${commandWord(hostname)}` : ""} --output <opening-pages.json>`,
+    command: `bun ${commandWord(resolve(SKILL_DIRECTORY, "scripts/adapters/gitlab-remote-inventory.ts"))} --hostname ${target ? commandWord(target.hostname) : "<host>"} --project ${target ? commandWord(target.project) : "<project>"} --target-branch ${branch ? commandWord(branch) : "<branch>"} --output <opening-pages.json>`,
     summary: `The run closed. Finalize could not refresh the remote-branch reconciliation (${failure.detail}), so cleanup stays pending on the receipt recorded at ${lease.remoteBranchReconciliation?.observedAt ?? "an earlier time"}. Nothing needs resuming: the next Ship, Integrate, or Reconcile run on this repository records a fresh reconciliation when it finalizes. To check sooner, fetch an opening inventory and start a Reconcile run: \`remote-inventory build\`, then \`loop start --mode reconcile --opening-remote-inventory <file>\`.`,
   };
 };

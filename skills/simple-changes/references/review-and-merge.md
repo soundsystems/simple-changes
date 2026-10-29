@@ -112,7 +112,11 @@ repairs it.
 The ledger root, each attestation, each completion, and each review attempt
 may carry an `extensions` object for fields a newer Simple Changes adds. A
 reader accepts any members in it without interpreting them, every write keeps
-them byte for byte, and a new ledger has none. A ledger holding extensions
+them byte for byte, and a new ledger has none. The one member this runtime
+reads and writes is the root's `capDecisions` ([review rounds](#review-rounds)):
+it only appends decisions there, at the end of a proposal's list, and keeps
+each recorded one exactly under its proposal at its position, and every other
+member exactly. A ledger holding extensions
 spelled otherwise than Simple Changes writes JSON (a number, string escape,
 key order, repeated key, or a byte that is not valid UTF-8), for example after
 a hand edit, reads as malformed, since no write could keep them exactly; one
@@ -122,7 +126,8 @@ a reader that ignores it can only be stricter, never looser, the way findings
 without `severities` still escalate. A field that could loosen a gate goes
 outside `extensions`: a runtime that does not know it reads the ledger as
 malformed and says a newer Simple Changes may have written it, so update that
-runtime. Runtimes before 0.32.0 reject `extensions` too.
+runtime. Runtimes before 0.32.0 reject `extensions` too, so they read a
+ledger holding a round-cap decision as malformed.
 
 - **Attestation.** Authors attest every commit, and replays link rewritten
   commits to their sources ([ledger steps](change-requests.md#review-ledger-steps)).
@@ -224,20 +229,106 @@ Run review as a loop at the exact head, rounds counted per proposal:
   protect (what must never break), and what they touched. Before merge, run
   one full-range review at the final head. A clean review counts only for the
   head it read.
-- Tell the reviewer which findings the user deferred or accepted, so it does
-  not report them again.
+- Tell the reviewer which findings the user deferred or accepted, or a
+  round-cap decision filed as issues, so it does not report them again.
+- Judge each finding against the change's goal: the user's request and the
+  proposal's stated purpose. Findings inside the goal are part of the work:
+  fix them without asking, at any round. Shipping a repair with known bugs in
+  what it repairs defeats the change. The round cap still bounds the loop.
 - `initialize --proposal <id> --head <sha>` reports `reviewer.loop`:
   `consecutiveEscalatingRounds`, `roundsSinceEscalation`, the
   `convergenceCheck` (`due` at `reviewLoop.convergenceRounds`, default 2), and
   the `roundCap` (`reached` at `reviewLoop.roundCap`, default 4), with a
-  `message`. A round is a review with findings, accepted or not, or an
-  accepted clean review, which starts the loop over; failed reviews and clean
-  reviews the gate rejected are no round. When the check is due and those findings sit in one area, stop
-  patching: say whether the approach is the problem and propose an
-  alternative before the next fix. When the cap is reached, stop and ask the
-  user whether to ship with the open findings filed as issues, change the
-  design, or keep reviewing. The runtime counts rounds; judging the area is
-  yours, and neither signal approves or skips a review.
+  `message`. Beside it, `reviewer.capDecision` (`ask` or `decide`),
+  `reviewer.capDecider`, and `reviewer.capDecisions` (the decisions recorded
+  for the proposal, kept as history) say who decides at the cap, and
+  `reviewer.currentCapDecision` whether the latest round's decision applies
+  now. A round is a review with
+  findings, accepted or not, or an accepted clean review, which starts the
+  loop over; failed reviews and clean reviews the gate rejected are no round.
+  When the check is due and those findings sit in one area, stop patching:
+  say whether the approach is the problem and propose an alternative before
+  the next fix. When the cap is reached, follow the round-cap decision below.
+  The runtime counts rounds; judging the area is yours, and neither signal
+  approves or skips a review.
+
+At the round cap, `review.extensions.capDecision` in the
+[authoring preferences](setup-and-policy.md#authoring-preferences) says who
+decides:
+
+- **`ask`** (the default, also when the setting is absent or unreadable):
+  stop and ask the user whether to ship with the open findings filed as
+  issues, change the design, or keep reviewing.
+- **`decide`**: a fresh agent instance decides by the rubric below. Carry the
+  decision out in the same turn and report it with a one-line override, such
+  as "Fixing all five because they are parser bugs inside this repair; say
+  'ship as-is' to stop." It is never a blocking question.
+
+The decider is `reviewer.capDecider`: an agent instance that wrote none of
+the proposal's commits and is not the run's controller, by the executor
+independence rule above. Resolve `fast-capable` to the target agent's fastest
+model that is still strong at reasoning, and `most-capable` as for reviewers.
+Brief it with the change's goal, the open findings with their severities, a
+summary of the diff, the repository's threat model when it has one, and this
+rubric. It takes the first clause that fits:
+
+1. **Ask the user** (`ask-user`) when the choice would ship with a blocking
+   finding open (`blocking-open`); the fix needs wider scope or new authority
+   (`wider-scope`); a redesign failed at its own job, meaning its new findings
+   are the same kind of bug it was meant to remove (`redesign-failed`); or
+   the decider is not confident (`not-confident`). New, narrower findings
+   with clear fixes after a redesign mean the work is converging: keep
+   fixing.
+2. **Fix** (`fix`, or `redesign` at most once per proposal) when the findings
+   are inside the change's goal (`inside-goal`), or are in-scope correctness
+   bugs whose named root-cause fix fits on the same branch while nothing is
+   pushed yet (`root-cause`).
+3. **Ship with the findings filed as issues** (`ship-with-issues`) only for
+   findings outside the goal (`outside-goal`): out-of-scope edge cases, nits,
+   defects already on the target, or a fix larger than the change itself.
+   File issues only under the authority the run already has to open
+   proposals on that provider; otherwise list them in the report. Then
+   review again with them deferred: approval still needs a clean review.
+
+The controller records the answer with `proposal record-decision --proposal
+<id> --head <sha> --decision-id <uuid> --receipt <decision.json>`, passing
+the run's `--authoring-request`. The receipt holds `decider` (`instance`,
+`session`, `harness`, and `agent`, the model ID that actually ran, as the
+decider reported them), `effort`, `clause`, `outcome`, and `reason`, the one
+line the user reads. The decision answers the proposal's latest round, and
+each round past the cap gets its own. Independence is per instance, as for
+a reviewer: a fresh child in the controller's session qualifies when the
+controller records from that session with `--instance` and the decider names
+a different instance. Nothing is recorded, and a reason code says why, when
+the decider is an author of the head (`decider-is-author`), the recording
+instance or the run's controller (`decider-is-controller`), or cannot be told
+apart from them (`independence-unproven`, as when either side of a shared
+session names no instance); when it reports no harness or model ID
+(`decider-identity-missing`); when `ask` is in force (`cap-decision-ask`) or
+no decider resolves (`decider-unresolved`); when the cap is not reached, the
+head is stale, its coverage is incomplete, or the round is already decided;
+when the latest round read an older head (`stale-round`), as a delayed review
+does: it still counts as a round, but its grades never decide a newer head;
+when it would ship past a blocking or ungraded finding (`blocking-open`); and
+for a second redesign (`redesign-already-chosen`). A retry with the same
+`--decision-id` and receipt records nothing new, and those checks run again:
+while the decision still applies the retry repeats its step, and once the
+setting, a newer head or round, coverage, independence, or the rubric rules
+it out, `currentValidity` says why and `next` says not to carry it out.
+`initialize --proposal <id> --head <sha>` runs the same checks, against that
+head, before `reviewer.loop` gives a decision's step, and reports the verdict
+as `reviewer.currentCapDecision`. A decision they rule out stays recorded as
+history and is never carried out: when a newer head or round is the reason,
+review or decide that first; otherwise its round gets no second decision, so
+ask the user. The result's `disclosure` names a decider that ran in another
+harness, or in the configured harness a model ID other than the configured
+one, compared canonically; a sentinel is the decider's to resolve. The ledger
+keeps it under its root `extensions.capDecisions`, which 0.32.0 and 0.33.0
+keep unread, so they ask the user at the cap as before.
+
+A decision only answers "which direction?". It never grants push, merge,
+deploy, migration, or install authority, never skips or waives a review, and
+never counts as approval. Show it and its reason to the user before merge.
 
 ## Signing reviews and merges
 

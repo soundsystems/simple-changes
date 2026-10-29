@@ -5,7 +5,10 @@ import {
   AUTHORING_QUESTIONS,
   agentListChoices,
   asksReviewQuestions,
+  authoringCapDecisionNoticeQuestion,
   authoringReviewNoticeQuestion,
+  CAP_DECISION_NOTE,
+  capDecisionChoices,
   collectAuthoringAnswers,
   effortChoices,
   loopCheckChoices,
@@ -1333,6 +1336,13 @@ describe("authoring and review questions", () => {
     return { asked, prompter };
   };
 
+  // The round-cap answer the scripted prompter's default records: the
+  // recommended fast decider in the named agent.
+  const decides = (harness: string) => ({
+    capDecider: { effort: "medium", harness, model: "fast-capable" },
+    capDecision: "decide",
+  });
+
   test("asks the review questions in every style with two detected harnesses, even after choosing only the running agent", async () => {
     const runStyle = async (
       setupStyle: "recommended" | "run" | "customize" | "walkthrough"
@@ -1359,21 +1369,26 @@ describe("authoring and review questions", () => {
         runStyle
       )
     );
-    for (const { answer, asked } of runs) {
+    for (const [index, { answer, asked }] of runs.entries()) {
       expect(asked.map(({ question }) => question)).toContain(
         AUTHORING_QUESTIONS.reviewer
       );
-      // Every reviewer choice now sets the loop: first effort, R4, R5.
+      // Every reviewer choice now sets the loop: first effort, R4, R5, and
+      // who decides at the cap R5 keeps. With two agents the recommended
+      // decider is the one that is not the author's; with only the running
+      // agent recorded, it is that agent.
       expect(answer.roles.review).toEqual({
         adversarial: false,
         effort: "high",
         escalateOnFindings: "xhigh",
+        extensions: decides(index < 2 ? "beta-agent" : "alpha-agent"),
         harness: "running",
       });
-      expect(asked.map(({ question }) => question).slice(-3)).toEqual([
+      expect(asked.map(({ question }) => question).slice(-4)).toEqual([
         AUTHORING_QUESTIONS.reviewEffort,
         AUTHORING_QUESTIONS.escalation,
         AUTHORING_QUESTIONS.loopChecks,
+        AUTHORING_QUESTIONS.capDecision,
       ]);
     }
     // "Only the agent running now" records one harness, so option 1 is gone.
@@ -1622,6 +1637,7 @@ describe("authoring and review questions", () => {
       AUTHORING_QUESTIONS.reviewEffort,
       AUTHORING_QUESTIONS.escalation,
       AUTHORING_QUESTIONS.loopChecks,
+      AUTHORING_QUESTIONS.capDecision,
     ]);
     // R5 is worded for the findings R4 chose to escalate on.
     expect(loopCheckChoices("any")[0]?.description).toStartWith(
@@ -1636,6 +1652,7 @@ describe("authoring and review questions", () => {
       adversarial: true,
       effort: "high",
       escalateOnFindings: "xhigh",
+      extensions: decides("beta-agent"),
       harness: "beta-agent",
       reviewLoop: { escalateOn: "any" },
     });
@@ -1645,6 +1662,7 @@ describe("authoring and review questions", () => {
       "xhigh",
       "same",
       "recommended",
+      "ask",
     ]);
     const chosen = await collectAuthoringAnswers(
       {
@@ -1660,10 +1678,12 @@ describe("authoring and review questions", () => {
       choices: ["beta-agent", "gamma"],
       question: AUTHORING_QUESTIONS.reviewAgent,
     });
+    // "Ask me every time" records ask, so the question is not asked again.
     expect(chosen.roles.review).toEqual({
       adversarial: true,
       effort: "xhigh",
       escalateOnFindings: null,
+      extensions: { capDecision: "ask" },
       harness: "gamma",
     });
   });
@@ -1736,6 +1756,7 @@ describe("authoring and review questions", () => {
       adversarial: true,
       effort: "max",
       escalateOnFindings: "xhigh",
+      extensions: decides("alpha-agent"),
       harness: "alpha-agent",
       model: "reviewer-model",
     });
@@ -1781,6 +1802,7 @@ describe("authoring and review questions", () => {
       adversarial: false,
       effort: "high",
       escalateOnFindings: "xhigh",
+      extensions: decides("alpha-agent"),
       harness: "running",
     });
     const exhausted = scripted(
@@ -1842,6 +1864,7 @@ describe("authoring and review questions", () => {
       adversarial: false,
       effort: "high",
       escalateOnFindings: "xhigh",
+      extensions: decides("beta-agent"),
       harness: "running",
     });
   });
@@ -1893,6 +1916,130 @@ describe("authoring and review questions", () => {
     expect(values(notice([], null, true))).toEqual(["different-agent", "any"]);
     expect(notice(["alpha-agent"])?.reason).toContain(
       "Alpha Agent, Beta Agent"
+    );
+  });
+
+  test("the round-cap question follows a kept round cap and recommends by the recorded agents", async () => {
+    // Two agents: another than the author's, by display name.
+    const two = capDecisionChoices({
+      authorHarness: "alpha-agent",
+      definitions,
+      recordedHarnesses: ["alpha-agent", "beta-agent"],
+    });
+    expect(
+      two.map(({ recommended, value }) => ({ recommended, value }))
+    ).toEqual([
+      { recommended: true, value: "decide:beta-agent" },
+      { recommended: false, value: "ask" },
+      { recommended: false, value: "specific" },
+    ]);
+    expect(two[0]?.description).toStartWith(
+      "Beta Agent, a fast model at medium effort, decides"
+    );
+    expect(two[0]?.description).toContain(
+      "least likely to share the author's blind spots"
+    );
+    // One agent: that agent, as a separate instance of what may be the
+    // author's model family.
+    const one = capDecisionChoices({
+      authorHarness: "alpha-agent",
+      definitions,
+      recordedHarnesses: ["alpha-agent"],
+    });
+    expect(one[0]?.value).toBe("decide:alpha-agent");
+    expect(one[0]?.description).toContain(
+      "same model family as the author, which is allowed: a separate instance is independent"
+    );
+    // No agent identified: only ask and a specific model.
+    expect(
+      capDecisionChoices({
+        authorHarness: null,
+        definitions,
+        recordedHarnesses: [],
+      }).map(({ value }) => value)
+    ).toEqual(["ask", "specific"]);
+    // "Never; review until clean" keeps no cap, so the question is skipped.
+    const never = scripted(["any", "high", "xhigh", "never"]);
+    const uncapped = await collectAuthoringAnswers(
+      {
+        definitions,
+        detected: detected("alpha-agent", "beta-agent"),
+        prefill: null,
+        runningHarness: "alpha-agent",
+        setupStyle: "recommended",
+      },
+      never.prompter
+    );
+    expect(never.asked.map(({ question }) => question)).not.toContain(
+      AUTHORING_QUESTIONS.capDecision
+    );
+    expect(uncapped.roles.review).not.toHaveProperty("extensions");
+    // A specific model: the agent, a model ID (a display name is asked
+    // again), and an effort with medium recommended.
+    const presented: string[] = [];
+    const specific = scripted(
+      ["any", "high", "xhigh", "recommended", "specific", "beta-agent", "low"],
+      ["Gamma Model", "model-gamma"]
+    );
+    const answer = await collectAuthoringAnswers(
+      {
+        definitions,
+        detected: detected("alpha-agent", "beta-agent"),
+        prefill: null,
+        runningHarness: "alpha-agent",
+        setupStyle: "recommended",
+      },
+      {
+        ...specific.prompter,
+        present: (message: string) => {
+          presented.push(message);
+        },
+      }
+    );
+    expect(answer.roles.review).toMatchObject({
+      extensions: {
+        capDecider: {
+          effort: "low",
+          harness: "beta-agent",
+          model: "model-gamma",
+        },
+        capDecision: "decide",
+      },
+    });
+    expect(presented).toContain(CAP_DECISION_NOTE);
+    expect(
+      presented.some((message) => message.startsWith("That is not a model ID."))
+    ).toBe(true);
+    const effortQuestion = specific.asked.at(-1);
+    expect(effortQuestion?.question).toBe(AUTHORING_QUESTIONS.capDeciderEffort);
+    expect(CAP_DECISION_NOTE).toBe(
+      "This chooses who makes the call at the round cap. It grants no push, merge, deploy or migration authority and never skips a review. You see the decision and the reason before merge."
+    );
+    // The receipt says who decides.
+    expect(
+      renderAuthoringSummary(answer, definitions)
+        .split("\n")
+        .find((line) => line.startsWith("Independent reviews:"))
+    ).toContain(
+      "has model-gamma at low in Beta Agent decide what to do next when 4 rounds after the first such finding pass without a clean review, then tells you"
+    );
+    // Existing users get the same question while it is pending.
+    const notice = authoringCapDecisionNoticeQuestion({
+      authorHarness: "alpha-agent",
+      definitions,
+      recordedHarnesses: ["alpha-agent", "beta-agent"],
+    });
+    expect(notice).toMatchObject({
+      id: "authoring-cap-decision",
+      question: AUTHORING_QUESTIONS.capDecision,
+    });
+    expect(notice.choices.map(({ value }) => value)).toEqual([
+      "decide:beta-agent",
+      "ask",
+      "specific",
+    ]);
+    expect(notice.reason).toContain(
+      "until you answer, the agent keeps asking you at the cap"
     );
   });
 

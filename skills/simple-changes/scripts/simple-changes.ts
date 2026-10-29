@@ -25,6 +25,7 @@ import {
   authoringPaths,
   changelogsHarnessPrefill,
   detectHarnesses,
+  type HarnessDefinition,
   loadHarnessDefinitions,
   parseAuthoringAnswer,
   parseAuthoringRequest,
@@ -35,6 +36,7 @@ import {
 } from "./lib/authoring.ts";
 import {
   type AuthoringOnboardingContext,
+  authoringCapDecisionNoticeQuestion,
   authoringReviewNoticeQuestion,
 } from "./lib/authoring-onboarding.ts";
 import { auditBranchReplacements } from "./lib/branch-audit.ts";
@@ -223,8 +225,10 @@ import {
   identityReasonHint,
   primaryCheckoutOf,
   type RecordAuthorsResult,
+  type RecordCapDecisionResult,
   type RecordReviewResult,
   type ReviewLedgerResumeState,
+  recordCapDecision,
   recordProposalAuthors,
   recordReviewAttempt,
   resolveReviewer,
@@ -557,6 +561,11 @@ Usage:
   simple-changes proposal record-review --proposal ID --head SHA
     --attempt-id UUID --receipt ATTEMPT_FILE [--authoring-request JSON|@FILE]
     [--wait-lock [--timeout-ms N]] [--json] [--repo PATH]
+  simple-changes proposal record-decision --proposal ID --head SHA
+    --decision-id UUID --receipt DECISION_FILE [--instance ID] [--agent MODEL_ID]
+    [--harness ID | --identity-receipt JSON|@FILE]
+    [--authoring-request JSON|@FILE] [--wait-lock [--timeout-ms N]]
+    [--json] [--repo PATH]
   simple-changes proposal waive-coverage --proposal ID --head SHA
     --authors-digest SHA256 --receipt WAIVER_FILE
     [--wait-lock [--timeout-ms N]] [--json] [--repo PATH]
@@ -671,6 +680,8 @@ interface CliOptions {
   completeIdentity: boolean;
   concurrentWork?: RepoPolicy["concurrentWork"];
   contribution?: "implementation";
+  // proposal record-decision --decision-id: the round-cap decision's UUID.
+  decisionId?: string;
   decisionsPath?: string;
   defaultFinish?: "open-change-request" | "integrate" | "ship";
   detached: boolean;
@@ -865,6 +876,7 @@ const VALUED_OPTIONS = new Set([
   "--worktree",
   // Review ledger: author attest and the proposal ledger subcommands.
   "--attempt-id",
+  "--decision-id",
   "--authors-digest",
   "--commit",
   "--contribution",
@@ -1425,6 +1437,7 @@ const applyHoldValuedOption = (
 const LEDGER_TEXT_OPTIONS: Record<string, keyof CliOptions> = {
   "--attempt-id": "attemptId",
   "--authors-digest": "authorsDigest",
+  "--decision-id": "decisionId",
   "--instance": "instanceId",
   "--proposal": "proposalId",
   "--session": "sessionId",
@@ -2696,6 +2709,30 @@ const describeReviewer = (
   return `Reviewer (${reviewer.mode}${reviewer.adversarial ? ", different author model or agent required" : ""}): ${reviewer.status}, ${target}${reason}${hint ? `\n${hint}` : ""}`;
 };
 
+// Who decides at the round cap, and the decisions recorded for the proposal.
+const describeCapDecision = (status: InitializationStatus): string => {
+  const reviewer = status.reviewer as NonNullable<
+    InitializationStatus["reviewer"]
+  >;
+  const decider = reviewer.capDecider;
+  const setting = decider
+    ? `decide, by ${decider.model} in ${decider.harness} at ${decider.effort} (${decider.origin}${decider.status === "unresolved" ? ", unresolved" : ""})`
+    : "ask the user";
+  // Only the latest round's decision, while the gate passes it, applies;
+  // every other recorded one is history.
+  const current = reviewer.currentCapDecision;
+  const decisions = reviewer.capDecisions.map((decision) => {
+    let verdict = "";
+    if (current?.decisionId === decision.decisionId) {
+      verdict = current.valid
+        ? " (applies now)"
+        : ` (history, not carried out: ${current.reason})`;
+    }
+    return `\nRound-cap decision ${decision.decisionId}: ${decision.outcome} (${decision.clause}) by ${decision.decider.agent} in ${decision.decider.harness}, at ${decision.headRevision}: ${decision.reason}${verdict}`;
+  });
+  return `Round cap: ${setting}.${decisions.join("")}`;
+};
+
 // The authoring preference state: pending questions, a sidecar to repair, and
 // the resolved reviewer the pre-ship brief names.
 const appendAuthoring = (
@@ -2718,20 +2755,24 @@ const appendAuthoring = (
       );
     }
   }
-  const review = status.authoringReviewQuestion;
-  if (review) {
-    lines.push(
-      "",
-      review.question,
-      ...review.choices.map(
-        (choice) =>
-          `- ${choice.label}${choice.recommended && !choice.label.includes("Recommended") ? " (Recommended)" : ""}: ${choice.description}`
-      ),
-      "Record the answer with `simple-changes setup --authoring` (references/onboarding.md)."
-    );
+  for (const review of [
+    status.authoringReviewQuestion,
+    status.authoringCapDecisionQuestion,
+  ]) {
+    if (review) {
+      lines.push(
+        "",
+        review.question,
+        ...review.choices.map(
+          (choice) =>
+            `- ${choice.label}${choice.recommended && !choice.label.includes("Recommended") ? " (Recommended)" : ""}: ${choice.description}`
+        ),
+        "Record the answer with `simple-changes setup --authoring` (references/onboarding.md)."
+      );
+    }
   }
   if (status.reviewer) {
-    lines.push(describeReviewer(status.reviewer));
+    lines.push(describeReviewer(status.reviewer), describeCapDecision(status));
     if (status.reviewer.loop?.message) {
       lines.push(`Review loop: ${status.reviewer.loop.message}`);
     }
@@ -2955,6 +2996,7 @@ const initializationAuthoring = (
   fields: Pick<
     InitializationStatus,
     | "authoring"
+    | "authoringCapDecisionQuestion"
     | "authoringErrors"
     | "authoringFiles"
     | "authoringQuestion"
@@ -2988,9 +3030,31 @@ const initializationAuthoring = (
       // A broken harness data file leaves the notice without the question.
     }
   }
+  if (resolution.capDecisionQuestionPending) {
+    let definitions: HarnessDefinition[] = [];
+    try {
+      definitions = loadHarnessDefinitions();
+    } catch {
+      // A broken harness data file shows ids instead of display names.
+    }
+    questions["authoring-cap-decision"] = authoringCapDecisionNoticeQuestion({
+      authorHarness: resolution.runningHarness,
+      definitions,
+      recordedHarnesses: [
+        ...[
+          resolution.authoringFiles.repository,
+          resolution.authoringFiles.personal,
+        ].flatMap((file) => Object.keys(file.value?.harnesses ?? {})),
+        ...(resolution.runningHarness ? [resolution.runningHarness] : []),
+      ],
+    });
+  }
   return {
     fields: {
       authoring: { effective: resolution.effective, source: resolution.source },
+      // Asked once in each write-capable run while a sidecar keeps a round
+      // cap and records no capDecision; until then the setting is `ask`.
+      authoringCapDecisionQuestion: questions["authoring-cap-decision"] ?? null,
       authoringErrors: resolution.harnessDataError
         ? [resolution.harnessDataError]
         : [],
@@ -3700,6 +3764,11 @@ const renderRecordedReview = (result: RecordReviewResult): string => {
   return `${recorded}\n${now}\n${hint ? `${hint}\n` : ""}${result.disclosure.message ? `Disclosure: ${result.disclosure.message}\n` : ""}`;
 };
 
+const renderCapDecision = (result: RecordCapDecisionResult): string => {
+  const { decision } = result;
+  return `${result.status === "unchanged" ? "Already recorded" : "Recorded"} round-cap decision ${decision.decisionId} for round ${decision.roundAttemptId} at ${decision.headRevision}: ${decision.outcome} (${decision.clause}), by ${decision.decider.agent} in ${decision.decider.harness} at ${decision.effort}.\nReason: ${decision.reason}\nNext: ${result.next}\n${result.disclosure ? `Disclosure: ${result.disclosure}\n` : ""}`;
+};
+
 const renderWaiver = (result: WaiveCoverageResult): string =>
   `${result.status === "unchanged" ? "Already recorded" : "Recorded"} coverage waiver ${result.waiver.waiverId} by ${result.waiver.approvedBy}, bound to ${result.waiver.authorsDigest}.\n${
     result.covers
@@ -3752,6 +3821,24 @@ const runProposalLedgerCommand = (
       ...lockWaitInput(options),
     });
     writeOutput(result, options.json, renderRecordedReview(result));
+    return;
+  }
+  if (action === "record-decision") {
+    const result = recordCapDecision({
+      decisionId: requireCliOption(options.decisionId, "--decision-id"),
+      head,
+      proposalId,
+      receipt,
+      repositoryPath: options.repo,
+      ...(options.agentName === undefined ? {} : { agent: options.agentName }),
+      ...(options.instanceId === undefined
+        ? {}
+        : { instance: options.instanceId }),
+      ...executingIdentityOptions(options),
+      ...(request === undefined ? {} : { request }),
+      ...lockWaitInput(options),
+    });
+    writeOutput(result, options.json, renderCapDecision(result));
     return;
   }
   const result = waiveProposalCoverage({
@@ -3920,18 +4007,26 @@ const runReviewerCommand = (options: CliOptions): number => {
 
 const PROPOSAL_LEDGER_ACTIONS = new Set([
   "record-authors",
+  "record-decision",
   "record-review",
   "waive-coverage",
 ]);
+
+// The proposal subcommands that combine the current request with the saved
+// review settings.
+const AUTHORING_REQUEST_ACTIONS = new Set(["record-decision", "record-review"]);
 
 // The audit is a check: its report goes to stdout either way, and a failing
 // body exits with the validation code instead of an error message.
 const runProposalCommand = (options: CliOptions): number => {
   const [action] = options.positional;
   // Checked before any subcommand runs, the audit included.
-  if (options.authoringRequest !== undefined && action !== "record-review") {
+  if (
+    options.authoringRequest !== undefined &&
+    !AUTHORING_REQUEST_ACTIONS.has(action ?? "")
+  ) {
     throw new SimpleChangesError(
-      "--authoring-request applies to proposal record-review only.",
+      "--authoring-request applies to proposal record-review and record-decision only.",
       EXIT_CODES.usage
     );
   }
@@ -3945,7 +4040,7 @@ const runProposalCommand = (options: CliOptions): number => {
   }
   if (options.positional.length !== 1 || action !== "audit") {
     throw new SimpleChangesError(
-      "proposal requires audit, record-authors, record-review, or waive-coverage",
+      "proposal requires audit, record-authors, record-decision, record-review, or waive-coverage",
       EXIT_CODES.usage
     );
   }
@@ -6364,6 +6459,7 @@ const LOCK_WAIT_COMMANDS = new Set([
   "loop record-scope",
   "loop refresh-scope",
   "proposal record-authors",
+  "proposal record-decision",
   "proposal record-review",
   "proposal waive-coverage",
   "worktree release",

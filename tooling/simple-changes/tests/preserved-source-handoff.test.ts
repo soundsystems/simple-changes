@@ -1578,7 +1578,7 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
       expect(readLoopLease(fixture.root)?.shipmentOutcome).toBeUndefined();
     });
 
-    test("finishes with instance evidence, and attaches it to an outcome recorded without", () => {
+    test("finishes with instance evidence, and never attaches it to an outcome recorded without", () => {
       const fixture = fixtureWithSessions();
       const reviewer = reported({ harness: "codex", session: T_R });
       const recorded = recordAs(fixture, reviewer);
@@ -1594,16 +1594,16 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
       ).toThrow("recorded without agent-instance evidence");
       const leasePath = loopLeasePath(fixture.common);
       const before = readFileSync(leasePath, "utf8");
-      const attached = recordAs(fixture, reviewer);
-      expect(attached.recordedAt).toBe(recorded.recordedAt);
-      expect(readFileSync(leasePath, "utf8")).toBe(before);
-      expect(JSON.parse(readFileSync(path, "utf8")).recording).toBe(
-        "attached-later"
+      expect(() => recordAs(fixture, reviewer)).toThrow(
+        "agent-instance evidence is never attached afterwards"
       );
-      // An identical retry changes nothing; another identity refuses.
-      const attachedRecord = readFileSync(path, "utf8");
+      expect(readFileSync(leasePath, "utf8")).toBe(before);
+      expect(existsSync(path)).toBe(false);
+      // With the record restored, an identical retry changes nothing and
+      // another identity refuses.
+      writeFileSync(path, written);
       recordAs(fixture, reviewer);
-      expect(readFileSync(path, "utf8")).toBe(attachedRecord);
+      expect(readFileSync(path, "utf8")).toBe(written);
       expect(() =>
         recordAs(fixture, reported({ harness: "codex", session: "thread-x" }))
       ).toThrow("already exists");

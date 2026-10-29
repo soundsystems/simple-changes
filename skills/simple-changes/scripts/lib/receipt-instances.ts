@@ -454,7 +454,11 @@ export interface PreservedSourceInstancesRecord {
   kind: "preserved-source-instances";
   outcomeDigest: string;
   recordedAt: string;
-  recording: "with-outcome" | "attached-later";
+  /**
+   * Always `with-outcome`: written with the outcome it binds, by the
+   * controller that recorded it. Evidence is never attached afterwards.
+   */
+  recording: "with-outcome";
   runId: string;
   schemaVersion: 1;
   units: PreservedSourceInstanceUnit[];
@@ -507,7 +511,6 @@ export const preservedSourceInstancesRecord = (input: {
   entries: readonly PreservedSourceEntry[];
   outcomeDigest: string;
   recordedAt: string;
-  recording: "with-outcome" | "attached-later";
   reviewers: ReadonlyMap<string, RuntimeIdentity>;
   runId: string;
 }): PreservedSourceInstancesRecord =>
@@ -528,7 +531,7 @@ export const preservedSourceInstancesRecord = (input: {
     kind: "preserved-source-instances",
     outcomeDigest: input.outcomeDigest,
     recordedAt: input.recordedAt,
-    recording: input.recording,
+    recording: "with-outcome",
     runId: input.runId,
     schemaVersion: 1,
     units: input.entries.map(({ entry, evidence }) => ({

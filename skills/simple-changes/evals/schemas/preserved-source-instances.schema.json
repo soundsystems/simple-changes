@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://simple-changes.dev/schemas/preserved-source-instances.schema.json",
   "title": "Simple Changes preserved-source instance record",
-  "description": "The agent-instance evidence for one recorded shipment outcome's preserved-source overrides and handoffs: each reviewer's identity as the controller relayed it, and the identity of the controller that recorded the outcome. It is kept under the state directory's preserved-source-instances/<run-id>/<outcome digest>.json, written once with the outcome (or attached later to an outcome a runtime before 0.34.0 recorded) and never rewritten. Completion compares the reviewers with the recording controller and the live authors. It is a new file, outside the outcome digest, so older runtimes never open it.",
+  "description": "The agent-instance evidence for one recorded shipment outcome's preserved-source overrides and handoffs: each reviewer's identity as the controller relayed it, and the identity of the controller that recorded the outcome. It is kept under the state directory's preserved-source-instances/<run-id>/<outcome digest>.json, written once, create-only, with the outcome and by the controller that records it, and never rewritten; evidence is never attached to an outcome recorded without it. Completion compares the reviewers with the recording controller and the live authors. It is a new file, outside the outcome digest, so older runtimes never open it.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -31,7 +31,7 @@
       "pattern": "^[0-9a-f]{64}$"
     },
     "recording": {
-      "enum": ["with-outcome", "attached-later"]
+      "const": "with-outcome"
     },
     "recordedAt": {
       "type": "string",

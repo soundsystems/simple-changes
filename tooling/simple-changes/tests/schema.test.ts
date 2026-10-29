@@ -1171,6 +1171,14 @@ describe("receipt instance records", () => {
         units: [],
       })
     ).toThrow();
+    // Evidence is only ever written with its outcome, never attached later.
+    expect(() =>
+      validateSchema("preserved-source-instances", {
+        ...preserved(),
+        recording: "attached-later",
+      })
+    ).toThrow();
+    expect(() => validateSchema("preserved-source-instances", null)).toThrow();
   });
 
   test("reuse the review ledger's identity without offering the ledger as a kind", () => {

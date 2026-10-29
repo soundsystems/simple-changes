@@ -8,6 +8,7 @@ import {
 } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -1175,7 +1176,7 @@ describe("loop record-outcome with a preserved-source override", () => {
       ).toBe(lease);
     });
 
-    test("attaches evidence to an outcome recorded without it, keeping its time and approval", () => {
+    test("an outcome recorded without instance evidence is never attached to; a new approval records it again", () => {
       const fixture = equivalentFixture(S_A);
       const approvedAt = Date.parse(
         fixture.outcome(true).units[0]?.preservedSourceOverride?.approvedAt ??
@@ -1186,34 +1187,71 @@ describe("loop record-outcome with a preserved-source override", () => {
       const recorded = record(fixture);
       // On disk this is what 0.33.0 records.
       rmSync(instancesPath(fixture));
+      const legacy = `${UNPROVEN}: the shipment outcome of ${fixture.lease.runId} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it`;
       expect(() =>
         endLoop(fixture.root, fixture.lease.runId, "controller")
-      ).toThrow(
-        `${UNPROVEN}: the shipment outcome of ${fixture.lease.runId} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it`
-      );
+      ).toThrow(legacy);
+      expect(() =>
+        endLoop(fixture.root, fixture.lease.runId, "controller")
+      ).toThrow("get a new review and approval, then record the outcome again");
       expectPreserved(fixture);
       const leasePath = loopLeasePath(
         captureInventory(fixture.root).repository.commonGitDirectory
       );
       const before = readFileSync(leasePath, "utf8");
-      // More than an hour after the approval, within an hour of recording:
-      // the window is judged at the recorded time, so no new approval.
-      setSystemTime(new Date(approvedAt + 75 * 60_000));
-      const attached = record(fixture);
-      expect(attached.recordedAt).toBe(recorded.recordedAt);
-      expect(attached.receiptDigest).toBe(recorded.receiptDigest);
+      // The identical receipt, from the same session and within the
+      // approval window, still cannot attach evidence.
+      expect(exitCodeOf(() => record(fixture))).toBe(5);
+      expect(() => record(fixture)).toThrow(legacy);
       expect(readFileSync(leasePath, "utf8")).toBe(before);
+      expect(
+        existsSync(
+          join(instancesDirectory(fixture), `${recorded.receiptDigest}.json`)
+        )
+      ).toBe(false);
+      // A new approval is a new outcome, recorded with its own evidence.
+      setSystemTime();
+      const input = submitted(
+        fixture,
+        reported({ harness: "codex", session: T_R })
+      );
+      const fresh: ShipmentOutcomeInput = {
+        ...input,
+        units: input.units.map((unit) =>
+          unit.preservedSourceOverride
+            ? {
+                ...unit,
+                preservedSourceOverride: {
+                  ...unit.preservedSourceOverride,
+                  approvalReference: "chat:message-2",
+                  approvedAt: new Date(Date.now() - 500).toISOString(),
+                },
+              }
+            : unit
+        ),
+      };
+      const again = recordShipmentOutcome(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        fresh,
+        {
+          ...fixture.approval,
+          approvalReference: "chat:message-2",
+          controller: { environment: { CLAUDE_CODE_SESSION_ID: S_K } },
+        }
+      );
+      expect(again.receiptDigest).not.toBe(recorded.receiptDigest);
       const instances = JSON.parse(
         readFileSync(instancesPath(fixture), "utf8")
       ) as PreservedSourceInstancesRecord;
-      expect(instances.recording).toBe("attached-later");
-      expect(existsSync(fixture.sidecarPath)).toBe(true);
-      setSystemTime();
+      expect(instances.recording).toBe("with-outcome");
+      expect(instances.outcomeDigest).toBe(again.receiptDigest);
       const finalized = finalizeLoop(
         fixture.root,
         fixture.lease.runId,
         "controller",
-        "Instance evidence attached."
+        "Recorded again with instance evidence."
       );
       expect(finalized.blockers).toEqual([]);
       expectPreserved(fixture);
@@ -1242,7 +1280,7 @@ describe("loop record-outcome with a preserved-source override", () => {
         )
       );
       expect(() => record(fixture, undefined, "controller-2")).toThrow(
-        "manual user approval is missing, stale, or predates independent review"
+        `${UNPROVEN}: the shipment outcome of ${fixture.lease.runId} was recorded without agent-instance evidence`
       );
       expect(readLoopLease(fixture.root)?.shipmentOutcome?.recordedAt).toBe(
         recorded.recordedAt
@@ -1252,6 +1290,156 @@ describe("loop record-outcome with a preserved-source override", () => {
           join(instancesDirectory(fixture), `${recorded.receiptDigest}.json`)
         )
       ).toBe(false);
+    });
+
+    test("no attach after the controller's session restarted under the same agent ID", () => {
+      const S_KA = "session-controller-a";
+      const S_KB = "session-controller-b";
+      const fixture = equivalentFixture(S_A);
+      // Session A records the outcome; on disk this is what 0.33.0 records.
+      const recorded = recordShipmentOutcome(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        submitted(fixture, reported({ harness: "codex", session: T_R })),
+        {
+          ...fixture.approval,
+          controller: { environment: { CLAUDE_CODE_SESSION_ID: S_KA } },
+        }
+      );
+      rmSync(instancesPath(fixture));
+      // Session B repeats an owner command, which refreshes the controller
+      // binding without a handoff.
+      process.env.CLAUDE_CODE_SESSION_ID = S_KB;
+      try {
+        startLoop(fixture.root, "controller", "ship");
+      } finally {
+        Reflect.deleteProperty(process.env, "CLAUDE_CODE_SESSION_ID");
+      }
+      const lease = readLoopLease(fixture.root) as LoopLease;
+      expect(lease.controller?.handoffs ?? []).toEqual([]);
+      const leasePath = loopLeasePath(
+        captureInventory(fixture.root).repository.commonGitDirectory
+      );
+      const before = readFileSync(leasePath, "utf8");
+      // Session B relays session A as the reviewer under another agent ID.
+      const attach = () =>
+        recordShipmentOutcome(
+          fixture.root,
+          fixture.lease.runId,
+          "controller",
+          submitted(
+            fixture,
+            reported({ harness: "claude-code", session: S_KA })
+          ),
+          {
+            ...fixture.approval,
+            controller: { environment: { CLAUDE_CODE_SESSION_ID: S_KB } },
+          }
+        );
+      expect(exitCodeOf(attach)).toBe(5);
+      expect(attach).toThrow(
+        `${UNPROVEN}: the shipment outcome of ${fixture.lease.runId} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it`
+      );
+      expect(attach).toThrow(
+        "Get a new review and approval, then record the outcome again."
+      );
+      expect(readFileSync(leasePath, "utf8")).toBe(before);
+      expect(
+        existsSync(
+          join(instancesDirectory(fixture), `${recorded.receiptDigest}.json`)
+        )
+      ).toBe(false);
+      const result = finalizeLoop(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        "Instance evidence was never recorded."
+      );
+      expect(result.outcome).toBe("relinquished");
+      expect(result.blockers.join(" ")).toContain(UNPROVEN);
+      expectPreserved(fixture);
+    });
+
+    test("an outcome 0.34.0 records keeps comparing its recording controller after a restart", () => {
+      const S_KA = "session-controller-a";
+      const S_KB = "session-controller-b";
+      const fixture = equivalentFixture(S_A);
+      const submit = (session: string) =>
+        recordShipmentOutcome(
+          fixture.root,
+          fixture.lease.runId,
+          "controller",
+          submitted(fixture, reported({ harness: "codex", session: T_R })),
+          {
+            ...fixture.approval,
+            controller: { environment: { CLAUDE_CODE_SESSION_ID: session } },
+          }
+        );
+      submit(S_KA);
+      const path = instancesPath(fixture);
+      const written = readFileSync(path, "utf8");
+      expect(
+        (JSON.parse(written) as PreservedSourceInstancesRecord).controller
+          .identity.session
+      ).toBe(S_KA);
+      process.env.CLAUDE_CODE_SESSION_ID = S_KB;
+      try {
+        startLoop(fixture.root, "controller", "ship");
+      } finally {
+        Reflect.deleteProperty(process.env, "CLAUDE_CODE_SESSION_ID");
+      }
+      // A retry from the restarted session is another controller identity.
+      expect(exitCodeOf(() => submit(S_KB))).toBe(5);
+      expect(() => submit(S_KB)).toThrow("another controller identity");
+      expect(readFileSync(path, "utf8")).toBe(written);
+      const result = finalizeLoop(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        "Recorded with instance evidence before the restart."
+      );
+      expect(result.blockers).toEqual([]);
+      expectPreserved(fixture);
+    });
+
+    test("an instance record path holding any content, JSON null included, is never replaced", () => {
+      const fixture = equivalentFixture(S_A);
+      const { receiptDigest } = splitShipmentOutcomeInput(
+        submitted(fixture, null)
+      );
+      const path = join(instancesDirectory(fixture), `${receiptDigest}.json`);
+      // Before any outcome: a file there is never replaced by the record.
+      mkdirSync(instancesDirectory(fixture), { recursive: true });
+      writeFileSync(path, "null\n");
+      expect(exitCodeOf(() => record(fixture))).toBe(5);
+      expect(() => record(fixture)).toThrow(
+        "already exists and is not a valid record"
+      );
+      expect(readFileSync(path, "utf8")).toBe("null\n");
+      expect(readLoopLease(fixture.root)?.shipmentOutcome).toBeUndefined();
+      // After the outcome: a record turned into null is refused as it
+      // stands, never re-attached with another reviewer.
+      rmSync(path);
+      record(fixture);
+      writeFileSync(path, "null\n");
+      const other = reported({ harness: "codex", session: "thread-other" });
+      expect(exitCodeOf(() => record(fixture, other))).toBe(5);
+      expect(() => record(fixture, other)).toThrow(
+        "already exists and is not a valid record"
+      );
+      expect(readFileSync(path, "utf8")).toBe("null\n");
+      const result = finalizeLoop(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        "The instance record was overwritten."
+      );
+      expect(result.outcome).toBe("relinquished");
+      expect(result.blockers.join(" ")).toContain(
+        "does not match the recorded outcome"
+      );
+      expectPreserved(fixture);
     });
   });
 });

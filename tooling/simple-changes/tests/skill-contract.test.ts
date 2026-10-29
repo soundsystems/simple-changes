@@ -1600,10 +1600,13 @@ describe("Simple Changes skill contract", () => {
       "Each unit with an override or a handoff also carries `reviewerInstance`"
     );
     expect(units).toContain(
-      "An outcome recorded with an override or handoff before 0.34.0 has no record and blocks completion until it is attached"
+      "An outcome recorded with an override or handoff before 0.34.0 has no record and blocks completion with `independence-unproven`."
     );
     expect(units).toContain(
-      "That keeps the recorded time and approval and writes only the record; after a controller handoff, record the outcome again instead."
+      "the record is never attached afterwards and the identical receipt refuses: get a new review and approval, then record the outcome again."
+    );
+    expect(units).toContain(
+      "any other content at that path, another identity or an invalid record, refuses and is never replaced."
     );
     expect(units).toContain(
       "an approval given after the review, by someone other than either or the reviewer"

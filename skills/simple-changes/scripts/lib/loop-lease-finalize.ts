@@ -38,11 +38,13 @@ import {
   readImmutableRecoveryEvent,
   readLeaseFromCommonDirectory,
   readReceiptSidecar,
+  readStoredReceiptSidecar,
   recoveryHistoryDirectory,
   removeControllerBinding,
   requiredText,
   requireLease,
   requireOwnedLease,
+  type StoredReceiptSidecar,
   targetBranchForRef,
   targetUsesGitLab,
   withMutationEvidence,
@@ -2003,9 +2005,10 @@ const preservedSourceIssue = (
     : null;
 };
 
-// What the instance record must say, and the step that supplies it.
-const instanceEvidenceMissing = (lease: LoopLease, detail: string): string =>
-  `independence-unproven: ${detail}, so the reviewers of its preserved-source overrides and handoffs cannot be shown to be other agent instances than the controller and the authors. Attach the evidence without asking the user again: run \`simple-changes loop record-outcome --run-id ${lease.runId} --agent-id ${lease.ownerAgentId} --receipt <the identical receipt> --approved-by <user> --approval-reference <reference>\` from the controller's session, adding reviewerInstance (the identity each reviewer reported) to each override or handoff unit; it keeps the recorded time and approval. If the controller changed since the outcome was recorded, record the outcome again instead.`;
+// Why the instance record is missing or unreadable, and the only remedy:
+// evidence is never attached to an outcome recorded without it.
+const instanceEvidenceMissing = (detail: string): string =>
+  `independence-unproven: ${detail}, so the reviewers of its preserved-source overrides and handoffs cannot be shown to be other agent instances than the controller that recorded it and the authors. Nothing shows which controller session or instance recorded it, so the evidence cannot be attached afterwards: get a new review and approval, then record the outcome again.`;
 
 /**
  * Why the agent-instance evidence of the recorded outcome's overrides and
@@ -2024,9 +2027,9 @@ const preservedSourceInstanceBlockers = (
   if (!outcome || entries.length === 0) {
     return [];
   }
-  let stored: unknown;
+  let stored: StoredReceiptSidecar;
   try {
-    stored = readReceiptSidecar(
+    stored = readStoredReceiptSidecar(
       lease.commonGitDirectory,
       PRESERVED_SOURCE_INSTANCES_DIRECTORY,
       lease.runId,
@@ -2035,21 +2038,19 @@ const preservedSourceInstanceBlockers = (
   } catch (error) {
     return [
       instanceEvidenceMissing(
-        lease,
         `the agent-instance record of ${lease.runId}'s outcome cannot be read (${error instanceof Error ? error.message : String(error)})`
       ),
     ];
   }
-  if (stored === null) {
+  if (!stored.present) {
     return [
       instanceEvidenceMissing(
-        lease,
         `the shipment outcome of ${lease.runId} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it`
       ),
     ];
   }
   const bound = boundInstancesRecord(
-    stored,
+    stored.value,
     lease.runId,
     outcome.receiptDigest,
     entries

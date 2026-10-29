@@ -173,17 +173,20 @@ another agent ID refuses (`reviewer-not-independent`); a missing identity,
 one that shows neither instance nor session, or a pair that cannot be
 compared refuses (`independence-unproven`). A claim made with no session
 carries no identity record and stays under the agent-ID rules. The runtime
-writes what it compared once, to
+writes what it compared, its own executing identity included, with the
+outcome and create-only, to
 `<common-git-dir>/simple-changes/preserved-source-instances/<run-id>/<outcome digest>.json`
 (`evals/schemas/preserved-source-instances.schema.json`): a retry that says
-the same writes nothing, and another identity for that outcome refuses.
+the same writes nothing, and any other content at that path, another identity
+or an invalid record, refuses and is never replaced.
 `loop finalize` and `loop end` require that record for the exact outcome and
 recheck the reviewer against the recording controller and the authors as they
 are then; archiving does not. An outcome recorded with an override or handoff
-before 0.34.0 has no record and blocks completion until it is attached: run
-`loop record-outcome` again with the identical receipt plus `reviewerInstance`
-on each such unit. That keeps the recorded time and approval and writes only
-the record; after a controller handoff, record the outcome again instead.
+before 0.34.0 has no record and blocks completion with
+`independence-unproven`. Nothing shows which controller session recorded it,
+since a restarted session keeps its agent ID and rebinds without a handoff, so
+the record is never attached afterwards and the identical receipt refuses:
+get a new review and approval, then record the outcome again.
 Simple Changes 0.33.0 refuses a receipt carrying `reviewerInstance`, and
 finishes an outcome 0.34.0 recorded without rechecking instances.
 

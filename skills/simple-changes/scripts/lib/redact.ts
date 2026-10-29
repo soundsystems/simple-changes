@@ -1,5 +1,5 @@
 const SECRET_PATTERNS = [
-  /\b(?:ghp|github_pat|glpat|xox[baprs]|sk_(?:live|test))_[A-Za-z0-9_-]{8,}\b/gu,
+  /\b(?:(?:ghp|github_pat|sk_(?:live|test))_|(?:glpat|xox[baprs])[_-])[A-Za-z0-9_-]{8,}\b/gu,
   /\b(?:token|password|secret|api[_-]?key)\s*[:=]\s*\S+/giu,
   /\bBearer\s+\S+/giu,
 ] as const;

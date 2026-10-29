@@ -408,7 +408,8 @@ describe("guard IDs", () => {
     const refused = cli([
       "loop",
       "finalize",
-      `--x\n    at ${token} (${scriptsDirectory}/lib/policy.ts:9:9)`,
+      // The frame ends its own line, as a real one does.
+      `--x\n    at ${token} (${scriptsDirectory}/lib/policy.ts:9:9)\n`,
       "--repo",
       repository.root,
     ]);

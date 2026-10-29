@@ -395,13 +395,24 @@ reported errors. The log is no state file: no command reads it but `report
 refusals`, so it never changes what a command decides, and a refusal that
 says nothing was written means no state changed.
 
-- **Never logged:** `preview`, `initialize --mode preview`, any `--dry-run`,
-  the turn-end hook `loop turn-check`, and the commands that only display or
-  validate: `help`, `version`, `status`, `inventory`, `report`,
-  `release-notes`, `validate`, `verify-markdown`, `loop status`, `loop
-  replan-status`, `worktree status`, and `reviewer room`. A read-only guard
-  check such as `loop guard`, `hold check`, or `author coverage` still logs,
-  since a guard firing is what the log counts.
+- **Never logged:** a command that only displays, checks input, or
+  previews never writes, so its refusals are not logged: `preview`,
+  `initialize --mode preview`, any `--dry-run`, the turn-end hook
+  `loop turn-check`, `help`, `--help`, `-h`, `version`, `--version`, `-v`,
+  `status`, `inventory`, `report refusals`, `release-notes`, `validate`,
+  `verify-markdown`, `skill check`, `branch audit`, `negotiate-changelog`,
+  `permissions bundle`, `migration decision`, `proposal audit`,
+  `proposal-signatures`, `release-gate`, `release-delivery`,
+  `validate-changelog-transaction`, `validate-changelog-release-set`,
+  `reviewer room`, `hold status`, `loop status`, `loop replan-status`,
+  `loop emergency status`, `worktree status`, `worktree observe`,
+  `worktree request`, `worktree equivalence`, and `worktree archives`. The
+  command line is read as the parser reads it, so options before the
+  subcommand, an option that takes a value, `--`, or an option the parser
+  refuses never change which command it is.
+- **Guard checks:** these read-only checks still log, since a guard firing
+  is what the log counts: `loop guard`, `loop verify`, `hold check`, and
+  `author coverage`.
 - **Only beside existing state:** the log is written only when
   `.git/simple-changes` already exists as a plain directory, so a repository
   that holds no Simple Changes state, such as one where no loop, review
@@ -412,17 +423,27 @@ says nothing was written means no state changed.
   repository, records nothing. The CLI finds the repository from `.git`
   entries without starting Git, honoring `GIT_CEILING_DIRECTORIES`, and logs
   nothing when `GIT_DIR` or `GIT_COMMON_DIR` is set.
+- **Commands by name only:** `command` holds the registered command and
+  subcommand words; a subcommand that is not registered is recorded as
+  `<command> unknown`, and a command that is not registered as `unknown`,
+  never as typed.
 - **Size:** once the file reaches 512 KiB, the next refusal renames it to
   `refusals.1.jsonl`, replacing the generation before it, so the two stay
   near 1 MiB, about 2,000 to 4,000 entries. Concurrent agents each append
   one line in one write, so lines never interleave, and an append that
-  races a rotation lands in the renamed generation. `report refusals` skips
-  any line that is not a valid entry.
+  races a rotation lands in the renamed generation. One writer at a time
+  rotates, holding a lock that names it; a writer removes only its own lock,
+  or one whose owner process is gone or that is older than any rotation,
+  and only after checking it is still that lock. `report refusals` skips any
+  line that is not a valid entry.
 - **Opt-out:** `"refusalLog": "off"` in the repository's
   `.simple-changes.json` stops the log; absent or `"on"` keeps it. Only the
-  repository's own file decides: personal preferences never do, and a
+  primary checkout's own file decides: personal preferences never do, and a
   `--policy-request` naming it is refused. A policy file that is not a
-  regular file or not JSON also stops it, since it could hold the opt-out.
+  regular file or not JSON also stops it, since it could hold the opt-out,
+  and so does a primary checkout the CLI cannot locate from `.git` entries,
+  as in a bare repository or a linked worktree of a repository whose Git
+  directory is kept apart from its checkout (`git init --separate-git-dir`).
   Runtimes older than 0.34.0 reject a policy that names `refusalLog` as an
   unknown field, because the policy schema is closed, so commit the key only
   after every Simple Changes copy that reads the repository, including
@@ -438,10 +459,13 @@ Each refusal names the rule that refused where it is built, so a count maps
 to one rule below. A usage error, a mistake in the command line rather than
 a guard, counts as `usage` with its `command`. Every other refusal names a
 registered guard ID, and the runtime does not compile while one does not;
-an ID never comes from the message or the stack. An unfinished `loop
-finalize` or `loop end` counts under the blocker its next step addresses,
-or `finalize-incomplete`, and records every blocker kind that stood.
-Several refusal sites may share one ID when they enforce one rule.
+an ID never comes from the message or the stack. A command that refuses by
+its exit code alone, such as an incomplete `author coverage` or a blocked
+`release-tag`, keeps its output and exit code and counts under its own ID.
+An unfinished `loop finalize` or `loop end` counts under the blocker its
+next step addresses, or `finalize-incomplete`, and records every blocker
+kind that stood. Several refusal sites may share one ID when they enforce
+one rule.
 
 | Guard ID | Rule |
 | --- | --- |
@@ -479,6 +503,7 @@ Several refusal sites may share one ID when they enforce one rule.
 | `attest-worktree-still-claimed` | A delegated worktree is attested by the controller only after its claim is released or handed off. |
 | `attest-worktree-unregistered` | `author attest --worktree` names a delegated worktree registered in the run, with a released or handed-off claim and a branch to check. |
 | `audit-event-not-regular` | A recovery audit event is an existing regular file, never a link or special file. |
+| `author-coverage-incomplete` | `author coverage` found a range whose authors are not fully recorded or waived (a returned exit code). |
 | `authoring-answer-invalid` | An authoring answer matches its schema. |
 | `authoring-lock-busy` | One authoring write at a time holds the authoring sidecar lock. |
 | `authoring-repair` | A malformed authoring sidecar sends the round-cap decision to the user until the owner repairs it. |
@@ -709,6 +734,7 @@ Several refusal sites may share one ID when they enforce one rule.
 | `release-set-receipt-version` | A release-set check needs receipt v3 or v4, which echo the release set. |
 | `release-smoke-failed` | A release install records nothing unless its smoke command runs and passes. |
 | `release-status-unsupported` | A receipt has a supported release status. |
+| `release-tag-blocked` | `release-tag` found the release tag blocked, so the deployment it gates does not proceed (a returned exit code). |
 | `release-tag-name-invalid` | A release tag names its version, one tag per release train, unchanged after prepare. |
 | `release-train-mismatch` | A receipt's release-set trains and version line echo the delegated request. |
 | `release-tree-unreadable` | A release install reads the tagged skill tree whole, as regular files only, before it proves the install. |

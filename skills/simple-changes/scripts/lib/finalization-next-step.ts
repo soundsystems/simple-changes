@@ -136,14 +136,33 @@ const PRIORITY: readonly FinalizationBlockerKind[] = [
  */
 export const FINALIZE_INCOMPLETE_GUARD = "finalize-incomplete";
 
+// Each blocker with its kind; a line automatic cleanup reported as one of
+// its errors is a cleanup error, whatever its text.
+const classifiedBlockers = (
+  blockers: readonly string[],
+  cleanupErrors: readonly string[]
+): Array<{ blocker: string; kind: FinalizationBlockerKind }> => {
+  const errors = new Set(cleanupErrors);
+  return blockers.map((blocker) => ({
+    blocker,
+    kind: errors.has(blocker)
+      ? ("cleanup-error" as const)
+      : finalizationBlockerKind(blocker),
+  }));
+};
+
 /**
- * The kinds of `blockers`, each once, in the order the next step takes them;
- * the refusal log records them for an unfinished `loop end`.
+ * The kinds of `blockers`, each once, in the order the next step takes them,
+ * classified as `finalizationNextStep` classifies them; the refusal log
+ * records them for an unfinished finalization or `loop end`.
  */
 export const blockerKindsByPriority = (
-  blockers: readonly string[]
+  blockers: readonly string[],
+  cleanupErrors: readonly string[] = []
 ): FinalizationBlockerKind[] => {
-  const kinds = new Set(blockers.map(finalizationBlockerKind));
+  const kinds = new Set(
+    classifiedBlockers(blockers, cleanupErrors).map(({ kind }) => kind)
+  );
   return PRIORITY.filter((kind) => kinds.has(kind));
 };
 
@@ -413,13 +432,7 @@ export const finalizationNextStep = (
   blockers: readonly string[],
   context: NextStepContext
 ): FinalizationNextStep | null => {
-  const cleanupErrors = new Set(context.cleanupErrors);
-  const classified = blockers.map((blocker) => ({
-    blocker,
-    kind: cleanupErrors.has(blocker)
-      ? ("cleanup-error" as const)
-      : finalizationBlockerKind(blocker),
-  }));
+  const classified = classifiedBlockers(blockers, context.cleanupErrors);
   const [first] = PRIORITY.flatMap((kind) =>
     classified.filter((item) => item.kind === kind)
   );

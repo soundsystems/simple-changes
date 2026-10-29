@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -11,17 +12,12 @@ import {
   renameSync,
   rmdirSync,
   type Stats,
+  unlinkSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { hostname } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EXIT_CODES } from "./errors.ts";
 import { isCommonGitDirectory } from "./git-location.ts";
 import { loopLeasePath } from "./loop-lease-core.ts";
@@ -57,16 +53,18 @@ import { RUN_ID_PATTERN } from "./run-id.ts";
 // Concurrency: each entry is one `write` of one line under 4 KiB to a file
 // opened with O_APPEND, so lines from concurrent writers never interleave.
 // Once the file reaches ROTATE_BYTES, the next writer renames it to
-// `refusals.1.jsonl`, replacing the generation before it, under a lock
-// directory that only rotation takes. A writer that opened the file just before the rename
-// appends to the renamed generation, so no entry is lost or cut, and no
-// writer ever waits.
+// `refusals.1.jsonl`, replacing the generation before it, while it holds the
+// rotation lock, a directory holding its owner's token that only rotation
+// takes, so one writer at a time checks the size and renames. A writer that
+// opened the file just before the rename appends to the renamed generation,
+// so no entry is lost or cut, and no writer ever waits.
 
 /** The current generation of the log, inside the state directory. */
 export const REFUSAL_LOG_FILE = "refusals.jsonl";
 /** The generation before it, replaced at each rotation. */
 export const REFUSAL_LOG_PREVIOUS_FILE = "refusals.1.jsonl";
-const ROTATION_LOCK = "refusals.rotate.lock";
+/** The rotation lock, inside the state directory. */
+export const REFUSAL_ROTATION_LOCK = "refusals.rotate.lock";
 const STATE_DIRECTORY = "simple-changes";
 
 /** The current generation is rotated once it reaches this size. */
@@ -78,15 +76,16 @@ export const REFUSAL_LOG_ROTATE_BYTES = 512 * 1024;
 export const REFUSAL_LOG_MAX_BYTES = 1024 * 1024;
 // Linux keeps one write of this size to an O_APPEND file in one piece.
 const MAX_LINE_BYTES = 4096;
-// A rotation takes one rename; a lock older than this was left by a crash.
-const STALE_ROTATION_LOCK_MS = 10_000;
+// A rotation takes one rename. A lock whose owner on this host is gone was
+// left by a crash; one older than this is taken as abandoned even when its
+// owner cannot be checked, as on another host.
+const STALE_ROTATION_LOCK_MS = 10 * 60 * 1000;
 // `report refusals` reads at most this much of either generation.
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 
 const MAX_PATHS = 8;
 const MAX_PATH_LENGTH = 256;
 const MAX_TEXT_LENGTH = 128;
-const COMMAND_WORD = /^[a-z][a-z-]{0,39}$/u;
 
 /** One line of the log, schema version 1. */
 export interface RefusalEntry {
@@ -139,7 +138,12 @@ export interface RefusalLogLocation {
   /** The checkout's root, which recorded paths are relative to; null when bare. */
   checkout: string | null;
   commonGitDirectory: string;
-  /** The primary checkout, whose `.simple-changes.json` is the policy; null when bare. */
+  /**
+   * The primary checkout, whose `.simple-changes.json` is the policy; null
+   * when it cannot be located from the filesystem, as for a bare repository
+   * or a linked worktree of one whose Git directory is kept apart from its
+   * checkout (`git init --separate-git-dir`).
+   */
   primaryCheckout: string | null;
 }
 
@@ -204,8 +208,11 @@ const commonDirectoryOf = (gitDirectory: string): string | null => {
 };
 
 // The location of the checkout at `root`, whose `.git` entry names
-// `gitDirectory`; a linked worktree's primary checkout is the one whose
-// `.git` directory is the common directory.
+// `gitDirectory`. A checkout whose Git directory is the common directory is
+// the primary one; a linked worktree's primary checkout is found only where
+// its `.git` entry names the common directory, which then sits in it as
+// `.git`. A common directory kept apart from its checkout records no path
+// back to it, so that primary checkout is unknown.
 const checkoutLocation = (
   root: string,
   gitDirectory: string
@@ -217,7 +224,7 @@ const checkoutLocation = (
   let primaryCheckout: string | null = null;
   if (gitDirectory === common) {
     primaryCheckout = root;
-  } else if (basename(common) === ".git") {
+  } else if (markerGitDirectory(dirname(common)) === common) {
     primaryCheckout = dirname(common);
   }
   return { checkout: root, commonGitDirectory: common, primaryCheckout };
@@ -277,14 +284,19 @@ export interface RefusalLogSetting {
  * Reads `refusalLog` from the primary checkout's `.simple-changes.json`
  * alone, leniently, so a policy another runtime wrote still answers: absent,
  * or any value but `"off"`, is on. A policy file that is not a regular file
- * or not JSON could hold the opt-out, so it turns logging off. Personal
- * preferences and a run-only request never decide it.
+ * or not JSON could hold the opt-out, so it turns logging off, and so does a
+ * primary checkout that cannot be located. Personal preferences and a
+ * run-only request never decide it.
  */
 export const refusalLogSetting = (
   primaryCheckout: string | null
 ): RefusalLogSetting => {
   if (primaryCheckout === null) {
-    return { enabled: true, reason: "no primary checkout holds a policy" };
+    return {
+      enabled: false,
+      reason:
+        "the primary checkout, whose .simple-changes.json may turn it off, cannot be located",
+    };
   }
   const path = join(primaryCheckout, ".simple-changes.json");
   const entry = lstatOrNull(path);
@@ -323,22 +335,6 @@ const bounded = (text: string, limit = MAX_TEXT_LENGTH): string =>
   redactSecrets(text)
     .replace(URL_CREDENTIALS_PATTERN, "$1[REDACTED]@")
     .slice(0, limit);
-
-/**
- * The command as recorded: its first word, and for a command with
- * subcommands, the subcommand, each only when it is a plain lowercase word.
- */
-export const refusalCommand = (
-  command: string,
-  subcommand: string | undefined
-): string => {
-  if (!COMMAND_WORD.test(command)) {
-    return "unknown";
-  }
-  return subcommand !== undefined && COMMAND_WORD.test(subcommand)
-    ? `${command} ${subcommand}`
-    : command;
-};
 
 /**
  * Repository-relative forms of `paths`, inside `checkout` only: a path
@@ -389,6 +385,10 @@ const activeRunId = (commonGitDirectory: string): string | null => {
 
 /** What the CLI hands over after it has reported a refusal. */
 export interface RefusalInput {
+  /**
+   * The registered command and subcommand words (`refusal-commands.ts`),
+   * never a word the user typed that is not one.
+   */
   command: string;
   now?: Date;
   /** Paths the command was asked to act on; only repository-relative forms are kept. */
@@ -423,38 +423,164 @@ const serialized = (entry: RefusalEntry): Buffer | null => {
   return null;
 };
 
-const removeLock = (lock: string): void => {
+// ---------------------------------------------------------------------------
+// Rotation
+//
+// The lock is a directory named REFUSAL_ROTATION_LOCK holding one file, its
+// owner's host, process, and a token no other acquisition shares. It is
+// made complete under a name of its own, then renamed into place, and a
+// rename never replaces a directory that holds a file, so it is taken by
+// one writer at a time and never seen empty. It is removed only by moving it
+// to a name of the remover's own, after which the remover reads whose it
+// moved: the holder releasing its own, or a writer clearing one whose owner
+// is gone; any other is moved back. The holder checks it still holds the
+// lock before the size check and again before the rename.
+
+const LOCK_OWNER_FILE = "owner";
+
+interface RotationLockOwner {
+  host: string;
+  pid: number;
+  token: string;
+}
+
+/** Pauses a test can hold the rotation at, to run another writer there. */
+export interface RotationSteps {
+  /** After a writer found the lock held and read its owner. */
+  afterReadingHeldLock?: () => void;
+  /** After the holder checked the size, before it renames. */
+  beforeRename?: () => void;
+}
+
+const readLockOwner = (directory: string): RotationLockOwner | null => {
   try {
-    rmdirSync(lock);
+    const owner = JSON.parse(
+      readFileSync(join(directory, LOCK_OWNER_FILE), "utf8")
+    ) as Partial<RotationLockOwner>;
+    return typeof owner.host === "string" &&
+      typeof owner.pid === "number" &&
+      typeof owner.token === "string"
+      ? (owner as RotationLockOwner)
+      : null;
   } catch {
-    // Another writer removed it, or the next writer will.
+    return null;
   }
 };
 
+const removeLockDirectory = (directory: string): void => {
+  try {
+    unlinkSync(join(directory, LOCK_OWNER_FILE));
+  } catch {
+    // An ownerless directory is removed all the same.
+  }
+  try {
+    rmdirSync(directory);
+  } catch {
+    // Left for no one: nothing reads it.
+  }
+};
+
+// Takes the lock, returning the token that proves it, or null when another
+// writer holds it.
+const acquireRotationLock = (stateDirectory: string): string | null => {
+  const token = randomUUID();
+  const staged = join(stateDirectory, `${REFUSAL_ROTATION_LOCK}.${token}`);
+  try {
+    mkdirSync(staged, { mode: 0o700 });
+    writeFileSync(
+      join(staged, LOCK_OWNER_FILE),
+      JSON.stringify({ host: hostname(), pid: process.pid, token }),
+      { flag: "wx", mode: 0o600 }
+    );
+    renameSync(staged, join(stateDirectory, REFUSAL_ROTATION_LOCK));
+    return token;
+  } catch {
+    removeLockDirectory(staged);
+    return null;
+  }
+};
+
+const holdsRotationLock = (stateDirectory: string, token: string): boolean =>
+  readLockOwner(join(stateDirectory, REFUSAL_ROTATION_LOCK))?.token === token;
+
+// Moves the lock aside and removes it when it is the one `token` names, as
+// read before; a lock another writer took since is moved back.
+const removeRotationLock = (stateDirectory: string, token: string): void => {
+  const lock = join(stateDirectory, REFUSAL_ROTATION_LOCK);
+  const moved = join(
+    stateDirectory,
+    `${REFUSAL_ROTATION_LOCK}.${randomUUID()}`
+  );
+  try {
+    renameSync(lock, moved);
+  } catch {
+    return;
+  }
+  if (readLockOwner(moved)?.token === token) {
+    removeLockDirectory(moved);
+    return;
+  }
+  try {
+    renameSync(moved, lock);
+  } catch {
+    // A third writer took the lock meanwhile; the one moved aside still
+    // names its holder, which finds it no longer holds the lock.
+  }
+};
+
+const processIsGone = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+};
+
+// Whether the held lock was left by a writer that cannot release it: its
+// owner on this host is gone, or it is too old to belong to a rotation.
+const abandoned = (owner: RotationLockOwner, held: Stats): boolean =>
+  Date.now() - held.mtimeMs > STALE_ROTATION_LOCK_MS ||
+  (owner.host === hostname() && processIsGone(owner.pid));
+
 /**
  * Renames a current generation of at least ROTATE_BYTES over the previous
- * one. Only the writer that creates the lock directory rotates; the others
- * go on appending, and a lock left by a crash is removed for the next one.
+ * one. Only the writer that takes the lock rotates; the others go on
+ * appending, and a lock whose owner is gone is cleared for the next one.
  */
-const rotate = (stateDirectory: string): void => {
-  const lock = join(stateDirectory, ROTATION_LOCK);
-  try {
-    mkdirSync(lock, { mode: 0o700 });
-  } catch {
+export const rotateRefusalLog = (
+  stateDirectory: string,
+  steps: RotationSteps = {}
+): void => {
+  const token = acquireRotationLock(stateDirectory);
+  if (token === null) {
+    const lock = join(stateDirectory, REFUSAL_ROTATION_LOCK);
+    const owner = readLockOwner(lock);
     const held = lstatOrNull(lock);
-    if (held && Date.now() - held.mtimeMs > STALE_ROTATION_LOCK_MS) {
-      removeLock(lock);
+    steps.afterReadingHeldLock?.();
+    if (owner && held && abandoned(owner, held)) {
+      removeRotationLock(stateDirectory, owner.token);
     }
     return;
   }
   try {
     const current = join(stateDirectory, REFUSAL_LOG_FILE);
     const entry = lstatOrNull(current);
-    if (entry?.isFile() && entry.size >= REFUSAL_LOG_ROTATE_BYTES) {
+    if (
+      !(
+        holdsRotationLock(stateDirectory, token) &&
+        entry?.isFile() &&
+        entry.size >= REFUSAL_LOG_ROTATE_BYTES
+      )
+    ) {
+      return;
+    }
+    steps.beforeRename?.();
+    if (holdsRotationLock(stateDirectory, token)) {
       renameSync(current, join(stateDirectory, REFUSAL_LOG_PREVIOUS_FILE));
     }
   } finally {
-    removeLock(lock);
+    removeRotationLock(stateDirectory, token);
   }
 };
 
@@ -495,7 +621,10 @@ const appendLine = (
  * Appends one entry for a refusal the CLI already reported. Throws only on
  * an unexpected filesystem failure, which the caller swallows.
  */
-export const recordRefusal = (input: RefusalInput): RefusalRecordOutcome => {
+export const recordRefusal = (
+  input: RefusalInput,
+  steps: RotationSteps = {}
+): RefusalRecordOutcome => {
   const location = locateRefusalLog(input.repository);
   if (location === null) {
     return "no-repository";
@@ -535,7 +664,7 @@ export const recordRefusal = (input: RefusalInput): RefusalRecordOutcome => {
   }
   const path = join(stateDirectory, REFUSAL_LOG_FILE);
   if ((lstatOrNull(path)?.size ?? 0) >= REFUSAL_LOG_ROTATE_BYTES) {
-    rotate(stateDirectory);
+    rotateRefusalLog(stateDirectory, steps);
   }
   return appendLine(path, line);
 };

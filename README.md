@@ -791,10 +791,14 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   absolute paths. It reads the primary checkout's `.simple-changes.json` and
   the active loop's run ID, and never starts Git.
 - Opt out: set `"refusalLog": "off"` in the repository's
-  `.simple-changes.json`, or delete the file at any time.
+  `.simple-changes.json`, or delete the file at any time. Where the primary
+  checkout that holds that file cannot be located from `.git` entries, as
+  in a bare repository, nothing is logged.
 - Enforced by: `recordRefusal` in `refusal-log.ts`, which the CLI calls only
   after it has written the refusal, swallowing every failure, so the output
-  and exit code never change. It runs each kept string through
+  and exit code never change. The guard ID is the one the refusal site
+  registered, never read from the message, and the command is recorded only
+  by its registered words. It runs each kept string through
   `redactSecrets`, drops any path `redactArgv` would redact, writes into its
   directory only when it is already a plain directory, and opens the file
   with `O_NOFOLLOW`, refusing a file with a second link.

@@ -8,18 +8,21 @@ import {
   readFileSync,
   realpathSync,
   rmdirSync,
+  rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn, spawnSync } from "bun";
+import { sleep, spawn, spawnSync } from "bun";
 import {
   EXIT_CODES,
   SimpleChangesError,
 } from "../../../skills/simple-changes/scripts/lib/errors.ts";
 import {
+  blockerKindsByPriority,
   FINALIZATION_BLOCKER_PATTERNS,
   FINALIZE_INCOMPLETE_GUARD,
 } from "../../../skills/simple-changes/scripts/lib/finalization-next-step.ts";
@@ -28,6 +31,11 @@ import {
   parsePolicyRequest,
   withSavedUnaskedSettings,
 } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import {
+  REFUSAL_COMMANDS,
+  refusalCommandLine,
+  scanArguments,
+} from "../../../skills/simple-changes/scripts/lib/refusal-commands.ts";
 import {
   REFUSAL_GUARD_IDS,
   type RefusalGuardId,
@@ -39,10 +47,12 @@ import {
   REFUSAL_LOG_MAX_BYTES,
   REFUSAL_LOG_PREVIOUS_FILE,
   REFUSAL_LOG_ROTATE_BYTES,
+  REFUSAL_ROTATION_LOCK,
   type RefusalEntry,
   readRefusalLog,
   recordRefusal,
   refusalGuard,
+  refusalLogSetting,
 } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import {
@@ -265,10 +275,53 @@ describe("refusal log entries", () => {
       null
     );
   });
+
+  test("a linked worktree whose primary checkout cannot be located logs nothing, since that policy may turn the log off", () => {
+    const repository = createTestRepository();
+    repositories.push(repository);
+    const store = join(repository.base, "store");
+    const primary = join(repository.base, "primary");
+    git(repository.base, [
+      "init",
+      "--quiet",
+      `--separate-git-dir=${store}`,
+      primary,
+    ]);
+    git(primary, ["config", "user.name", "Simple Changes Tests"]);
+    git(primary, ["config", "user.email", "tests@simple-changes.invalid"]);
+    git(primary, ["commit", "--quiet", "--allow-empty", "-m", "Start"]);
+    writeFileSync(
+      join(primary, ".simple-changes.json"),
+      policyText({ refusalLog: "off" })
+    );
+    const linked = join(repository.base, "separate-linked");
+    git(primary, ["worktree", "add", "--quiet", "-b", "linked", linked]);
+    mkdirSync(join(store, "simple-changes"));
+    expect(locateRefusalLog(primary)?.primaryCheckout).toBe(
+      realpathSync(primary)
+    );
+    expect(locateRefusalLog(linked)).toEqual({
+      checkout: realpathSync(linked),
+      commonGitDirectory: realpathSync(store),
+      primaryCheckout: null,
+    });
+    expect(refusalLogSetting(null).enabled).toBe(false);
+    for (const cwd of [linked, primary]) {
+      expect(cli(["loop", "finalize"], { cwd }).exitCode).toBe(
+        EXIT_CODES.usage
+      );
+    }
+    expect(readdirSync(join(store, "simple-changes"))).toEqual([]);
+  });
 });
 
 const GUARD_ID_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u;
 const GUARD_ROW_PATTERN = /^\| `([^`]+)` \| (.+) \|$/gmu;
+const HELP_USAGE_PATTERN =
+  /^ {2}simple-changes ((?:[a-z][a-z-]*)(?: [a-z][a-z-]*){0,2})/gmu;
+const DISPATCH_CASE_PATTERN = /^ {4}case "([^"]+)":/gmu;
+const CODE_SPAN_PATTERN = /`([^`]+)`/gu;
+const WHITESPACE_PATTERN = /\s+/gu;
 
 // The guard table in the reference: each row's ID and rule.
 const guardTable = (): [string, string][] => {
@@ -395,6 +448,24 @@ describe("guard IDs", () => {
       .join("\n");
     const unused = REFUSAL_GUARD_IDS.filter((id) => !text.includes(`"${id}"`));
     expect(unused).toEqual([]);
+  });
+});
+
+describe("finalization blockers", () => {
+  test("a cleanup error counts as cleanup-error beside the blockers ahead of it, as the next step classifies it", () => {
+    const cleanupError = "Could not remove /tmp/checkout: permission denied.";
+    const blockers = [
+      "Record the exact reviewed shipment outcome before finalization.",
+      cleanupError,
+    ];
+    expect(blockerKindsByPriority(blockers, [cleanupError])).toEqual([
+      "outcome-missing",
+      "cleanup-error",
+    ]);
+    expect(blockerKindsByPriority(blockers)).toEqual([
+      "outcome-missing",
+      "other",
+    ]);
   });
 });
 
@@ -528,6 +599,24 @@ describe("size cap", () => {
     return line.repeat(Math.ceil(bytes / line.length));
   };
 
+  // A rotation lock as a writer takes one, owned by `pid` on this host.
+  const rotationLock = (state: string, pid: number): string => {
+    const lock = join(state, REFUSAL_ROTATION_LOCK);
+    mkdirSync(lock);
+    writeFileSync(
+      join(lock, "owner"),
+      JSON.stringify({ host: hostname(), pid, token: `token-${pid}` })
+    );
+    return lock;
+  };
+
+  // The ID of a process that has exited.
+  const exitedPid = (): number => {
+    const child = spawnSync(["true"]);
+    expect(child.exitCode).toBe(0);
+    return child.pid;
+  };
+
   const record = (repository: TestRepository) =>
     recordRefusal({
       command: "loop guard",
@@ -565,23 +654,121 @@ describe("size cap", () => {
     expect(all.at(-1)?.guard).toBe("state-lock-busy");
   });
 
-  test("while another writer rotates, a generation at the hard cap takes no more entries; a stale rotation lock is cleared", () => {
+  test("while another writer rotates, a generation at the hard cap takes no more entries; a lock whose owner is gone is cleared", () => {
     const repository = usedRepository();
     const current = join(repository.state, REFUSAL_LOG_FILE);
     const huge = filler(REFUSAL_LOG_MAX_BYTES);
     writeFileSync(current, huge);
-    const lock = join(repository.state, "refusals.rotate.lock");
-    mkdirSync(lock);
-    expect(record(repository)).toBe("full");
-    expect(readFileSync(current, "utf8")).toBe(huge);
-    // A lock older than any rotation was left by a crash: the writer clears
-    // it, and the next one rotates.
+    // A live writer's lock, held for as long as it takes.
+    const lock = rotationLock(repository.state, process.pid);
     const old = new Date(Date.now() - 60_000);
     utimesSync(lock, old, old);
+    expect(record(repository)).toBe("full");
+    expect(readFileSync(current, "utf8")).toBe(huge);
+    expect(existsSync(lock)).toBe(true);
+    // A lock whose owner process is gone was left by a crash: the writer
+    // clears it, and the next one rotates.
+    rmSync(lock, { recursive: true });
+    rotationLock(repository.state, exitedPid());
     expect(record(repository)).toBe("full");
     expect(existsSync(lock)).toBe(false);
     expect(record(repository)).toBe("recorded");
     expect(logLines(repository.state)).toHaveLength(1);
+    expect(readdirSync(repository.state).sort()).toEqual([
+      REFUSAL_LOG_PREVIOUS_FILE,
+      REFUSAL_LOG_FILE,
+    ]);
+  });
+
+  test("a writer clearing a lock whose owner is gone never removes the lock a later writer took, so no generation is lost", async () => {
+    const repository = usedRepository();
+    const seed = filler(REFUSAL_LOG_ROTATE_BYTES);
+    const seeded = seed.split("\n").filter(Boolean).length;
+    writeFileSync(join(repository.state, REFUSAL_LOG_FILE), seed);
+    rotationLock(repository.state, exitedPid());
+    const signals = join(repository.base, "signals");
+    mkdirSync(signals);
+    const script = join(repository.base, "paused-writer.ts");
+    // A writer that stops at one step of the rotation until told to go on.
+    writeFileSync(
+      script,
+      `import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { SimpleChangesError } from ${JSON.stringify(errorsModule)};
+import { recordRefusal } from ${JSON.stringify(refusalLogModule)};
+const [name, step, repository, signals] = process.argv.slice(2);
+const pause = () => {
+  writeFileSync(join(signals, \`\${name}-paused\`), "");
+  const go = join(signals, \`\${name}-go\`);
+  const deadline = Date.now() + 30_000;
+  while (!existsSync(go) && Date.now() < deadline) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  }
+};
+const outcome = recordRefusal(
+  {
+    command: "loop guard",
+    paths: [],
+    refusal: new SimpleChangesError("x", 5, { guard: "state-lock-busy" }),
+    repository,
+    runId: \`run-\${name}\`,
+    version: "0.0.0",
+  },
+  { [step]: pause }
+);
+if (outcome !== "recorded") throw new Error(outcome);
+`
+    );
+    const paused = (name: string, step: string) =>
+      spawn([process.execPath, script, name, step, repository.root, signals], {
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+    const reached = async (
+      name: string,
+      deadline = Date.now() + 30_000
+    ): Promise<void> => {
+      if (existsSync(join(signals, `${name}-paused`))) {
+        return;
+      }
+      expect(Date.now()).toBeLessThan(deadline);
+      await sleep(10);
+      await reached(name, deadline);
+    };
+    const go = (name: string) => writeFileSync(join(signals, `${name}-go`), "");
+    const plain = (name: string) =>
+      recordRefusal({
+        command: "loop guard",
+        paths: [],
+        refusal: named("state-lock-busy"),
+        repository: repository.root,
+        runId: `run-${name}`,
+        version: "0.0.0",
+      });
+    // a reads the abandoned lock and stops before clearing it.
+    const a = paused("a", "afterReadingHeldLock");
+    await reached("a");
+    // b clears it; c takes a new lock and stops before its rename.
+    expect(plain("b")).toBe("recorded");
+    const c = paused("c", "beforeRename");
+    await reached("c");
+    // a goes on and must leave c's lock; d then finds the lock held.
+    go("a");
+    expect(await a.exited).toBe(0);
+    expect(plain("d")).toBe("recorded");
+    go("c");
+    expect(await c.exited).toBe(0);
+    const { entries: all, skipped } = readRefusalLog(
+      join(repository.root, ".git")
+    );
+    expect(skipped).toBe(0);
+    expect(all).toHaveLength(seeded + 4);
+    expect(
+      all.flatMap((entry) => (entry.runId === null ? [] : [entry.runId])).sort()
+    ).toEqual(["run-a", "run-b", "run-c", "run-d"]);
+    expect(existsSync(join(repository.state, REFUSAL_ROTATION_LOCK))).toBe(
+      false
+    );
   });
 
   test("concurrent writers never interleave or lose a line, across a rotation", async () => {
@@ -706,13 +893,167 @@ describe("read-only commands", () => {
       ],
       ["reviewer", "room", "--would-author", "no-slash"],
       ["loop", "turn-check", "--unknown-option"],
+      // Options before the subcommand, and an option the parser refuses.
+      ["loop", "--json", "turn-check", "--unknown-option"],
+      ["loop", "--repo", repository.root, "status", "--unknown-option"],
       ["status", "--unknown-option"],
       ["report", "everything"],
+      ["worktree", "equivalence"],
+      ["branch", "audit"],
+      ["validate-changelog-transaction"],
     ]) {
       const refused = cli(args, { cwd: repository.root });
       expect(refused.exitCode).not.toBe(0);
     }
     expect(readdirSync(repository.state)).toEqual([]);
+  });
+
+  test("a command that writes still logs with its options reordered, refused, or holding --dry-run as a value", () => {
+    const repository = usedRepository();
+    for (const args of [
+      ["loop", "--json", "finalize", "--unknown-option"],
+      ["loop", "--reason", "--dry-run", "end"],
+      ["loop", "exec", "--agent-id", "a", "--", "git", "push", "--dry-run"],
+      ["loop", "--mode", "turn-check", "start"],
+    ]) {
+      expect(cli(args, { cwd: repository.root }).exitCode).toBe(
+        EXIT_CODES.usage
+      );
+    }
+    expect(entries(repository.state).map((entry) => entry.command)).toEqual([
+      "loop finalize",
+      "loop end",
+      "loop exec",
+      "loop start",
+    ]);
+  });
+
+  test("an unregistered command or subcommand word is recorded as unknown, never as typed", () => {
+    const repository = usedRepository();
+    const word = "abcdefghijklmnopqrstuvwx";
+    expect(cli(["loop", word], { cwd: repository.root }).exitCode).toBe(
+      EXIT_CODES.usage
+    );
+    expect(cli([word], { cwd: repository.root }).exitCode).toBe(
+      EXIT_CODES.usage
+    );
+    expect(cli(["loop"], { cwd: repository.root }).exitCode).toBe(
+      EXIT_CODES.usage
+    );
+    expect(entries(repository.state).map((entry) => entry.command)).toEqual([
+      "loop unknown",
+      "unknown",
+      "loop",
+    ]);
+    expect(logLines(repository.state).join("\n")).not.toContain(word);
+  });
+});
+
+describe("command classification", () => {
+  const helpCommands = (): Set<string> => {
+    const help = cli(["help"]).stdout;
+    const names = new Set<string>();
+    for (const [, words = ""] of help.matchAll(HELP_USAGE_PATTERN)) {
+      const parts = words.split(" ");
+      // The longest registered prefix of the usage line's words.
+      const name = [3, 2, 1]
+        .map((length) => parts.slice(0, length).join(" "))
+        .find((candidate) => candidate in REFUSAL_COMMANDS);
+      names.add(name ?? words);
+    }
+    return names;
+  };
+
+  test("every command help lists, and every command the CLI dispatches, is classified", () => {
+    const listed = helpCommands();
+    const registered = Object.keys(REFUSAL_COMMANDS);
+    const unclassified = [...listed].filter(
+      (name) => !registered.includes(name)
+    );
+    expect(unclassified).toEqual([]);
+    const source = readFileSync(cliPath, "utf8");
+    const dispatch = source.slice(
+      source.indexOf("const dispatchCommand = async"),
+      source.indexOf("const executeCommand = async")
+    );
+    const dispatched = [...dispatch.matchAll(DISPATCH_CASE_PATTERN)].map(
+      ([, name]) => name ?? ""
+    );
+    const topLevel = new Set(registered.map((name) => name.split(" ")[0]));
+    expect(dispatched.filter((name) => !topLevel.has(name))).toEqual([]);
+    expect(
+      [...topLevel].filter((name) => !dispatched.includes(name ?? ""))
+    ).toEqual([]);
+    // Help omits only the aliases of help and version.
+    expect(registered.filter((name) => !listed.has(name)).sort()).toEqual([
+      "--help",
+      "--version",
+      "-h",
+      "-v",
+      "version",
+    ]);
+  });
+
+  test("the reference names every command that never logs and every guard check that does", () => {
+    const reference = readFileSync(referencePath, "utf8");
+    const section = reference.slice(
+      reference.indexOf("## Refusal log"),
+      reference.indexOf("### Guard IDs")
+    );
+    const listItem = (label: string): Set<string> => {
+      const start = section.indexOf(`- **${label}:**`);
+      const item = section.slice(start, section.indexOf("\n- **", start + 1));
+      return new Set(
+        [...item.matchAll(CODE_SPAN_PATTERN)].map(([, name]) =>
+          (name ?? "").replace(WHITESPACE_PATTERN, " ")
+        )
+      );
+    };
+    const of = (kind: string) =>
+      Object.entries(REFUSAL_COMMANDS)
+        .filter(([, value]) => value === kind)
+        .map(([name]) => name)
+        .sort();
+    const never = listItem("Never logged");
+    expect(of("read-only").filter((name) => !never.has(name))).toEqual([]);
+    const checks = listItem("Guard checks");
+    expect([...checks].sort()).toEqual(of("guard-check"));
+  });
+
+  test("the scan reads valued options and -- as the parser does", () => {
+    const valued = new Set(["--repo", "--reason", "--run-id"]);
+    expect(
+      scanArguments(
+        [
+          "--reason",
+          "--dry-run",
+          "end",
+          "--run-id",
+          "run-a",
+          "--",
+          "--dry-run",
+        ],
+        valued
+      )
+    ).toEqual({
+      dryRun: false,
+      mode: undefined,
+      positional: ["end", "--dry-run"],
+      repo: undefined,
+      runId: "run-a",
+    });
+    expect(
+      refusalCommandLine(
+        "loop",
+        scanArguments(["--json", "turn-check"], valued)
+      )
+    ).toEqual({ logged: false, name: "loop turn-check" });
+    expect(
+      refusalCommandLine("report", scanArguments(["anything"], valued))
+    ).toEqual({ logged: false, name: "report unknown" });
+    expect(
+      refusalCommandLine("prune", scanArguments(["--dry-run"], valued))
+    ).toEqual({ logged: false, name: "prune" });
   });
 });
 

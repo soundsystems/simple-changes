@@ -181,15 +181,16 @@ import {
 } from "./lib/ready-work.ts";
 import { parseReviewerInstanceOption } from "./lib/receipt-instances.ts";
 import { redactSecrets } from "./lib/redact.ts";
+import { refusalCommandLine, scanArguments } from "./lib/refusal-commands.ts";
 import {
   isFinalizationGuard,
   type RefusalGuardId,
 } from "./lib/refusal-guards.ts";
 import {
   locateRefusalLog,
+  type RefusalMetadata,
   readRefusalLog,
   recordRefusal,
-  refusalCommand,
   renderRefusalReport,
   summarizeRefusals,
 } from "./lib/refusal-log.ts";
@@ -1973,14 +1974,31 @@ const runPreview = async (options: CliOptions): Promise<void> => {
   writeOutput(plan, options.json, renderPlan(plan));
 };
 
+/**
+ * A refusal a command made by returning its exit code, such as an incomplete
+ * `author coverage`: its output is written and its exit code kept, and the
+ * CLI records it in the refusal log as it records a thrown refusal.
+ */
+interface ReturnedRefusal extends RefusalMetadata {
+  guard: RefusalGuardId;
+}
+
+type CommandResult = number | ReturnedRefusal;
+
+const returnedRefusal = (
+  exitCode: number,
+  guard: RefusalGuardId
+): ReturnedRefusal => ({ blockers: [], exitCode, guard });
+
 // What the refusal log records for a relinquished finalization: the blocker
-// its next step addresses, and every blocker kind that stood.
+// its next step addresses, and every blocker kind that stood, cleanup errors
+// classified as the next step classifies them.
 const relinquishedGuard = (
   result: LoopFinalizationResult
 ): { blockers: string[]; guard: RefusalGuardId } => {
   const kind = result.receipt.nextStep?.kind;
   return {
-    blockers: blockerKindsByPriority(result.blockers),
+    blockers: blockerKindsByPriority(result.blockers, result.cleanup.errors),
     guard:
       kind !== undefined && isFinalizationGuard(kind)
         ? kind
@@ -3669,7 +3687,9 @@ const renderReleaseTag = (receipt: ReleaseTagReceipt): string => {
 
 // Exit 0 for ready, created, already-present, and not-applicable; a blocked
 // tag exits 5 so the deployment it gates cannot proceed by accident.
-const runReleaseTagCommand = async (options: CliOptions): Promise<number> => {
+const runReleaseTagCommand = async (
+  options: CliOptions
+): Promise<CommandResult> => {
   const receipt = await runReleaseTag({
     agentId: requireCliOption(options.agentId, "--agent-id"),
     alreadyLive: options.alreadyLive,
@@ -3689,7 +3709,9 @@ const runReleaseTagCommand = async (options: CliOptions): Promise<number> => {
     tagAutomationAuthorized: options.tagAutomationAuthorized,
   });
   writeOutput(receipt, options.json, renderReleaseTag(receipt));
-  return receipt.status === "blocked" ? EXIT_CODES.unsafe : EXIT_CODES.success;
+  return receipt.status === "blocked"
+    ? returnedRefusal(EXIT_CODES.unsafe, "release-tag-blocked")
+    : EXIT_CODES.success;
 };
 
 const parseSmokeArgv = (text: string): string[] => {
@@ -4074,7 +4096,7 @@ const renderCoverageReport = (report: AuthorCoverage): string => {
 
 // A check, like `proposal audit`: the report goes to stdout either way, and
 // incomplete or unreadable coverage exits with the validation code.
-const runAuthorCoverage = (options: CliOptions): number => {
+const runAuthorCoverage = (options: CliOptions): CommandResult => {
   const report = withReadOnlyGit(() =>
     authorCoverage(
       options.repo,
@@ -4085,7 +4107,7 @@ const runAuthorCoverage = (options: CliOptions): number => {
   writeOutput(report, options.json, renderCoverageReport(report));
   return report.status === "covered"
     ? EXIT_CODES.success
-    : EXIT_CODES.validation;
+    : returnedRefusal(EXIT_CODES.validation, "author-coverage-incomplete");
 };
 
 // The executing identity a ledger write is told about: the session and
@@ -4122,7 +4144,7 @@ const controllerIdentityOptions = (
 
 // `author attest` is a public command that takes the loop lock itself, so it
 // runs after `loop exec` returns and never inside it.
-const runAuthorCommand = (options: CliOptions): number => {
+const runAuthorCommand = (options: CliOptions): CommandResult => {
   if (options.positional.length === 1 && options.positional[0] === "coverage") {
     return runAuthorCoverage(options);
   }
@@ -6816,71 +6838,30 @@ const invocationHarnessFor = (
   return harness;
 };
 
-// Commands that never log their refusals: preview records nothing, the
-// turn-end hook writes only its session index, and the others only display
-// or validate. A dry run and a preview-mode initialization are read-only
-// too. A read-only guard check, such as loop guard, still logs: a guard
-// firing is what the log counts.
-const READ_ONLY_COMMANDS = new Set([
-  "--help",
-  "--version",
-  "-h",
-  "-v",
-  "help",
-  "inventory",
-  "preview",
-  "release-notes",
-  "report",
-  "status",
-  "validate",
-  "verify-markdown",
-  "version",
-]);
-const READ_ONLY_SUBCOMMANDS = new Set([
-  "loop replan-status",
-  "loop status",
-  "loop turn-check",
-  "reviewer room",
-  "worktree status",
-]);
-
-const optionValue = (
-  args: readonly string[],
-  option: string
-): string | undefined => {
-  const index = args.indexOf(option);
-  return index >= 0 ? args[index + 1] : undefined;
-};
-
 /**
  * Records a refusal the handler has already reported in the repository's
- * local refusal log (`lib/refusal-log.ts`), when the command may write and
- * the policy leaves the log on. Best effort: nothing it does or fails to do
- * reaches the output or the exit code. `options` is null when the arguments
- * themselves were refused.
+ * local refusal log (`lib/refusal-log.ts`), when the command may write or is
+ * a guard check (`lib/refusal-commands.ts`) and the policy leaves the log
+ * on. The command line is scanned as the parser reads it, so a refusal of
+ * the arguments themselves is classified the same way. Best effort: nothing
+ * it does or fails to do reaches the output or the exit code. `options` is
+ * null when the arguments themselves were refused.
  */
 const logRefusal = (
   command: string,
   args: readonly string[],
   options: CliOptions | null,
-  refusal: SimpleChangesError
+  refusal: RefusalMetadata
 ): void => {
   try {
-    const [firstArgument] = args;
-    const subcommand =
-      options?.positional[0] ??
-      (firstArgument?.startsWith("-") ? undefined : firstArgument);
-    if (
-      READ_ONLY_COMMANDS.has(command) ||
-      READ_ONLY_SUBCOMMANDS.has(`${command} ${subcommand}`) ||
-      args.includes("--dry-run") ||
-      optionValue(args, "--mode") === "preview"
-    ) {
+    const scanned = scanArguments(args, VALUED_OPTIONS);
+    const line = refusalCommandLine(command, scanned);
+    if (!line.logged) {
       return;
     }
-    const repository = optionValue(args, "--repo");
+    const runId = options?.runId ?? scanned.runId;
     recordRefusal({
-      command: refusalCommand(command, subcommand),
+      command: line.name,
       paths: options
         ? [
             options.worktreePath,
@@ -6892,11 +6873,8 @@ const logRefusal = (
       refusal,
       repository:
         options?.repo ??
-        (repository === undefined ? process.cwd() : resolve(repository)),
-      runId:
-        options?.runId !== undefined && RUN_ID_PATTERN.test(options.runId)
-          ? options.runId
-          : null,
+        (scanned.repo === undefined ? process.cwd() : resolve(scanned.repo)),
+      runId: runId !== undefined && RUN_ID_PATTERN.test(runId) ? runId : null,
       version: VERSION,
     });
   } catch {
@@ -6907,7 +6885,7 @@ const logRefusal = (
 const dispatchCommand = async (
   command: string,
   options: CliOptions
-): Promise<number> => {
+): Promise<CommandResult> => {
   switch (command) {
     case "help":
     case "--help":
@@ -7065,7 +7043,7 @@ const dispatchCommand = async (
 const executeCommand = async (
   command: string,
   options: CliOptions
-): Promise<number> => {
+): Promise<CommandResult> => {
   if (options.help) {
     process.stdout.write(HELP);
     return EXIT_CODES.success;
@@ -7086,7 +7064,12 @@ export const runCli = async (args: string[]): Promise<number> => {
   let options: CliOptions | null = null;
   try {
     options = parseOptions(rest);
-    return await executeCommand(command, options);
+    const result = await executeCommand(command, options);
+    if (typeof result === "number") {
+      return result;
+    }
+    logRefusal(command, rest, options, result);
+    return result.exitCode;
   } catch (error) {
     const exitCode =
       error instanceof SimpleChangesError

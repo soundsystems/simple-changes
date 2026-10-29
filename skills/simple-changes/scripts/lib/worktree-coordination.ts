@@ -12,7 +12,10 @@ import { hostname } from "node:os";
 import { dirname, resolve } from "node:path";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { ensureStateDirectory, gitReportedPath } from "./git-location.ts";
-import { requireHarnessSession } from "./harness-session.ts";
+import {
+  requireHarnessSession,
+  SESSION_HARNESS_IDS,
+} from "./harness-session.ts";
 import { sha256, sha256Json } from "./hash.ts";
 import {
   assertExactBranch,
@@ -475,6 +478,60 @@ const claimSessionBinding = (
   }
   return null;
 };
+
+/** One session mark an event left on a claim. */
+export interface ClaimSessionMark {
+  /** The agent that wrote the event, the claim's owner at that moment. */
+  actorAgentId: string;
+  claimId: string;
+  eventId: string;
+  /** The session digest the event ID carries. */
+  mark: string;
+}
+
+/**
+ * Every session mark on the events of `claimIds`, oldest first: each session
+ * that ever created, refreshed, or took over one of those claims. Events are
+ * append-only, so a later owner's mark never hides an earlier one. Unbinding
+ * marks name no session and are left out.
+ */
+export const claimSessionMarks = (
+  document: { readonly events: readonly WorktreeCoordinationEvent[] },
+  claimIds: ReadonlySet<string>
+): ClaimSessionMark[] =>
+  document.events.flatMap((event) => {
+    if (
+      !(
+        claimIds.has(event.claimId) &&
+        event.eventId.startsWith(SESSION_EVENT_PREFIX)
+      )
+    ) {
+      return [];
+    }
+    const [mark = UNBOUND_SESSION_MARK] = event.eventId
+      .slice(SESSION_EVENT_PREFIX.length)
+      .split("-");
+    return mark === UNBOUND_SESSION_MARK
+      ? []
+      : [
+          {
+            actorAgentId: event.actorAgentId,
+            claimId: event.claimId,
+            eventId: event.eventId,
+            mark,
+          },
+        ];
+  });
+
+/**
+ * Whether a bare session ID is the session a claim mark digests, under
+ * either harness that marks claims. Session IDs do not collide across
+ * harnesses, so, as executor independence does, this ignores the harness.
+ */
+export const sessionMatchesMark = (session: string, mark: string): boolean =>
+  SESSION_HARNESS_IDS.some(
+    (harness) => claimSessionDigest(`${harness}:${session}`) === mark
+  );
 
 /**
  * Whether a claim belongs to a harness session other than `session`: it is

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { inspectInitialization } from "../../../skills/simple-changes/scripts/lib/initialization.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
 import {
+  SCHEMA_NAMES,
   validateSchema,
   validateSchemaDocument,
 } from "../../../skills/simple-changes/scripts/lib/schema.ts";
@@ -1048,5 +1049,134 @@ describe("release tag receipts", () => {
         validateSchema<unknown>("release-tag-receipt", receipt)
       ).toThrow("Invalid release-tag-receipt");
     }
+  });
+});
+
+describe("receipt instance records", () => {
+  const identity = (instance: string | null, session: string | null) => ({
+    agent: null,
+    harness: session === null ? null : "codex",
+    instance,
+    session,
+  });
+  const lineage = (reviewer = identity(null, "thread-reviewer")) => ({
+    approver: { kind: "user" },
+    controller: {
+      agentId: "controller",
+      identity: identity(null, "session-controller"),
+      source: "executing",
+    },
+    kind: "replacement-lineage-instances",
+    receiptDigest: "a".repeat(64),
+    recordedAt: "2026-10-28T23:00:00.000Z",
+    removalId: "lineage-01234567-89ab-cdef-0123-456789abcdef",
+    reviewer: { agentId: "reviewer", identity: reviewer, source: "reported" },
+    schemaVersion: 1,
+  });
+  const preserved = (reviewer = identity("reviewer-instance", null)) => ({
+    controller: {
+      agentId: "controller",
+      boundSession: { harness: "claude-code", sessionId: "bound-session" },
+      identity: identity("controller-instance", null),
+      source: "executing",
+    },
+    kind: "preserved-source-instances",
+    outcomeDigest: "b".repeat(64),
+    recordedAt: "2026-10-28T23:00:00.000Z",
+    recording: "with-outcome",
+    runId: "run-example-1234",
+    schemaVersion: 1,
+    units: [
+      {
+        approver: { kind: "user" },
+        evidence: "handoff",
+        evidenceDigest: "c".repeat(64),
+        reviewer: {
+          agentId: "reviewer",
+          identity: reviewer,
+          source: "reported",
+        },
+        unitId: "docs",
+      },
+    ],
+  });
+
+  test("are registered and accept an identity that shows an instance or a session", () => {
+    expect(SCHEMA_NAMES).toContain("replacement-lineage-instances");
+    expect(SCHEMA_NAMES).toContain("preserved-source-instances");
+    for (const reviewer of [
+      identity("reviewer-instance", null),
+      identity(null, "thread-reviewer"),
+      identity("reviewer-instance", "thread-reviewer"),
+    ]) {
+      expect(
+        validateSchema<unknown>(
+          "replacement-lineage-instances",
+          lineage(reviewer)
+        )
+      ).toEqual(lineage(reviewer));
+      expect(
+        validateSchema<unknown>(
+          "preserved-source-instances",
+          preserved(reviewer)
+        )
+      ).toEqual(preserved(reviewer));
+    }
+  });
+
+  test("refuse an identity that shows neither, unknown fields, and an agent approver", () => {
+    const blank = identity(null, null);
+    expect(() =>
+      validateSchema("replacement-lineage-instances", lineage(blank))
+    ).toThrow();
+    expect(() =>
+      validateSchema("preserved-source-instances", preserved(blank))
+    ).toThrow();
+    const blankController = lineage();
+    blankController.controller.identity = blank;
+    expect(() =>
+      validateSchema("replacement-lineage-instances", blankController)
+    ).toThrow();
+    expect(() =>
+      validateSchema("replacement-lineage-instances", {
+        ...lineage(),
+        extra: true,
+      })
+    ).toThrow();
+    expect(() =>
+      validateSchema("preserved-source-instances", {
+        ...preserved(),
+        controller: { ...preserved().controller, extra: true },
+      })
+    ).toThrow();
+    const reviewerExtra = lineage();
+    expect(() =>
+      validateSchema("replacement-lineage-instances", {
+        ...reviewerExtra,
+        reviewer: {
+          ...reviewerExtra.reviewer,
+          identity: { ...reviewerExtra.reviewer.identity, model: "x" },
+        },
+      })
+    ).toThrow();
+    expect(() =>
+      validateSchema("replacement-lineage-instances", {
+        ...lineage(),
+        approver: { kind: "agent" },
+      })
+    ).toThrow();
+    expect(() =>
+      validateSchema("preserved-source-instances", {
+        ...preserved(),
+        units: [],
+      })
+    ).toThrow();
+  });
+
+  test("reuse the review ledger's identity without offering the ledger as a kind", () => {
+    expect(SCHEMA_NAMES as readonly string[]).not.toContain("review-ledger");
+    expect(() =>
+      validateSchema("review-ledger" as never, { attestations: {} })
+    ).toThrow("Unknown schema: review-ledger");
   });
 });

@@ -256,12 +256,33 @@ show only its plainly safe arguments: the program, as given apart from any
 `--skill-dir` and plain words or paths such as `check` or
 `scripts/simple-changes.ts`. Every other argument shows as `[REDACTED]`,
 including any with `=`, `:`, a space, or a quote, an option with its value
-attached (`-pVALUE`), a long run of mixed letters and digits, and the
-argument after a one-letter option or an option whose name suggests a
-credential, such as `--token`. The install, followed through any
-link, must lie outside every worktree of this repository and its Git
-directory, whose files are the repository's, not an install's; finalization
-checks that again.
+attached (`-pVALUE`), and the argument after a one-letter option or an
+option whose name suggests a credential, such as `--token`. So does a bare
+flag or a plain word or path that may hold a credential: one that the CLI's
+credential redaction for error messages would change, or one that, split at
+`/`, `.`, `_`, `-`, `@`, and `+` into runs of letters and digits, has any of
+these:
+
+- a run of 16 or more, whatever its mix;
+- a run of 8 or more that mixes upper case, lower case, and digits, or that
+  switches at least 3 times from a letter to a digit, a digit to a letter,
+  or lower case to upper case;
+- at least 8 such switches across all its runs;
+- at its start or right after a separator, a known credential prefix:
+  `ghp`, `gho`, `ghu`, `ghs`, `ghr`, `github_pat`, `glpat`, `gldt`, `glrt`,
+  `glptt`, `glcbt`, `xoxa`, `xoxb`, `xoxp`, `xoxr`, or `xoxs` followed by
+  `_` or `-`; `sk`, `pk`, or `rk`, then `live` or `test`, each followed by
+  `_` or `-`; `npm_`, `pypi-`, `hf_`, `AIza`, `ya29.`, or a JWT's `eyJ`; or
+  `AKIA` or `ASIA` followed by a capital letter or digit.
+
+That redacts more than it must, by design: the receipt names the smoke
+command recognizably, never its secrets. It cannot tell every credential
+from a word, so give the smoke command any credential it needs through the
+environment it inherits, never its argv.
+
+The install, followed through any link, must lie outside every worktree of
+this repository and its Git directory, whose files are the repository's, not
+an install's; finalization checks that again.
 `--approved-by` names who approved the install; it records that approval and
 grants none. The receipt goes in the run's history as
 `release-install-<digest>.json`, validated by

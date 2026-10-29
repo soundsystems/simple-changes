@@ -349,7 +349,10 @@ isolated automation and tests.
 
 - `application`: today's behavior. A verified deployment, or for a
   repository with no deployment its release tag, is the final delivery check.
-- `skill`: the repository ships an agent skill.
+- `skill`: the repository ships an agent skill. A run reports delivery
+  `verified` only once the release is installed byte for byte and a named
+  smoke command passed against the install, as
+  [skill releases](deployments.md#skill-releases) describes.
 - `library`: reserved. It is accepted and reported, and behaves like
   `application` for now.
 

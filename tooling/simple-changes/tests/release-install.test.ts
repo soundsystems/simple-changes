@@ -1,0 +1,296 @@
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "bun";
+import { startLoop } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import {
+  forkSyncFollowUps,
+  readReleaseInstallReceipts,
+  recordReleaseInstall,
+} from "../../../skills/simple-changes/scripts/lib/release-install.ts";
+import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
+import {
+  createTestRepository,
+  git,
+  type TestRepository,
+  writeFixture,
+} from "./helpers.ts";
+
+setDefaultTimeout(60_000);
+const testDirectory = dirname(fileURLToPath(import.meta.url));
+const cliPath = resolve(
+  testDirectory,
+  "../../../skills/simple-changes/scripts/simple-changes.ts"
+);
+const decoder = new TextDecoder();
+
+const fixtures: TestRepository[] = [];
+afterEach(() => {
+  for (const fixture of fixtures) {
+    fixture.cleanup();
+  }
+  fixtures.length = 0;
+});
+
+const SKILL_FILES: Record<string, string> = {
+  "references/guide.md": "# Guide\n",
+  "SKILL.md":
+    "---\nname: simple-changes\ndescription: Demo skill.\n---\n\n# Demo\n",
+  "scripts/tool.ts": "console.log('tool');\n",
+};
+
+/** Writes the tagged skill's files into a directory, as an install would. */
+const installCopy = (directory: string): void => {
+  for (const [path, contents] of Object.entries(SKILL_FILES)) {
+    writeFixture(directory, path, contents);
+  }
+};
+
+/**
+ * A skill repository whose policy names `skill`, with its release tagged on
+ * `main`, a Ship run open, and an install outside the checkout.
+ */
+const skillReleaseFixture = (
+  repositoryKind = "skill",
+  initArguments: string[] = []
+) => {
+  const fixture = createTestRepository(initArguments);
+  fixtures.push(fixture);
+  writeFixture(
+    fixture.root,
+    ".simple-changes.json",
+    `${JSON.stringify({ ...DEFAULT_POLICY, repositoryKind }, null, 2)}\n`
+  );
+  for (const [path, contents] of Object.entries(SKILL_FILES)) {
+    writeFixture(fixture.root, `skills/demo/${path}`, contents);
+  }
+  git(fixture.root, ["add", "."]);
+  git(fixture.root, ["commit", "-m", "Release 1.0.0"]);
+  git(fixture.root, ["tag", "-a", "v1.0.0", "-m", "Release 1.0.0"]);
+  const release = git(fixture.root, ["rev-parse", "HEAD"]);
+  const install = join(fixture.base, "global-skills", "simple-changes");
+  mkdirSync(install, { recursive: true });
+  installCopy(install);
+  const lease = startLoop(fixture.root, "controller", "ship");
+  return { ...fixture, install, lease, release };
+};
+
+const passingSmoke = [process.execPath, "-e", "process.exit(0)"];
+
+const record = (
+  fixture: ReturnType<typeof skillReleaseFixture>,
+  overrides: Partial<Parameters<typeof recordReleaseInstall>[0]> = {}
+) =>
+  recordReleaseInstall({
+    agentId: "controller",
+    approvedBy: "user",
+    installPath: fixture.install,
+    repositoryPath: fixture.root,
+    runId: fixture.lease.runId,
+    skillPath: "skills/demo",
+    smoke: passingSmoke,
+    tag: "v1.0.0",
+    ...overrides,
+  });
+
+describe("release install receipt", () => {
+  test("records an approved install that matches the tag byte for byte", async () => {
+    const fixture = skillReleaseFixture();
+    const result = await record(fixture);
+    expect(result.receipt).toMatchObject({
+      approvedBy: "user",
+      install: { files: 3, path: fixture.install },
+      kind: "release-install",
+      repositoryKind: "skill",
+      runId: fixture.lease.runId,
+      skill: { name: "simple-changes", path: "skills/demo" },
+      smoke: { command: passingSmoke, exitCode: 0 },
+      tag: { commit: fixture.release, name: "v1.0.0" },
+    });
+    expect(result.receipt.skill.tree).toBe(
+      git(fixture.root, ["rev-parse", `${fixture.release}:skills/demo`])
+    );
+    expect(result.receipt.forkSyncs.status).toBe("not-checked");
+    expect(existsSync(result.receiptPath)).toBe(true);
+    expect(() =>
+      validateSchema("release-install-receipt", result.receipt)
+    ).not.toThrow();
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([
+      { path: result.receiptPath, receipt: result.receipt },
+    ]);
+  });
+
+  test("proves the install in a SHA-256 repository", async () => {
+    const fixture = skillReleaseFixture("skill", ["--object-format=sha256"]);
+    const result = await record(fixture);
+    expect(result.receipt.tag.commit).toHaveLength(64);
+    expect(result.receipt.skill.tree).toHaveLength(64);
+    writeFixture(fixture.install, "SKILL.md", "---\nname: other\n---\n");
+    await expect(record(fixture)).rejects.toThrow("changed SKILL.md");
+  });
+
+  test("refuses an install that differs by any file, and records nothing", async () => {
+    const fixture = skillReleaseFixture();
+    writeFixture(fixture.install, "references/guide.md", "# Edited\n");
+    await expect(record(fixture)).rejects.toThrow(
+      "is not byte for byte the tagged skill tree: changed references/guide.md"
+    );
+    installCopy(fixture.install);
+    writeFixture(fixture.install, "notes.txt", "local\n");
+    await expect(record(fixture)).rejects.toThrow("extra notes.txt");
+    const missing = skillReleaseFixture();
+    rmSync(join(missing.install, "scripts", "tool.ts"));
+    await expect(record(missing)).rejects.toThrow("missing scripts/tool.ts");
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+    expect(readReleaseInstallReceipts(missing.lease)).toEqual([]);
+  });
+
+  test("refuses a failing smoke command and one that changes the install", async () => {
+    const fixture = skillReleaseFixture();
+    await expect(
+      record(fixture, { smoke: [process.execPath, "-e", "process.exit(3)"] })
+    ).rejects.toThrow("exited 3");
+    await expect(
+      record(fixture, {
+        smoke: [
+          process.execPath,
+          "-e",
+          "require('node:fs').writeFileSync('cache.txt', 'x')",
+        ],
+      })
+    ).rejects.toThrow("changed while its smoke command ran");
+    await expect(record(fixture, { smoke: [] })).rejects.toThrow(
+      "--smoke must be a non-empty JSON array"
+    );
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+  });
+
+  test("refuses a tag off the target, another agent, and an install inside the checkout", async () => {
+    const fixture = skillReleaseFixture();
+    git(fixture.root, ["switch", "-q", "-c", "side"]);
+    git(fixture.root, ["commit", "--allow-empty", "-m", "Side"]);
+    git(fixture.root, ["tag", "-a", "v9.9.9", "-m", "Side release"]);
+    git(fixture.root, ["switch", "-q", "main"]);
+    await expect(record(fixture, { tag: "v9.9.9" })).rejects.toThrow(
+      "is not on"
+    );
+    await expect(record(fixture, { tag: "v0.0.1" })).rejects.toThrow(
+      "No local tag v0.0.1"
+    );
+    await expect(record(fixture, { agentId: "someone-else" })).rejects.toThrow(
+      "Only the controller"
+    );
+    await expect(
+      record(fixture, { installPath: join(fixture.root, "skills", "demo") })
+    ).rejects.toThrow("inside this repository's checkout");
+    await expect(record(fixture, { skillPath: "../demo" })).rejects.toThrow(
+      "--skill-path must be a repository-relative directory"
+    );
+    await expect(record(fixture, { skillPath: "skills/none" })).rejects.toThrow(
+      "has no directory skills/none"
+    );
+  });
+
+  test("lists forks still pinned to an older release as follow-ups", async () => {
+    const fixture = skillReleaseFixture();
+    const discovery = {
+      forks: [
+        {
+          name: "site-simple-changes",
+          path: "/work/site/.agents/skills/site-simple-changes",
+          pin: "0123abc",
+          repository: { linkedWorktree: false, root: "/work/site" },
+          runtimeLayout: "in-place",
+        },
+        {
+          name: "hash-simple-changes",
+          path: "/work/hash/skills/hashi-simple-changes",
+          pin: fixture.release.slice(0, 7),
+          repository: { linkedWorktree: false, root: "/work/hash" },
+          runtimeLayout: "runtime-directory",
+        },
+        {
+          name: "site-simple-changes",
+          path: "/work/site-worktree/.agents/skills/site-simple-changes",
+          pin: "0123abc",
+          repository: { linkedWorktree: true, root: "/work/site-worktree" },
+          runtimeLayout: "in-place",
+        },
+      ],
+      roots: [],
+      sources: [],
+    };
+    const result = await record(fixture, { forkDiscovery: discovery });
+    expect(result.receipt.forkSyncs).toEqual({
+      current: 1,
+      pending: [
+        {
+          name: "site-simple-changes",
+          path: "/work/site/.agents/skills/site-simple-changes",
+          pin: "0123abc",
+          repository: "/work/site",
+        },
+      ],
+      reason:
+        "Each pending fork syncs under its own repository's policy with update-local-forks; a pending sync never counts against this release's delivery.",
+      skippedLinkedWorktrees: 1,
+      status: "listed",
+    });
+    expect(
+      forkSyncFollowUps(discovery, "other-skill", fixture.release).status
+    ).toBe("not-applicable");
+    expect(() =>
+      forkSyncFollowUps({ forks: [{ name: "x" }] }, "simple-changes", "a")
+    ).toThrow("--fork-discovery lists a fork");
+    expect(() => forkSyncFollowUps([], "simple-changes", "a")).toThrow(
+      "--fork-discovery must be the JSON"
+    );
+  });
+
+  test("runs from the CLI with a JSON argv smoke command", () => {
+    const fixture = skillReleaseFixture();
+    const run = (smoke: string) =>
+      spawnSync(
+        [
+          process.execPath,
+          cliPath,
+          "release-install",
+          "--run-id",
+          fixture.lease.runId,
+          "--agent-id",
+          "controller",
+          "--tag",
+          "v1.0.0",
+          "--skill-path",
+          "skills/demo",
+          "--install",
+          fixture.install,
+          "--approved-by",
+          "user",
+          "--smoke",
+          smoke,
+          "--json",
+          "--repo",
+          fixture.root,
+        ],
+        { stderr: "pipe", stdout: "pipe" }
+      );
+    const shell = run("bun -e 0");
+    expect(shell.exitCode).toBe(2);
+    expect(decoder.decode(shell.stderr)).toContain(
+      "--smoke must be a JSON array of strings, never a shell string"
+    );
+    const recorded = run(JSON.stringify(passingSmoke));
+    expect(recorded.exitCode).toBe(0);
+    const output = JSON.parse(decoder.decode(recorded.stdout)) as {
+      receipt: { tag: { name: string } };
+      receiptPath: string;
+    };
+    expect(output.receipt.tag.name).toBe("v1.0.0");
+    expect(readdirSync(dirname(output.receiptPath))).toContain(
+      output.receiptPath.slice(dirname(output.receiptPath).length + 1)
+    );
+  });
+});

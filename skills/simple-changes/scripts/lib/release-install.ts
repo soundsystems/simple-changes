@@ -1,0 +1,638 @@
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { targetContainsRevision } from "./cleanup-core.ts";
+import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { completeListing } from "./git-complete.ts";
+import { sha256Json } from "./hash.ts";
+import {
+  readImmutableRecoveryEvent,
+  recoveryHistoryDirectory,
+  resolvedCurrentTargetRevision,
+  withStateLock,
+  writeImmutableRecoveryEvent,
+} from "./loop-lease-core.ts";
+import { readControllerLease } from "./loop-lease-mutation.ts";
+import { loadPolicy, repositoryKindOf } from "./policy.ts";
+import { runGit, runGuardInProcessGroup } from "./process.ts";
+import { validateSchema } from "./schema.ts";
+import type { LoopLease, RepositoryKind } from "./types.ts";
+
+// A release install is the outward step that puts a tagged skill where every
+// agent on the machine runs it. It needs the user's approval, like a merge
+// or a tag, so it happens outside `loop finalize`, which must finish without
+// one. This module records the proof that it happened: the installed copy is
+// byte for byte the tagged tree, and a named smoke command passed against
+// it. It never writes the install itself.
+
+/** Forks `update-local-forks discover` found, against the installed release. */
+export interface ReleaseInstallForkSyncs {
+  /** Forks already pinned at the installed release. */
+  current: number;
+  /** Forks still pinned to another commit: named follow-ups, never blockers. */
+  pending: Array<{
+    name: string;
+    path: string;
+    pin: string;
+    repository: string | null;
+  }>;
+  reason: string;
+  /** Forks in a linked worktree, which update in their primary checkout. */
+  skippedLinkedWorktrees: number;
+  status: "listed" | "not-checked" | "not-applicable";
+}
+
+export interface ReleaseInstallReceipt {
+  agentId: string;
+  /** Who approved installing this release. */
+  approvedBy: string;
+  forkSyncs: ReleaseInstallForkSyncs;
+  install: { digest: string; files: number; path: string };
+  kind: "release-install";
+  recordedAt: string;
+  repositoryKind: RepositoryKind | null;
+  runId: string;
+  schemaVersion: 1;
+  skill: { name: string | null; path: string; tree: string };
+  smoke: { command: string[]; exitCode: 0 };
+  tag: { commit: string; name: string };
+}
+
+export interface ReleaseInstallInput {
+  agentId: string;
+  approvedBy: string;
+  /** The parsed output of `update-local-forks discover --json`, if any. */
+  forkDiscovery?: unknown;
+  installPath: string;
+  repositoryPath: string;
+  runId: string;
+  skillPath: string;
+  smoke: string[];
+  tag: string;
+}
+
+export interface ReleaseInstallResult {
+  receipt: ReleaseInstallReceipt;
+  receiptPath: string;
+}
+
+const RECEIPT_PATTERN = /^release-install-([0-9a-f]{64})\.json$/u;
+const PIN_PATTERN = /^[0-9a-f]{7,64}$/u;
+const TREE_ENTRY_PATTERN =
+  /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/u;
+const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u;
+const SKILL_NAME_PATTERN = /^name:[ \t]*["']?([A-Za-z0-9._-]+)["']?[ \t]*$/mu;
+const TRAILING_SLASHES_PATTERN = /\/+$/u;
+const FORKED_SKILL = "simple-changes";
+const LISTED_DIFFERENCES = 20;
+
+// A fixed order, independent of locale, so a digest never depends on it.
+const byCodeUnit = (left: string, right: string): number => {
+  if (left === right) {
+    return 0;
+  }
+  return left < right ? -1 : 1;
+};
+
+const refused = (message: string): SimpleChangesError =>
+  new SimpleChangesError(message, EXIT_CODES.unsafe);
+
+const requiredText = (value: string, label: string): string => {
+  const text = value.trim();
+  if (!text) {
+    throw new SimpleChangesError(`${label} is required.`, EXIT_CODES.usage);
+  }
+  return text;
+};
+
+const gitLine = (cwd: string, args: string[]): string | null => {
+  const result = runGit(cwd, args, true);
+  const line = result.stdout.trim();
+  return result.exitCode === 0 && line ? line : null;
+};
+
+/** A packaged skill path inside the tagged tree, in Git's form. */
+const normalizedSkillPath = (input: string): string => {
+  const path = requiredText(input, "--skill-path").replace(
+    TRAILING_SLASHES_PATTERN,
+    ""
+  );
+  if (
+    isAbsolute(path) ||
+    path.includes("\\") ||
+    path.includes("\0") ||
+    path.split("/").some((part) => part === "" || part === "." || part === "..")
+  ) {
+    throw new SimpleChangesError(
+      `--skill-path must be a repository-relative directory such as skills/<name>, not ${JSON.stringify(input)}.`,
+      EXIT_CODES.usage
+    );
+  }
+  return path;
+};
+
+const isInside = (parent: string, child: string): boolean => {
+  const path = relative(parent, child);
+  return (
+    path === "" ||
+    !(path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path))
+  );
+};
+
+type ObjectHasher = (type: "blob" | "tree", bytes: Buffer) => string;
+
+const objectHasher = (cwd: string): ObjectHasher => {
+  const format = gitLine(cwd, ["rev-parse", "--show-object-format"]);
+  const algorithm = format === "sha256" ? "sha256" : "sha1";
+  return (type, bytes) =>
+    createHash(algorithm)
+      .update(`${type} ${bytes.length}\0`)
+      .update(bytes)
+      .digest("hex");
+};
+
+interface TreeNode {
+  directories: Map<string, TreeNode>;
+  files: Map<string, { mode: string; objectId: string }>;
+}
+
+// Git orders tree entries by name bytes, with a directory compared as if
+// its name ended in "/".
+const treeOrder = (left: { key: Buffer }, right: { key: Buffer }): number =>
+  Buffer.compare(left.key, right.key);
+
+// The tree ID Git would give these entries, built the way Git builds trees.
+const treeObjectId = (node: TreeNode, hash: ObjectHasher): string => {
+  const entries = [
+    ...[...node.files].map(([name, file]) => ({
+      key: Buffer.from(name),
+      mode: file.mode,
+      name,
+      objectId: file.objectId,
+    })),
+    ...[...node.directories].map(([name, child]) => ({
+      key: Buffer.from(`${name}/`),
+      mode: "40000",
+      name,
+      objectId: treeObjectId(child, hash),
+    })),
+  ].sort(treeOrder);
+  return hash(
+    "tree",
+    Buffer.concat(
+      entries.flatMap((entry) => [
+        Buffer.from(`${entry.mode} ${entry.name}\0`),
+        Buffer.from(entry.objectId, "hex"),
+      ])
+    )
+  );
+};
+
+/**
+ * Every file in the tagged skill tree, by path, with its blob ID. The
+ * listing must rebuild the exact tree ID, so a listing cut short at an
+ * entry's end, which would hide a file the install also lacks, is refused.
+ */
+const taggedFiles = (
+  cwd: string,
+  tree: string,
+  hash: ObjectHasher
+): Map<string, string> => {
+  const listing = completeListing(
+    cwd,
+    ["ls-tree", "-r", "-z", tree],
+    "\0",
+    false
+  );
+  const files = new Map<string, string>();
+  const root: TreeNode = { directories: new Map(), files: new Map() };
+  for (const entry of listing.stdout.split("\0").filter(Boolean)) {
+    const match = TREE_ENTRY_PATTERN.exec(entry);
+    if (!match) {
+      throw refused(
+        `Could not read the tagged skill tree entry ${JSON.stringify(entry)}; retry the command.`
+      );
+    }
+    const [, mode, type, objectId, path] = match;
+    if (type !== "blob" || !(mode === "100644" || mode === "100755")) {
+      throw refused(
+        `The tagged skill holds ${path} as ${mode} ${type}; a packaged skill holds only regular files, so its install cannot be proven byte for byte.`
+      );
+    }
+    files.set(path as string, objectId as string);
+    const parts = (path as string).split("/");
+    let node = root;
+    for (const part of parts.slice(0, -1)) {
+      let child = node.directories.get(part);
+      if (!child) {
+        child = { directories: new Map(), files: new Map() };
+        node.directories.set(part, child);
+      }
+      node = child;
+    }
+    node.files.set(parts.at(-1) as string, {
+      mode: mode as string,
+      objectId: objectId as string,
+    });
+  }
+  if (treeObjectId(root, hash) !== tree) {
+    throw refused(
+      `The listing of the tagged skill tree ${tree} did not come back whole; retry the command.`
+    );
+  }
+  return files;
+};
+
+/** Every file in the installed copy, by path, with its blob ID. */
+const installedFiles = (
+  root: string,
+  hash: ObjectHasher
+): Map<string, string> => {
+  const files = new Map<string, string>();
+  const walk = (directory: string): void => {
+    for (const name of readdirSync(directory).sort(byCodeUnit)) {
+      const path = join(directory, name);
+      const status = lstatSync(path);
+      const relativePath = relative(root, path).split(sep).join("/");
+      if (status.isDirectory()) {
+        walk(path);
+      } else if (status.isFile()) {
+        files.set(relativePath, hash("blob", readFileSync(path)));
+      } else {
+        throw refused(
+          `The installed copy holds ${relativePath}, which is not a regular file or directory; a packaged skill holds only regular files.`
+        );
+      }
+    }
+  };
+  walk(root);
+  return files;
+};
+
+/** The digest an install receipt binds: every installed path and blob ID. */
+export const installDigest = (files: Map<string, string>): string =>
+  sha256Json(
+    [...files.entries()].sort(([left], [right]) => byCodeUnit(left, right))
+  );
+
+const differences = (
+  tagged: Map<string, string>,
+  installed: Map<string, string>
+): string[] => {
+  const lines: string[] = [];
+  for (const [path, objectId] of tagged) {
+    const copy = installed.get(path);
+    if (copy === undefined) {
+      lines.push(`missing ${path}`);
+    } else if (copy !== objectId) {
+      lines.push(`changed ${path}`);
+    }
+  }
+  for (const path of installed.keys()) {
+    if (!tagged.has(path)) {
+      lines.push(`extra ${path}`);
+    }
+  }
+  return lines.sort(byCodeUnit);
+};
+
+const describeDifferences = (lines: string[]): string =>
+  `${lines.slice(0, LISTED_DIFFERENCES).join("; ")}${lines.length > LISTED_DIFFERENCES ? `; and ${lines.length - LISTED_DIFFERENCES} more` : ""}`;
+
+/**
+ * The installed copy's digest and file count, or the reason it does not
+ * match the tagged tree, naming each difference, or cannot be read.
+ */
+export const inspectInstalledCopy = (
+  cwd: string,
+  tree: string,
+  installPath: string
+): { digest: string; files: number } | { reason: string } => {
+  let tagged: Map<string, string>;
+  let installed: Map<string, string>;
+  try {
+    const hash = objectHasher(cwd);
+    tagged = taggedFiles(cwd, tree, hash);
+    installed = installedFiles(installPath, hash);
+  } catch (error) {
+    return { reason: (error as Error).message };
+  }
+  const lines = differences(tagged, installed);
+  if (lines.length > 0) {
+    return {
+      reason: `The installed copy at ${installPath} is not byte for byte the tagged skill tree: ${describeDifferences(lines)}.`,
+    };
+  }
+  return { digest: installDigest(installed), files: installed.size };
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * The forks `update-local-forks discover --json` listed, compared with the
+ * installed release commit. It discovers forks of Simple Changes only, so
+ * another skill's release has none to list. Never a blocker.
+ */
+export const forkSyncFollowUps = (
+  discovery: unknown,
+  skillName: string | null,
+  releaseCommit: string
+): ReleaseInstallForkSyncs => {
+  const none = {
+    current: 0,
+    pending: [],
+    skippedLinkedWorktrees: 0,
+  };
+  if (discovery === undefined) {
+    return {
+      ...none,
+      reason:
+        "No fork discovery was given. Pass the output of `update-local-forks discover --json` as --fork-discovery to list forks still pinned to an older release.",
+      status: "not-checked",
+    };
+  }
+  if (!(isRecord(discovery) && Array.isArray(discovery.forks))) {
+    throw new SimpleChangesError(
+      "--fork-discovery must be the JSON that `update-local-forks discover --json` printed, with a forks list.",
+      EXIT_CODES.usage
+    );
+  }
+  const forks = discovery.forks.map((fork) => {
+    if (
+      !(
+        isRecord(fork) &&
+        typeof fork.name === "string" &&
+        typeof fork.path === "string" &&
+        typeof fork.pin === "string" &&
+        PIN_PATTERN.test(fork.pin) &&
+        (fork.repository === null ||
+          (isRecord(fork.repository) &&
+            typeof fork.repository.root === "string" &&
+            typeof fork.repository.linkedWorktree === "boolean"))
+      )
+    ) {
+      throw new SimpleChangesError(
+        `--fork-discovery lists a fork this release cannot read: ${JSON.stringify(fork)}.`,
+        EXIT_CODES.usage
+      );
+    }
+    return {
+      linkedWorktree:
+        isRecord(fork.repository) && fork.repository.linkedWorktree === true,
+      name: fork.name,
+      path: fork.path,
+      pin: fork.pin,
+      repository: isRecord(fork.repository)
+        ? (fork.repository.root as string)
+        : null,
+    };
+  });
+  if (skillName !== FORKED_SKILL) {
+    return {
+      ...none,
+      reason: `update-local-forks discovers forks of ${FORKED_SKILL} only, and this release installs ${skillName ?? "a skill with no readable name"}.`,
+      status: "not-applicable",
+    };
+  }
+  const primaries = forks.filter((fork) => !fork.linkedWorktree);
+  const pending = primaries
+    .filter((fork) => !releaseCommit.startsWith(fork.pin))
+    .map(({ name, path, pin, repository }) => ({ name, path, pin, repository }))
+    .sort((left, right) => byCodeUnit(left.path, right.path));
+  return {
+    current: primaries.length - pending.length,
+    pending,
+    reason:
+      pending.length === 0
+        ? "Every discovered fork is pinned at the installed release."
+        : "Each pending fork syncs under its own repository's policy with update-local-forks; a pending sync never counts against this release's delivery.",
+    skippedLinkedWorktrees: forks.length - primaries.length,
+    status: "listed",
+  };
+};
+
+const skillNameAt = (
+  cwd: string,
+  commit: string,
+  skillPath: string
+): string | null => {
+  const result = runGit(cwd, ["show", `${commit}:${skillPath}/SKILL.md`], true);
+  if (result.exitCode !== 0) {
+    return null;
+  }
+  const frontmatter = FRONTMATTER_PATTERN.exec(result.stdout)?.[1] ?? "";
+  return SKILL_NAME_PATTERN.exec(frontmatter)?.[1] ?? null;
+};
+
+/** The commit a release tag names, when the tag exists locally. */
+export const releaseTagCommit = (cwd: string, tag: string): string | null =>
+  gitLine(cwd, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `refs/tags/${tag}^{commit}`,
+  ]);
+
+const skillTreeAt = (
+  cwd: string,
+  commit: string,
+  skillPath: string
+): string | null => {
+  const tree = gitLine(cwd, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `${commit}:${skillPath}`,
+  ]);
+  return tree && gitLine(cwd, ["cat-file", "-t", tree]) === "tree"
+    ? tree
+    : null;
+};
+
+const smokeCommand = (smoke: string[]): string[] => {
+  if (
+    smoke.length === 0 ||
+    smoke.some((part) => typeof part !== "string" || part.length === 0)
+  ) {
+    throw new SimpleChangesError(
+      '--smoke must be a non-empty JSON array of non-empty strings, such as ["bun","scripts/simple-changes.ts","skill","check"].',
+      EXIT_CODES.usage
+    );
+  }
+  return smoke;
+};
+
+/** Where one install receipt lives in its run's history. */
+const receiptPathFor = (lease: LoopLease, digest: string): string =>
+  resolve(
+    recoveryHistoryDirectory(lease.commonGitDirectory, lease.runId),
+    `release-install-${digest}.json`
+  );
+
+/**
+ * Records that an approved install of a tagged release is byte for byte the
+ * tagged skill tree and passed its smoke command. Only the run's active
+ * controller may record one; it refuses a tag that is not on the run's
+ * target, an install that differs by any file, and a failing smoke command.
+ */
+export const recordReleaseInstall = async (
+  input: ReleaseInstallInput
+): Promise<ReleaseInstallResult> => {
+  const approvedBy = requiredText(input.approvedBy, "--approved-by");
+  const tag = requiredText(input.tag, "--tag");
+  const skillPath = normalizedSkillPath(input.skillPath);
+  const smoke = smokeCommand(input.smoke);
+  const lease = readControllerLease(
+    input.repositoryPath,
+    input.runId,
+    input.agentId
+  );
+  const cwd = lease.primaryCheckout;
+  if (
+    runGit(cwd, ["check-ref-format", `refs/tags/${tag}`], true).exitCode !== 0
+  ) {
+    throw new SimpleChangesError(
+      `--tag ${JSON.stringify(tag)} is not a valid tag name.`,
+      EXIT_CODES.usage
+    );
+  }
+  if (
+    !(
+      existsSync(input.installPath) &&
+      lstatSync(input.installPath).isDirectory()
+    )
+  ) {
+    throw refused(
+      `The install ${input.installPath} is not a directory. Install the release with the user's approval first, then record it.`
+    );
+  }
+  const installPath = realpathSync(input.installPath);
+  if (
+    isInside(realpathSync(cwd), installPath) ||
+    isInside(realpathSync(input.repositoryPath), installPath)
+  ) {
+    throw refused(
+      `The install ${installPath} is inside this repository's checkout, so comparing it with the tag would prove nothing about an install.`
+    );
+  }
+  const commit = releaseTagCommit(cwd, tag);
+  if (!commit) {
+    throw refused(
+      `No local tag ${tag} names a commit. Tag the release with release-tag first.`
+    );
+  }
+  const target = resolvedCurrentTargetRevision(lease);
+  if (!(target && targetContainsRevision(cwd, target, commit))) {
+    throw refused(
+      `Tag ${tag} (${commit}) is not on ${lease.targetRef}. Install only a release the target branch contains.`
+    );
+  }
+  const tree = skillTreeAt(cwd, commit, skillPath);
+  if (!tree) {
+    throw refused(`Tag ${tag} has no directory ${skillPath}.`);
+  }
+  const before = inspectInstalledCopy(cwd, tree, installPath);
+  if ("reason" in before) {
+    throw refused(before.reason);
+  }
+  const skillName = skillNameAt(cwd, commit, skillPath);
+  const forkSyncs = forkSyncFollowUps(input.forkDiscovery, skillName, commit);
+  const [command, ...args] = smoke as [string, ...string[]];
+  const exitCode = await runGuardInProcessGroup(
+    command,
+    args,
+    installPath,
+    () => undefined,
+    {}
+  );
+  if (exitCode !== 0) {
+    throw refused(
+      `The smoke command ${JSON.stringify(smoke)} exited ${exitCode} in ${installPath}; no install receipt was recorded.`
+    );
+  }
+  const after = inspectInstalledCopy(cwd, tree, installPath);
+  if ("reason" in after || after.digest !== before.digest) {
+    throw refused(
+      `The installed copy at ${installPath} changed while its smoke command ran; no install receipt was recorded.`
+    );
+  }
+  return withStateLock(lease.commonGitDirectory, "release-install", () => {
+    const current = readControllerLease(
+      input.repositoryPath,
+      input.runId,
+      input.agentId
+    );
+    const receipt = validateSchema<ReleaseInstallReceipt>(
+      "release-install-receipt",
+      {
+        agentId: current.ownerAgentId,
+        approvedBy,
+        forkSyncs,
+        install: {
+          digest: after.digest,
+          files: after.files,
+          path: installPath,
+        },
+        kind: "release-install",
+        recordedAt: new Date().toISOString(),
+        repositoryKind: repositoryKindOf(
+          loadPolicy(cwd, { commonGitDirectory: current.commonGitDirectory })
+        ),
+        runId: current.runId,
+        schemaVersion: 1,
+        skill: { name: skillName, path: skillPath, tree },
+        smoke: { command: smoke, exitCode: 0 },
+        tag: { commit, name: tag },
+      }
+    );
+    const receiptPath = receiptPathFor(current, sha256Json(receipt));
+    writeImmutableRecoveryEvent(receiptPath, receipt);
+    return { receipt, receiptPath };
+  });
+};
+
+/**
+ * Every install receipt this run's history holds, newest first. A file that
+ * is not one `release-install` wrote for this run, under its own digest, is
+ * skipped: it proves nothing, so the run reads as having no install.
+ */
+export const readReleaseInstallReceipts = (
+  lease: Pick<LoopLease, "commonGitDirectory" | "runId">
+): Array<{ path: string; receipt: ReleaseInstallReceipt }> => {
+  const directory = recoveryHistoryDirectory(
+    lease.commonGitDirectory,
+    lease.runId
+  );
+  if (!existsSync(directory)) {
+    return [];
+  }
+  const receipts: Array<{ path: string; receipt: ReleaseInstallReceipt }> = [];
+  for (const name of readdirSync(directory)) {
+    const digest = RECEIPT_PATTERN.exec(name)?.[1];
+    if (!digest) {
+      continue;
+    }
+    const path = resolve(directory, name);
+    try {
+      const receipt = validateSchema<ReleaseInstallReceipt>(
+        "release-install-receipt",
+        readImmutableRecoveryEvent<object>(path)
+      );
+      if (receipt.runId === lease.runId && sha256Json(receipt) === digest) {
+        receipts.push({ path, receipt });
+      }
+    } catch {
+      // Not a receipt this command wrote; it proves nothing.
+    }
+  }
+  return receipts.sort((left, right) =>
+    right.receipt.recordedAt.localeCompare(left.receipt.recordedAt)
+  );
+};

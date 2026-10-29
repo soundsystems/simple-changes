@@ -5,6 +5,7 @@ Contents:
 - Emergency Ship exception
 - Discover canonical targets completely
 - Reconcile stale provider-managed targets
+- Skill releases
 
 Deployment support is a capability contract, not a provider name. Discover the
 repository's documented workflow and classify the delivery model:
@@ -131,7 +132,9 @@ Verification requires all of:
 7. when the verified receipt names a release tag, `release-tag --dry-run`
    reports `already-present`. Repositories with no deployment, such as skill
    repositories and libraries consumed from `main`, still run this check; for
-   them it is the release's final verification.
+   them it is the release's final verification, except that a repository whose
+   policy names `repositoryKind: "skill"` also needs its
+   [install receipt](#skill-releases).
 
 After observation, build the composite `release-delivery-receipt` with
 `simple-changes release-delivery --changelog-receipt <verified.json>
@@ -216,3 +219,49 @@ exact authority.
 Persist each attempt in the run ledger or provider receipts so resume cannot
 repeat promotion or target reconciliation indefinitely. The generic decision
 contract allows at most one of each before blocking.
+
+## Skill releases
+
+A skill reaches people through its installed copy, not its tag. In a
+repository whose policy names `repositoryKind: "skill"` (see
+[setup and policy](setup-and-policy.md#repository-kind)), a run reports
+delivery `verified` only with a release install receipt for the release that
+contains everything the run delivered.
+
+Installing a release is an outward step that needs the user's approval, like
+a merge or a tag. It is never part of `loop finalize`, which finishes without
+one. After the tag is created and the user approves the install:
+
+1. Install the tagged skill directory, keeping a backup of the copy it
+   replaces, as the user approved.
+2. Record the receipt from the run's controller:
+
+   ```sh
+   simple-changes release-install --run-id <id> --agent-id <you> \
+     --tag <tag> --skill-path <dir in the repository> \
+     --install <installed copy> --approved-by <who approved> \
+     --smoke '<JSON argv>' [--fork-discovery <discover.json>] --json
+   ```
+
+3. Finalize. The receipt must exist before `loop finalize` runs.
+
+`release-install` writes nothing to the install. It refuses, and records
+nothing, unless the local tag names a commit the run's target contains, the
+installed copy outside this checkout holds exactly the files of the tag's
+`--skill-path` directory, byte for byte, with no file missing or extra, and the
+`--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves
+the copy unchanged. For example, `["bun","scripts/simple-changes.ts","skill","check"]`.
+`--approved-by` names who approved the install; it records that approval and
+grants none. The receipt goes in the run's history as
+`release-install-<digest>.json`, validated by
+`evals/schemas/release-install-receipt.schema.json`.
+
+Forks pinned to an older release are follow-ups, not part of this delivery:
+each fork ships under its own repository's policy. Pass the output of
+`update-local-forks discover --json` as `--fork-discovery`, and the receipt's
+`forkSyncs` lists each fork, by path and pin, that is not pinned at the
+installed release commit. Forks in a linked worktree are skipped, since they
+update in their primary checkout, and only Simple Changes forks are listed,
+since discovery finds no others. A pending fork sync never counts against
+delivery.
+

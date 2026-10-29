@@ -197,4 +197,22 @@ describe("repository kind guidance", () => {
       expect(setup).toContain(rule);
     }
   });
+
+  test("deployments defines the skill release install receipt", () => {
+    const deployments = normalized(
+      "skills/simple-changes/references/deployments.md"
+    );
+    for (const rule of [
+      'except that a repository whose policy names `repositoryKind: "skill"` also needs its [install receipt](#skill-releases).',
+      "a run reports delivery `verified` only with a release install receipt for the release that contains everything the run delivered.",
+      "Installing a release is an outward step that needs the user's approval, like a merge or a tag. It is never part of `loop finalize`, which finishes without one.",
+      "`release-install` writes nothing to the install.",
+      "the installed copy outside this checkout holds exactly the files of the tag's `--skill-path` directory, byte for byte, with no file missing or extra, and the `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves the copy unchanged.",
+      "`--approved-by` names who approved the install; it records that approval and grants none.",
+      "Forks pinned to an older release are follow-ups, not part of this delivery: each fork ships under its own repository's policy.",
+      "A pending fork sync never counts against delivery.",
+    ]) {
+      expect(deployments).toContain(rule);
+    }
+  });
 });

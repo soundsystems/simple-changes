@@ -369,9 +369,10 @@ export const remoteIsConfigured = (cwd: string, name: string): boolean => {
 const exitCodeFound = (
   cwd: string,
   args: readonly string[],
-  found: 0 | 1
+  found: 0 | 1,
+  environment: Record<string, string> = {}
 ): boolean => {
-  const result = runGit(cwd, args, true);
+  const result = runGit(cwd, args, true, environment);
   if (result.exitCode === 0 || result.exitCode === 1) {
     return result.exitCode === found;
   }
@@ -391,27 +392,130 @@ const exitCodeFound = (
  * untracked file matches. Submodules count, as the status shows them. A
  * failed question throws. `cwd` is the checkout's top level.
  */
-export const checkoutIsClean = (cwd: string): boolean => {
+export const checkoutIsClean = (cwd: string): boolean =>
+  !changedByExitCodes(cwd, ["."]) &&
+  runGit(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    .stdout === "";
+
+// Whether anything the pathspecs match is staged, unstaged or untracked, by
+// three exit codes (see `checkoutIsClean`). A failed question throws.
+const changedByExitCodes = (
+  cwd: string,
+  pathspecs: readonly string[],
+  environment: Record<string, string> = {}
+): boolean => {
   const diff = ["--no-ext-diff", "--no-textconv", "--ignore-submodules=none"];
   return (
-    !(
-      exitCodeFound(cwd, ["diff", "--cached", "--quiet", ...diff], 1) ||
-      exitCodeFound(cwd, ["diff", "--quiet", ...diff], 1) ||
-      exitCodeFound(
+    exitCodeFound(
+      cwd,
+      ["diff", "--cached", "--quiet", ...diff, "--", ...pathspecs],
+      1,
+      environment
+    ) ||
+    exitCodeFound(
+      cwd,
+      ["diff", "--quiet", ...diff, "--", ...pathspecs],
+      1,
+      environment
+    ) ||
+    exitCodeFound(
+      cwd,
+      [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--error-unmatch",
+        "--",
+        ...pathspecs,
+      ],
+      0,
+      environment
+    )
+  );
+};
+
+// Pathspec magic as written, whatever the environment asks: a `literal`
+// exclusion must not widen into a glob or ignore case.
+const EXACT_PATHSPECS = {
+  GIT_GLOB_PATHSPECS: "0",
+  GIT_ICASE_PATHSPECS: "0",
+  GIT_LITERAL_PATHSPECS: "0",
+  GIT_NOGLOB_PATHSPECS: "0",
+};
+// Beyond this many bytes of exclusions the command line may not fit.
+const EXCLUSION_LIMIT_BYTES = 64 * 1024;
+
+/**
+ * Whether a checkout has nothing staged, unstaged or untracked apart from
+ * `paths`, answered by the exit codes `checkoutIsClean` reads, with each
+ * path excluded by a literal pathspec, so no status listing, which can be
+ * cut at an entry's end and still read as whole, decides it. Paths are
+ * relative to `cwd`, the checkout's top level, and must be exact names;
+ * a path names everything under it. Too many paths to name on one command
+ * line counts as changed. A failed question throws.
+ */
+export const checkoutIsCleanOutside = (
+  cwd: string,
+  paths: readonly string[]
+): boolean => {
+  const exclusions = paths.map((path) => `:(exclude,literal)${path}`);
+  if (
+    exclusions.reduce((bytes, item) => bytes + Buffer.byteLength(item) + 1, 0) >
+    EXCLUSION_LIMIT_BYTES
+  ) {
+    return false;
+  }
+  return !changedByExitCodes(cwd, [".", ...exclusions], EXACT_PATHSPECS);
+};
+
+const INDEX_ENTRY =
+  /^[0-7]{6} ([0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t([\s\S]+)$/u;
+
+/**
+ * The index entries Git lists for one exact path (`ls-files --stage -z`),
+ * each with its name, stage and object ID, checked whole: every entry must
+ * end with a NUL and parse. An empty listing counts as no entry only when
+ * `ls-files --error-unmatch` exits 1, which a lost answer cannot fake. A
+ * path names everything under it, so a caller compares the names. Anything
+ * else is asked once more and then refused.
+ */
+export const completeIndexEntries = (
+  cwd: string,
+  path: string
+): { name: string; objectId: string; stage: number }[] => {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const entries = nulEntries(
+      runGit(cwd, [
+        "--literal-pathspecs",
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        path,
+      ]).stdout
+    )?.map((entry) => INDEX_ENTRY.exec(entry));
+    if (!entries || entries.some((entry) => !entry)) {
+      continue;
+    }
+    if (entries.length > 0) {
+      return entries.map((entry) => ({
+        name: entry?.[3] ?? "",
+        objectId: entry?.[1] ?? "",
+        stage: Number(entry?.[2]),
+      }));
+    }
+    if (
+      !exitCodeFound(
         cwd,
-        [
-          "ls-files",
-          "--others",
-          "--exclude-standard",
-          "--error-unmatch",
-          "--",
-          ".",
-        ],
+        ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", path],
         0
       )
-    ) &&
-    runGit(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-      .stdout === ""
+    ) {
+      return [];
+    }
+  }
+  throw new LostGitAnswerError(
+    `git ls-files --stage ${quoted(path)} twice gave an index listing that was cut short or that its exit code did not confirm ${LOST_IN_TRANSIT}`
   );
 };
 

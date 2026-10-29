@@ -449,6 +449,103 @@ console.log(JSON.stringify({ clean: checkoutIsClean(${JSON.stringify(root)}) }))
   });
 });
 
+describe("a dirty checkout's listed changes with its status cut at an entry's end", () => {
+  // A status cut at an entry's end still ends with a NUL and reads as whole,
+  // so a checkout holds exactly its listed changes only when Git confirms it
+  // apart from the listing. `editLater` edits the listed file once the
+  // inventory is captured.
+  const unchanged = (
+    change: (root: string) => void,
+    lost: number,
+    editLater = false
+  ) => {
+    const { root } = repository();
+    writeFixture(root, "personal.txt", "kept\n");
+    change(root);
+    return runInChild(
+      `import { writeFileSync } from "node:fs";
+import { captureInventory, provenUnchangedWorktree } from ${JSON.stringify(libraryPath("inventory.ts"))};
+const root = ${JSON.stringify(root)};
+const worktree = captureInventory(root).worktrees.find((item) => item.isPrimary);
+${editLater ? `writeFileSync(${JSON.stringify(join(root, "personal.txt"))}, "edited\\n");` : ""}
+console.log(JSON.stringify({
+  listed: worktree.changes.map((item) => item.path),
+  unchanged: provenUnchangedWorktree(worktree),
+}));
+`,
+      "--porcelain=v1",
+      lost,
+      "",
+      "nul:1"
+    ).reply as { listed: string[]; unchanged: boolean };
+  };
+  const unlisted: [string, (root: string) => void][] = [
+    [
+      "staged",
+      (root) => {
+        writeFixture(root, "README.md", "staged\n");
+        git(root, ["add", "README.md"]);
+      },
+    ],
+    ["unstaged", (root) => writeFixture(root, "README.md", "unstaged\n")],
+    ["untracked", (root) => writeFixture(root, "zz/new.txt", "untracked\n")],
+  ];
+
+  test("with every answer kept, a checkout holds exactly what it lists (control)", () => {
+    expect(unchanged(() => undefined, 0)).toEqual({
+      listed: ["personal.txt"],
+      unchanged: true,
+    });
+    for (const [, change] of unlisted) {
+      expect(unchanged(change, 0).unchanged).toBe(true);
+    }
+  });
+
+  test("a status cut after its first entry never proves the checkout unchanged", () => {
+    for (const [, change] of unlisted) {
+      const reply = unchanged(change, 40);
+      expect(reply.listed).toHaveLength(1);
+      expect(reply.unchanged).toBe(false);
+    }
+  });
+
+  test("a listed path that changed after the status was read is not unchanged", () => {
+    const reply = unchanged(() => undefined, 0, true);
+    expect(reply).toEqual({ listed: ["personal.txt"], unchanged: false });
+  });
+
+  test("a listed name is excluded literally, never as a glob or ignoring case", () => {
+    const { root } = repository();
+    writeFixture(root, "*", "kept\n");
+    writeFixture(root, "zz.txt", "unlisted\n");
+    const { reply } = runInChild(
+      `import { captureInventory, provenUnchangedWorktree } from ${JSON.stringify(libraryPath("inventory.ts"))};
+const worktree = captureInventory(${JSON.stringify(root)}).worktrees.find((item) => item.isPrimary);
+process.env.GIT_ICASE_PATHSPECS = "1";
+process.env.GIT_GLOB_PATHSPECS = "1";
+console.log(JSON.stringify({
+  listed: worktree.changes.map((item) => item.path),
+  unchanged: provenUnchangedWorktree(worktree),
+}));
+`,
+      "--porcelain=v1",
+      40,
+      "",
+      "nul:1"
+    );
+    expect(reply).toEqual({ listed: ["*"], unchanged: false });
+  });
+
+  test("a nested repository's content cannot be compared, so it is never unchanged", () => {
+    const reply = unchanged((root) => {
+      git(root, ["init", "--quiet", "nested"]);
+      writeFixture(root, "nested/inner.txt", "inner\n");
+    }, 0);
+    expect(reply.listed).toContain("nested/");
+    expect(reply.unchanged).toBe(false);
+  });
+});
+
 describe("a handoff copy's changed paths with a listing lost or cut short", () => {
   // The copy changes a.txt and z.txt. A listing cut after a.txt would read
   // as a copy that changed only a scoped a.txt, so it is asked again and

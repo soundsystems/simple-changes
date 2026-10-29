@@ -256,6 +256,24 @@ describe("the next step", () => {
     );
   });
 
+  test("leads an unverified delivery's step with the reason the blocker gives", () => {
+    const reason = `The primary checkout ${PRIMARY} is not proven to hold only what its status listed.`;
+    const step = finalizationNextStep(
+      lease,
+      [`${BLOCKERS["delivery-unverified"]} ${reason}`],
+      context()
+    );
+    expect(step).toEqual({
+      command: `simple-changes inventory --json --repo ${PRIMARY}`,
+      kind: "delivery-unverified",
+      summary: `Delivery is not verified. ${reason} The inventory shows each change: ship, preserve, or exclude it.`,
+    });
+    expect(
+      finalizationNextStep(lease, [BLOCKERS["delivery-unverified"]], context())
+        ?.summary
+    ).toStartWith("A delivered unit's source checkout is not proven shipped");
+  });
+
   test("treats cleanup errors as their own kind", () => {
     const error = "git ls-tree twice gave no whole entry for a.txt";
     const step = finalizationNextStep(

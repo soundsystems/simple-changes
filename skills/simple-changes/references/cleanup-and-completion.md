@@ -495,7 +495,18 @@ unchanged primary whose scoped dirty paths were packaged elsewhere and shipped
 as reviewed results recorded in the target: delivery is proven when its branch
 and content digest match the baseline, its HEAD is contained in the target, and
 every remaining dirty path is delivered, preserved, or excluded; its bytes and
-index stay in place rather than being normalized. Missing registrations,
+index stay in place rather than being normalized. A dirty primary, or a
+user-approved preserved source, counts as unchanged only when proven so apart
+from its status, since a status cut at an entry's end still reads as whole
+and can match the baseline's digest while leaving new work out: the same
+three exit codes, with each listed path excluded by a literal pathspec, must
+find nothing else, and each listed path's index entry, read whole, and its
+file must give the digest again, with a rename's original gone from both. A
+directory, such as a nested repository or submodule, cannot be compared this
+way, so a primary holding one never counts as unchanged. Delivery is never
+verified, and an outcome never recorded automatically, while the primary is
+neither proven clean nor proven unchanged; the receipt names the primary and
+the reason. Missing registrations,
 changed claims, changed preserved bytes, remote destination changes, incomplete
 preparations, and stale outcome evidence still block closure; late arrivals
 are exempt only from the finalization registration check, never from shared

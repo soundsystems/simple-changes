@@ -13,6 +13,7 @@ import {
 } from "./emergency-shipping.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
+  DELIVERY_UNVERIFIED_BLOCKER,
   type FinalizationNextStep,
   finalizationNextStep,
 } from "./finalization-next-step.ts";
@@ -29,6 +30,7 @@ import {
   isLossyName,
   locateRepository,
   provenCleanWorktree,
+  provenUnchangedWorktree,
 } from "./inventory.ts";
 import {
   assertControllerActive,
@@ -2521,6 +2523,11 @@ const hasVerifiedDelivery = (
   ) {
     return false;
   }
+  // Unrelated work may stay in the primary only while it is proven clean
+  // or unchanged from its baseline, apart from any status listing.
+  if (unprovenPrimaryReason(lease, inventory)) {
+    return false;
+  }
   const held = heldUnitIds(holds);
   return scope.plan.units.every((unit) => {
     if (held.has(unit.id)) {
@@ -2551,12 +2558,14 @@ const hasVerifiedDelivery = (
     }
     // A user-approved preserved source stays dirty in its owner's claimed
     // checkout; it counts only while its override or handoff still holds
-    // exactly. The completion blockers above already proved the sidecars
-    // readable.
+    // exactly, which its digest shows only once Git confirms it holds just
+    // what its status listed. The completion blockers above already proved
+    // the sidecars readable.
     const evidence = storedPreservedSources(lease);
     const recorded = outcome.units.find((item) => item.unitId === unit.id);
     return Boolean(
       recorded &&
+        provenUnchangedWorktree(source) &&
         [...evidence.overrides, ...evidence.handoffs].some(
           (item) => item.unitId === unit.id
         ) &&
@@ -2564,6 +2573,46 @@ const hasVerifiedDelivery = (
           null
     );
   });
+};
+
+/**
+ * Why the primary checkout keeps a delivery from counting as verified, as a
+ * clause that ends with the next step, or null when it is absent, proven
+ * clean, or proven unchanged from its baseline with every dirty path
+ * delivered, preserved or excluded.
+ */
+const unprovenPrimaryReason = (
+  lease: LoopLease,
+  inventory: RepositoryInventory
+): string | null => {
+  const primary = inventory.worktrees.find((worktree) => worktree.isPrimary);
+  if (
+    !primary ||
+    provenCleanWorktree(primary) ||
+    preservesUnchangedPrimary(lease, inventory)
+  ) {
+    return null;
+  }
+  return primary.changes.length > 0 && !provenUnchangedWorktree(primary)
+    ? `the primary checkout ${primary.path} is not proven to hold only what its status listed: Git found another change, or a listed path changed, so the listing may have been cut short; classify every change in it, then finalize again`
+    : `the primary checkout ${primary.path} has changes not proven unchanged from the run's baseline and delivered, preserved or excluded; classify every change in it, then finalize again`;
+};
+
+// The blocker for a delivered outcome that is not verified, with the
+// primary checkout's reason when it is what keeps delivery open.
+const deliveryUnverifiedBlocker = (
+  lease: LoopLease,
+  inventory: RepositoryInventory
+): string => {
+  let reason: string | null = null;
+  try {
+    reason = unprovenPrimaryReason(lease, inventory);
+  } catch {
+    // The ordinary blockers report unresolved target evidence.
+  }
+  return reason
+    ? `${DELIVERY_UNVERIFIED_BLOCKER} ${reason[0]?.toUpperCase()}${reason.slice(1)}.`
+    : DELIVERY_UNVERIFIED_BLOCKER;
 };
 
 /**
@@ -2586,9 +2635,15 @@ const preservesUnchangedPrimary = (
   if (!(primary && registered && scope) || isLossyName(primary.branch)) {
     return false;
   }
-  // An empty status matches a clean baseline's digest even when it was lost
-  // on its way, so it counts as unchanged only when proven clean.
-  if (primary.changes.length === 0 && !provenCleanWorktree(primary)) {
+  // A status lost on its way, or cut at an entry's end, can still match the
+  // baseline's digest, so the digest counts only once Git confirms, apart
+  // from the listing, that the checkout is clean or holds exactly what it
+  // listed.
+  if (
+    !(primary.changes.length === 0
+      ? provenCleanWorktree(primary)
+      : provenUnchangedWorktree(primary))
+  ) {
     return false;
   }
   // A held unit's primary paths are excluded, never delivered.
@@ -2784,9 +2839,6 @@ const finalizationDecision = (
   } catch {
     // The ordinary blockers below report unresolved target evidence.
   }
-  const primary = finalInventory.worktrees.find(
-    (worktree) => worktree.isPrimary
-  );
   let heldOnly = false;
   if (!verifiedDelivery) {
     try {
@@ -2796,13 +2848,9 @@ const finalizationDecision = (
     }
   }
   // A run that held every unit closes like a scoped delivery, with its held
-  // work preserved in place, but never reports verified delivery.
-  const scopedCompletion =
-    heldOnly ||
-    (verifiedDelivery &&
-      (!primary ||
-        provenCleanWorktree(primary) ||
-        preservesUnchangedPrimary(lease, finalInventory)));
+  // work preserved in place, but never reports verified delivery. Verified
+  // delivery already proves any primary clean or unchanged.
+  const scopedCompletion = heldOnly || verifiedDelivery;
   const verification = shipmentFinalizationVerification(
     lease,
     finalInventory,
@@ -2822,9 +2870,7 @@ const finalizationDecision = (
     ) &&
     !verifiedDelivery
   ) {
-    blockers.push(
-      "Reconcile delivered source worktrees and the exact current target before finalization; unaccounted source changes must remain open."
-    );
+    blockers.push(deliveryUnverifiedBlocker(lease, finalInventory));
   }
   if (awaitingUser) {
     blockers.push(
@@ -3054,6 +3100,7 @@ const finalizeOwnedLoop = (
     authoringRequest,
     awaitingUser: awaitingUser !== null,
     deliveryVerified: (candidate) => hasVerifiedDelivery(candidate, inventory),
+    primaryIssue: (candidate) => unprovenPrimaryReason(candidate, inventory),
     verificationOk: (candidate) =>
       shipmentFinalizationVerification(
         candidate,

@@ -416,10 +416,16 @@ export interface ProvenOutcomeChecks {
   awaitingUser: boolean;
   /**
    * Whether the run would prove verified delivery with this outcome
-   * recorded: every unit's source shows its shipped head in the target, and
-   * no other author checkout the run prepared has a change.
+   * recorded: every unit's source shows its shipped head in the target, no
+   * other author checkout the run prepared has a change, and the primary
+   * checkout is proven clean or unchanged from its baseline.
    */
   deliveryVerified: (candidate: LoopLease) => boolean;
+  /**
+   * Why the primary checkout keeps delivery unverified with this outcome
+   * recorded, or null when it does not.
+   */
+  primaryIssue: (candidate: LoopLease) => string | null;
   /**
    * Whether manifest verification passes as finalization judges it with
    * this outcome recorded, which accepts an unchanged primary the delivery
@@ -515,6 +521,7 @@ export const recordProvenShipmentOutcome = (
   }
   let checked: ReturnType<typeof checkShipmentOutcomeInput>;
   let verified = false;
+  let primaryIssue: string | null = null;
   let consistent = false;
   try {
     checked = checkShipmentOutcomeInput(
@@ -532,6 +539,7 @@ export const recordProvenShipmentOutcome = (
     // its shipped head in the target, and the run's worktrees must match its
     // records, exactly as finalization will judge them once it is recorded.
     verified = checks.deliveryVerified(candidate);
+    primaryIssue = verified ? null : checks.primaryIssue(candidate);
     consistent = verified && checks.verificationOk(candidate);
   } catch (error) {
     return notRecorded([
@@ -539,7 +547,9 @@ export const recordProvenShipmentOutcome = (
     ]);
   }
   if (!verified) {
+    // The primary's reason names its own next step, so it leads.
     return notRecorded([
+      ...(primaryIssue ? [primaryIssue] : []),
       "the target holds every scoped unit's exact result, but a unit's source checkout does not show its shipped head in the target (it has other changes, or the target does not contain its head), an author checkout this run prepared has staged, unstaged or untracked changes, or the target changes prove no delivery",
     ]);
   }

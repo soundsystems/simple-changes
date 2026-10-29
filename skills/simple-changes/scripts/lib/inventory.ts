@@ -13,7 +13,12 @@ import {
 import { resolve } from "node:path";
 import { inspectChangelogCoordination } from "./changelog-coordination.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { checkoutIsClean, completeListing } from "./git-complete.ts";
+import {
+  checkoutIsClean,
+  checkoutIsCleanOutside,
+  completeIndexEntries,
+  completeListing,
+} from "./git-complete.ts";
 import { gitReportedPath, verifiedGitDirectories } from "./git-location.ts";
 import { sha256 } from "./hash.ts";
 import { assertSafeRelativePath } from "./path-safety.ts";
@@ -318,6 +323,26 @@ export const indexObjectIds = (
   return objectIds;
 };
 
+// A worktree's change digest: its listed changes with each path's index
+// object and file identity. `identities` holds identities already read.
+const changeDigestOf = (
+  worktreePath: string,
+  changes: readonly GitChange[],
+  objectIds: ReadonlyMap<string, string | null>,
+  identities: ReadonlyMap<string, string>
+): string => {
+  const contentIdentities = changes.map((change) => ({
+    indexObjectId: objectIds.get(change.path) ?? null,
+    path: change.path,
+    worktreeIdentity:
+      identities.get(change.path) ??
+      filesystemIdentity(
+        assertSafeRelativePath(worktreePath, change.path).absolutePath
+      ),
+  }));
+  return sha256(JSON.stringify({ changes, contentIdentities }));
+};
+
 const WORKTREE_STATUS_ARGS = [
   "status",
   "--porcelain=v1",
@@ -339,15 +364,7 @@ const inventoryWorktree = (
       worktree.path,
       changes.map((change) => change.path)
     );
-    const contentIdentities = changes.map((change) => {
-      const safePath = assertSafeRelativePath(worktree.path, change.path);
-      return {
-        indexObjectId: objectIds.get(change.path) ?? null,
-        path: change.path,
-        worktreeIdentity: filesystemIdentity(safePath.absolutePath),
-      };
-    });
-    changeDigest = sha256(JSON.stringify({ changes, contentIdentities }));
+    changeDigest = changeDigestOf(worktree.path, changes, objectIds, new Map());
   }
   return {
     ...worktree,
@@ -390,6 +407,100 @@ export const provenCleanWorktree = (worktree: WorktreeInventory): boolean => {
   }
   provenClean.set(worktree, clean);
   return clean;
+};
+
+const provenUnchanged = new WeakMap<WorktreeInventory, boolean>();
+// Identities whose bytes can be compared: a file, a symbolic link, or no
+// path. A directory's identity, such as a submodule's, shows none of its
+// content.
+const COMPARABLE_IDENTITY = /^(?:(?:file|symlink):|missing$)/u;
+
+// Whether the listed changes are all the worktree holds and still match its
+// change digest; see `provenUnchangedWorktree`.
+const listedChangesAreWhole = (worktree: WorktreeInventory): boolean => {
+  const listed = new Set(worktree.changes.map((change) => change.path));
+  // A rename's original that is not listed itself must be gone.
+  const originals = new Set(
+    worktree.changes.flatMap((change) =>
+      change.originalPath === null || listed.has(change.originalPath)
+        ? []
+        : [change.originalPath]
+    )
+  );
+  const paths = [...listed, ...originals];
+  if (paths.some(isLossyName)) {
+    return false;
+  }
+  const identities = new Map(
+    paths.map((path) => [
+      path,
+      filesystemIdentity(
+        assertSafeRelativePath(worktree.path, path).absolutePath
+      ),
+    ])
+  );
+  const objectIds = new Map<string, string | null>();
+  for (const path of paths) {
+    if (!COMPARABLE_IDENTITY.test(identities.get(path) ?? "")) {
+      return false;
+    }
+    const entries = completeIndexEntries(worktree.path, path);
+    if (entries.some((entry) => entry.name !== path)) {
+      return false;
+    }
+    if (
+      originals.has(path) &&
+      (entries.length > 0 || identities.get(path) !== "missing")
+    ) {
+      return false;
+    }
+    objectIds.set(
+      path,
+      entries.find((entry) => entry.stage === 0)?.objectId ?? null
+    );
+  }
+  return (
+    changeDigestOf(worktree.path, worktree.changes, objectIds, identities) ===
+      worktree.changeDigest && checkoutIsCleanOutside(worktree.path, paths)
+  );
+};
+
+/**
+ * Whether a captured worktree whose status listed changes holds exactly
+ * them, so its change digest proves its state. A status cut at an entry's
+ * end still reads as whole and can match a recorded digest while leaving
+ * new work out, so this asks Git again apart from any listing: exit codes
+ * must find nothing staged, unstaged or untracked outside the listed paths
+ * (see `checkoutIsCleanOutside`), and each listed path's index entry, read
+ * whole, and its file must give the captured digest again. A rename's
+ * original that is not listed itself must be gone from both. Only a file, a
+ * symbolic link or an absent path can be compared, so a directory, such as
+ * a submodule or a nested repository, a lossy name, an unreadable checkout,
+ * or a failed question is never proven unchanged. A decision that a dirty
+ * checkout is unchanged from its baseline asks this, never the digest
+ * alone; an empty status asks `provenCleanWorktree`.
+ */
+export const provenUnchangedWorktree = (
+  worktree: WorktreeInventory
+): boolean => {
+  const known = provenUnchanged.get(worktree);
+  if (known !== undefined) {
+    return known;
+  }
+  let unchanged = false;
+  if (
+    !(worktree.bare || worktree.prunable) &&
+    worktree.changes.length > 0 &&
+    existsSync(worktree.path)
+  ) {
+    try {
+      unchanged = listedChangesAreWhole(worktree);
+    } catch {
+      unchanged = false;
+    }
+  }
+  provenUnchanged.set(worktree, unchanged);
+  return unchanged;
 };
 
 // Each worktree's status reads only its own index and files, so the statuses

@@ -33,7 +33,7 @@ import type {
   ShipmentOutcomeReceipt,
 } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import { claimWorktree } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
-import { runWithFakeGit } from "./fake-git.ts";
+import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
 import {
   createTestRepository,
   git,
@@ -1275,12 +1275,14 @@ describe("finalize records target changes the run's reviewed authors brought in"
 });
 
 // Runs finalize in a child whose Git loses `lost` answers to the status of
-// `checkout` (see fake-git.ts), and returns what finalize decided.
+// `checkout` (see fake-git.ts), or cuts them short as `mode` says, and
+// returns what finalize decided.
 const finalizeWithLostStatus = (
   repositoryPath: string,
   runId: string,
   checkout: string,
-  lost: number
+  lost: number,
+  mode: FakeGitLoss = "empty"
 ) =>
   runWithFakeGit(
     {
@@ -1289,20 +1291,25 @@ const result = finalizeLoop(${JSON.stringify(repositoryPath)}, ${JSON.stringify(
 console.log(JSON.stringify({
   blockers: result.blockers,
   deliveryStatus: result.receipt.deliveryStatus,
+  nextStep: result.receipt.nextStep ?? null,
   outcome: result.outcome,
   recording: result.receipt.outcomeRecording ?? null,
+  shipmentStatus: result.receipt.shipmentStatus,
   stored: readLoopLease(${JSON.stringify(repositoryPath)})?.shipmentOutcome ?? null,
 }));
 `,
       flag: `${checkout} status`,
       lost,
+      mode,
     },
     (cleanup) => cleanups.push(cleanup)
   ).reply as {
     blockers: string[];
     deliveryStatus: string;
+    nextStep: { command: string | null; kind: string; summary: string } | null;
     outcome: string;
     recording: { reasons?: string[]; status: string } | null;
+    shipmentStatus: string;
     stored: unknown;
   };
 
@@ -1415,6 +1422,150 @@ describe("the automatic outcome and verified delivery with a lost status answer"
     expect(readFileSync(join(run.root, "stray.txt"), "utf8")).toBe(
       "work in the primary\n"
     );
+  });
+});
+
+// Why finalize does not count a primary whose status may have been cut.
+const CUT_PRIMARY_REASON = "is not proven to hold only what its status listed";
+
+describe("a primary status cut at an entry's end never proves the primary unchanged", () => {
+  // The fixture's primary keeps the preserved personal.txt, and new,
+  // unclassified work sorts after it, so a status cut after its first entry
+  // lists only the preserved file and matches the baseline's digest.
+  const unfinishedPrimary = () => {
+    const fixture = shipFixture();
+    const target = ship(fixture.root);
+    writeFixture(fixture.root, "zz-unfinished.txt", "unfinished work\n");
+    return { ...fixture, target };
+  };
+  const expectBothFilesKept = (root: string) => {
+    expect(readFileSync(join(root, "personal.txt"), "utf8")).toBe(
+      "unrelated work\n"
+    );
+    expect(readFileSync(join(root, "zz-unfinished.txt"), "utf8")).toBe(
+      "unfinished work\n"
+    );
+  };
+
+  test("records no outcome, keeps delivery unverified and the shipment open, and says why", () => {
+    const { author, lease, root } = unfinishedPrimary();
+
+    const reply = finalizeWithLostStatus(
+      author,
+      lease.runId,
+      root,
+      40,
+      "nul:1"
+    );
+
+    expect(reply).toMatchObject({
+      deliveryStatus: "unverified",
+      outcome: "relinquished",
+      recording: { status: "not-recorded" },
+      shipmentStatus: "open",
+      stored: null,
+    });
+    expect(reply.recording?.reasons?.[0]).toContain(root);
+    expect(reply.recording?.reasons?.[0]).toContain(CUT_PRIMARY_REASON);
+    expect(reply.nextStep?.kind).toBe("outcome-missing");
+    expect(reply.nextStep?.summary).toContain(CUT_PRIMARY_REASON);
+    expect(reply.nextStep?.command).toContain("loop draft-outcome");
+    expectBothFilesKept(root);
+  });
+
+  test("never closes a recorded outcome as verified, and says why", () => {
+    const { author, lease, plan, root, target } = unfinishedPrimary();
+    const blob = git(root, ["rev-parse", `${target}:feature.txt`]);
+    recordShipmentOutcome(author, lease.runId, CONTROLLER, {
+      additionalPaths: [],
+      runId: lease.runId,
+      schemaVersion: 1,
+      targetRevision: target,
+      units: plan.units.map((unit) => ({
+        disposition: "delivered",
+        evidence: ["Reviewed at the final target."],
+        finalPaths: [{ entry: `100644:blob:${blob}`, path: "feature.txt" }],
+        originalPaths: [],
+        summary: "Feature integrated",
+        unitId: unit.id,
+      })),
+    });
+
+    const reply = finalizeWithLostStatus(
+      author,
+      lease.runId,
+      root,
+      40,
+      "nul:1"
+    );
+
+    expect(reply).toMatchObject({
+      deliveryStatus: "unverified",
+      outcome: "relinquished",
+      shipmentStatus: "open",
+    });
+    // The reason stays on the receipt. The shipment moved the primary, and
+    // only a verified delivery accepts that, so the step repairs the
+    // manifest first, as it does when the status arrives whole.
+    expect(reply.blockers).toContainEqual(
+      expect.stringContaining(`${root} ${CUT_PRIMARY_REASON}`)
+    );
+    expect(reply.blockers).toContainEqual(
+      `manifest violations: preserved-worktree-changed:${root}`
+    );
+    expect(reply.nextStep?.kind).toBe("manifest-violations");
+    expect(reply.nextStep?.command).toContain("loop start --mode resume");
+    expectBothFilesKept(root);
+  });
+
+  test("with every answer kept, an unchanged preserved primary closes verified and one with more work stays open (control)", () => {
+    const unchanged = shipFixture();
+    ship(unchanged.root);
+    const closed = finalizeWithLostStatus(
+      unchanged.author,
+      unchanged.lease.runId,
+      unchanged.root,
+      0
+    );
+    expect(closed).toMatchObject({
+      deliveryStatus: "verified",
+      outcome: "completed",
+      recording: { status: "recorded" },
+      shipmentStatus: "closed",
+    });
+
+    const { author, lease, root } = unfinishedPrimary();
+    const open = finalizeWithLostStatus(author, lease.runId, root, 0);
+    expect(open).toMatchObject({
+      deliveryStatus: "unverified",
+      outcome: "relinquished",
+      recording: { status: "not-recorded" },
+      shipmentStatus: "open",
+      stored: null,
+    });
+    expectBothFilesKept(root);
+  });
+
+  test("a clean primary still records the outcome and closes verified with its status cut", () => {
+    const run = authorRun();
+    review(run.author, run.head, "clean");
+    merge(run.root, run.head);
+
+    const reply = finalizeWithLostStatus(
+      run.root,
+      run.lease.runId,
+      run.root,
+      40,
+      "nul:1"
+    );
+
+    expect(reply).toMatchObject({
+      deliveryStatus: "verified",
+      outcome: "completed",
+      recording: { status: "recorded" },
+      shipmentStatus: "closed",
+    });
+    expect(reply.nextStep).toBeNull();
   });
 });
 

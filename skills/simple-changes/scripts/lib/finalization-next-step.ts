@@ -74,6 +74,13 @@ export const FINALIZATION_BLOCKER_PATTERNS: ReadonlyArray<
   ],
 ];
 
+/**
+ * The blocker line for a delivered outcome finalization cannot verify; a
+ * reason may follow it.
+ */
+export const DELIVERY_UNVERIFIED_BLOCKER =
+  "Reconcile delivered source worktrees and the exact current target before finalization; unaccounted source changes must remain open.";
+
 /** The kind of one blocker line; `other` when no pattern matches. */
 export const finalizationBlockerKind = (
   blocker: string
@@ -256,10 +263,18 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
     "Clean worktrees whose work the target already contains are still there, because finalize could not prove them unchanged and unclaimed. The inventory shows each one's branch, head, and claim.",
     inventory,
   ],
-  "delivery-unverified": ({ inventory }) => [
-    "A delivered unit's source checkout is not proven shipped: it has changes the outcome does not cover, or the target does not contain its head. Ship, preserve, or exclude the rest of its work.",
-    inventory,
-  ],
+  // A reason after the blocker line names the checkout that keeps it open.
+  "delivery-unverified": ({ blocker, inventory }) => {
+    const reason = blocker.startsWith(DELIVERY_UNVERIFIED_BLOCKER)
+      ? blocker.slice(DELIVERY_UNVERIFIED_BLOCKER.length).trim()
+      : "";
+    return [
+      reason
+        ? `Delivery is not verified. ${shortened(reason)} The inventory shows each change: ship, preserve, or exclude it.`
+        : "A delivered unit's source checkout is not proven shipped: it has changes the outcome does not cover, or the target does not contain its head. Ship, preserve, or exclude the rest of its work.",
+      inventory,
+    ];
+  },
   "emergency-shipping": ({ repo, run }) => [
     "Emergency Shipping is not complete. Its status names the remaining step.",
     `simple-changes loop emergency status --run-id ${run} --repo ${repo}`,

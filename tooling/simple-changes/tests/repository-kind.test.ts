@@ -1,0 +1,200 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "bun";
+import { inspectInitialization } from "../../../skills/simple-changes/scripts/lib/initialization.ts";
+import {
+  DEFAULT_POLICY,
+  loadPersonalPolicy,
+  loadPolicy,
+  parsePolicyRequest,
+  repositoryKindOf,
+  withSavedUnaskedSettings,
+} from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
+import {
+  createTestRepository,
+  type TestRepository,
+  writeFixture,
+} from "./helpers.ts";
+
+const testDirectory = dirname(fileURLToPath(import.meta.url));
+const repositoryRoot = resolve(testDirectory, "../../..");
+const cliPath = resolve(
+  repositoryRoot,
+  "skills/simple-changes/scripts/simple-changes.ts"
+);
+const decoder = new TextDecoder();
+
+const fixtures: TestRepository[] = [];
+const directories: string[] = [];
+afterEach(() => {
+  for (const fixture of fixtures) {
+    fixture.cleanup();
+  }
+  fixtures.length = 0;
+  for (const directory of directories) {
+    rmSync(directory, { force: true, recursive: true });
+  }
+  directories.length = 0;
+});
+
+const policyText = (extra: Record<string, unknown> = {}): string =>
+  `${JSON.stringify({ ...DEFAULT_POLICY, ...extra }, null, 2)}\n`;
+
+const repositoryWithPolicy = (
+  extra: Record<string, unknown> = {}
+): TestRepository => {
+  const fixture = createTestRepository();
+  fixtures.push(fixture);
+  writeFixture(fixture.root, ".simple-changes.json", policyText(extra));
+  return fixture;
+};
+
+const initializeJson = (repository: string): Record<string, unknown> => {
+  const result = spawnSync(
+    [
+      process.execPath,
+      cliPath,
+      "initialize",
+      "--mode",
+      "preview",
+      "--json",
+      "--repo",
+      repository,
+    ],
+    { stderr: "pipe", stdout: "pipe" }
+  );
+  expect(result.exitCode).toBe(0);
+  return JSON.parse(decoder.decode(result.stdout)) as Record<string, unknown>;
+};
+
+describe("repository kind", () => {
+  test("the policy schema accepts each kind and nothing else", () => {
+    for (const repositoryKind of ["application", "skill", "library"]) {
+      expect(
+        validateSchema("repo-policy", { ...DEFAULT_POLICY, repositoryKind })
+      ).toMatchObject({ repositoryKind });
+    }
+    for (const repositoryKind of ["app", "Skill", "", null, 1]) {
+      expect(() =>
+        validateSchema("repo-policy", { ...DEFAULT_POLICY, repositoryKind })
+      ).toThrow("repo-policy");
+    }
+  });
+
+  test("a policy without the key keeps today's behavior exactly", () => {
+    const fixture = repositoryWithPolicy();
+    const loaded = loadPolicy(fixture.root);
+    expect(loaded.source).toBe("repository");
+    expect("repositoryKind" in loaded.value).toBe(false);
+    expect(repositoryKindOf(loaded)).toBeNull();
+    expect("repositoryKind" in DEFAULT_POLICY).toBe(false);
+    expect(initializeJson(fixture.root).repositoryKind).toBeNull();
+  });
+
+  test("initialize reports the kind the repository's own policy names", () => {
+    for (const repositoryKind of ["application", "skill", "library"]) {
+      const fixture = repositoryWithPolicy({ repositoryKind });
+      expect(repositoryKindOf(loadPolicy(fixture.root))).toBe(
+        repositoryKind as "skill"
+      );
+      const report = initializeJson(fixture.root);
+      expect(report.repositoryKind).toBe(repositoryKind);
+      expect(() => validateSchema("initialization", report)).not.toThrow();
+    }
+  });
+
+  test("only the repository's own policy names a kind", () => {
+    const directory = mkdtempSync(join(tmpdir(), "simple-changes-kind-"));
+    directories.push(directory);
+    const personalPath = join(directory, "preferences.json");
+    writeFixture(
+      directory,
+      "preferences.json",
+      policyText({ repositoryKind: "skill" })
+    );
+    const personal = loadPersonalPolicy(personalPath);
+    expect(personal.source).toBe("user");
+    expect(personal.value.repositoryKind).toBe("skill");
+    expect(repositoryKindOf(personal)).toBeNull();
+    expect(
+      inspectInitialization("preview", {
+        path: personalPath,
+        source: "user",
+        value: personal.value,
+      }).repositoryKind
+    ).toBeNull();
+    expect(
+      inspectInitialization("preview", {
+        path: null,
+        source: "default",
+        value: DEFAULT_POLICY,
+      }).repositoryKind
+    ).toBeNull();
+    // A run-only request is never saved policy, so it cannot name one.
+    expect(() =>
+      parsePolicyRequest(
+        JSON.stringify({ ...DEFAULT_POLICY, repositoryKind: "skill" })
+      )
+    ).toThrow("repositoryKind can only be saved repository policy");
+  });
+
+  test("a setup rewrite keeps the saved kind and guard", () => {
+    const fixture = repositoryWithPolicy({
+      execGuard: ["bun", "guard.ts"],
+      repositoryKind: "skill",
+    });
+    const path = join(fixture.root, ".simple-changes.json");
+    const rebuilt = withSavedUnaskedSettings(path, {
+      ...DEFAULT_POLICY,
+      questions: "always",
+    });
+    expect(rebuilt).toMatchObject({
+      execGuard: ["bun", "guard.ts"],
+      questions: "always",
+      repositoryKind: "skill",
+    });
+    const plain = repositoryWithPolicy();
+    expect(
+      "repositoryKind" in
+        withSavedUnaskedSettings(
+          join(plain.root, ".simple-changes.json"),
+          DEFAULT_POLICY
+        )
+    ).toBe(false);
+  });
+
+  test("this repository does not commit the key before its forks read it", () => {
+    // Older runtimes refuse an unknown policy key, so the key waits until
+    // every fork that reads this repository runs 0.34.0 or later.
+    const policy = JSON.parse(
+      readFileSync(join(repositoryRoot, ".simple-changes.json"), "utf8")
+    ) as Record<string, unknown>;
+    expect("repositoryKind" in policy).toBe(false);
+  });
+});
+
+const normalized = (path: string): string =>
+  readFileSync(join(repositoryRoot, path), "utf8").replace(/\s+/gu, " ");
+
+describe("repository kind guidance", () => {
+  test("setup and policy defines the key and its rollout rule", () => {
+    const setup = normalized(
+      "skills/simple-changes/references/setup-and-policy.md"
+    );
+    for (const rule of [
+      "`repositoryKind` is optional. It says what delivery means for the repository:",
+      "`library`: reserved. It is accepted and reported, and behaves like `application` for now.",
+      "Without `repositoryKind`, the repository keeps today's inferred behavior exactly; no existing policy needs an edit.",
+      "Like `execGuard`, it is read only from the repository's `.simple-changes.json`: personal preferences and `--policy-request` never supply one, and setup and `acknowledge-update` keep a saved value unchanged.",
+      "`initialize --json` reports it as `repositoryKind`, or `null` when the repository names none.",
+      "It never grants push, merge, tag, install, publish, or deploy authority, and it never skips review.",
+      "Runtimes older than 0.34.0 reject a policy that names `repositoryKind` as an unknown field, because the policy schema is closed. Commit the key only after every Simple Changes copy that reads the repository, including repository forks, runs 0.34.0 or later.",
+    ]) {
+      expect(setup).toContain(rule);
+    }
+  });
+});

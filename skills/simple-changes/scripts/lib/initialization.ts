@@ -13,7 +13,7 @@ import {
   type GuidanceUpdateQuestion,
   inspectGuidanceUpdate,
 } from "./guidance-updates.ts";
-import type { PolicyRequestReport } from "./policy.ts";
+import { type PolicyRequestReport, repositoryKindOf } from "./policy.ts";
 import type { ReviewerResolution } from "./review-ledger.ts";
 import type {
   ChangelogCoordination,
@@ -21,6 +21,7 @@ import type {
   InitializationMode,
   PolicySource,
   RepoPolicy,
+  RepositoryKind,
   RequestMode,
 } from "./types.ts";
 
@@ -100,6 +101,11 @@ export interface InitializationStatus {
   productionDeploy: RepoPolicy["productionDeploy"];
   readinessConfirmed: boolean;
   reason: string;
+  /**
+   * The kind the repository's own policy names, or null for today's
+   * inferred behavior; absent means a runtime older than 0.34.0.
+   */
+  repositoryKind?: RepositoryKind | null;
   resolvedMode: RequestMode | null;
   /** The review role resolved before dispatch (provisional or verified). */
   reviewer?: ReviewerResolution;
@@ -355,6 +361,9 @@ export const inspectInitialization = (
       handoff,
       policy.source
     ),
+    repositoryKind: policy.value
+      ? repositoryKindOf({ source: policy.source, value: policy.value })
+      : null,
     resolvedMode: handoff.resolvedMode,
     shippingMode: policy.value ? policy.value.shippingMode : "standard",
     writeCapable,

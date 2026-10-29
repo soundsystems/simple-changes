@@ -5,6 +5,7 @@ Contents:
 - Discovery order
 - Security model
 - Automatic initialization checkpoint
+- Repository kind
 - Completed-work handoff checkpoint
 - Capability status
 - Authoring preferences
@@ -341,6 +342,30 @@ When a run will author multiple independent proposals, supply
 scheduling preference.
 `SIMPLE_CHANGES_CONFIG_DIR` may override the personal configuration root for
 isolated automation and tests.
+
+## Repository kind
+
+`repositoryKind` is optional. It says what delivery means for the repository:
+
+- `application`: today's behavior. A verified deployment, or for a
+  repository with no deployment its release tag, is the final delivery check.
+- `skill`: the repository ships an agent skill.
+- `library`: reserved. It is accepted and reported, and behaves like
+  `application` for now.
+
+Without `repositoryKind`, the repository keeps today's inferred behavior
+exactly; no existing policy needs an edit. Like `execGuard`, it is read only
+from the repository's `.simple-changes.json`: personal preferences and
+`--policy-request` never supply one, and setup and `acknowledge-update` keep a
+saved value unchanged. `initialize --json` reports it as `repositoryKind`, or
+`null` when the repository names none. A kind decides what counts as
+delivered. It never grants push, merge, tag, install, publish, or deploy
+authority, and it never skips review.
+
+Runtimes older than 0.34.0 reject a policy that names `repositoryKind` as an
+unknown field, because the policy schema is closed. Commit the key only after
+every Simple Changes copy that reads the repository, including repository
+forks, runs 0.34.0 or later.
 
 ## Completed-work handoff checkpoint
 

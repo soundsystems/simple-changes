@@ -155,7 +155,7 @@ import {
   type PolicyRequestReport,
   parsePolicyRequest,
   resolvePersonalPolicyPath,
-  withSavedExecGuard,
+  withSavedUnaskedSettings,
   writeGuidanceAcknowledgement,
   writePolicyFile,
   writeRepositoryPolicyTrustReceipt,
@@ -2364,10 +2364,11 @@ const performSetup = async (options: CliOptions): Promise<SetupRun> => {
     );
     const path = setupPolicyPath(selection.scope, context.primaryCheckout);
     const written = selection.confirmed && path !== null;
-    // Setup never asks about `execGuard`; rewriting a policy keeps its guard.
+    // Setup never asks about `execGuard` or `repositoryKind`; rewriting a
+    // policy keeps them.
     const policy =
       written && path
-        ? withSavedExecGuard(path, selection.policy)
+        ? withSavedUnaskedSettings(path, selection.policy)
         : selection.policy;
     // The authoring answer is saved beside the policy for the same scope;
     // run-only setup asked but writes nothing.
@@ -2839,6 +2840,7 @@ const renderInitialization = (status: InitializationStatus): string => {
     `Policy: ${status.policySource}`,
     `Policy trust: ${status.policyTrust}`,
     `Production deploy: ${status.productionDeploy}`,
+    `Repository kind: ${status.repositoryKind ?? "not set (inferred)"}`,
     `Changelog coordination: ${
       status.changelogCoordination.relevant ? "relevant" : "not detected"
     }`,

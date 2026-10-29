@@ -1048,8 +1048,16 @@ switch to the target branch, by the holder scan or by the held-unit,
 symbolic, or `unknown` rules, `cleanup.localTarget` records that refusal
 as `left`, even when the branch is already at the target, with `from`
 equal to `to`, and the local target synchronization keeps that record.
-The field is absent when nothing was refused and nothing moved, or when
-automatic cleanup did not run. When the branch was left behind or
+A primary left off the target branch without that switch, because it is
+not clean, changed from its baseline, or is a held unit's source, or
+because the switch failed, passes the same checks, read-only: the
+symbolic rule, the held-unit rules, and the holder scan. When one would
+refuse, `cleanup.localTarget` records that refusal the same way, with
+`from` as read, and nothing moves or is created; when none would, nothing
+is recorded for it and the step stays as before. The field is present for
+a move, or for a recorded refusal, including for a switch finalize did
+not attempt because the primary is not clean. It is absent when nothing
+was refused and nothing moved, or when automatic cleanup did not run. When the branch was left behind or
 missing, its blocker line ends with why, and the next step says it. The
 steps for the primary off the target branch, the branch behind, and the
 branch missing share how they treat a refusal, and use one only when

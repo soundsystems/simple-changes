@@ -69,9 +69,11 @@ export interface LocalTargetLeft {
 /**
  * What finalization did about a local target branch that was behind the
  * target or missing, in the receipt's `cleanup.localTarget`, and why it
- * refused the clean primary's switch to the branch, which it records as
- * `left` even when the branch is at the target, with `from` equal to `to`.
- * Absent when nothing was refused and nothing moved.
+ * refused the primary's switch to the branch, which it records as `left`
+ * even when the branch is at the target, with `from` equal to `to`.
+ * Present for a move, or for a recorded refusal, including for a switch
+ * finalize did not attempt because the primary is not clean; absent when
+ * nothing was refused and nothing moved.
  */
 export interface FinalizationLocalTarget {
   branch: string;

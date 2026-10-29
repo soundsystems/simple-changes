@@ -23,11 +23,14 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/local-target-sync.ts";
 import {
   finalizeLoop,
+  grantLoopOverride,
   holdScopedUnit,
   prepareAgentWorktree,
   readLoopLease,
+  recordShipmentOutcome,
   recordShipmentScope,
   startLoop,
+  verifyLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
 import {
@@ -35,6 +38,7 @@ import {
   refusalLogGeneration,
   refusalLogGenerations,
 } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
+import { draftShipmentOutcome } from "../../../skills/simple-changes/scripts/lib/shipment-outcome-draft.ts";
 import type { ChangeUnit } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import { claimWorktree } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { runWithFakeGit } from "./fake-git.ts";
@@ -230,6 +234,50 @@ const finishRebase = (other: string): number => {
     ["git", "-C", other, "-c", "core.editor=true", "rebase", "--continue"],
     { stderr: "pipe", stdout: "pipe" }
   ).exitCode;
+};
+
+/**
+ * A finalization whose primary stayed off main, already at `target`, while
+ * `other`'s real `rebase --update-refs` reserves main: the refusal is
+ * recorded with `from` equal to `to`, and the next step names the
+ * reservation and its owner, with the inventory as its command, never a
+ * switch. Main stays at the target.
+ */
+const expectReservedAtTarget = (
+  result: ReturnType<typeof finalizeLoop>,
+  root: string,
+  target: string,
+  other: string
+): void => {
+  expect(result.cleanup.primaryUpdated).toBe(false);
+  expect(result.cleanup.localTarget).toEqual({
+    branch: "main",
+    from: target,
+    left: {
+      kind: "checked-out",
+      reason: `it is ${updateRefsHold("main", other)}, which is not the run's primary checkout, and finalize never changes another checkout`,
+    },
+    result: "left",
+    to: target,
+  });
+  expect(result.receipt.cleanup.localTarget).toEqual(
+    result.cleanup.localTarget
+  );
+  expect(blockerFor(result.blockers, BEHIND)).toBeUndefined();
+  expect(blockerFor(result.blockers, MISSING)).toBeUndefined();
+  const step = result.receipt.nextStep;
+  expect(step?.kind).toBe("primary-off-target");
+  expect(step?.summary).toContain(
+    `The primary checkout is not on main. Finalize left main: it is ${updateRefsHold("main", other)}`
+  );
+  expect(step?.summary).toContain(
+    "Ask that checkout's owner to finish or abort the rebase or bisect that reserves it"
+  );
+  expect(step?.summary).not.toContain("switch it back");
+  expect(step?.summary).not.toContain("switch main");
+  expect(step?.command).toBe(`simple-changes inventory --json --repo ${root}`);
+  expect(step?.command).not.toContain("switch");
+  expect(branchAt(root)).toBe(target);
 };
 
 type BareRun = Run & { bare: string };
@@ -636,7 +684,7 @@ describe("a symbolic local target", () => {
     expect(git(other, ["diff", "--name-only"])).toBe("README.md");
   });
 
-  test("main naming a branch already at the target: nothing to do and nothing recorded", () => {
+  test("main naming a branch already at the target, and a primary on side with preserved work: nothing moves, and the switch finalize never tried is refused as symbolic", () => {
     let other = "";
     const run = behindRun((fixture) => {
       dirtyOnSide(fixture);
@@ -659,7 +707,26 @@ describe("a symbolic local target", () => {
       ]);
     });
     const result = finalize(run);
-    expect(result.cleanup.localTarget).toBeUndefined();
+    expect(result.cleanup.localTarget).toEqual({
+      branch: "main",
+      from: run.target,
+      left: {
+        kind: "symbolic",
+        reason:
+          "refs/heads/main is a symbolic ref to refs/heads/linked, and updating it would move refs/heads/linked instead, so finalize never moves or creates it",
+      },
+      result: "left",
+      to: run.target,
+    });
+    const step = result.receipt.nextStep;
+    expect(step?.kind).toBe("primary-off-target");
+    expect(step?.summary).toContain(
+      "Git commands follow a symbolic ref to the ref it names"
+    );
+    expect(step?.command).toBe(
+      `simple-changes inventory --json --repo ${run.root}`
+    );
+    expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
     expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
       "refs/heads/linked"
     );
@@ -1546,6 +1613,108 @@ describe("one holder scan before every move of a branch", () => {
   );
 
   eachBackend(
+    "main already at the target, a primary on side with preserved work, and a real `rebase --update-refs` in another checkout reserving main: the switch finalize never tried is refused all the same, and the next step names the reservation, never a switch",
+    (initArguments) => {
+      let other = "";
+      const run = behindRun(
+        (fixture) => {
+          dirtyOnSide(fixture);
+          git(fixture.root, ["branch", "-f", "main", fixture.target]);
+          other = stopRebaseReservingMain(fixture, fixture.target);
+        },
+        false,
+        initArguments
+      );
+      const result = finalize(run);
+      expectReservedAtTarget(result, run.root, run.target, other);
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+      expect(readFileSync(join(run.root, "personal.txt"), "utf8")).toBe(
+        "Unrelated work\n"
+      );
+      expect(
+        git(run.root, ["status", "--porcelain=v1", "--untracked-files=all"])
+      ).toBe("?? personal.txt");
+      expect(finishRebase(other)).toBe(1);
+      expect(finishRebase(other)).toBe(0);
+    }
+  );
+
+  eachBackend(
+    "main already at the target, a clean primary changed from its baseline on side, and a real `rebase --update-refs` in another checkout reserving main: the switch finalize never tried is refused all the same, and the next step names the reservation, never a switch",
+    (initArguments) => {
+      let other = "";
+      const run = behindRun(
+        (fixture) => {
+          git(fixture.root, ["switch", "-q", "-c", "side"]);
+          git(fixture.root, ["branch", "-f", "main", fixture.target]);
+          other = stopRebaseReservingMain(fixture, fixture.target);
+        },
+        false,
+        initArguments
+      );
+      // The primary, a preserved checkout the controller does not run in,
+      // moves after the run's baseline, and the user approves that exact
+      // state: the manifest holds, but finalize never synchronizes it.
+      writeFixture(run.root, "later.txt", "Later work\n");
+      git(run.root, ["add", "later.txt"]);
+      git(run.root, ["commit", "-q", "-m", "Later work"]);
+      const moved = git(run.root, ["rev-parse", "HEAD"]);
+      const digest = verifyLoop(run.author).violations.find(
+        (violation) =>
+          violation.code === "preserved-worktree-changed" &&
+          violation.path === run.root
+      )?.changeDigest;
+      expect(digest).toEqual(expect.any(String));
+      grantLoopOverride(
+        run.author,
+        run.runId,
+        "controller",
+        run.root,
+        digest as string,
+        "user",
+        "Keep the later work."
+      );
+      const result = finalize(run);
+      expectReservedAtTarget(result, run.root, run.target, other);
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(git(run.root, ["rev-parse", "HEAD"])).toBe(moved);
+      expect(readFileSync(join(run.root, "later.txt"), "utf8")).toBe(
+        "Later work\n"
+      );
+      expect(
+        git(run.root, ["status", "--porcelain=v1", "--untracked-files=all"])
+      ).toBe("");
+      expect(finishRebase(other)).toBe(1);
+      expect(finishRebase(other)).toBe(0);
+    }
+  );
+
+  eachBackend(
+    "main already at the target and a primary on side with preserved work, with no reservation: nothing is recorded, and the next step still says to switch it back",
+    (initArguments) => {
+      const run = behindRun(
+        (fixture) => {
+          dirtyOnSide(fixture);
+          git(fixture.root, ["branch", "-f", "main", fixture.target]);
+        },
+        false,
+        initArguments
+      );
+      const result = finalize(run);
+      expect(result.cleanup.localTarget).toBeUndefined();
+      const step = result.receipt.nextStep;
+      expect(step?.kind).toBe("primary-off-target");
+      expect(step?.summary).toBe(
+        "The primary checkout is not on main. Once its work is shipped, preserved, or excluded, switch it back."
+      );
+      expect(step?.command).toBe(`git -C ${run.root} switch main`);
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(branchAt(run.root)).toBe(run.target);
+    }
+  );
+
+  eachBackend(
     "a clean primary on another branch, main missing, and another checkout on the unborn main: the primary never creates it",
     (initArguments) => {
       let orphan = "";
@@ -2090,6 +2259,98 @@ describe("held units", () => {
       git(run.root, ["rev-parse", "HEAD"])
     );
   });
+
+  eachBackend(
+    "main already at the target, a primary on side that is a held unit's source, and a real `rebase --update-refs` in another checkout reserving main: the switch finalize never tried is refused all the same, and the next step names the reservation, never a switch",
+    (initArguments) => {
+      // A Ship run packaged from the primary on side, whose `feature`
+      // already reached the target and whose `role` is held; main is at
+      // the target, and another checkout's rebase reserved it before the
+      // run started.
+      const { base, root } = repository(initArguments);
+      git(root, [
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/repo.git",
+      ]);
+      const opening = git(root, ["rev-parse", "HEAD"]);
+      const target = commitWithFile(
+        root,
+        base,
+        opening,
+        "feature.txt",
+        "draft feature\n",
+        [opening]
+      );
+      git(root, ["update-ref", "refs/remotes/origin/main", target]);
+      git(root, [
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+      ]);
+      git(root, ["switch", "-q", "-c", "side"]);
+      git(root, ["branch", "-f", "main", target]);
+      const other = stopRebaseReservingMain(
+        { author: root, base, opening, root, target },
+        target
+      );
+      writeFixture(root, "feature.txt", "draft feature\n");
+      writeFixture(root, "role/check.ts", "export const check = 1;\n");
+      const lease = startLoop(root, CONTROLLER, "ship");
+      const inventory = captureInventory(root);
+      const preview = buildPreviewPlan(
+        inventory,
+        inventory,
+        compareSnapshots(inventory, inventory)
+      );
+      const [template] = preview.units;
+      if (!template) {
+        throw new Error("Expected a previewed unit");
+      }
+      recordShipmentScope(root, lease.runId, CONTROLLER, {
+        ...preview,
+        units: [
+          unitFrom(template, "feature", ["feature.txt"]),
+          unitFrom(template, "role", ["role/check.ts"]),
+        ],
+      });
+      expect(hold(root, lease.runId, "role").status).toBe("held");
+      const { draftReview: _review, ...draft } = draftShipmentOutcome(
+        root,
+        lease.runId
+      ).draft;
+      recordShipmentOutcome(root, lease.runId, CONTROLLER, {
+        ...draft,
+        units: draft.units.map((unit) => ({
+          ...unit,
+          evidence: ["Reviewed and checked at the final target."],
+          summary: `Delivered ${unit.unitId}.`,
+        })),
+      });
+      // Work the outcome does not cover keeps delivery unverified, so the
+      // primary's place is a blocker and the next step speaks to it.
+      writeFixture(root, "personal.txt", "Unrelated work\n");
+      const result = finalizeLoop(root, lease.runId, CONTROLLER, "Held one.");
+      expect(result.receipt.heldUnits?.map((unit) => unit.unitId)).toEqual([
+        "role",
+      ]);
+      expectReservedAtTarget(result, root, target, other);
+      expect(git(root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(git(root, ["rev-parse", "HEAD"])).toBe(opening);
+      expect(readFileSync(join(root, "role/check.ts"), "utf8")).toBe(
+        "export const check = 1;\n"
+      );
+      expect(readFileSync(join(root, "feature.txt"), "utf8")).toBe(
+        "draft feature\n"
+      );
+      expect(readFileSync(join(root, "personal.txt"), "utf8")).toBe(
+        "Unrelated work\n"
+      );
+      // The target edits no README.md, so the rebase stops only once.
+      expect(finishRebase(other)).toBe(0);
+    }
+  );
 
   test("every unit held and the target moved: the pinned target's main stays", () => {
     const run = heldRun(["feature", "role"], false, true);

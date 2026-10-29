@@ -303,6 +303,7 @@ simple-changes acknowledge-update --guidance-decision accepted|reviewed|deferred
 simple-changes inventory [--json] [--repo PATH]
 simple-changes status [--all [--root DIR ...]] [--json] [--repo PATH]
 simple-changes preview [--json] [--repo PATH] [--settle-ms N]
+simple-changes report refusals [--json] [--repo PATH]
 simple-changes remote-inventory build --pages PAGES_FILE
   [--opening-remote-inventory FILE [--decisions FILE]] [--output FILE] [--json]
 simple-changes loop start --mode MODE --agent-id ID [--changelog-required]
@@ -466,6 +467,17 @@ unchanged.
 Exit codes are stable: `0` success, `2` usage, `3` invalid input or contract,
 `4` inventory failure, `5` unsafe repository state, and `6` release notes
 older than the installed window (a link was printed instead; not an error).
+
+Every refused command that may write appends one line to the repository's
+local refusal log, `.git/simple-changes/refusals.jsonl`, when that state
+directory exists, naming the command,
+the stable ID of the guard that refused, the time, the run, and
+repository-relative paths, never message text. `report refusals` reads it,
+writes nothing, and prints counts by guard ID, by finalization blocker, and
+by command; `--json` prints the same counts as JSON. The
+[refusal log](skills/simple-changes/references/setup-and-policy.md#refusal-log)
+section says what each guard ID means, which commands never log, the size
+cap, and the `refusalLog` opt-out.
 
 `release-notes` renders the latest released section of the packaged Simple
 Changes `CHANGELOG.md` and omits pending `Unreleased` content and HTML comments.
@@ -762,6 +774,30 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   repository or its Git directory, runs the smoke command without a shell
   in its own process group, and records nothing unless the copy matched the
   tag both before and after the smoke command.
+
+**Local refusal log.**
+
+- Triggered by: any refused command except `preview`, `initialize --mode
+  preview`, a `--dry-run`, `loop turn-check`, and the read-only commands the
+  [refusal log](skills/simple-changes/references/setup-and-policy.md#refusal-log)
+  section lists.
+- Can touch: when `.git/simple-changes/` already exists, it appends one line
+  to `refusals.jsonl` there, never creating the directory, and renames that
+  file to `refusals.1.jsonl` once it reaches 512 KiB, so the two stay near
+  1 MiB. A line holds the command and subcommand words, the guard
+  ID, the time, the exit code, the run ID, the runtime version, and the paths
+  the command named that lie inside its checkout, made repository-relative.
+  It never records message text, file contents, environment values, or
+  absolute paths. It reads the primary checkout's `.simple-changes.json` and
+  the active loop's run ID, and never starts Git.
+- Opt out: set `"refusalLog": "off"` in the repository's
+  `.simple-changes.json`, or delete the file at any time.
+- Enforced by: `recordRefusal` in `refusal-log.ts`, which the CLI calls only
+  after it has written the refusal, swallowing every failure, so the output
+  and exit code never change. It runs each kept string through
+  `redactSecrets`, drops any path `redactArgv` would redact, writes into its
+  directory only when it is already a plain directory, and opens the file
+  with `O_NOFOLLOW`, refusing a file with a second link.
 
 **Harness transcripts for subagent status.**
 

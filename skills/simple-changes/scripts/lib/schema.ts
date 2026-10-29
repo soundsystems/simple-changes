@@ -27,6 +27,7 @@ export const SCHEMA_NAMES = [
   "provider-receipt",
   "release-delivery-receipt",
   "release-tag-receipt",
+  "release-install-receipt",
   "post-cleanup-recovery",
   "shipment-outcome",
   "preserved-source-override",

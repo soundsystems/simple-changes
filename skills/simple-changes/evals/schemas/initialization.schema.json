@@ -660,6 +660,13 @@
     "shippingMode": {
       "enum": ["standard", "expedited", "break-glass"]
     },
+    "repositoryKind": {
+      "description": "The kind the repository's own policy names, or null for today's inferred behavior; present from 0.34.0, so an absent value means an older runtime.",
+      "anyOf": [
+        { "enum": ["application", "skill", "library"] },
+        { "type": "null" }
+      ]
+    },
     "productionDeploy": {
       "description": "Effective after the repository trust downgrade; present from 0.23.1, so an absent value means an older runtime.",
       "enum": ["ask", "allow", "deny"]

@@ -155,7 +155,7 @@ import {
   type PolicyRequestReport,
   parsePolicyRequest,
   resolvePersonalPolicyPath,
-  withSavedExecGuard,
+  withSavedUnaskedSettings,
   writeGuidanceAcknowledgement,
   writePolicyFile,
   writeRepositoryPolicyTrustReceipt,
@@ -194,6 +194,11 @@ import {
   releaseNotesPointer,
   renderReleaseNotesPointer,
 } from "./lib/release-history.ts";
+import {
+  type ReleaseInstallDelivery,
+  type ReleaseInstallResult,
+  recordReleaseInstall,
+} from "./lib/release-install.ts";
 import type { ReleaseNotes } from "./lib/release-notes.ts";
 import { extractReleaseNotes } from "./lib/release-notes.ts";
 import { runReleaseTag } from "./lib/release-tag.ts";
@@ -559,6 +564,9 @@ Usage:
     --receipt FILE [--prior-receipt FILE] --production ask|allow|deny
     [--production-authorized] [--already-live] [--tag-automation-authorized]
     [--dry-run] [--json] [--repo PATH]
+  simple-changes release-install --run-id ID --agent-id ID --tag NAME
+    --skill-path PATH --install DIR --approved-by WHO --smoke JSON_ARGV
+    [--fork-discovery FILE] [--json] [--repo PATH]
   simple-changes proposal-signatures --agent NAME --role authored|reviewed|merged
     [--base REF --head REF] [--changelog-receipt FILE] [--json] [--repo PATH]
   simple-changes proposal audit --file FILE [--template FILE] [--json]
@@ -766,6 +774,13 @@ interface CliOptions {
   reason?: string;
   receiptPath?: string;
   releaseClaim: boolean;
+  // release-install: the tag, packaged skill path, install, smoke argv, and
+  // the `update-local-forks discover --json` output.
+  releaseForkDiscoveryPath?: string;
+  releaseInstallPath?: string;
+  releaseSkillPath?: string;
+  releaseSmoke?: string;
+  releaseTag?: string;
   releaseVersion?: string;
   remoteName?: string;
   replays?: string[];
@@ -839,12 +854,14 @@ const VALUED_OPTIONS = new Set([
   "--file",
   "--finish",
   "--for",
+  "--fork-discovery",
   "--handoff",
   "--harness",
   "--guidance-decision",
   "--git-push-authorization",
   "--hold-id",
   "--hold-scope",
+  "--install",
   "--instruction-file",
   "--instruction-pointer",
   "--scratch-file-rule",
@@ -883,8 +900,11 @@ const VALUED_OPTIONS = new Set([
   "--settle-ms",
   "--severity",
   "--skill-dir",
+  "--skill-path",
+  "--smoke",
   "--status-digest",
   "--state",
+  "--tag",
   "--target",
   "--template",
   "--ui-versioning",
@@ -1316,8 +1336,10 @@ const applyLoopValuedOption = (
     "--deltas": "forkDeltas",
     "--destination": "forkDestination",
     "--file": "filePath",
+    "--fork-discovery": "releaseForkDiscoveryPath",
     "--head": "headRef",
     "--hold-id": "holdId",
+    "--install": "releaseInstallPath",
     "--manifest-digest": "manifestDigest",
     "--name": "forkName",
     "--observation-digest": "observationDigest",
@@ -1337,8 +1359,11 @@ const applyLoopValuedOption = (
     "--request": "requestPath",
     "--run-id": "runId",
     "--skill-dir": "skillDirectory",
+    "--skill-path": "releaseSkillPath",
+    "--smoke": "releaseSmoke",
     "--state": "statePath",
     "--status-digest": "statusDigest",
+    "--tag": "releaseTag",
     "--template": "templatePath",
     "--unit": "unitId",
     "--until-merged": "untilMerged",
@@ -2387,10 +2412,11 @@ const performSetup = async (options: CliOptions): Promise<SetupRun> => {
     );
     const path = setupPolicyPath(selection.scope, context.primaryCheckout);
     const written = selection.confirmed && path !== null;
-    // Setup never asks about `execGuard`; rewriting a policy keeps its guard.
+    // Setup never asks about `execGuard` or `repositoryKind`; rewriting a
+    // policy keeps them.
     const policy =
       written && path
-        ? withSavedExecGuard(path, selection.policy)
+        ? withSavedUnaskedSettings(path, selection.policy)
         : selection.policy;
     // The authoring answer is saved beside the policy for the same scope;
     // run-only setup asked but writes nothing.
@@ -2862,6 +2888,7 @@ const renderInitialization = (status: InitializationStatus): string => {
     `Policy: ${status.policySource}`,
     `Policy trust: ${status.policyTrust}`,
     `Production deploy: ${status.productionDeploy}`,
+    `Repository kind: ${status.repositoryKind ?? "not set (inferred)"}`,
     `Changelog coordination: ${
       status.changelogCoordination.relevant ? "relevant" : "not detected"
     }`,
@@ -3604,6 +3631,61 @@ const runReleaseTagCommand = async (options: CliOptions): Promise<number> => {
   return receipt.status === "blocked" ? EXIT_CODES.unsafe : EXIT_CODES.success;
 };
 
+const parseSmokeArgv = (text: string): string[] => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    parsed = null;
+  }
+  if (
+    !(Array.isArray(parsed) && parsed.every((part) => typeof part === "string"))
+  ) {
+    throw new SimpleChangesError(
+      '--smoke must be a JSON array of strings, never a shell string, such as \'["bun","scripts/simple-changes.ts","skill","check"]\'.',
+      EXIT_CODES.usage
+    );
+  }
+  return parsed;
+};
+
+const renderReleaseInstall = (result: ReleaseInstallResult): string => {
+  const { receipt } = result;
+  const forks = receipt.forkSyncs;
+  return [
+    `Release install recorded: ${receipt.tag.name} (${receipt.tag.commit})`,
+    `Installed copy: ${receipt.install.path} (${receipt.install.files} files, byte for byte ${receipt.skill.path})`,
+    `Smoke command passed: ${JSON.stringify(receipt.smoke.command)}`,
+    `Approved by: ${receipt.approvedBy}`,
+    `Fork syncs: ${forks.status}${forks.pending.length > 0 ? `, ${forks.pending.length} pending` : ""}`,
+    ...forks.pending.map((fork) => `  ${fork.path} pinned ${fork.pin}`),
+    `Receipt: ${result.receiptPath}`,
+    "",
+  ].join("\n");
+};
+
+const runReleaseInstallCommand = async (
+  options: CliOptions
+): Promise<number> => {
+  const result = await recordReleaseInstall({
+    agentId: requireCliOption(options.agentId, "--agent-id"),
+    approvedBy: requireCliOption(options.approvedBy, "--approved-by"),
+    ...(options.releaseForkDiscoveryPath === undefined
+      ? {}
+      : { forkDiscovery: readJsonFile(options.releaseForkDiscoveryPath) }),
+    installPath: resolve(
+      requireCliOption(options.releaseInstallPath, "--install")
+    ),
+    repositoryPath: options.repo,
+    runId: requireCliOption(options.runId, "--run-id"),
+    skillPath: requireCliOption(options.releaseSkillPath, "--skill-path"),
+    smoke: parseSmokeArgv(requireCliOption(options.releaseSmoke, "--smoke")),
+    tag: requireCliOption(options.releaseTag, "--tag"),
+  });
+  writeOutput(result, options.json, renderReleaseInstall(result));
+  return EXIT_CODES.success;
+};
+
 const runProposalSignatures = (options: CliOptions): void => {
   const agent = requireCliOption(options.agentName, "--agent");
   const role = requireCliOption(
@@ -4261,6 +4343,24 @@ const renderHeldUnits = (
     )
     .join("");
 
+// The release install a skill repository's delivery depends on, and the
+// forks still pinned to an older release, which never count against it.
+const renderReleaseInstallDelivery = (
+  install: ReleaseInstallDelivery | undefined
+): string => {
+  if (!install) {
+    return "";
+  }
+  const pending = install.forkSyncs?.pending ?? [];
+  return [
+    `Release install: ${install.status}${install.required ? "" : " (not required)"}. ${install.reason}\n`,
+    ...pending.map(
+      (fork) =>
+        `Follow-up, not counted against delivery: sync fork ${fork.path} (pinned ${fork.pin}) with update-local-forks.\n`
+    ),
+  ].join("");
+};
+
 // A cleanup's non-fatal notes, one per line.
 const renderCleanupNotes = (notes: readonly string[]): string =>
   notes.map((note) => `Note: ${note}\n`).join("");
@@ -4420,7 +4520,7 @@ const runLoopFinalizationAction = (
         removedWorkDirectories,
       },
       options.json,
-      `Completed and released ${runId}. Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
+      `Completed and released ${runId}. Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderReleaseInstallDelivery(result.receipt.releaseInstall)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
     );
     return true;
   }
@@ -6743,6 +6843,8 @@ const dispatchCommand = async (
       return EXIT_CODES.success;
     case "release-tag":
       return runReleaseTagCommand(options);
+    case "release-install":
+      return runReleaseInstallCommand(options);
     case "proposal-signatures":
       runProposalSignatures(options);
       return EXIT_CODES.success;

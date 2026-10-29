@@ -63,6 +63,34 @@ describe("security boundaries", () => {
     expect(redacted).not.toContain("glpat-supersecretvalue");
     expect(redacted).toContain("[REDACTED]");
   });
+
+  test("redacts GitLab and Slack tokens after a hyphen as after an underscore", () => {
+    const payload = "SyntheticMarker0123";
+    const shown = (token: string) => redactSecrets(`refused ${token}.`);
+    // Every form matched before still is.
+    for (const prefix of [
+      "ghp",
+      "github_pat",
+      "glpat",
+      "xoxa",
+      "xoxb",
+      "xoxp",
+      "xoxr",
+      "xoxs",
+      "sk_live",
+      "sk_test",
+    ]) {
+      expect(shown(`${prefix}_${payload}`)).toBe("refused [REDACTED].");
+    }
+    expect(redactSecrets(`password: ${payload}`)).toBe("[REDACTED]");
+    expect(redactSecrets(`Bearer ${payload}`)).toBe("[REDACTED]");
+    // GitLab and Slack write theirs with a hyphen, Slack's in segments.
+    for (const prefix of ["glpat", "xoxa", "xoxb", "xoxp", "xoxr", "xoxs"]) {
+      expect(shown(`${prefix}-${payload}`)).toBe("refused [REDACTED].");
+    }
+    const slack = ["xoxb", "9081726354", "5463728190", payload].join("-");
+    expect(shown(slack)).toBe("refused [REDACTED].");
+  });
 });
 
 describe("run IDs in paths", () => {

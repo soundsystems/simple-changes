@@ -27,7 +27,8 @@ export interface TargetContainmentAudit {
 export const targetContainsRevision = (
   repositoryPath: string,
   targetRevision: string,
-  revision: string | null
+  revision: string | null,
+  environment: Record<string, string> = {}
 ): boolean =>
   Boolean(
     revision &&
@@ -39,7 +40,8 @@ export const targetContainsRevision = (
           `${revision}^{commit}`,
           `${targetRevision}^{commit}`,
         ],
-        true
+        true,
+        environment
       ).exitCode === 0
   );
 

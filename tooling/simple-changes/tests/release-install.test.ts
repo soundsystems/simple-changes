@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { startLoop } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import { redactArgv } from "../../../skills/simple-changes/scripts/lib/redact.ts";
 import {
   forkSyncFollowUps,
   openingRepositoryKind,
@@ -127,7 +128,8 @@ describe("release install receipt", () => {
       repositoryKind: "skill",
       runId: fixture.lease.runId,
       skill: { name: "simple-changes", path: "skills/demo" },
-      smoke: { command: passingSmoke, exitCode: 0 },
+      // `-e`, a one-letter flag, hides its script: it may hold a credential.
+      smoke: { command: [process.execPath, "-e", "[REDACTED]"], exitCode: 0 },
       tag: { commit: fixture.release, name: "v1.0.0" },
     });
     expect(result.receipt.skill.tree).toBe(
@@ -270,48 +272,112 @@ describe("release install receipt", () => {
     );
   });
 
+  test("records only the plainly safe arguments of a smoke argv", () => {
+    const marker = "synthetic-credential-marker";
+    // Each form a credential reaches an argv in, after a plain word so that
+    // no earlier flag hides it.
+    for (const form of [
+      [`password=${marker}`],
+      ["--token", marker],
+      ["--api-key", marker],
+      [`https://user:${marker}@example.invalid/repo.git`],
+      [`Authorization: Basic ${marker}`],
+      [`--credentials=${marker}`],
+      [`--passwd=${marker}`],
+      [`--header=Authorization: Basic ${marker}`],
+      [`-HCookie: session=${marker}`],
+      ["-H", `Cookie: session=${marker}`],
+      [`-p${marker}`],
+      ["-p", marker],
+      ["--user", `user:${marker}`],
+      [`"${marker}"`],
+      ["ghp_syntheticmarker1234567890"],
+      ["a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"],
+    ]) {
+      const recorded = redactArgv(["tool", "plain", ...form]);
+      expect(recorded.slice(0, 2)).toEqual(["tool", "plain"]);
+      expect(JSON.stringify(recorded)).not.toContain(marker);
+      expect(JSON.stringify(recorded)).not.toContain("syntheticmarker");
+      expect(JSON.stringify(recorded)).not.toContain("a1b2c3d4");
+      expect(recorded).toContain("[REDACTED]");
+    }
+    // A typical smoke command stays recognizable, argument for argument.
+    const typical = [
+      "bun",
+      "/home/user/skills/simple-changes/scripts/simple-changes.ts",
+      "skill",
+      "check",
+      "--skill-dir",
+      "/home/user/.claude/skills/simple-changes",
+    ];
+    expect(redactArgv(typical)).toEqual(typical);
+  });
+
   test("runs the smoke argv as given but records and prints it redacted", async () => {
     const fixture = skillReleaseFixture();
     // Synthetic markers in the forms a credential reaches an argv.
-    const markers = [1, 2, 3, 4].map(
-      (index) => `synthetic-credential-marker-${index}`
+    const markers = Array.from(
+      { length: 10 },
+      (_, index) => `synthetic-credential-marker-${index + 1}`
     );
-    const seen = join(fixture.base, "smoke-argv.json");
-    const smoke = (exitCode: number) => [
-      process.execPath,
-      "-e",
-      `require("node:fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2))); process.exit(${exitCode})`,
-      seen,
+    const credentials = [
       `password=${markers[0]}`,
       "--token",
       markers[1] as string,
       `https://user:${markers[2]}@example.invalid/repo.git`,
       `Authorization: Basic ${markers[3]}`,
+      `--credentials=${markers[4]}`,
+      `--passwd=${markers[5]}`,
+      `--header=Authorization: Basic ${markers[6]}`,
+      `-HCookie: session=${markers[7]}`,
+      `-p${markers[8]}`,
+      "-p",
+      markers[9] as string,
+    ];
+    const seen = join(fixture.base, "smoke-argv.json");
+    const smoke = (exitCode: number, program = process.execPath) => [
+      program,
+      "-e",
+      `require("node:fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2))); process.exit(${exitCode})`,
+      seen,
+      ...credentials,
     ];
     const leaked = (text: string) =>
       markers.filter((marker) => text.includes(marker));
+    const refusal = (smokeArgv: string[]) =>
+      record(fixture, { smoke: smokeArgv }).then(
+        () => "",
+        (error: Error) => error.message
+      );
     // A failing smoke command's refusal names the command redacted.
-    const failure = await record(fixture, { smoke: smoke(3) }).then(
-      () => "",
-      (error: Error) => error.message
-    );
+    const failure = await refusal(smoke(3));
     expect(failure).toContain("exited 3");
     expect(leaked(failure)).toEqual([]);
+    // So does a smoke command that cannot start.
+    const missing = await refusal(
+      smoke(0, join(fixture.base, "missing-program"))
+    );
+    expect(missing).toContain("could not run");
+    expect(leaked(missing)).toEqual([]);
     const result = await record(fixture, { smoke: smoke(0) });
     // The command ran with every original argument.
-    expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual(smoke(0).slice(4));
+    expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual(credentials);
     expect(result.receipt.smoke.command).toEqual([
-      ...smoke(0).slice(0, 4),
+      process.execPath,
+      "-e",
       "[REDACTED]",
-      "--token",
-      "[REDACTED]",
-      "https://[REDACTED]@example.invalid/repo.git",
-      "[REDACTED]",
+      seen,
+      ...credentials.map((part) => (part === "--token" ? part : "[REDACTED]")),
     ]);
     expect(leaked(JSON.stringify(result))).toEqual([]);
     expect(leaked(readFileSync(result.receiptPath, "utf8"))).toEqual([]);
-    // From the CLI: neither the JSON nor the text output carries one.
-    for (const json of [true, false]) {
+    // From the CLI: neither the JSON nor the text output carries one, nor
+    // does a refusal.
+    for (const [json, exitCode] of [
+      [true, 0],
+      [false, 0],
+      [false, 3],
+    ] as const) {
       const other = skillReleaseFixture();
       const run = spawnSync(
         [
@@ -331,7 +397,7 @@ describe("release install receipt", () => {
           "--approved-by",
           "user",
           "--smoke",
-          JSON.stringify(smoke(0)),
+          JSON.stringify(smoke(exitCode)),
           ...(json ? ["--json"] : []),
           "--repo",
           other.root,
@@ -339,10 +405,24 @@ describe("release install receipt", () => {
         { stderr: "pipe", stdout: "pipe" }
       );
       const output = `${decoder.decode(run.stdout)}${decoder.decode(run.stderr)}`;
-      expect(run.exitCode).toBe(0);
+      expect(run.exitCode === 0).toBe(exitCode === 0);
       expect(output).toContain("[REDACTED]");
       expect(leaked(output)).toEqual([]);
     }
+  });
+
+  test("records a typical smoke command recognizably", async () => {
+    const fixture = skillReleaseFixture();
+    const smoke = [
+      process.execPath,
+      join(fixture.install, "scripts/tool.ts"),
+      "skill",
+      "check",
+      "--skill-dir",
+      fixture.install,
+    ];
+    const result = await record(fixture, { smoke });
+    expect(result.receipt.smoke.command).toEqual(smoke);
   });
 
   test("runs from the CLI with a JSON argv smoke command", () => {

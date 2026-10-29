@@ -30,7 +30,7 @@ import { readControllerLease } from "./loop-lease-mutation.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { type LoadedPolicy, loadPolicy, repositoryKindOf } from "./policy.ts";
 import { runGit, runGitBytes, runGuardInProcessGroup } from "./process.ts";
-import { redactArgv } from "./redact.ts";
+import { redactArgv, redactSecrets } from "./redact.ts";
 import { validateSchema } from "./schema.ts";
 import type { LoopLease, RepositoryKind } from "./types.ts";
 
@@ -70,7 +70,7 @@ export interface ReleaseInstallReceipt {
   runId: string;
   schemaVersion: 1;
   skill: { name: string | null; path: string; tree: string };
-  /** The argv that ran, with likely credentials redacted (`redactArgv`). */
+  /** The argv that ran, redacted to its plainly safe arguments (`redactArgv`). */
   smoke: { command: string[]; exitCode: 0 };
   tag: { commit: string; name: string };
 }
@@ -591,11 +591,15 @@ const runSmoke = async (
     );
   } catch (error) {
     let { message } = error as Error;
-    smoke.forEach((part, index) => {
-      if (part !== recorded[index]) {
-        message = message.split(part).join(recorded[index] as string);
-      }
-    });
+    // Longest first, so no part is left half replaced inside a longer one.
+    const replaced = smoke
+      .map((part, index) => ({ part, shown: recorded[index] as string }))
+      .filter(({ part, shown }) => part !== shown)
+      .sort((left, right) => right.part.length - left.part.length);
+    for (const { part, shown } of replaced) {
+      message = message.split(part).join(shown);
+    }
+    message = redactSecrets(message);
     // biome-ignore lint/style/useErrorCause: the cause would carry the argv unredacted.
     throw new SimpleChangesError(
       `The smoke command ${JSON.stringify(recorded)} could not run in ${installPath}: ${message}`,

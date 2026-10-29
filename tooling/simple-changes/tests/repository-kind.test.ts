@@ -210,7 +210,8 @@ describe("repository kind guidance", () => {
       "Installing a release is an outward step that needs the user's approval, like a merge or a tag. It is never part of `loop finalize`, which finishes without one.",
       "`release-install` writes nothing to the install.",
       "the installed copy holds exactly the files of the tag's `--skill-path` directory, byte for byte, with no file missing or extra, and the `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves the copy unchanged.",
-      "The command runs as given, but the receipt, the output, and any refusal show it with likely credentials redacted:",
+      "The command runs as given, but the receipt, the output, and any refusal show only its plainly safe arguments: the program, as given apart from any `password=`-style value or URL credentials in it, then bare flags such as `--skill-dir` and plain words or paths such as `check` or `scripts/simple-changes.ts`.",
+      "Every other argument shows as `[REDACTED]`, including any with `=`, `:`, a space, or a quote, an option with its value attached (`-pVALUE`), a long run of mixed letters and digits, and the argument after a one-letter option or an option whose name suggests a credential, such as `--token`.",
       "The install, followed through any link, must lie outside every worktree of this repository and its Git directory, whose files are the repository's, not an install's; finalization checks that again.",
       "`--approved-by` names who approved the install; it records that approval and grants none.",
       "Forks pinned to an older release are follow-ups, not part of this delivery: each fork ships under its own repository's policy.",
@@ -238,7 +239,7 @@ describe("repository kind guidance", () => {
     for (const rule of [
       "**Release install receipts.**",
       "`release-install` reads every file of the installed copy named by `--install`, outside every checkout and the Git directory, and runs the `--smoke` argv once in that directory with the CLI's environment",
-      "It writes only its receipt under `.git/simple-changes/`, never the install, and records and prints the smoke argv with likely credentials redacted.",
+      "It writes only its receipt under `.git/simple-changes/`, never the install, and records and prints only the smoke argv's plainly safe arguments, redacting every other one.",
       "It refuses an install inside any worktree of the repository or its Git directory, runs the smoke command without a shell in its own process group, and records nothing unless the copy matched the tag both before and after the smoke command.",
     ]) {
       expect(readme).toContain(rule);

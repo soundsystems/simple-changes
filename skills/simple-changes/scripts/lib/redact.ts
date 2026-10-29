@@ -15,31 +15,55 @@ export const redactSecrets = (value: string): string => {
 /** A URL's user information, such as `https://user:token@host/`. */
 export const URL_CREDENTIALS_PATTERN = /(\b[a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/giu;
 
-// An option that names a credential, whose value may be the next argument.
-const CREDENTIAL_OPTION_PATTERN =
-  /^-{1,2}[A-Za-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|credentials?|authorization|private[_-]?key)[A-Za-z0-9_.-]*$/iu;
+const REDACTED_ARGUMENT = "[REDACTED]";
 
-// A header argument that carries a credential, such as `Authorization: ...`.
-const CREDENTIAL_HEADER_PATTERN =
-  /^\s*(?:authorization|proxy-authorization|cookie)\s*:/iu;
+// A bare flag, never with an attached value: `-e`, or `--skill-dir`.
+const SAFE_FLAG = /^(?:-[A-Za-z0-9]|--[A-Za-z0-9][A-Za-z0-9-]*)$/u;
+
+// A plain word or path, such as `skill`, `check`, or `scripts/tool.ts`,
+// never one that starts like a flag with its value attached (`-pVALUE`).
+const SAFE_WORD = /^[A-Za-z0-9._/@+][A-Za-z0-9._/@+-]*$/u;
+
+// A run of letters and digits long enough to be a key or token.
+const OPAQUE_RUN =
+  /(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}/u;
+
+// A long flag whose name suggests its value is a credential.
+const SECRET_FLAG_NAME =
+  /auth|bearer|cert|cookie|cred|header|jwt|key|otp|pass|secret|session|sign|token/iu;
+
+// Whether the argument after `flag` may be its value and a credential: the
+// value of a flag whose name suggests one, or of a one-letter flag, whose
+// name says nothing (`-p VALUE`, `-H VALUE`).
+const flagHidesNext = (flag = ""): boolean =>
+  flag.startsWith("-") &&
+  (!flag.startsWith("--") || SECRET_FLAG_NAME.test(flag));
 
 /**
- * A command line as it may be recorded or shown, never as it runs: each
- * argument through `redactSecrets`, URL credentials and credential headers
- * removed, and the value after an option that names a credential
- * (`--token VALUE`) replaced whole.
+ * A command line as it may be hashed, recorded, or shown, never as it runs.
+ * The program (`argv[0]`) is kept, apart from what `redactSecrets` and URL
+ * credentials remove; every later argument is kept only when it is plainly
+ * safe and otherwise replaced whole by `[REDACTED]`. Nothing after a
+ * one-letter flag or a flag whose name suggests a credential is plainly
+ * safe; otherwise, a bare flag is (`-e`, `--skill-dir`, never `--name=VALUE`
+ * or `-pVALUE`), and so is a plain word or path of letters, digits, and
+ * `._/@+-`, not starting with `-`, that holds no long run of mixed letters
+ * and digits. This redacts more than it must: a receipt names its smoke
+ * command recognizably, never its secrets.
  */
 export const redactArgv = (argv: readonly string[]): string[] =>
   argv.map((argument, index) => {
-    const previous = index > 0 ? argv[index - 1] : undefined;
-    if (
-      (previous !== undefined && CREDENTIAL_OPTION_PATTERN.test(previous)) ||
-      CREDENTIAL_HEADER_PATTERN.test(argument)
-    ) {
-      return "[REDACTED]";
+    if (index === 0) {
+      return redactSecrets(argument).replace(
+        URL_CREDENTIALS_PATTERN,
+        "$1[REDACTED]@"
+      );
     }
-    return redactSecrets(argument).replace(
-      URL_CREDENTIALS_PATTERN,
-      "$1[REDACTED]@"
-    );
+    if (flagHidesNext(argv[index - 1])) {
+      return REDACTED_ARGUMENT;
+    }
+    return SAFE_FLAG.test(argument) ||
+      (SAFE_WORD.test(argument) && !OPAQUE_RUN.test(argument))
+      ? argument
+      : REDACTED_ARGUMENT;
   });

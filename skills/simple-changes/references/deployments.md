@@ -251,9 +251,14 @@ installed copy holds exactly the files of the tag's `--skill-path` directory,
 byte for byte, with no file missing or extra, and the `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves
 the copy unchanged. For example, `["bun","scripts/simple-changes.ts","skill","check"]`.
 The command runs as given, but the receipt, the output, and any refusal
-show it with likely credentials redacted: a `password=`, `token=`, or similar
-value, the argument after an option such as `--token`, URL credentials, and
-`Authorization` or `Cookie` headers. The install, followed through any
+show only its plainly safe arguments: the program, as given apart from any
+`password=`-style value or URL credentials in it, then bare flags such as
+`--skill-dir` and plain words or paths such as `check` or
+`scripts/simple-changes.ts`. Every other argument shows as `[REDACTED]`,
+including any with `=`, `:`, a space, or a quote, an option with its value
+attached (`-pVALUE`), a long run of mixed letters and digits, and the
+argument after a one-letter option or an option whose name suggests a
+credential, such as `--token`. The install, followed through any
 link, must lie outside every worktree of this repository and its Git
 directory, whose files are the repository's, not an install's; finalization
 checks that again.

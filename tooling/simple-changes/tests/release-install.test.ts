@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
@@ -247,6 +253,81 @@ describe("release install receipt", () => {
     expect(() => forkSyncFollowUps([], "simple-changes", "a")).toThrow(
       "--fork-discovery must be the JSON"
     );
+  });
+
+  test("runs the smoke argv as given but records and prints it redacted", async () => {
+    const fixture = skillReleaseFixture();
+    // Synthetic markers in the forms a credential reaches an argv.
+    const markers = [1, 2, 3, 4].map(
+      (index) => `synthetic-credential-marker-${index}`
+    );
+    const seen = join(fixture.base, "smoke-argv.json");
+    const smoke = (exitCode: number) => [
+      process.execPath,
+      "-e",
+      `require("node:fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2))); process.exit(${exitCode})`,
+      seen,
+      `password=${markers[0]}`,
+      "--token",
+      markers[1] as string,
+      `https://user:${markers[2]}@example.invalid/repo.git`,
+      `Authorization: Basic ${markers[3]}`,
+    ];
+    const leaked = (text: string) =>
+      markers.filter((marker) => text.includes(marker));
+    // A failing smoke command's refusal names the command redacted.
+    const failure = await record(fixture, { smoke: smoke(3) }).then(
+      () => "",
+      (error: Error) => error.message
+    );
+    expect(failure).toContain("exited 3");
+    expect(leaked(failure)).toEqual([]);
+    const result = await record(fixture, { smoke: smoke(0) });
+    // The command ran with every original argument.
+    expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual(smoke(0).slice(4));
+    expect(result.receipt.smoke.command).toEqual([
+      ...smoke(0).slice(0, 4),
+      "[REDACTED]",
+      "--token",
+      "[REDACTED]",
+      "https://[REDACTED]@example.invalid/repo.git",
+      "[REDACTED]",
+    ]);
+    expect(leaked(JSON.stringify(result))).toEqual([]);
+    expect(leaked(readFileSync(result.receiptPath, "utf8"))).toEqual([]);
+    // From the CLI: neither the JSON nor the text output carries one.
+    for (const json of [true, false]) {
+      const other = skillReleaseFixture();
+      const run = spawnSync(
+        [
+          process.execPath,
+          cliPath,
+          "release-install",
+          "--run-id",
+          other.lease.runId,
+          "--agent-id",
+          "controller",
+          "--tag",
+          "v1.0.0",
+          "--skill-path",
+          "skills/demo",
+          "--install",
+          other.install,
+          "--approved-by",
+          "user",
+          "--smoke",
+          JSON.stringify(smoke(0)),
+          ...(json ? ["--json"] : []),
+          "--repo",
+          other.root,
+        ],
+        { stderr: "pipe", stdout: "pipe" }
+      );
+      const output = `${decoder.decode(run.stdout)}${decoder.decode(run.stderr)}`;
+      expect(run.exitCode).toBe(0);
+      expect(output).toContain("[REDACTED]");
+      expect(leaked(output)).toEqual([]);
+    }
   });
 
   test("runs from the CLI with a JSON argv smoke command", () => {

@@ -21,6 +21,7 @@ import {
 import { readControllerLease } from "./loop-lease-mutation.ts";
 import { type LoadedPolicy, loadPolicy, repositoryKindOf } from "./policy.ts";
 import { runGit, runGuardInProcessGroup } from "./process.ts";
+import { redactArgv } from "./redact.ts";
 import { validateSchema } from "./schema.ts";
 import type { LoopLease, RepositoryKind } from "./types.ts";
 
@@ -60,6 +61,7 @@ export interface ReleaseInstallReceipt {
   runId: string;
   schemaVersion: 1;
   skill: { name: string | null; path: string; tree: string };
+  /** The argv that ran, with likely credentials redacted (`redactArgv`). */
   smoke: { command: string[]; exitCode: 0 };
   tag: { commit: string; name: string };
 }
@@ -469,6 +471,40 @@ const smokeCommand = (smoke: string[]): string[] => {
   return smoke;
 };
 
+/**
+ * Runs the smoke command as given, in the installed copy. Only `recorded`,
+ * its redacted form, ever reaches a receipt or an error, so a credential in
+ * the argv is used but never kept or shown.
+ */
+const runSmoke = async (
+  smoke: string[],
+  recorded: string[],
+  installPath: string
+): Promise<number> => {
+  const [command, ...args] = smoke as [string, ...string[]];
+  try {
+    return await runGuardInProcessGroup(
+      command,
+      args,
+      installPath,
+      () => undefined,
+      {}
+    );
+  } catch (error) {
+    let { message } = error as Error;
+    smoke.forEach((part, index) => {
+      if (part !== recorded[index]) {
+        message = message.split(part).join(recorded[index] as string);
+      }
+    });
+    // biome-ignore lint/style/useErrorCause: the cause would carry the argv unredacted.
+    throw new SimpleChangesError(
+      `The smoke command ${JSON.stringify(recorded)} could not run in ${installPath}: ${message}`,
+      error instanceof SimpleChangesError ? error.exitCode : EXIT_CODES.unsafe
+    );
+  }
+};
+
 /** Where one install receipt lives in its run's history. */
 const receiptPathFor = (lease: LoopLease, digest: string): string =>
   resolve(
@@ -489,6 +525,7 @@ export const recordReleaseInstall = async (
   const tag = requiredText(input.tag, "--tag");
   const skillPath = normalizedSkillPath(input.skillPath);
   const smoke = smokeCommand(input.smoke);
+  const recordedSmoke = redactArgv(smoke);
   const lease = readControllerLease(
     input.repositoryPath,
     input.runId,
@@ -544,17 +581,10 @@ export const recordReleaseInstall = async (
   }
   const skillName = skillNameAt(cwd, commit, skillPath);
   const forkSyncs = forkSyncFollowUps(input.forkDiscovery, skillName, commit);
-  const [command, ...args] = smoke as [string, ...string[]];
-  const exitCode = await runGuardInProcessGroup(
-    command,
-    args,
-    installPath,
-    () => undefined,
-    {}
-  );
+  const exitCode = await runSmoke(smoke, recordedSmoke, installPath);
   if (exitCode !== 0) {
     throw refused(
-      `The smoke command ${JSON.stringify(smoke)} exited ${exitCode} in ${installPath}; no install receipt was recorded.`
+      `The smoke command ${JSON.stringify(recordedSmoke)} exited ${exitCode} in ${installPath}; no install receipt was recorded.`
     );
   }
   const after = inspectInstalledCopy(cwd, tree, installPath);
@@ -588,7 +618,7 @@ export const recordReleaseInstall = async (
         runId: current.runId,
         schemaVersion: 1,
         skill: { name: skillName, path: skillPath, tree },
-        smoke: { command: smoke, exitCode: 0 },
+        smoke: { command: recordedSmoke, exitCode: 0 },
         tag: { commit, name: tag },
       }
     );

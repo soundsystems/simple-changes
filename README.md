@@ -750,8 +750,9 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   by `--install`, outside the checkout, and runs the `--smoke` argv once in
   that directory with the CLI's environment, so the command reaches whatever
   the user's credentials reach. It writes only its receipt under
-  `.git/simple-changes/`, never the install. Finalization reads the installed
-  copy again to confirm it is unchanged.
+  `.git/simple-changes/`, never the install, and records and prints the
+  smoke argv with likely credentials redacted. Finalization reads the
+  installed copy again to confirm it is unchanged.
 - Opt out: do not run `release-install`; without `repositoryKind: "skill"`,
   delivery never depends on it.
 - Enforced by: `recordReleaseInstall` and `releaseInstallDelivery` in

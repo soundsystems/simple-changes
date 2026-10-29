@@ -251,6 +251,10 @@ installed copy outside this checkout holds exactly the files of the tag's
 `--skill-path` directory, byte for byte, with no file missing or extra, and the
 `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves
 the copy unchanged. For example, `["bun","scripts/simple-changes.ts","skill","check"]`.
+The command runs as given, but the receipt, the output, and any refusal
+show it with likely credentials redacted: a `password=`, `token=`, or similar
+value, the argument after an option such as `--token`, URL credentials, and
+`Authorization` or `Cookie` headers.
 `--approved-by` names who approved the install; it records that approval and
 grants none. The receipt goes in the run's history as
 `release-install-<digest>.json`, validated by

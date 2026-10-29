@@ -1,4 +1,5 @@
 import { commandWord, controllerRepo } from "./loop-lease-verify.ts";
+import { UNSUPPORTED_GITLAB_REMOTE } from "./remote-inventory.ts";
 import type { LoopLease, LoopVerification } from "./types.ts";
 import { violationGuidanceCommands } from "./violation-guidance.ts";
 
@@ -380,11 +381,18 @@ const remoteAttemptStep = (
 ): Step => {
   switch (kind) {
     case "provider-unavailable":
-    case "incomplete-listing":
+    case "incomplete-listing": {
+      const detail =
+        given ?? afterMarker(blocker, REMOTE_ATTEMPT_MARKERS.unreadable);
+      // A remote automatic reconciliation does not read refuses the same
+      // way every time, so the step is the manual path, not a retry.
       return [
-        `${REMOTE_ATTEMPT_MARKERS.unreadable}: ${shortened((given ?? afterMarker(blocker, REMOTE_ATTEMPT_MARKERS.unreadable)).replace(FINAL_STOP, ""))}. Resume the run and finalize again once GitLab answers; finalize reads it itself.`,
+        detail.includes(UNSUPPORTED_GITLAB_REMOTE)
+          ? `${REMOTE_ATTEMPT_MARKERS.unreadable}: ${shortened(detail.replace(FINAL_STOP, ""))}. Resume the run, then give the target remote one supported URL and finalize again, or record the reconciliation yourself with \`loop reconcile-remote-branches --receipt\` and finalize with \`--no-remote-fetch\`.`
+          : `${REMOTE_ATTEMPT_MARKERS.unreadable}: ${shortened(detail.replace(FINAL_STOP, ""))}. Resume the run and finalize again once GitLab answers; finalize reads it itself.`,
         resume,
       ];
+    }
     case "target-mismatch": {
       const separator = lease.targetRef.indexOf("/");
       const remote =

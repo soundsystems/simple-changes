@@ -4562,9 +4562,10 @@ const gatherFinalRemotePages = (
     if (options.finalRemotePagesPath) {
       pages = readJsonFile(options.finalRemotePagesPath);
     } else {
-      // Host and project come from the target remote's one URL, and glab
-      // runs in the target's own checkout, so no other checkout or
-      // environment can choose them.
+      // Host and project come from the one URL Git fetches the target
+      // remote from, in a shape automatic reconciliation reads, and glab
+      // runs in the target's own checkout, so no other checkout, endpoint,
+      // or environment can choose them. Anything else makes no call.
       const target = gitLabRemoteForTargetRef(
         lease.primaryCheckout,
         lease.targetRef
@@ -4577,7 +4578,7 @@ const gatherFinalRemotePages = (
         return {
           failure: reconciliationFailure(
             "provider-unavailable",
-            `${"failure" in target ? target.failure : `the target ${lease.targetRef} names no GitLab branch`}, so no GitLab call was made`
+            `${"failure" in target ? target.failure : `the target ${lease.targetRef} names no GitLab branch`}; no GitLab call was made`
           ),
           kind: "failed",
           source,

@@ -14,7 +14,10 @@ import {
   startLoop,
   verifyLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
-import { gitLabRemoteForTargetRef } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
+import {
+  gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
+} from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import {
   type FinalRemoteInventory,
   reconcileRemoteBranchesFromPages,
@@ -66,6 +69,8 @@ setDefaultTimeout(180_000);
 const DIGEST = /^[0-9a-f]{64}$/u;
 const KEPT_REF_PROMISE = /GitLab (?:keeps|pins|has) /u;
 const PROJECT_READ = /^projects\/[^/?]+$/u;
+const SHAPES_READ =
+  "automatic reconciliation reads only a remote with exactly one URL: https://HOST/GROUP/PROJECT, git@HOST:GROUP/PROJECT, or ssh://git@HOST/GROUP/PROJECT";
 
 let repositories: TestRepository[] = [];
 
@@ -1158,6 +1163,299 @@ console.log(JSON.stringify(gitLabRemoteForTargetRef(${JSON.stringify(root)}, "or
     expect((reply as { failure?: string }).failure).toContain(
       "the target remote could not be read"
     );
+  });
+
+  test("23e. a target remote with two URLs refuses before any call, whatever their order (R3-S1)", async () => {
+    // Git fetches from the first URL and pushes to every one, so neither
+    // endpoint's listing stands for the remote. The self-managed mirror has
+    // already deleted release/1, which gitlab.com still has.
+    const refusesBoth = async (first: string, second: string) => {
+      const run = await shipRun({
+        configure: (root) => {
+          git(root, ["config", "--add", "remote.origin.url", second]);
+        },
+        remoteUrl: first,
+      });
+      const gone = run.finalState();
+      const fake = installFakeGlab(run.base, {
+        ...gone,
+        branches: [...gone.branches, branchRow("release/1", run.releaseHead)],
+        hosts: { "gitlab.example.com": { branches: gone.branches } },
+      });
+      const refused = cliFinalize(run, fake.bin);
+      expect(fake.calls()).toEqual([]);
+      expect(refused.exitCode).toBe(5);
+      const { receipt } = finalizationRecord(run.root, run.runId).value;
+      expect(receipt.remoteReconciliation).toMatchObject({
+        failure: { kind: "provider-unavailable" },
+        result: "failed",
+      });
+      expect(receipt.remoteReconciliation?.failure?.detail).toContain(
+        "the target remote origin has 2 URLs"
+      );
+      expect(receipt.cleanupStatus).toBe("pending");
+      // A retry would refuse the same way, so the step is the manual path.
+      expect(receipt.nextStep?.summary).toContain(
+        "record the reconciliation yourself with `loop reconcile-remote-branches --receipt`"
+      );
+      expect(receipt.nextStep?.command).toStartWith(RESUME);
+      expect(receipt.remoteReconciliation?.next?.summary).toBe(
+        receipt.nextStep?.summary
+      );
+    };
+    const gitLabCom = "git@gitlab.com:group/project.git";
+    const mirror = "https://gitlab.example.com/group/project.git";
+    await refusesBoth(gitLabCom, mirror);
+    await refusesBoth(mirror, gitLabCom);
+  });
+
+  test("23f. an https URL with a port refuses before any call, so the default port's GitLab is never read (R3-S2)", async () => {
+    // The GitLab on the default port has the same project and target head,
+    // and has deleted release/1, so its listing would bind as complete.
+    const run = await shipRun({
+      remoteUrl: "https://gitlab.example.com:8443/group/project.git",
+    });
+    const fake = installFakeGlab(run.base, run.finalState());
+    const refused = cliFinalize(run, fake.bin);
+    expect(fake.calls()).toEqual([]);
+    expect(refused.exitCode).toBe(5);
+    const { receipt } = finalizationRecord(run.root, run.runId).value;
+    expect(receipt.remoteReconciliation).toMatchObject({
+      failure: { kind: "provider-unavailable" },
+      result: "failed",
+    });
+    expect(receipt.remoteReconciliation?.failure?.detail).toContain(
+      "the target remote origin's URL is an https URL with port 8443"
+    );
+    expect(receipt.cleanupStatus).toBe("pending");
+  });
+
+  test("23g. a refused remote keeps the manual path: a receipt recorded by hand binds, and a closed run names no guessed host", async () => {
+    const recordedByHand = async () => {
+      const run = await shipRun({
+        remoteUrl: "https://gitlab.example.com:8443/group/project.git",
+      });
+      recordRemoteBranchReconciliation(
+        run.root,
+        run.runId,
+        "controller",
+        buildRemoteInventory(run.pages(run.finalState()), {
+          opening: readLoopLease(run.root)?.openingRemoteInventory,
+        }).receipt
+      );
+      return { fake: installFakeGlab(run.base, run.finalState()), run };
+    };
+    const kept = await recordedByHand();
+    const closed = cliFinalize(kept.run, kept.fake.bin);
+    expect(kept.fake.calls()).toEqual([]);
+    expect(closed.stderr).toBe("");
+    const result = JSON.parse(closed.stdout) as ReturnType<typeof finalizeLoop>;
+    expect(result.outcome).toBe("completed");
+    expect(result.receipt.cleanupStatus).toBe("pending");
+    expect(result.receipt.remoteReconciliation?.result).toBe(
+      "kept-after-failure"
+    );
+    const next = result.receipt.remoteReconciliation?.next;
+    // No host filled in by hand: the fetcher would read the default port.
+    expect(next?.command).toBeNull();
+    expect(next?.summary).toContain("Nothing needs resuming");
+    expect(next?.summary).toContain("`--no-remote-fetch`");
+    expect(next?.summary).not.toContain(
+      "records a fresh reconciliation when it finalizes"
+    );
+    // The manual path to the end: the receipt by hand, then no fetch.
+    const manual = await recordedByHand();
+    const completed = cliFinalize(manual.run, manual.fake.bin, [
+      "--no-remote-fetch",
+    ]);
+    expect(manual.fake.calls()).toEqual([]);
+    expect(completed.stderr).toBe("");
+    expect(JSON.parse(completed.stdout).receipt.cleanupStatus).toBe("complete");
+  });
+
+  test("23h. pages count only from the target's own host and project, checked under the locks", async () => {
+    const run = await shipRun();
+    const pages = run.pages(run.finalState());
+    expect(pages.hostname).toBe("gitlab.com");
+    const fetchWith = (changed: Record<string, unknown>) => () =>
+      reconcileRemoteBranchesFromPages(
+        run.root,
+        run.runId,
+        "controller",
+        supplied({ ...pages, ...changed }) as Extract<
+          FinalRemoteInventory,
+          { kind: "pages" }
+        >
+      );
+    expect(fetchWith({ hostname: "gitlab.example.com" })).toThrow(
+      "the pages were read from GitLab host gitlab.example.com, but the target remote names gitlab.com"
+    );
+    expect(fetchWith({ hostname: undefined })).toThrow(
+      "the pages name no GitLab host"
+    );
+    expect(fetchWith({ project: "group/other" })).toThrow(
+      "the pages are for GitLab project group/other, but the target remote names group/project"
+    );
+    expect(readLoopLease(run.root)?.remoteBranchReconciliation).toBeUndefined();
+    expect(fetchWith({})().attempt.result).toBe("recorded");
+  });
+
+  test("23i. insteadOf applies as Git applies it: a rewrite to a shape read names its host, and one to another shape refuses", async () => {
+    const rewritten = (base: string) =>
+      shipRun({
+        configure: (root) => {
+          git(root, ["config", `url.${base}.insteadOf`, "https://gitlab.com/"]);
+        },
+        remoteUrl: "https://gitlab.com/group/project.git",
+      });
+    const run = await rewritten("git@gitlab.example.com:");
+    const fake = installFakeGlab(run.base, run.finalState());
+    const finalized = cliFinalize(run, fake.bin);
+    expect(finalized.stderr).toBe("");
+    expect(
+      JSON.parse(finalized.stdout).receipt.remoteReconciliation.result
+    ).toBe("recorded");
+    expect(fake.calls().length).toBeGreaterThan(0);
+    for (const call of fake.calls()) {
+      expect(call.args.slice(0, 3)).toEqual([
+        "api",
+        "--hostname",
+        "gitlab.example.com",
+      ]);
+    }
+    const ported = await rewritten("https://gitlab.example.com:8443/");
+    const refusing = installFakeGlab(ported.base, ported.finalState());
+    expect(cliFinalize(ported, refusing.bin).exitCode).toBe(5);
+    expect(refusing.calls()).toEqual([]);
+    expect(
+      finalizationRecord(ported.root, ported.runId).value.receipt
+        .remoteReconciliation?.failure?.detail
+    ).toContain("an https URL with port 8443");
+  });
+
+  test("23j. only three URL shapes name an endpoint; anything else refuses with its shape and never prints the URL", () => {
+    const fixture = createTestRepository();
+    repositories.push(fixture);
+    const { root } = fixture;
+    git(root, ["remote", "add", "origin", "https://gitlab.com/group/x.git"]);
+    const identity = (url: string, rewrite?: [string, string]) => {
+      git(root, ["remote", "set-url", "origin", url]);
+      if (rewrite) {
+        git(root, ["config", `url.${rewrite[0]}.insteadOf`, rewrite[1]]);
+      }
+      const resolved = gitLabRemoteForTargetRef(root, "main");
+      if (rewrite) {
+        git(root, ["config", "--remove-section", `url.${rewrite[0]}`]);
+      }
+      return resolved;
+    };
+    const named = { hostname: "gitlab.example.com", project: "group/project" };
+    for (const url of [
+      "https://gitlab.example.com/group/project.git",
+      "https://gitlab.example.com:443/group/project",
+      "git@gitlab.example.com:group/project.git",
+      "ssh://git@gitlab.example.com/group/project.git",
+      "ssh://git@gitlab.example.com:22/group/project.git",
+      "git@GitLab.Example.com:group/project.git",
+    ]) {
+      expect(identity(url)).toEqual(named);
+    }
+    expect(identity("git@gitlab.example.com:group/sub/project.git")).toEqual({
+      hostname: "gitlab.example.com",
+      project: "group/sub/project",
+    });
+    // Git's own rewrite decides, to a shape read or not.
+    expect(
+      identity("https://gitlab.com/group/project.git", [
+        "git@gitlab.example.com:",
+        "https://gitlab.com/",
+      ])
+    ).toEqual(named);
+    for (const [url, shape, rewrite] of [
+      [
+        "https://gitlab.com/group/project.git",
+        "an https URL with port 8443",
+        ["https://gitlab.example.com:8443/", "https://gitlab.com/"],
+      ],
+      [
+        "ssh://git@gitlab.example.com:2222/group/project.git",
+        "an ssh URL with port 2222",
+      ],
+      [
+        "https://gitlab.example.com:8443/group/project.git",
+        "an https URL with port 8443",
+      ],
+      [
+        "https://oauth2:TOPSECRET@gitlab.example.com/group/project.git",
+        "an https URL with user info or credentials",
+      ],
+      [
+        "https://deploy@gitlab.example.com/group/project.git",
+        "an https URL with user info or credentials",
+      ],
+      [
+        "ssh://git:TOPSECRET@gitlab.example.com/group/project.git",
+        "an ssh URL with credentials",
+      ],
+      [
+        "ssh://deploy@gitlab.example.com/group/project.git",
+        "an ssh URL whose user is not git",
+      ],
+      [
+        "deploy@gitlab.example.com:group/project.git",
+        "an scp-like URL whose user is not git",
+      ],
+      [
+        "gitlab.example.com:group/project.git",
+        "an scp-like URL without the git user",
+      ],
+      ["http://gitlab.example.com/group/project.git", "a URL with scheme http"],
+      ["git://gitlab.example.com/group/project.git", "a URL with scheme git"],
+      ["/srv/gitlab/group/project.git", "a local path"],
+      ["gitlab::https://gitlab.example.com/x", "a remote helper's address"],
+      [
+        "https://gitlab.example.com/project.git",
+        "an https URL whose path is not a GitLab group and project",
+      ],
+      [
+        "https://gitlab.example.com/group/project.git?private_token=TOPSECRET",
+        "an https URL whose path is not a GitLab group and project",
+      ],
+      [
+        "https://gitlab.example.com/group/project/",
+        "an https URL whose path is not a GitLab group and project",
+      ],
+      [
+        "git@gitlab_example.com:group/project.git",
+        "an scp-like URL whose host is not a plain host name",
+      ],
+    ] as [string, string, [string, string]?][]) {
+      const refused = identity(url, rewrite);
+      expect(refused).toEqual({
+        failure: `the target remote origin's URL is ${shape}, so it names no GitLab host; ${SHAPES_READ}`,
+      });
+      expect(JSON.stringify(refused)).not.toContain("TOPSECRET");
+    }
+    // A receipt still binds the project of the URL Git fetches from, so the
+    // manual path stays open for a remote nothing reads automatically.
+    git(root, [
+      "remote",
+      "set-url",
+      "origin",
+      "https://gitlab.example.com:8443/group/project.git",
+    ]);
+    expect(gitLabProjectForTargetRef(root, "main")).toBe("group/project");
+    git(root, ["remote", "set-url", "origin", "git@gitlab.com:group/one.git"]);
+    git(root, [
+      "config",
+      "--add",
+      "remote.origin.url",
+      "https://mirror.example.com/group/two.git",
+    ]);
+    expect(gitLabRemoteForTargetRef(root, "main")).toEqual({
+      failure: `the target remote origin has 2 URLs, so it names no GitLab host; ${SHAPES_READ}`,
+    });
+    expect(gitLabProjectForTargetRef(root, "main")).toBe("group/one");
   });
 
   test("24. reconcile-remote-branches --fetch records, names the decisions file, and a later finalize finds it unchanged", async () => {

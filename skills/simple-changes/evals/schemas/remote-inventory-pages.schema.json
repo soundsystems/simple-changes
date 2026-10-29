@@ -26,6 +26,11 @@
       "type": "string",
       "minLength": 1
     },
+    "hostname": {
+      "description": "The GitLab host the pages were read from, as this runtime's fetcher named it with `glab api --hostname`. `loop finalize` and `loop reconcile-remote-branches --fetch` use pages only when it is the host the target remote's one URL names.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$"
+    },
     "targetBranch": {
       "type": "string",
       "minLength": 1

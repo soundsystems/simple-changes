@@ -76,6 +76,8 @@ export interface RemoteInventoryPages {
     responseDigest?: string;
   }>;
   evidence?: string[];
+  /** The GitLab host this runtime's fetcher read, as `--hostname` named it. */
+  hostname?: string;
   listing?: RemoteInventoryListing;
   observedAt: string;
   project: string;
@@ -113,6 +115,135 @@ const GITLAB_HOSTNAME =
  */
 export const isGitLabHostname = (hostname: string): boolean =>
   GITLAB_HOSTNAME.test(hostname);
+
+/**
+ * How every refusal of a target remote that automatic reconciliation does
+ * not read ends, so the next step points at the manual path rather than a
+ * retry that would refuse the same way.
+ */
+export const UNSUPPORTED_GITLAB_REMOTE =
+  "automatic reconciliation reads only a remote with exactly one URL: https://HOST/GROUP/PROJECT, git@HOST:GROUP/PROJECT, or ssh://git@HOST/GROUP/PROJECT";
+
+/** The GitLab endpoint a target remote names: its host and project path. */
+export interface GitLabRemoteIdentity {
+  hostname: string;
+  project: string;
+}
+
+const GITLAB_PROJECT_PATH =
+  /^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$/u;
+const URL_SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//u;
+const REMOTE_HELPER_ADDRESS = /^[A-Za-z0-9][A-Za-z0-9+.-]*::/u;
+const PORT_NUMBER = /^[0-9]{1,5}$/u;
+
+type RemoteUrlKind = "https" | "ssh" | "scp-like";
+
+// A URL's kind, its authority (user, host, port), and its path, as Git
+// tells them apart, or the shape that is none of the three read.
+const remoteUrlParts = (
+  url: string
+):
+  | { authority: string; kind: RemoteUrlKind; path: string }
+  | { shape: string } => {
+  const scheme = URL_SCHEME.exec(url)?.[1];
+  if (scheme !== undefined) {
+    if (scheme !== "https" && scheme !== "ssh") {
+      return { shape: `a URL with scheme ${scheme}` };
+    }
+    const rest = url.slice(scheme.length + 3);
+    const slash = rest.indexOf("/");
+    return slash === -1
+      ? { authority: rest, kind: scheme, path: "" }
+      : {
+          authority: rest.slice(0, slash),
+          kind: scheme,
+          path: rest.slice(slash + 1),
+        };
+  }
+  if (REMOTE_HELPER_ADDRESS.test(url)) {
+    return { shape: "a remote helper's address" };
+  }
+  // Git reads `host:path` as an scp-like ssh address only when no slash
+  // comes before the colon; anything else is a local path.
+  const colon = url.indexOf(":");
+  const slash = url.indexOf("/");
+  return colon === -1 || (slash !== -1 && slash < colon)
+    ? { shape: "a local path" }
+    : {
+        authority: url.slice(0, colon),
+        kind: "scp-like",
+        path: url.slice(colon + 1),
+      };
+};
+
+// Why an authority's user or port is not the one its kind allows, if so:
+// no user for https, `git` for ssh, and no port but the default.
+const authorityShape = (
+  kind: RemoteUrlKind,
+  user: string | null,
+  port: string | null
+): string | null => {
+  const named = kind === "scp-like" ? "an scp-like" : `an ${kind}`;
+  if (kind === "https" && user !== null) {
+    return "an https URL with user info or credentials";
+  }
+  if (kind !== "https" && user === null) {
+    return `${named} URL without the git user`;
+  }
+  if (kind !== "https" && user !== "git") {
+    return user?.includes(":")
+      ? `${named} URL with credentials`
+      : `${named} URL whose user is not git`;
+  }
+  if (port === null || port === (kind === "https" ? "443" : "22")) {
+    return null;
+  }
+  return PORT_NUMBER.test(port)
+    ? `${named} URL with port ${port}`
+    : `${named} URL with a port that is not a number`;
+};
+
+/**
+ * The GitLab host and project one remote URL names, for automatic
+ * reconciliation, or the shape that keeps it from naming them. Three
+ * shapes are read: `https://HOST/GROUP/PROJECT` with no port or port 443
+ * and no user, `git@HOST:GROUP/PROJECT`, and `ssh://git@HOST/GROUP/PROJECT`
+ * with no port or port 22, each with or without `.git`. Anything else is
+ * refused rather than modeled: another scheme, a remote helper, a local
+ * path, another port, another user, credentials, or a path that is not a
+ * group and project. The host is lowercased, as DNS reads it. A shape never
+ * repeats the URL, so a credential in it is never printed.
+ */
+export const gitLabIdentityFromRemoteUrl = (
+  url: string
+): GitLabRemoteIdentity | { shape: string } => {
+  const parts = remoteUrlParts(url);
+  if ("shape" in parts) {
+    return parts;
+  }
+  const { authority, kind, path } = parts;
+  const at = authority.lastIndexOf("@");
+  let host = authority.slice(at + 1);
+  const portAt = kind === "scp-like" ? -1 : host.lastIndexOf(":");
+  const port = portAt === -1 ? null : host.slice(portAt + 1);
+  host = (portAt === -1 ? host : host.slice(0, portAt)).toLowerCase();
+  const shape = authorityShape(
+    kind,
+    at === -1 ? null : authority.slice(0, at),
+    port
+  );
+  if (shape) {
+    return { shape };
+  }
+  const named = kind === "scp-like" ? "an scp-like" : `an ${kind}`;
+  if (!isGitLabHostname(host)) {
+    return { shape: `${named} URL whose host is not a plain host name` };
+  }
+  const project = path.endsWith(".git") ? path.slice(0, -4) : path;
+  return GITLAB_PROJECT_PATH.test(project)
+    ? { hostname: host, project }
+    : { shape: `${named} URL whose path is not a GitLab group and project` };
+};
 
 export interface RemoteInventoryDecisions {
   deletedBranches: Array<{

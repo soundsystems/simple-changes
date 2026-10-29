@@ -11,6 +11,7 @@ import {
   assertControllerActive,
   currentTargetRevision,
   gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   MISSING_OPENING_REMOTE_INVENTORY_BLOCKER,
   MISSING_REMOTE_RECONCILIATION_BLOCKER,
   ownerProcessEvidence,
@@ -1357,6 +1358,50 @@ const buildFinalReceipt = (
 };
 
 /**
+ * Pages count only from the target remote's own GitLab endpoint. The
+ * identity is resolved again here, under the locks, from the target
+ * remote's one URL, and the pages must name exactly its host and project:
+ * fetched pages name them because the fetch used them, and supplied pages
+ * name the `--hostname` the standalone fetcher was given. So pages read
+ * from another host, a remote changed since the fetch, or a remote
+ * automatic reconciliation does not read never build a receipt.
+ */
+const pagesIdentityFailure = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  pages: unknown
+): RemoteReconciliationFailure | null => {
+  const identity = gitLabRemoteForTargetRef(
+    inventory.repository.primaryCheckout,
+    lease.targetRef
+  );
+  if ("failure" in identity) {
+    return reconciliationFailure(
+      "provider-unavailable",
+      `${identity.failure}; no pages are used`
+    );
+  }
+  const named =
+    pages !== null && typeof pages === "object"
+      ? (pages as { hostname?: unknown; project?: unknown })
+      : {};
+  if (named.hostname !== identity.hostname) {
+    return reconciliationFailure(
+      "build-refused",
+      typeof named.hostname === "string"
+        ? `the pages were read from GitLab host ${named.hostname}, but the target remote names ${identity.hostname}; use pages fetched with --hostname ${identity.hostname}`
+        : `the pages name no GitLab host; use pages this runtime's fetcher read with --hostname ${identity.hostname}`
+    );
+  }
+  return named.project === identity.project
+    ? null
+    : reconciliationFailure(
+        "build-refused",
+        `the pages are for GitLab project ${String(named.project)}, but the target remote names ${identity.project}`
+      );
+};
+
+/**
  * Phase B: build the final receipt from pages read before the locks, over
  * the lease's exact opening, and record it unless the recorded receipt
  * already says the same or is newer. Evidence problems never throw; they
@@ -1381,6 +1426,17 @@ const reconcileWithPages = (
         result: "attempted",
         source,
       },
+      lease,
+    };
+  }
+  const mismatch = pagesIdentityFailure(
+    lease,
+    inventory,
+    remoteInventory.pages
+  );
+  if (mismatch) {
+    return {
+      attempt: { failure: mismatch, result: "attempted", source },
       lease,
     };
   }

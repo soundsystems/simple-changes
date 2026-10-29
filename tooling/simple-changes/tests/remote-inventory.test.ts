@@ -918,6 +918,11 @@ describe("remote inventory through the CLI and a loop", () => {
         "gitlab.com",
       ]);
     }
+    // The pages record the host, which finalize checks against the
+    // target remote's own before it uses them.
+    expect(JSON.parse(readFileSync(output, "utf8")).hostname).toBe(
+      "gitlab.com"
+    );
     const invalid = fetchFrom(["--hostname", "-x"]);
     expect(invalid.exitCode).toBe(2);
     expect(new TextDecoder().decode(invalid.stderr)).toContain(

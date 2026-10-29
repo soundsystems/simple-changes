@@ -54,7 +54,9 @@ const USAGE = `Usage: bun gitlab-remote-inventory.ts --hostname HOST
 Writes normalized remote-inventory pages for one complete GitLab snapshot.
 --hostname and --project are the host and project path from the target remote
 URL (gitlab.com included), never a local path or numeric ID: glab is never
-left to choose a host from the current directory or its environment. --raw-dir
+left to choose a host from the current directory or its environment. The pages
+record the host, and loop finalize uses them only when it is the host the
+target remote's one URL names. --raw-dir
 keeps every raw API body; each page's responseDigest is the SHA-256 of its
 saved bytes. --opening-remote-inventory confirms, with a direct read, that
 each opening branch missing from the listing is gone. Then run:
@@ -981,6 +983,7 @@ export const fetchGitLabRemoteInventory = (
           ],
         }
       : {}),
+    hostname: options.hostname,
     observedAt: new Date().toISOString(),
     project: options.project,
     provider: "gitlab",

@@ -125,6 +125,10 @@ import {
 } from "./remote-branch-prune.ts";
 import { remoteBranchReconciliationDigest } from "./remote-branch-reconciliation.ts";
 import {
+  type GitLabRemoteIdentity,
+  UNSUPPORTED_GITLAB_REMOTE,
+} from "./remote-inventory.ts";
+import {
   type ReviewAttemptsReport,
   reviewAttemptsForFinalization,
 } from "./review-ledger.ts";
@@ -3151,26 +3155,40 @@ const remoteReconciliationField = (
 };
 
 // For a run that closed, nothing is resumed: a later GitLab run refreshes
-// the reconciliation, or a Reconcile run does now.
+// the reconciliation, or a Reconcile run does now. The command names the
+// endpoint automatic reconciliation reads, and no command is given when the
+// target remote names none, since a host filled in by hand could be another
+// endpoint's.
 const closedRunRemoteNext = (
   lease: LoopLease,
   failure: RemoteReconciliationFailure
 ): { command: string | null; summary: string } => {
-  let target: { hostname: string; project: string } | null = null;
+  let target: GitLabRemoteIdentity | { failure: string };
   let branch: string | null = null;
   try {
-    const remote = gitLabRemoteForTargetRef(
-      lease.primaryCheckout,
-      lease.targetRef
-    );
-    target = "failure" in remote ? null : remote;
+    target = gitLabRemoteForTargetRef(lease.primaryCheckout, lease.targetRef);
     branch = targetBranchForRef(lease.primaryCheckout, lease.targetRef);
-  } catch {
-    // The command keeps its placeholders.
+  } catch (error) {
+    target = {
+      failure: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const closedPrefix = `The run closed. Finalize could not refresh the remote-branch reconciliation (${failure.detail}), so cleanup stays pending on the receipt recorded at ${lease.remoteBranchReconciliation?.observedAt ?? "an earlier time"}. Nothing needs resuming:`;
+  if (
+    "failure" in target &&
+    `${failure.detail} ${target.failure}`.includes(UNSUPPORTED_GITLAB_REMOTE)
+  ) {
+    return {
+      command: null,
+      summary: `${closedPrefix} automatic reconciliation reads nothing for this remote until it has one supported URL. Until then, a run records its reconciliation with \`loop reconcile-remote-branches --receipt\` and finalizes with \`--no-remote-fetch\`.`,
+    };
   }
   return {
-    command: `bun ${commandWord(resolve(SKILL_DIRECTORY, "scripts/adapters/gitlab-remote-inventory.ts"))} --hostname ${target ? commandWord(target.hostname) : "<host>"} --project ${target ? commandWord(target.project) : "<project>"} --target-branch ${branch ? commandWord(branch) : "<branch>"} --output <opening-pages.json>`,
-    summary: `The run closed. Finalize could not refresh the remote-branch reconciliation (${failure.detail}), so cleanup stays pending on the receipt recorded at ${lease.remoteBranchReconciliation?.observedAt ?? "an earlier time"}. Nothing needs resuming: the next Ship, Integrate, or Reconcile run on this repository records a fresh reconciliation when it finalizes. To check sooner, fetch an opening inventory and start a Reconcile run: \`remote-inventory build\`, then \`loop start --mode reconcile --opening-remote-inventory <file>\`.`,
+    command:
+      "failure" in target
+        ? null
+        : `bun ${commandWord(resolve(SKILL_DIRECTORY, "scripts/adapters/gitlab-remote-inventory.ts"))} --hostname ${commandWord(target.hostname)} --project ${commandWord(target.project)} --target-branch ${branch ? commandWord(branch) : "<branch>"} --output <opening-pages.json>`,
+    summary: `${closedPrefix} the next Ship, Integrate, or Reconcile run on this repository records a fresh reconciliation when it finalizes. To check sooner, fetch an opening inventory and start a Reconcile run: \`remote-inventory build\`, then \`loop start --mode reconcile --opening-remote-inventory <file>\`.`,
   };
 };
 

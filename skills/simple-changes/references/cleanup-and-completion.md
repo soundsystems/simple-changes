@@ -940,7 +940,8 @@ branch behind the target moves only when all of these hold:
   answer lost or failed leaves it;
 - no held unit's source branch is the target branch, and the run did not
   hold every unit while the target moved, since such a run closes only at
-  its pinned target;
+  its pinned target; one check states both for every path that would move
+  or create the branch, the clean primary's switch included;
 - `refs/heads/<branch>` is a real ref, not a symbolic ref, which any update,
   switch, or merge would follow to the ref it names, such as another
   agent's branch: Git's `symbolic-ref -q` exit code must say so and, where
@@ -964,8 +965,10 @@ branch behind the target moves only when all of these hold:
   primary's `git switch` to the branch or `git switch -c` to a new one,
   which in Git count no update-refs reservation and, for a new branch, no
   checkout at all, its fast-forward, and the compare-and-swap. A clean
-  primary is not switched to a branch another checkout holds; a note says
-  so. The branch then moves by
+  primary is not switched to a branch another checkout holds, nor to one
+  the held-unit rules keep where it is, unless the branch is already at the
+  target; a note says so, and a held branch is left as `held` with the
+  primary where it was. The branch then moves by
   compare-and-swap that never follows a symbolic ref (`git update-ref
   --no-deref refs/heads/<branch> <target> <old>`), so a branch changed
   after the checks keeps its commit; or the only checkout holding it is the

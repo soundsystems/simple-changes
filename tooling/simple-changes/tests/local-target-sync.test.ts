@@ -1396,6 +1396,169 @@ describe("held units", () => {
       "export const check = 1;\n"
     );
   });
+
+  /**
+   * A Ship run from a clean primary, whose units are uncommitted work in a
+   * linked checkout, `source`, on `sourceBranch`; a prepared author's commit
+   * moved the target past main. The primary, the run's controller, is on
+   * `side`, so finalize may switch it to main, or, when the source is on
+   * main too, on main, so finalize may fast-forward it.
+   */
+  const linkedHeldRun = (
+    initArguments: readonly string[],
+    held: string[],
+    { sourceBranch = "work", unrelatedTarget = false } = {}
+  ) => {
+    const { base, root } = repository(initArguments);
+    git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(root, [
+      "symbolic-ref",
+      "refs/remotes/origin/HEAD",
+      "refs/remotes/origin/main",
+    ]);
+    const opening = git(root, ["rev-parse", "HEAD"]);
+    const source = join(base, "source");
+    if (sourceBranch === "main") {
+      git(root, ["worktree", "add", "-q", "--force", source, "main"]);
+    } else {
+      git(root, ["switch", "-q", "-c", "side"]);
+      git(root, ["worktree", "add", "-q", "-b", sourceBranch, source]);
+    }
+    writeFixture(source, "feature.txt", "draft feature\n");
+    writeFixture(source, "role/check.ts", "export const check = 1;\n");
+    const lease = startLoop(root, CONTROLLER, "ship");
+    const inventory = captureInventory(root);
+    const preview = buildPreviewPlan(
+      inventory,
+      inventory,
+      compareSnapshots(inventory, inventory)
+    );
+    const [template] = preview.units;
+    if (!template) {
+      throw new Error("Expected a previewed unit");
+    }
+    recordShipmentScope(root, lease.runId, CONTROLLER, {
+      ...preview,
+      units: [
+        {
+          ...unitFrom(template, "feature", ["feature.txt"]),
+          sourceWorktree: source,
+        },
+        {
+          ...unitFrom(template, "role", ["role/check.ts"]),
+          sourceWorktree: source,
+        },
+      ],
+    });
+    const prepared = prepareAgentWorktree(
+      root,
+      lease.runId,
+      "delivery-author",
+      "delivery"
+    );
+    writeFixture(
+      prepared.path,
+      unrelatedTarget ? "unrelated.txt" : "feature.txt",
+      unrelatedTarget ? "unrelated work\n" : "draft feature\n"
+    );
+    const target = commitAll(prepared.path, "Target work");
+    git(root, ["update-ref", "refs/remotes/origin/main", target]);
+    for (const unitId of held) {
+      expect(hold(root, lease.runId, unitId).status).toBe("held");
+    }
+    return { opening, root, runId: lease.runId, source, target };
+  };
+
+  for (const missing of [false, true]) {
+    eachBackend(
+      `every unit held in another checkout and the target moved, main ${missing ? "missing" : "behind"}: the clean primary on side is never switched to main`,
+      (initArguments) => {
+        const run = linkedHeldRun(initArguments, ["feature", "role"], {
+          unrelatedTarget: true,
+        });
+        if (missing) {
+          git(run.root, ["branch", "-q", "-D", "main"]);
+        }
+        const result = finalizeLoop(
+          run.root,
+          run.runId,
+          CONTROLLER,
+          "Held all."
+        );
+        expect(result.cleanup.localTarget).toEqual({
+          branch: "main",
+          from: missing ? null : run.opening,
+          left: {
+            kind: "held",
+            reason: `every scoped unit is held and the target moved from ${run.opening}, so the run closes only at its pinned target`,
+          },
+          result: "left",
+          to: run.target,
+        });
+        expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+        expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+        expect(
+          gitExitCode(run.root, [
+            "rev-parse",
+            "--verify",
+            "-q",
+            "refs/heads/main",
+          ])
+        ).toBe(missing ? 1 : 0);
+        if (!missing) {
+          expect(branchAt(run.root)).toBe(run.opening);
+        }
+      }
+    );
+  }
+
+  eachBackend(
+    "a clean primary on main, a held unit's source branch: main keeps its commit, and the primary its place",
+    (initArguments) => {
+      const run = linkedHeldRun(initArguments, ["role"], {
+        sourceBranch: "main",
+      });
+      // The held checkout leaves main, with its work, after the hold; the
+      // hold still names main as its source branch.
+      git(run.source, ["switch", "-q", "-c", "elsewhere"]);
+      const result = finalizeLoop(run.root, run.runId, CONTROLLER, "Held one.");
+      expect(result.cleanup.localTarget).toEqual({
+        branch: "main",
+        from: run.opening,
+        left: {
+          kind: "held",
+          reason:
+            "main is a held unit's source branch, which keeps its commit as held",
+        },
+        result: "left",
+        to: run.target,
+      });
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+      expect(branchAt(run.root)).toBe(run.opening);
+      expect(
+        git(run.root, ["status", "--porcelain=v1", "--untracked-files=all"])
+      ).toBe("");
+    }
+  );
+
+  eachBackend(
+    "a held unit in another checkout on its own branch: the clean primary is still switched to main and fast-forwarded",
+    (initArguments) => {
+      const run = linkedHeldRun(initArguments, ["role"]);
+      const result = finalizeLoop(run.root, run.runId, CONTROLLER, "Held one.");
+      expect(result.cleanup.localTarget).toEqual({
+        branch: "main",
+        from: run.opening,
+        method: "merge-ff-only",
+        result: "fast-forwarded",
+        to: run.target,
+      });
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+      expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.target);
+      expect(branchAt(run.root, "work")).toBe(run.opening);
+    }
+  );
 });
 
 describe("a lost or failed Git answer", () => {

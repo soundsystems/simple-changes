@@ -1225,11 +1225,39 @@ const localTargetGate = (
   }
 };
 
+// The held-unit rules every move of the local target branch keeps,
+// whichever path makes it: the clean primary's switch to a new branch or its
+// fast-forward, which a switch to the branch behind the target leads to, and
+// the compare-and-swap. A held unit's source branch keeps its commit, and a
+// run that held every scoped unit closes only at its pinned target, so its
+// local target never moves past it. Null when neither applies.
+const heldLocalTargetLeft = (
+  lease: LoopLease,
+  protection: HeldProtection,
+  targetBranch: string,
+  targetRevision: string
+): LocalTargetLeft | null => {
+  if (protection.branches.has(targetBranch)) {
+    return {
+      kind: "held",
+      reason: `${targetBranch} is a held unit's source branch, which keeps its commit as held`,
+    };
+  }
+  return allUnitsHeld(lease, protection.holds) &&
+    targetRevision !== lease.targetRevision
+    ? {
+        kind: "held",
+        reason: `every scoped unit is held and the target moved from ${lease.targetRevision}, so the run closes only at its pinned target`,
+      }
+    : null;
+};
+
 const switchCleanPrimaryToTarget = (
   lease: LoopLease,
   inventory: RepositoryInventory,
   targetBranch: string,
   targetRevision: string,
+  protection: HeldProtection,
   cleanup: FinalizationCleanupResult
 ): void => {
   const primary = inventory.worktrees.find(
@@ -1253,9 +1281,30 @@ const switchCleanPrimaryToTarget = (
     }
     return;
   }
-  const targetExists = inventory.branches.some(
+  const existing = inventory.branches.find(
     (branch) => branch.name === targetBranch
   );
+  const targetExists = existing !== undefined;
+  // A switch that creates the branch, or one behind the target that the
+  // fast-forward would then move, keeps the held-unit rules; the primary
+  // stays where it is. A branch already at the target moves nowhere.
+  const held =
+    existing?.sha === targetRevision
+      ? null
+      : heldLocalTargetLeft(lease, protection, targetBranch, targetRevision);
+  if (held) {
+    cleanup.notes.push(
+      `Did not switch primary checkout ${lease.primaryCheckout} to ${targetBranch}: ${held.reason}.`
+    );
+    cleanup.localTarget = {
+      branch: targetBranch,
+      from: existing?.sha ?? null,
+      left: held,
+      result: "left",
+      to: targetRevision,
+    };
+    return;
+  }
   // Immediately before the switch: a branch another checkout holds stays,
   // with a note, and the local target synchronization records why; a
   // primary that holds it already, by its own rebase or bisect, is never
@@ -1781,6 +1830,7 @@ const fastForwardCleanPrimary = (
   inventory: RepositoryInventory,
   targetBranch: string,
   targetRevision: string,
+  protection: HeldProtection,
   cleanup: FinalizationCleanupResult,
   carried: CarriedPolicyPaths | null = null
 ): void => {
@@ -1818,6 +1868,16 @@ const fastForwardCleanPrimary = (
       to: targetRevision,
     };
   };
+  const held = heldLocalTargetLeft(
+    lease,
+    protection,
+    targetBranch,
+    targetRevision
+  );
+  if (held) {
+    leave(held);
+    return;
+  }
   // Real history only, so no replacement ref or graft fakes ancestry. A
   // branch ahead or diverged is left to the local target synchronization,
   // which says so.
@@ -2098,21 +2158,14 @@ const synchronizeLocalTarget = (
     }
     // A held unit's branch, and the pinned target of a run that held every
     // unit, never move under it.
-    if (protection.branches.has(targetBranch)) {
-      leave({
-        kind: "held",
-        reason: `${targetBranch} is a held unit's source branch, which keeps its commit as held`,
-      });
-      return;
-    }
-    if (
-      allUnitsHeld(lease, protection.holds) &&
-      targetRevision !== lease.targetRevision
-    ) {
-      leave({
-        kind: "held",
-        reason: `every scoped unit is held and the target moved from ${lease.targetRevision}, so the run closes only at its pinned target`,
-      });
+    const heldUnits = heldLocalTargetLeft(
+      lease,
+      protection,
+      targetBranch,
+      targetRevision
+    );
+    if (heldUnits) {
+      leave(heldUnits);
       return;
     }
     if (from !== null) {
@@ -2501,6 +2554,7 @@ const automaticFinalizationCleanup = (
       inventory,
       targetBranch,
       targetRevision,
+      protection,
       cleanup
     );
     inventory = captureInventory(repositoryPath);
@@ -2509,6 +2563,7 @@ const automaticFinalizationCleanup = (
       inventory,
       targetBranch,
       targetRevision,
+      protection,
       cleanup,
       carriedPolicy
     );

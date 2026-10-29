@@ -207,7 +207,9 @@ describe("repository kind guidance", () => {
       "a run reports delivery `verified` only with a release install receipt for the release that contains everything the run delivered.",
       "Installing a release is an outward step that needs the user's approval, like a merge or a tag. It is never part of `loop finalize`, which finishes without one.",
       "`release-install` writes nothing to the install.",
-      "the installed copy outside this checkout holds exactly the files of the tag's `--skill-path` directory, byte for byte, with no file missing or extra, and the `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves the copy unchanged.",
+      "the installed copy holds exactly the files of the tag's `--skill-path` directory, byte for byte, with no file missing or extra, and the `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves the copy unchanged.",
+      "The command runs as given, but the receipt, the output, and any refusal show it with likely credentials redacted:",
+      "The install, followed through any link, must lie outside every worktree of this repository and its Git directory, whose files are the repository's, not an install's; finalization checks that again.",
       "`--approved-by` names who approved the install; it records that approval and grants none.",
       "Forks pinned to an older release are follow-ups, not part of this delivery: each fork ships under its own repository's policy.",
       "A pending fork sync never counts against delivery.",
@@ -233,9 +235,9 @@ describe("repository kind guidance", () => {
     const readme = normalized("README.md");
     for (const rule of [
       "**Release install receipts.**",
-      "`release-install` reads every file of the installed copy named by `--install`, outside the checkout, and runs the `--smoke` argv once in that directory with the CLI's environment",
-      "It writes only its receipt under `.git/simple-changes/`, never the install.",
-      "It refuses an install inside the checkout, runs the smoke command without a shell in its own process group, and records nothing unless the copy matched the tag both before and after the smoke command.",
+      "`release-install` reads every file of the installed copy named by `--install`, outside every checkout and the Git directory, and runs the `--smoke` argv once in that directory with the CLI's environment",
+      "It writes only its receipt under `.git/simple-changes/`, never the install, and records and prints the smoke argv with likely credentials redacted.",
+      "It refuses an install inside any worktree of the repository or its Git directory, runs the smoke command without a shell in its own process group, and records nothing unless the copy matched the tag both before and after the smoke command.",
     ]) {
       expect(readme).toContain(rule);
     }

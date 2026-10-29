@@ -37,7 +37,6 @@ import {
 import {
   REFUSAL_COMMANDS,
   refusalCommandLine,
-  scanArguments,
 } from "../../../skills/simple-changes/scripts/lib/refusal-commands.ts";
 import {
   REFUSAL_GUARD_IDS,
@@ -59,6 +58,7 @@ import {
   refusalLogSetting,
 } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
+import { parseCommandLine } from "../../../skills/simple-changes/scripts/simple-changes.ts";
 import {
   createTestRepository,
   git,
@@ -1225,6 +1225,32 @@ describe("read-only commands", () => {
     ]);
   });
 
+  test("an empty argument before -- is no word, as the parser reads it, so a read-only command still logs nothing", () => {
+    const repository = usedRepository();
+    for (const args of [
+      // Refused by the parser, and parsed and then refused by the command.
+      ["loop", "", "status", "--unknown-option"],
+      ["worktree", "", "equivalence"],
+    ]) {
+      expect(cli(args, { cwd: repository.root }).exitCode).not.toBe(0);
+    }
+    expect(readdirSync(repository.state)).toEqual([]);
+    // A command that writes is still named past one, and after -- an empty
+    // argument is a word, as the parser dispatches it.
+    for (const args of [
+      ["loop", "", "finalize", "--unknown-option"],
+      ["loop", "--", "", "status"],
+    ]) {
+      expect(cli(args, { cwd: repository.root }).exitCode).toBe(
+        EXIT_CODES.usage
+      );
+    }
+    expect(entries(repository.state).map((entry) => entry.command)).toEqual([
+      "loop finalize",
+      "loop unknown",
+    ]);
+  });
+
   test("an unregistered command or subcommand word is recorded as unknown, never as typed", () => {
     const repository = usedRepository();
     const word = "abcdefghijklmnopqrstuvwx";
@@ -1317,41 +1343,214 @@ describe("command classification", () => {
     expect([...checks].sort()).toEqual(of("guard-check"));
   });
 
-  test("the scan reads valued options and -- as the parser does", () => {
-    const valued = new Set(["--repo", "--reason", "--run-id"]);
-    expect(
-      scanArguments(
-        [
-          "--reason",
-          "--dry-run",
-          "end",
-          "--run-id",
-          "run-a",
-          "--",
-          "--dry-run",
-        ],
-        valued
-      )
-    ).toEqual({
+  test("the log names the command from the parser's own options, for a line it accepts or refuses", () => {
+    const parsed = parseCommandLine([
+      "--reason",
+      "--dry-run",
+      "end",
+      "--run-id",
+      "run-a",
+      "--",
+      "--dry-run",
+    ]);
+    expect(parsed.refusal).toBeNull();
+    expect(parsed.options).toMatchObject({
       dryRun: false,
-      mode: undefined,
       positional: ["end", "--dry-run"],
-      repo: undefined,
       runId: "run-a",
     });
     expect(
       refusalCommandLine(
         "loop",
-        scanArguments(["--json", "turn-check"], valued)
+        parseCommandLine(["--json", "turn-check"]).options
       )
     ).toEqual({ logged: false, name: "loop turn-check" });
     expect(
-      refusalCommandLine("report", scanArguments(["anything"], valued))
+      refusalCommandLine("report", parseCommandLine(["anything"]).options)
     ).toEqual({ logged: false, name: "report unknown" });
     expect(
-      refusalCommandLine("prune", scanArguments(["--dry-run"], valued))
+      refusalCommandLine("prune", parseCommandLine(["--dry-run"]).options)
     ).toEqual({ logged: false, name: "prune" });
+    // An empty argument is no word before --, and a word after it.
+    const refused = parseCommandLine(["", "status", "--unknown-option"]);
+    expect(refused.refusal?.message).toBe(
+      "Unknown option: --unknown-option. Run 'simple-changes help' for usage."
+    );
+    expect(refused.options.positional).toEqual(["status"]);
+    expect(parseCommandLine(["--", "", "status"]).options.positional).toEqual([
+      "",
+      "status",
+    ]);
   });
+
+  // One piece of a generated command line, and how the parser reads it.
+  interface Piece {
+    args: string[];
+    dryRun?: true;
+    end?: true;
+    mode?: string;
+    refusal?: string;
+    words?: string[];
+  }
+
+  const PIECES: Piece[] = [
+    ...[
+      "finalize",
+      "status",
+      "turn-check",
+      "equivalence",
+      "room",
+      "emergency",
+      "record",
+      "refusals",
+      "coverage",
+      "claim",
+      "elsewhere",
+      "-v",
+      "-x",
+    ].map((word) => ({ args: [word], words: [word] })),
+    { args: [""] },
+    { args: ["--json"] },
+    { args: ["--help"] },
+    { args: ["-h"] },
+    { args: ["--dry-run"], dryRun: true },
+    { args: ["--run-id", "run-a"] },
+    { args: ["--reason", "--dry-run"] },
+    { args: ["--agent-id", "--"] },
+    { args: ["--agent-id", "status"] },
+    { args: ["--mode", "preview"], mode: "preview" },
+    { args: ["--mode", "ship"], mode: "ship" },
+    {
+      args: ["--mode", "bogus"],
+      refusal:
+        "--mode must be one of handoff, preview, sync, queue, sweep, integrate, ship, reconcile, resume, pause",
+    },
+    { args: ["--reason", ""], refusal: "--reason requires a value" },
+    {
+      args: ["--unknown-option"],
+      refusal:
+        "Unknown option: --unknown-option. Run 'simple-changes help' for usage.",
+    },
+    { args: ["--"], end: true },
+  ];
+  // Only last: an option whose value is missing.
+  const LAST_PIECE: Piece = {
+    args: ["--run-id"],
+    refusal: "--run-id requires a value",
+  };
+  const COMMANDS = [
+    "author",
+    "branch",
+    "hold",
+    "initialize",
+    "loop",
+    "preview",
+    "prune",
+    "report",
+    "status",
+    "worktree",
+  ];
+
+  // A fixed sequence of pseudo-random numbers in [0, 1) (MINSTD).
+  const randomFrom = (seed: number) => {
+    let state = seed;
+    return (): number => {
+      state = (state * 48_271) % 2_147_483_647;
+      return state / 2_147_483_647;
+    };
+  };
+
+  // How the parser reads `pieces`, worked out piece by piece: their words,
+  // and those of every argument after `--`; the first refusal before it; a
+  // --dry-run or valid --mode anywhere before it, as options the log reads
+  // are read even after a refusal.
+  const expectedReading = (pieces: readonly Piece[]) => {
+    const reading = {
+      dryRun: false,
+      mode: undefined as string | undefined,
+      positional: [] as string[],
+      refusal: null as string | null,
+    };
+    let ended = false;
+    for (const piece of pieces) {
+      if (ended) {
+        reading.positional.push(...piece.args);
+        continue;
+      }
+      ended = piece.end === true;
+      reading.positional.push(...(piece.words ?? []));
+      reading.dryRun ||= piece.dryRun === true;
+      reading.mode = piece.mode ?? reading.mode;
+      reading.refusal ??= piece.refusal ?? null;
+    }
+    return reading;
+  };
+
+  test("for thousands of generated command lines, the logged name and decision are those of the parser's reading, accepted or refused", () => {
+    const random = randomFrom(23);
+    const pick = <T>(items: readonly T[]): T =>
+      items[Math.floor(random() * items.length)] as T;
+    const mismatches: string[] = [];
+    const refusedLines: Array<{ args: string[]; command: string }> = [];
+    let logged = 0;
+    for (let index = 0; index < 5000; index += 1) {
+      const command = pick(COMMANDS);
+      const pieces = Array.from({ length: Math.floor(random() * 7) }, () =>
+        pick(PIECES)
+      );
+      if (random() < 0.1) {
+        pieces.push(LAST_PIECE);
+      }
+      const args = pieces.flatMap((piece) => piece.args);
+      const expected = expectedReading(pieces);
+      const parsed = parseCommandLine(args);
+      const line = refusalCommandLine(command, parsed.options);
+      const actual = {
+        dryRun: parsed.options.dryRun,
+        mode: parsed.options.mode,
+        positional: parsed.options.positional,
+        refusal: parsed.refusal?.message ?? null,
+      };
+      if (
+        JSON.stringify(actual) !== JSON.stringify(expected) ||
+        JSON.stringify(line) !==
+          JSON.stringify(refusalCommandLine(command, expected))
+      ) {
+        mismatches.push(
+          `${JSON.stringify([command, ...args])}: ${JSON.stringify(actual)}`
+        );
+      }
+      logged += line.logged ? 1 : 0;
+      if (expected.refusal !== null && refusedLines.length < 40) {
+        refusedLines.push({ args, command });
+      }
+    }
+    expect(mismatches).toEqual([]);
+    expect(logged).toBeGreaterThan(500);
+    expect(logged).toBeLessThan(4500);
+
+    // Through the CLI, each refused line logs exactly when the parser's
+    // reading says so, under the name it gives.
+    const repository = usedRepository();
+    for (const { args, command } of refusedLines) {
+      const line = refusalCommandLine(command, parseCommandLine(args).options);
+      const before = logLines(repository.state).length;
+      const refused = cli([command, ...args], { cwd: repository.root });
+      expect(refused.exitCode).toBe(EXIT_CODES.usage);
+      const after = entries(repository.state);
+      expect([command, ...args, after.length - before]).toEqual([
+        command,
+        ...args,
+        line.logged ? 1 : 0,
+      ]);
+      if (line.logged) {
+        expect(after.at(-1)).toMatchObject({
+          command: line.name,
+          guard: USAGE_GUARD,
+        });
+      }
+    }
+  }, 120_000);
 });
 
 describe("logging never changes the refusal", () => {

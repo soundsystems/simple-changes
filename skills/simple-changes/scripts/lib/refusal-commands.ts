@@ -126,56 +126,16 @@ const WITH_SUBCOMMANDS: ReadonlySet<string> = new Set(
   })
 );
 
-/** The words and options of a command line, scanned as the CLI parses it. */
-export interface ScannedArguments {
-  dryRun: boolean;
-  mode: string | undefined;
-  positional: string[];
-  repo: string | undefined;
-  runId: string | undefined;
-}
-
 /**
- * Scans `args`, the arguments after the command, as the CLI's parser reads
- * them, without refusing any: an option in `valuedOptions` takes the next
- * argument as its value, `--` ends the options, and any other argument that
- * starts with `--` is a flag, so the scan holds even when parsing failed.
+ * What the refusal log reads of a command line: the CLI parser's own options
+ * (`parseCommandLine`), never a reading of its own, so the two cannot read a
+ * line apart, even one whose arguments the parser refused.
  */
-export const scanArguments = (
-  args: readonly string[],
-  valuedOptions: ReadonlySet<string>
-): ScannedArguments => {
-  const scanned: ScannedArguments = {
-    dryRun: false,
-    mode: undefined,
-    positional: [],
-    repo: undefined,
-    runId: undefined,
-  };
-  for (let index = 0; index < args.length; index += 1) {
-    const argument = args[index] ?? "";
-    if (argument === "--") {
-      scanned.positional.push(...args.slice(index + 1));
-      break;
-    }
-    if (valuedOptions.has(argument)) {
-      const value = args[index + 1];
-      index += 1;
-      if (argument === "--mode") {
-        scanned.mode = value;
-      } else if (argument === "--repo") {
-        scanned.repo = value;
-      } else if (argument === "--run-id") {
-        scanned.runId = value;
-      }
-    } else if (argument === "--dry-run") {
-      scanned.dryRun = true;
-    } else if (!(argument.startsWith("--") || argument === "-h")) {
-      scanned.positional.push(argument);
-    }
-  }
-  return scanned;
-};
+export interface ParsedCommandWords {
+  dryRun: boolean;
+  mode?: string | undefined;
+  positional: readonly string[];
+}
 
 /** What the log records for a refused command line, when it records one. */
 export interface RefusalCommandLine {
@@ -196,9 +156,9 @@ export interface RefusalCommandLine {
  */
 export const refusalCommandLine = (
   command: string,
-  scanned: ScannedArguments
+  parsed: ParsedCommandWords
 ): RefusalCommandLine => {
-  const [first, second] = scanned.positional;
+  const [first, second] = parsed.positional;
   const name =
     [`${command} ${first} ${second}`, `${command} ${first}`, command].find(
       (candidate) => KNOWN.has(candidate)
@@ -210,8 +170,8 @@ export const refusalCommandLine = (
   return {
     logged:
       kind !== "read-only" &&
-      !scanned.dryRun &&
-      scanned.mode !== "preview" &&
+      !parsed.dryRun &&
+      parsed.mode !== "preview" &&
       // A command whose every subcommand is read-only stays read-only.
       !(
         kind === undefined &&

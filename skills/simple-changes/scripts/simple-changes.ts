@@ -181,7 +181,7 @@ import {
 } from "./lib/ready-work.ts";
 import { parseReviewerInstanceOption } from "./lib/receipt-instances.ts";
 import { redactSecrets } from "./lib/redact.ts";
-import { refusalCommandLine, scanArguments } from "./lib/refusal-commands.ts";
+import { refusalCommandLine } from "./lib/refusal-commands.ts";
 import {
   isFinalizationGuard,
   type RefusalGuardId,
@@ -265,7 +265,6 @@ import {
   renderReviewerRoom,
   reviewerRoom,
 } from "./lib/reviewer-room.ts";
-import { RUN_ID_PATTERN } from "./lib/run-id.ts";
 import {
   type RuntimeFreshness,
   runtimeFreshness,
@@ -985,7 +984,7 @@ const BOOLEAN_OPTIONS = new Set([
 ]);
 
 const requiredOptionValue = (
-  args: string[],
+  args: readonly string[],
   index: number,
   option: string
 ): string => {
@@ -1738,7 +1737,34 @@ const applyBooleanOption = (options: CliOptions, option: string): void => {
   }
 };
 
-const parseOptions = (args: string[]): CliOptions => {
+/**
+ * A command line as the parser reads it. The refusal log names the command
+ * from these same options (`logRefusal`), so the two never read it apart.
+ */
+export interface ParsedCommandLine {
+  options: CliOptions;
+  /** The first argument the parser refused, or null when it refused none. */
+  refusal: Error | null;
+}
+
+// Once an argument is refused, the rest are still read the same way, so the
+// options name the command the whole line names, but of their options only
+// these, which the refusal log reads, are applied; no other value is read.
+const OPTIONS_READ_AFTER_A_REFUSAL: ReadonlySet<string> = new Set([
+  "--dry-run",
+  "--mode",
+  "--repo",
+  "--run-id",
+]);
+
+/**
+ * Parses the arguments after the command. The first argument it refuses is
+ * returned rather than thrown, with the same message and exit code, beside
+ * the options of the whole line.
+ */
+export const parseCommandLine = (
+  args: readonly string[]
+): ParsedCommandLine => {
   const options: CliOptions = {
     acknowledgePushScope: false,
     all: false,
@@ -1777,46 +1803,65 @@ const parseOptions = (args: string[]): CliOptions => {
     write: false,
     yes: false,
   };
+  let refusal: Error | null = null;
+  const read = (option: string, apply: () => void): void => {
+    if (refusal !== null && !OPTIONS_READ_AFTER_A_REFUSAL.has(option)) {
+      return;
+    }
+    try {
+      apply();
+    } catch (error) {
+      refusal ??= error instanceof Error ? error : new Error(String(error));
+    }
+  };
   let index = 0;
   while (index < args.length) {
-    const argument = args[index];
+    const argument = args[index] ?? "";
     if (argument === "--") {
       options.positional.push(...args.slice(index + 1));
       break;
     }
     if (argument === "--help" || argument === "-h") {
-      options.help = true;
+      read(argument, () => {
+        options.help = true;
+      });
       index += 1;
       continue;
     }
-    if (argument && BOOLEAN_OPTIONS.has(argument)) {
-      if (!applyTurnGuardBooleanOption(options, argument)) {
-        applyBooleanOption(options, argument);
-      }
+    if (BOOLEAN_OPTIONS.has(argument)) {
+      read(argument, () => {
+        if (!applyTurnGuardBooleanOption(options, argument)) {
+          applyBooleanOption(options, argument);
+        }
+      });
       index += 1;
       continue;
     }
-    if (argument && VALUED_OPTIONS.has(argument)) {
-      applyValuedOption(
-        options,
-        argument,
-        requiredOptionValue(args, index, argument)
+    if (VALUED_OPTIONS.has(argument)) {
+      const valueIndex = index;
+      read(argument, () =>
+        applyValuedOption(
+          options,
+          argument,
+          requiredOptionValue(args, valueIndex, argument)
+        )
       );
       index += 2;
       continue;
     }
-    if (argument?.startsWith("--")) {
-      throw new SimpleChangesError(
-        `Unknown option: ${argument}. Run 'simple-changes help' for usage.`,
-        EXIT_CODES.usage
-      );
-    }
-    if (argument) {
+    if (argument.startsWith("--")) {
+      read(argument, () => {
+        throw new SimpleChangesError(
+          `Unknown option: ${argument}. Run 'simple-changes help' for usage.`,
+          EXIT_CODES.usage
+        );
+      });
+    } else if (argument) {
       options.positional.push(argument);
     }
     index += 1;
   }
-  return options;
+  return { options, refusal };
 };
 
 const writeOutput = (value: unknown, json: boolean, text: string): void => {
@@ -6842,39 +6887,37 @@ const invocationHarnessFor = (
  * Records a refusal the handler has already reported in the repository's
  * local refusal log (`lib/refusal-log.ts`), when the command may write or is
  * a guard check (`lib/refusal-commands.ts`) and the policy leaves the log
- * on. The command line is scanned as the parser reads it, so a refusal of
- * the arguments themselves is classified the same way. Best effort: nothing
- * it does or fails to do reaches the output or the exit code. `options` is
- * null when the arguments themselves were refused.
+ * on. The command is named from the parser's own options, which it gives
+ * even for a line whose arguments it refused, so the log and the parser
+ * never read a line apart. Best effort: nothing it does or fails to do
+ * reaches the output or the exit code.
  */
 const logRefusal = (
   command: string,
-  args: readonly string[],
-  options: CliOptions | null,
+  line: ParsedCommandLine,
   refusal: RefusalMetadata
 ): void => {
   try {
-    const scanned = scanArguments(args, VALUED_OPTIONS);
-    const line = refusalCommandLine(command, scanned);
-    if (!line.logged) {
+    const { options } = line;
+    const named = refusalCommandLine(command, options);
+    if (!named.logged) {
       return;
     }
-    const runId = options?.runId ?? scanned.runId;
     recordRefusal({
-      command: line.name,
-      paths: options
-        ? [
-            options.worktreePath,
-            options.filePath,
-            options.skillDirectory,
-            ...options.evidencePaths,
-          ].filter((path) => path !== undefined)
-        : [],
+      command: named.name,
+      // A line whose arguments were refused records no paths.
+      paths:
+        line.refusal === null
+          ? [
+              options.worktreePath,
+              options.filePath,
+              options.skillDirectory,
+              ...options.evidencePaths,
+            ].filter((path) => path !== undefined)
+          : [],
       refusal,
-      repository:
-        options?.repo ??
-        (scanned.repo === undefined ? process.cwd() : resolve(scanned.repo)),
-      runId: runId !== undefined && RUN_ID_PATTERN.test(runId) ? runId : null,
+      repository: options.repo,
+      runId: options.runId ?? null,
       version: VERSION,
     });
   } catch {
@@ -7061,14 +7104,17 @@ const executeCommand = async (
 
 export const runCli = async (args: string[]): Promise<number> => {
   const [command = "help", ...rest] = args;
-  let options: CliOptions | null = null;
+  let line: ParsedCommandLine | null = null;
   try {
-    options = parseOptions(rest);
-    const result = await executeCommand(command, options);
+    line = parseCommandLine(rest);
+    if (line.refusal !== null) {
+      throw line.refusal;
+    }
+    const result = await executeCommand(command, line.options);
     if (typeof result === "number") {
       return result;
     }
-    logRefusal(command, rest, options, result);
+    logRefusal(command, line, result);
     return result.exitCode;
   } catch (error) {
     const exitCode =
@@ -7087,8 +7133,8 @@ export const runCli = async (args: string[]): Promise<number> => {
         ? `${JSON.stringify({ error: message, exitCode, ok: false, ...lockWait })}\n`
         : `simple-changes: ${message}\n`
     );
-    if (error instanceof SimpleChangesError) {
-      logRefusal(command, rest, options, error);
+    if (error instanceof SimpleChangesError && line !== null) {
+      logRefusal(command, line, error);
     }
     return exitCode;
   }

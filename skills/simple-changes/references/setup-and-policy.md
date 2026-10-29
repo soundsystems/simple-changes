@@ -407,9 +407,10 @@ refusal that says nothing was written means no state changed.
   `reviewer room`, `hold status`, `loop status`, `loop replan-status`,
   `loop emergency status`, `worktree status`, `worktree observe`,
   `worktree request`, `worktree equivalence`, and `worktree archives`. The
-  command line is read as the parser reads it, so options before the
-  subcommand, an option that takes a value, `--`, or an option the parser
-  refuses never change which command it is.
+  command is named from the CLI parser's own reading of the command line,
+  which it gives even for a line it refuses, so options before the
+  subcommand, an option that takes a value, an empty argument, `--`, or an
+  argument the parser refuses never change which command it is.
 - **Guard checks:** these read-only checks still log, since a guard firing
   is what the log counts: `loop guard`, `loop verify`, `hold check`, and
   `author coverage`.

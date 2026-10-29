@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://simple-changes.dev/schemas/remote-branch-orphaned-proposals.schema.json",
+  "title": "Simple Changes open merge requests that lost a branch",
+  "description": "Sidecar beside the loop lease, one immutable file per remote-branch reconciliation receipt at remote-branch-orphaned-proposals/<runId>/<receiptDigest>.json. Each entry names a branch an open merge request still needs but no inventory still has: an opening branch deleted while an open merge request comes from it (`source`) or goes into it (`target`), recorded at its opening head (`deleted-branch`), or a same-project open merge request's source branch that neither inventory lists (`branchless`). Each carries GitLab's direct answer that the branch is gone. The record claims no delivery, merge, or obsolescence; finalization reports every entry as pending. It is written before the lease, never rewritten, and never read for another receipt, so older clients, which never open it, still read the lease.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "runId", "receiptDigest", "entries"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "runId": { "type": "string", "minLength": 1 },
+    "receiptDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "$defs": {
+    "revision": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+    "absence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "responseDigest", "observedAt"],
+      "properties": {
+        "status": { "const": 404 },
+        "responseDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "observedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["objectId", "relation"],
+      "properties": {
+        "objectId": { "type": "string", "minLength": 1 },
+        "relation": { "enum": ["source", "target"] },
+        "headRevision": {
+          "anyOf": [{ "$ref": "#/$defs/revision" }, { "type": "null" }]
+        }
+      }
+    },
+    "split": {
+      "description": "The `orphanedProposals` key a receipt input carries on a branch entry, before it is split out.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "openProposals", "absence"],
+      "properties": {
+        "kind": { "enum": ["deleted-branch", "branchless"] },
+        "openProposals": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/proposal" }
+        },
+        "absence": { "$ref": "#/$defs/absence" }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "branch",
+        "kind",
+        "lastHeadRevision",
+        "openProposals",
+        "absence"
+      ],
+      "properties": {
+        "branch": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["deleted-branch", "branchless"] },
+        "lastHeadRevision": {
+          "anyOf": [{ "$ref": "#/$defs/revision" }, { "type": "null" }]
+        },
+        "openProposals": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/proposal" }
+        },
+        "absence": { "$ref": "#/$defs/absence" }
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { HARNESS_ENVIRONMENT_VARIABLES } from "./harness-environment.ts";
 
 // Tests must never bind a loop to the harness session running them: that
@@ -52,3 +52,15 @@ const isolatedWorkingDirectory = realpathSync(
 );
 process.env.GIT_CEILING_DIRECTORIES = dirname(isolatedWorkingDirectory);
 process.chdir(isolatedWorkingDirectory);
+
+// No test may reach a provider. `loop finalize` and `reconcile-remote-branches
+// --fetch` run `glab api` from PATH, and a developer's machine may have a
+// signed-in glab, so a glab that always refuses comes first. Tests that
+// cover the fetcher put their own fake glab before it, or pass its path.
+const noProvider = mkdtempSync(join(tmpdir(), "simple-changes-no-provider-"));
+writeFileSync(
+  join(noProvider, "glab"),
+  "#!/bin/sh\necho 'glab: tests never contact a provider' >&2\nexit 7\n",
+  { mode: 0o755 }
+);
+process.env.PATH = `${noProvider}${delimiter}${process.env.PATH ?? ""}`;

@@ -15,9 +15,12 @@ import {
 } from "./remote-branch-reconciliation.ts";
 import { validateSchema } from "./schema.ts";
 import type {
+  RemoteBranchAbsence,
   RemoteBranchOpenProposalTarget,
+  RemoteBranchOrphanedProposal,
   RemoteBranchReconciliationEntry,
   RemoteBranchReconciliationReceipt,
+  RemoteBranchSupersession,
   RemoteInventoryCoverage,
 } from "./types.ts";
 
@@ -43,14 +46,37 @@ export interface RemoteInventoryProposalItem {
   state: ProposalState;
 }
 
+/** A raw merge request row left out of `proposals`, with why. */
+export interface RemoteInventorySetAsideProposal {
+  objectId: string;
+  reason: "fork" | "source-project-deleted";
+  state: ProposalState;
+}
+
+/** GitLab's direct 404 for a branch the listing lacks. */
+export interface RemoteInventoryAbsenceCheck extends RemoteBranchAbsence {
+  name: string;
+}
+
+/** What the fetcher checked the listing against. */
+export interface RemoteInventoryListing {
+  branches: { advertisedTotal: number | null };
+  perPage: number;
+  projectId?: number;
+  proposals: { advertisedTotal: number | null; openCount: number };
+}
+
 export interface RemoteInventoryPages {
+  absenceChecks?: RemoteInventoryAbsenceCheck[];
   branchPages: Array<{
     branches: RemoteInventoryBranchItem[];
     cursorIn: string | null;
     cursorOut: string | null;
+    rawItemCount?: number;
     responseDigest?: string;
   }>;
   evidence?: string[];
+  listing?: RemoteInventoryListing;
   observedAt: string;
   project: string;
   proposalPages: Array<{
@@ -59,12 +85,23 @@ export interface RemoteInventoryPages {
     /** Every open proposal on the raw page, from any project, and its target. */
     openProposalTargets?: RemoteBranchOpenProposalTarget[];
     proposals: RemoteInventoryProposalItem[];
+    rawItemCount?: number;
     responseDigest?: string;
+    setAside?: RemoteInventorySetAsideProposal[];
   }>;
   provider: string;
   schemaVersion: 1;
   targetBranch: string;
 }
+
+/**
+ * Owner question A (design "Remaining questions for the owner"): GitLab
+ * leaves `X-Total` out of listings over 10,000 items, and then a short last
+ * branch page cannot be told from a complete one. 0.34.0 refuses such a
+ * branch listing, in the fetcher and in the builder's re-check, for manual
+ * and automatic reconciliation alike. Revisit here, and only here.
+ */
+export const BRANCH_LISTING_REQUIRES_TOTAL = true;
 
 export interface RemoteInventoryDecisions {
   deletedBranches: Array<{
@@ -96,6 +133,16 @@ export type RemoteInventoryBranchEntry = RemoteBranchReconciliationEntry & {
     initialHeadRevision: string;
     mergedHeadRevision: string;
     proposalObjectId: string;
+  };
+  /**
+   * An open merge request that needs this branch, which no inventory still
+   * has, with GitLab's direct answer that it is gone. `loop
+   * reconcile-remote-branches` keeps it in its own immutable record.
+   */
+  orphanedProposals?: {
+    absence: RemoteBranchAbsence;
+    kind: "deleted-branch" | "branchless";
+    openProposals: RemoteBranchOrphanedProposal[];
   };
   supersession?: NonNullable<
     RemoteInventoryDecisions["deletedBranches"][number]["supersession"]
@@ -133,8 +180,26 @@ export interface RemoteInventoryBuild {
   receipt: RemoteInventoryReceipt;
   summary: {
     arrivedBranches: string[];
+    /**
+     * Same-project open merge requests whose source branch is in neither
+     * inventory, each with GitLab's direct answer that it is gone.
+     */
+    branchlessProposals: Array<{
+      headRevision: string | null;
+      objectId: string;
+      sourceBranch: string;
+    }>;
     branches: number;
     deletedBranches: string[];
+    /**
+     * Opening branches deleted while an open merge request comes from or goes
+     * into them. Never proven deleted; always pending.
+     */
+    deletedWithOpenProposal: Array<{
+      lastHeadRevision: string;
+      name: string;
+      openProposals: RemoteBranchOrphanedProposal[];
+    }>;
     deletionProposals: RemoteInventoryDeletionProposal[];
     /**
      * Opening branches deleted outside the run, which no merged proposal or
@@ -166,7 +231,15 @@ export type RemoteInventoryHoldResolver = (
   targetRevision: string
 ) => RemoteBranchHolds;
 
+/** A decision, and whether it was carried from the recorded receipt. */
+interface DecisionSet {
+  carried: boolean;
+  value: RemoteInventoryDecisions;
+}
+
 interface Snapshot {
+  /** GitLab's direct 404 per branch the listing lacks, by name. */
+  absence: Map<string, RemoteInventoryAbsenceCheck>;
   branches: Map<string, RemoteInventoryBranchItem>;
   branchPages: RemoteInventoryPages["branchPages"];
   input: RemoteInventoryPages;
@@ -182,6 +255,25 @@ const fail = (message: string): never => {
     `Cannot build the remote inventory: ${message}`,
     EXIT_CODES.validation
   );
+};
+
+/**
+ * Pages that cannot be shown complete: they lack the fetcher's checks a
+ * caller requires, or their own accounting does not add up. Finalize reports
+ * it as `incomplete-listing`; any other refusal is the build's own.
+ */
+export class RemoteInventoryListingError extends SimpleChangesError {
+  constructor(message: string) {
+    super(
+      `Cannot build the remote inventory: ${message}`,
+      EXIT_CODES.validation
+    );
+    this.name = "RemoteInventoryListingError";
+  }
+}
+
+const incomplete = (message: string): never => {
+  throw new RemoteInventoryListingError(message);
 };
 
 const digestJson = (value: unknown): string =>
@@ -254,6 +346,170 @@ const readOpenTargets = (
   return targets.sort((left, right) => byName(left.objectId, right.objectId));
 };
 
+/** Page i's cursors when they are page numbers, as the fetcher writes. */
+const assertPageNumberCursors = (
+  kind: string,
+  pages: ReadonlyArray<{ cursorIn: string | null; cursorOut: string | null }>
+): void => {
+  for (const [index, page] of pages.entries()) {
+    const number = index + 1;
+    if (
+      page.cursorIn !== (number === 1 ? null : String(number)) ||
+      page.cursorOut !== (number === pages.length ? null : String(number + 1))
+    ) {
+      incomplete(
+        `${kind} page ${number}'s cursors are not page numbers, as the fetcher's listing checks require`
+      );
+    }
+  }
+};
+
+const assertRawCounts = (
+  kind: string,
+  counts: ReadonlyArray<{ accounted: number; raw: number | undefined }>,
+  perPage: number
+): number => {
+  let total = 0;
+  for (const [index, count] of counts.entries()) {
+    const where = `${kind} page ${index + 1}`;
+    if (count.raw === undefined || count.raw !== count.accounted) {
+      incomplete(
+        `${where} returned ${count.raw ?? "an unrecorded number of"} raw row(s), but the pages account for ${count.accounted}; a row was lost between GitLab's answer and these pages`
+      );
+    }
+    const raw = count.raw as number;
+    const last = index === counts.length - 1;
+    if (
+      (!last && raw !== perPage) ||
+      (last && raw > perPage) ||
+      (last && raw === 0 && counts.length > 1)
+    ) {
+      incomplete(
+        `${where} has ${raw} raw row(s), but a page with a next page has exactly ${perPage} and the last has between 1 and ${perPage}`
+      );
+    }
+    total += raw;
+  }
+  return total;
+};
+
+/**
+ * Every row a proposal page leaves out of `proposals` is named in
+ * `setAside`, each object once across the pages, and each page's open
+ * targets name exactly its open proposals and open set-aside rows.
+ */
+const assertProposalAccounting = (input: RemoteInventoryPages): number => {
+  const seen = new Set<string>();
+  let openCount = 0;
+  for (const [index, page] of input.proposalPages.entries()) {
+    const where = `proposal page ${index + 1}`;
+    if (!(page.setAside && page.openProposalTargets)) {
+      incomplete(
+        `${where} lacks setAside or openProposalTargets, which the fetcher's listing checks require`
+      );
+    }
+    const rows = [...page.proposals, ...(page.setAside ?? [])];
+    for (const row of rows) {
+      if (seen.has(row.objectId)) {
+        incomplete(
+          `merge request ${row.objectId} is listed twice among the proposals and set-aside rows`
+        );
+      }
+      seen.add(row.objectId);
+    }
+    const open = rows
+      .filter((row) => row.state === "open")
+      .map((row) => row.objectId)
+      .sort(byName);
+    const targets = (page.openProposalTargets ?? [])
+      .map((target) => target.objectId)
+      .sort(byName);
+    if (JSON.stringify(open) !== JSON.stringify(targets)) {
+      incomplete(
+        `${where}'s open targets (${targets.join(", ") || "none"}) do not name exactly its open merge requests (${open.join(", ") || "none"})`
+      );
+    }
+    openCount += targets.length;
+  }
+  return openCount;
+};
+
+/**
+ * With the fetcher's `listing`, the pages' own accounting is checked again:
+ * no row was lost between GitLab's raw count and the normalized pages, and
+ * every row left out of `proposals` is named with why. These checks read
+ * what the fetcher wrote; only the fetcher's raw checks prove that a
+ * set-aside row really comes from another project.
+ */
+const assertListingAccounting = (input: RemoteInventoryPages): void => {
+  const { listing } = input;
+  if (!listing) {
+    return;
+  }
+  if (
+    !(Number.isSafeInteger(listing.projectId) && (listing.projectId ?? 0) > 0)
+  ) {
+    incomplete("listing.projectId is not the project's positive GitLab ID");
+  }
+  assertPageNumberCursors("branch", input.branchPages);
+  assertPageNumberCursors("proposal", input.proposalPages);
+  const branchRows = assertRawCounts(
+    "branch",
+    input.branchPages.map((page) => ({
+      accounted: page.branches.length,
+      raw: page.rawItemCount,
+    })),
+    listing.perPage
+  );
+  const openCount = assertProposalAccounting(input);
+  const proposalRows = assertRawCounts(
+    "proposal",
+    input.proposalPages.map((page) => ({
+      accounted: page.proposals.length + (page.setAside?.length ?? 0),
+      raw: page.rawItemCount,
+    })),
+    listing.perPage
+  );
+  const branchTotal = listing.branches.advertisedTotal;
+  if (branchTotal === null && BRANCH_LISTING_REQUIRES_TOTAL) {
+    incomplete(
+      "GitLab does not report a total for listings over 10,000 items, so the branch listing cannot be checked for completeness"
+    );
+  }
+  if (branchTotal !== null && branchRows !== branchTotal) {
+    incomplete(
+      `GitLab advertised ${branchTotal} branch(es), but the pages hold ${branchRows}`
+    );
+  }
+  const proposalTotal = listing.proposals.advertisedTotal;
+  if (proposalTotal !== null && proposalRows !== proposalTotal) {
+    incomplete(
+      `GitLab advertised ${proposalTotal} merge request(s), but the pages hold ${proposalRows}`
+    );
+  }
+  if (openCount !== listing.proposals.openCount) {
+    incomplete(
+      `GitLab counted ${listing.proposals.openCount} open merge request(s), but the pages name ${openCount}`
+    );
+  }
+};
+
+const readAbsence = (
+  input: RemoteInventoryPages,
+  branches: ReadonlyMap<string, RemoteInventoryBranchItem>
+): Map<string, RemoteInventoryAbsenceCheck> => {
+  const absence = new Map<string, RemoteInventoryAbsenceCheck>();
+  for (const check of input.absenceChecks ?? []) {
+    if (absence.has(check.name) || branches.has(check.name)) {
+      incomplete(
+        `absence check for ${check.name} is repeated or names a branch the listing has`
+      );
+    }
+    absence.set(check.name, check);
+  }
+  return absence;
+};
+
 const readSnapshot = (value: unknown): Snapshot => {
   const input = validateSchema<RemoteInventoryPages>(
     "remote-inventory-pages",
@@ -261,6 +517,7 @@ const readSnapshot = (value: unknown): Snapshot => {
   );
   assertCursorChain("branch", input.branchPages);
   assertCursorChain("proposal", input.proposalPages);
+  assertListingAccounting(input);
   const branches = new Map<string, RemoteInventoryBranchItem>();
   for (const item of input.branchPages.flatMap((page) => page.branches)) {
     if (branches.has(item.name)) {
@@ -292,6 +549,7 @@ const readSnapshot = (value: unknown): Snapshot => {
     proposalsByBranch.set(item.sourceBranch, records);
   }
   return {
+    absence: readAbsence(input, branches),
     branches,
     branchPages: input.branchPages,
     input,
@@ -398,28 +656,108 @@ const preservedClassification = (
 const inputEvidence = (snapshot: Snapshot): string[] =>
   snapshot.input.evidence ?? [];
 
+type BranchlessProposal =
+  RemoteInventoryBuild["summary"]["branchlessProposals"][number];
+
 /**
- * An open proposal names a branch the ledger must preserve, so one whose
- * source branch is missing from the ledger cannot be accounted and refuses.
- * Merged and closed proposals of long-deleted branches are history.
+ * Same-project open merge requests whose source branch no inventory lists:
+ * it arrived and went during the run, or was deleted before the opening.
+ * Each is accepted only with GitLab's direct answer that the branch is gone;
+ * without one the build refuses, as before. Merged and closed proposals of
+ * long-deleted branches are history.
  */
-const assertOpenProposalsAccounted = (
+const branchlessSources = (
   snapshot: Snapshot,
   ledger: ReadonlySet<string>
-): void => {
-  for (const [branch, proposals] of snapshot.proposalsByBranch) {
-    const open = proposals.find((proposal) => proposal.state === "open");
-    if (open && !ledger.has(branch)) {
-      fail(
-        `proposal ${open.objectId} is open on ${branch}, which no inventory lists; restore or close it, or report it, then fetch again`
-      );
-    }
-  }
-};
+): Array<{
+  absence: RemoteInventoryAbsenceCheck;
+  branch: string;
+  proposals: ProposalRecord[];
+}> =>
+  [...snapshot.proposalsByBranch]
+    .filter(
+      ([branch, proposals]) =>
+        !ledger.has(branch) &&
+        proposals.some((proposal) => proposal.state === "open")
+    )
+    .sort(([left], [right]) => byName(left, right))
+    .map(([branch, proposals]) => {
+      const absence = snapshot.absence.get(branch);
+      const open = proposals.find((proposal) => proposal.state === "open");
+      if (!absence) {
+        return fail(
+          `proposal ${open?.objectId} is open on ${branch}, which no inventory lists, and these pages do not confirm with a direct read that the branch is gone; restore or close it, or fetch the pages with this runtime's fetcher`
+        );
+      }
+      return { absence, branch, proposals };
+    });
+
+const branchlessSummary = (
+  sources: ReturnType<typeof branchlessSources>
+): BranchlessProposal[] =>
+  sources.flatMap(({ branch, proposals }) =>
+    proposals
+      .filter((proposal) => proposal.state === "open")
+      .map((proposal) => ({
+        headRevision: proposal.headRevision,
+        objectId: proposal.objectId,
+        sourceBranch: branch,
+      }))
+  );
+
+const absenceRecord = (
+  check: RemoteInventoryAbsenceCheck
+): RemoteBranchAbsence => ({
+  observedAt: check.observedAt,
+  responseDigest: check.responseDigest,
+  status: check.status,
+});
+
+/**
+ * One ledger entry per branchless source branch, appended after the arrived
+ * branches: both heads null, an open proposal it preserves, every final
+ * same-project merge request from that name marked as not observed
+ * initially, and the orphaned-proposal record that is its only proof.
+ */
+const branchlessEntries = (
+  sources: ReturnType<typeof branchlessSources>
+): RemoteInventoryBranchEntry[] =>
+  sources.map(({ absence, branch, proposals }) => {
+    const open = proposals.filter((proposal) => proposal.state === "open");
+    return {
+      classification: "open-proposal",
+      disposition: "preserved-open-proposal",
+      evidence: [
+        `Open merge request${open.length > 1 ? "s" : ""} ${open.map((proposal) => `!${proposal.objectId}`).join(", ")} name${open.length > 1 ? "" : "s"} source branch ${branch}, which neither inventory lists; GitLab answered 404 for it at ${absence.observedAt}. No branch exists to preserve or delete.`,
+      ],
+      finalHeadRevision: null,
+      initialHeadRevision: null,
+      name: branch,
+      obsoleteProof: null,
+      orphanedProposals: {
+        absence: absenceRecord(absence),
+        kind: "branchless",
+        openProposals: open.map((proposal) => ({
+          headRevision: proposal.headRevision,
+          objectId: proposal.objectId,
+          relation: "source" as const,
+        })),
+      },
+      proposals: proposals.map((proposal) => ({
+        ...proposal,
+        observedInitially: false,
+      })),
+      protected: false,
+    };
+  });
 
 const buildOpening = (snapshot: Snapshot): RemoteInventoryBuild => {
   const names = [...snapshot.branches.keys()].sort(byName);
-  assertOpenProposalsAccounted(snapshot, new Set(names));
+  // Left out of the opening ledger, as merged and closed proposals of
+  // long-gone branches already are, so the opening receipt keeps its shape.
+  const branchless = branchlessSummary(
+    branchlessSources(snapshot, new Set(names))
+  );
   const branches: RemoteInventoryBranchEntry[] = names.map((name) => {
     const branch = snapshot.branches.get(name) as RemoteInventoryBranchItem;
     const proposals = snapshot.proposalsByBranch.get(name) ?? [];
@@ -472,7 +810,9 @@ const buildOpening = (snapshot: Snapshot): RemoteInventoryBuild => {
     summary: {
       arrivedBranches: [],
       branches: branches.length,
+      branchlessProposals: branchless,
       deletedBranches: [],
+      deletedWithOpenProposal: [],
       deletionProposals: [],
       externallyDeletedBranches: [],
       heldBranches: [],
@@ -522,11 +862,13 @@ const mergedProposalRecords = (
   return records;
 };
 
+type Decision = RemoteInventoryDecisions["deletedBranches"][number];
+
 const decisionFor = (
-  decisions: RemoteInventoryDecisions | null,
+  decisions: DecisionSet | null,
   name: string
-): RemoteInventoryDecisions["deletedBranches"][number] | undefined =>
-  decisions?.deletedBranches.find((decision) => decision.name === name);
+): Decision | undefined =>
+  decisions?.value.deletedBranches.find((decision) => decision.name === name);
 
 /**
  * Mechanical deletion proof from provider records alone: a final merged
@@ -598,53 +940,132 @@ const mergedProof = (
   };
 };
 
-const deletedEntry = (
+/** What a deleted branch is judged with besides its own records. */
+interface DeletionContext {
+  absence: RemoteInventoryAbsenceCheck | undefined;
+  decisions: DecisionSet | null;
+  openTargets: readonly RemoteBranchOpenProposalTarget[] | null;
+}
+
+/**
+ * Open merge requests in the final snapshot that still need a branch: from
+ * it (`source`, with that merge request's own head) or into it (`target`,
+ * from any project). Unknown targets add none, as before.
+ */
+const openDependents = (
+  name: string,
+  finalRecords: readonly ProposalRecord[],
+  openTargets: readonly RemoteBranchOpenProposalTarget[] | null
+): RemoteBranchOrphanedProposal[] =>
+  [
+    ...finalRecords
+      .filter((proposal) => proposal.state === "open")
+      .map((proposal) => ({
+        headRevision: proposal.headRevision,
+        objectId: proposal.objectId,
+        relation: "source" as const,
+      })),
+    ...(openTargets ?? [])
+      .filter((target) => target.targetBranch === name)
+      .map((target) => ({
+        objectId: target.objectId,
+        relation: "target" as const,
+      })),
+  ].sort(
+    (left, right) =>
+      Number(left.objectId) - Number(right.objectId) ||
+      byName(left.relation, right.relation)
+  );
+
+const externalDeletionEntry = (
+  base: Omit<
+    RemoteInventoryBranchEntry,
+    "classification" | "disposition" | "evidence" | "obsoleteProof"
+  >,
+  lastHeadRevision: string,
+  evidence: string
+): RemoteInventoryBranchEntry => ({
+  ...base,
+  classification: "ambiguous",
+  disposition: "deleted-proven-obsolete",
+  evidence: [evidence],
+  externalDeletion: { lastHeadRevision },
+  obsoleteProof: null,
+});
+
+/**
+ * A branch deleted while an open merge request still comes from or goes
+ * into it is never proven deleted: it takes the external-deletion shape,
+ * which claims nothing, keeps every record of the branch, and, with
+ * GitLab's direct answer that it is gone, its orphaned-proposal record. An
+ * explicit decision for it refuses; a carried one is dropped.
+ */
+const deletedWithDependents = (
   opening: RemoteBranchReconciliationEntry,
-  proposals: ProposalRecord[],
-  decisions: RemoteInventoryDecisions | null
+  base: Parameters<typeof externalDeletionEntry>[0],
+  dependents: readonly RemoteBranchOrphanedProposal[],
+  context: DeletionContext
 ): RemoteInventoryBranchEntry => {
   const initialHead = opening.initialHeadRevision as string;
-  const base = {
-    finalHeadRevision: null,
-    initialHeadRevision: initialHead,
-    name: opening.name,
-    proposals,
-    protected: opening.protected,
-  };
-  const finalRecords = proposals.filter(
-    (proposal) => proposal.observedFinally !== false
+  const decision = decisionFor(context.decisions, opening.name);
+  const named = dependents.map((item) => `!${item.objectId}`).join(", ");
+  if (decision && !context.decisions?.carried) {
+    fail(
+      `the decision for ${opening.name} cannot record its deletion: merge request ${named} is open from or into it; remove the decision, and the branch is recorded as deleted with an open merge request and kept pending, or restore the branch`
+    );
+  }
+  const source = dependents.filter((item) => item.relation === "source");
+  if (source.length > 0 && !context.absence) {
+    fail(
+      `branch ${opening.name} was deleted while a proposal on it is still open, and these pages do not confirm with a direct read that it is gone; report the branch, its opening head ${initialHead}, and the open proposal to the user, or fetch the pages with this runtime's fetcher`
+    );
+  }
+  const merged = base.proposals.find(
+    (proposal) =>
+      proposal.observedFinally !== false &&
+      proposal.state === "merged" &&
+      proposal.headRevision === initialHead
   );
-  if (finalRecords.some((proposal) => proposal.state === "open")) {
-    fail(
-      `branch ${opening.name} was deleted while a proposal on it is still open; no receipt can record that deletion, so report the branch, its opening head ${initialHead}, and the open proposal to the user`
-    );
-  }
-  const decision = decisionFor(decisions, opening.name);
-  const merged = mergedProof(initialHead, proposals);
-  if (merged && decision) {
-    fail(
-      `branch ${opening.name} is already proven obsolete by its merged proposal; remove its decision`
-    );
-  }
-  if (merged) {
-    return { ...base, ...merged };
-  }
-  if (!decision) {
-    // Nothing proves the work obsolete and this run never proposed or
-    // approved deleting it, so it was deleted outside the run. Record that
-    // truthfully: ambiguous, with no proof, and never delivered or obsolete.
-    return {
-      ...base,
-      classification: "ambiguous",
-      disposition: "deleted-proven-obsolete",
-      evidence: [
-        `Deleted outside this run: present at ${initialHead} in the opening inventory and absent from the final inventory, with no merged proposal or decision that proves it obsolete. This records no delivery, merge, or obsolescence; its last known head is ${initialHead}.`,
-      ],
-      externalDeletion: { lastHeadRevision: initialHead },
-      obsoleteProof: null,
-    };
-  }
-  // The validator judges an audited deletion by the final proposal records.
+  const entry = externalDeletionEntry(
+    base,
+    initialHead,
+    [
+      ...dependents.map(
+        (item) =>
+          `Deleted while merge request !${item.objectId} ${item.relation === "source" ? "from" : "into"} it was still open.`
+      ),
+      ...(merged
+        ? [
+            `Merge request !${merged.objectId} merged its head, but the deletion is not recorded as proven while another open merge request depends on the branch.`,
+          ]
+        : []),
+      ...(decision
+        ? [
+            "The recorded decision for it was not carried, because an open merge request now needs the branch.",
+          ]
+        : []),
+      `This records no delivery, merge, or obsolescence; its last known head is ${initialHead}.`,
+    ].join(" ")
+  );
+  return context.absence
+    ? {
+        ...entry,
+        orphanedProposals: {
+          absence: absenceRecord(context.absence),
+          kind: "deleted-branch",
+          openProposals: [...dependents],
+        },
+      }
+    : entry;
+};
+
+/** An audited deletion under a decision, judged by the final records. */
+const auditedEntry = (
+  opening: RemoteBranchReconciliationEntry,
+  base: Parameters<typeof externalDeletionEntry>[0],
+  finalRecords: readonly ProposalRecord[],
+  decision: Decision
+): RemoteInventoryBranchEntry => {
   const states = new Set(finalRecords.map((proposal) => proposal.state));
   let classification: "closed-unmerged" | "no-proposal";
   if (states.size === 0) {
@@ -665,10 +1086,75 @@ const deletedEntry = (
     ...base,
     classification,
     disposition: "deleted-proven-obsolete",
-    evidence: decision.evidence,
+    evidence: [...decision.evidence],
     obsoleteProof: decision.obsoleteProof ?? null,
-    ...(decision.supersession ? { supersession: decision.supersession } : {}),
+    ...(decision.supersession
+      ? { supersession: { ...decision.supersession } }
+      : {}),
   };
+};
+
+const deletedEntry = (
+  opening: RemoteBranchReconciliationEntry,
+  proposals: ProposalRecord[],
+  context: DeletionContext
+): RemoteInventoryBranchEntry => {
+  const initialHead = opening.initialHeadRevision as string;
+  const base = {
+    finalHeadRevision: null,
+    initialHeadRevision: initialHead,
+    name: opening.name,
+    proposals,
+    protected: opening.protected,
+  };
+  const finalRecords = proposals.filter(
+    (proposal) => proposal.observedFinally !== false
+  );
+  // Open dependents come before any proof: a branch an open merge request
+  // still needs is never recorded as proven deleted.
+  const dependents = openDependents(
+    opening.name,
+    finalRecords,
+    context.openTargets
+  );
+  if (dependents.length > 0) {
+    return deletedWithDependents(opening, base, dependents, context);
+  }
+  const decision = decisionFor(context.decisions, opening.name);
+  const carried = context.decisions?.carried === true;
+  const merged = mergedProof(initialHead, proposals);
+  if (merged && decision && !carried) {
+    fail(
+      `branch ${opening.name} is already proven obsolete by its merged proposal; remove its decision`
+    );
+  }
+  if (merged) {
+    return { ...base, ...merged };
+  }
+  let notCarried = "";
+  if (decision && !carried) {
+    return auditedEntry(opening, base, finalRecords, decision);
+  }
+  if (decision) {
+    // A carried decision never refuses the build: what it can no longer
+    // record is treated as deleted outside the run, which keeps it pending.
+    try {
+      return auditedEntry(opening, base, finalRecords, decision);
+    } catch (error) {
+      if (!(error instanceof SimpleChangesError)) {
+        throw error;
+      }
+      notCarried = ` The recorded decision for it was not carried: ${error.message.replace("Cannot build the remote inventory: ", "")}.`;
+    }
+  }
+  // Nothing proves the work obsolete and this run never proposed or
+  // approved deleting it, so it was deleted outside the run. Record that
+  // truthfully: ambiguous, with no proof, and never delivered or obsolete.
+  return externalDeletionEntry(
+    base,
+    initialHead,
+    `Deleted outside this run: present at ${initialHead} in the opening inventory and absent from the final inventory, with no merged proposal or decision that proves it obsolete. This records no delivery, merge, or obsolescence; its last known head is ${initialHead}.${notCarried}`
+  );
 };
 
 const presentEntry = (
@@ -706,10 +1192,14 @@ const presentEntry = (
 };
 
 const assertDecisionsUsed = (
-  decisions: RemoteInventoryDecisions | null,
+  decisions: DecisionSet | null,
   used: ReadonlySet<string>
 ): void => {
-  const names = (decisions?.deletedBranches ?? []).map(
+  // A carried decision is dropped where it no longer applies.
+  if (decisions?.carried) {
+    return;
+  }
+  const names = (decisions?.value.deletedBranches ?? []).map(
     (decision) => decision.name
   );
   if (new Set(names).size !== names.length) {
@@ -776,9 +1266,10 @@ const presentDecisionProposal = (
   opening: RemoteBranchReconciliationEntry,
   current: RemoteInventoryBranchItem,
   proposals: ProposalRecord[],
-  decisions: RemoteInventoryDecisions,
+  decisions: DecisionSet,
   target: { targetBranch: string; targetRevision: string },
-  blockers: DeletionBlockers
+  blockers: DeletionBlockers,
+  openTargets: readonly RemoteBranchOpenProposalTarget[] | null
 ): RemoteInventoryDeletionProposal => {
   const { name } = current;
   const head = current.headRevision;
@@ -799,14 +1290,23 @@ const presentDecisionProposal = (
   }
   let deleted: RemoteInventoryBranchEntry;
   try {
-    deleted = deletedEntry(opening, proposals, decisions);
+    deleted = deletedEntry(opening, proposals, {
+      absence: undefined,
+      decisions,
+      openTargets,
+    });
   } catch (error) {
     return refuse(
       `once it is deleted, the build would refuse it (${reason(error)})`
     );
   }
-  const { externalDeletion, mergedHeadAncestry, supersession, ...entry } =
-    deleted;
+  const {
+    externalDeletion,
+    mergedHeadAncestry,
+    orphanedProposals: _orphaned,
+    supersession,
+    ...entry
+  } = deleted;
   if (externalDeletion) {
     return refuse("it has no decision to record its deletion");
   }
@@ -878,11 +1378,69 @@ const mergedHeadProposals = (
   return { deletionProposals, heldBranches };
 };
 
+/** What a caller requires of the pages beyond what the builder checks. */
+export interface RemoteInventoryRequirements {
+  /** Every opening branch missing from the listing needs a direct 404. */
+  requireAbsenceChecks?: boolean;
+  /** The pages must carry the fetcher's `listing` checks. */
+  requireListingChecks?: boolean;
+  /** Every proposal page must list its open proposal targets. */
+  requireOpenProposalTargets?: boolean;
+}
+
+const assertRequirements = (
+  snapshot: Snapshot,
+  requirements: RemoteInventoryRequirements
+): void => {
+  if (requirements.requireListingChecks && !snapshot.input.listing) {
+    incomplete(
+      "these pages do not carry the fetcher's listing checks; fetch them with this runtime's fetcher"
+    );
+  }
+  if (
+    requirements.requireOpenProposalTargets &&
+    snapshot.openTargets === null
+  ) {
+    incomplete(
+      "these pages do not list open proposal targets, so a deleted branch cannot be shown free of an open merge request into it; fetch them with this runtime's fetcher"
+    );
+  }
+};
+
+const deletedOpeningEntry = (
+  openingBranch: RemoteBranchReconciliationEntry,
+  proposals: ProposalRecord[],
+  snapshot: Snapshot,
+  decisions: DecisionSet | null,
+  requirements: RemoteInventoryRequirements
+): RemoteInventoryBranchEntry => {
+  const { input } = snapshot;
+  if (openingBranch.name === input.targetBranch || openingBranch.protected) {
+    fail(
+      `${openingBranch.protected ? "protected branch" : "the canonical target"} ${openingBranch.name} is missing from the final inventory`
+    );
+  }
+  const absence = snapshot.absence.get(openingBranch.name);
+  // A listing item skipped cannot pose as a deletion and make what remains
+  // read as clean: every missing opening branch is confirmed gone.
+  if (requirements.requireAbsenceChecks && !absence) {
+    incomplete(
+      `GitLab's listing lacks opening branch ${openingBranch.name}, and these pages do not confirm with a direct read that it is gone`
+    );
+  }
+  return deletedEntry(openingBranch, proposals, {
+    absence,
+    decisions,
+    openTargets: snapshot.openTargets,
+  });
+};
+
 const buildFinal = (
   snapshot: Snapshot,
   openingValue: unknown,
-  decisions: RemoteInventoryDecisions | null,
-  resolveHolds: RemoteInventoryHoldResolver | undefined
+  decisions: DecisionSet | null,
+  resolveHolds: RemoteInventoryHoldResolver | undefined,
+  requirements: RemoteInventoryRequirements
 ): RemoteInventoryBuild => {
   const opening = validateOpeningRemoteInventory(openingValue);
   const { input } = snapshot;
@@ -895,6 +1453,7 @@ const buildFinal = (
       `the final pages describe ${input.provider} ${input.project} ${input.targetBranch}, but the opening inventory describes ${opening.provider} ${opening.project} ${opening.targetBranch}`
     );
   }
+  assertRequirements(snapshot, requirements);
   const openingNames = new Set(opening.branches.map((branch) => branch.name));
   const deleted = new Set<string>();
   const moved: string[] = [];
@@ -908,16 +1467,14 @@ const buildFinal = (
         snapshot.proposalsByBranch.get(openingBranch.name) ?? []
       );
       if (!current) {
-        if (
-          openingBranch.name === input.targetBranch ||
-          openingBranch.protected
-        ) {
-          fail(
-            `${openingBranch.protected ? "protected branch" : "the canonical target"} ${openingBranch.name} is missing from the final inventory`
-          );
-        }
         deleted.add(openingBranch.name);
-        return deletedEntry(openingBranch, proposals, decisions);
+        return deletedOpeningEntry(
+          openingBranch,
+          proposals,
+          snapshot,
+          decisions,
+          requirements
+        );
       }
       if (current.protected !== openingBranch.protected) {
         fail(
@@ -930,7 +1487,13 @@ const buildFinal = (
       ) {
         moved.push(current.name);
       }
-      if (decisions && decisionFor(decisions, current.name) !== undefined) {
+      // A carried decision never becomes approval to delete a branch that
+      // is present again.
+      if (
+        decisions &&
+        !decisions.carried &&
+        decisionFor(decisions, current.name) !== undefined
+      ) {
         approved.push(
           presentDecisionProposal(
             openingBranch,
@@ -941,7 +1504,8 @@ const buildFinal = (
               targetBranch: input.targetBranch,
               targetRevision: snapshot.target.headRevision,
             },
-            blockers
+            blockers,
+            snapshot.openTargets
           )
         );
       }
@@ -971,11 +1535,17 @@ const buildFinal = (
       )
     );
   }
+  // Appended before the ledger names are taken, so their proposals count in
+  // the final coverage; neither branch count includes them.
+  const branchless = branchlessSources(
+    snapshot,
+    new Set(branches.map((branch) => branch.name))
+  );
+  branches.push(...branchlessEntries(branchless));
   for (const branch of branches) {
     branch.evidence.push(...inputEvidence(snapshot));
   }
   const ledgerNames = new Set(branches.map((branch) => branch.name));
-  assertOpenProposalsAccounted(snapshot, ledgerNames);
   const draft: RemoteBranchReconciliationReceipt = {
     branches,
     finalBranchCount: snapshot.branches.size,
@@ -1008,7 +1578,11 @@ const buildFinal = (
     split.receipt,
     split.ancestryProofs,
     split.supersessions,
-    split.externalDeletions
+    split.externalDeletions,
+    {
+      openProposalTargets: split.openProposalTargets,
+      orphanedProposals: split.orphanedProposals,
+    }
   );
   if (
     remoteInventoryDigest(opening, "final") !==
@@ -1022,18 +1596,50 @@ const buildFinal = (
     decided,
     blockers
   );
+  const dependentNames = new Set(
+    split.orphanedProposals.map((entry) => entry.branch)
+  );
+  const deletedWithOpenProposal = branches.flatMap((branch) => {
+    const dependents =
+      branch.externalDeletion && branch.initialHeadRevision
+        ? (branch.orphanedProposals?.openProposals ??
+          openDependents(
+            branch.name,
+            branch.proposals.filter(
+              (proposal) => proposal.observedFinally !== false
+            ),
+            snapshot.openTargets
+          ))
+        : [];
+    return dependents.length > 0
+      ? [
+          {
+            lastHeadRevision: branch.initialHeadRevision as string,
+            name: branch.name,
+            openProposals: dependents,
+          },
+        ]
+      : [];
+  });
+  for (const item of deletedWithOpenProposal) {
+    dependentNames.add(item.name);
+  }
   return {
     phase: "final",
     receipt,
     summary: {
       arrivedBranches: arrived,
       branches: snapshot.branches.size,
+      branchlessProposals: branchlessSummary(branchless),
       deletedBranches: [...deleted],
+      deletedWithOpenProposal,
       deletionProposals: [...merged.deletionProposals, ...approved],
-      externallyDeletedBranches: split.externalDeletions.map((deletion) => ({
-        lastHeadRevision: deletion.lastHeadRevision,
-        name: deletion.branch,
-      })),
+      externallyDeletedBranches: split.externalDeletions
+        .filter((deletion) => !dependentNames.has(deletion.branch))
+        .map((deletion) => ({
+          lastHeadRevision: deletion.lastHeadRevision,
+          name: deletion.branch,
+        })),
       heldBranches: merged.heldBranches,
       movedBranches: moved,
       proposals: branches.reduce(
@@ -1050,14 +1656,70 @@ const buildFinal = (
 };
 
 /**
+ * The decisions a recorded receipt already proves, to refresh it without
+ * the decisions file: each deletion recorded with `target-contains-head` or
+ * `provider-diff-empty`, and each recorded supersession, re-joined by the
+ * caller from its sidecar. A carried decision applies only to a branch still
+ * absent and still free of open merge requests, is dropped wherever it no
+ * longer applies, and never refuses the build; recording re-checks it with
+ * Git. A decision for a branch that is still present is never recorded, so
+ * nothing carries it.
+ */
+export const carriedRemoteInventoryDecisions = (
+  receipt: RemoteBranchReconciliationReceipt,
+  supersessions: readonly RemoteBranchSupersession[]
+): RemoteInventoryDecisions | null => {
+  const evidence = (name: string): string[] => {
+    const entry = receipt.branches.find((branch) => branch.name === name);
+    const recorded = [...new Set(entry?.evidence ?? [])];
+    return recorded.length > 0
+      ? recorded
+      : [`Carried from the recorded reconciliation of ${name}.`];
+  };
+  const deletedBranches: RemoteInventoryDecisions["deletedBranches"] = [
+    ...receipt.branches.flatMap((branch) =>
+      branch.disposition === "deleted-proven-obsolete" &&
+      (branch.obsoleteProof === "target-contains-head" ||
+        branch.obsoleteProof === "provider-diff-empty")
+        ? [
+            {
+              evidence: evidence(branch.name),
+              name: branch.name,
+              obsoleteProof: branch.obsoleteProof,
+            },
+          ]
+        : []
+    ),
+    ...supersessions.map((supersession) => ({
+      evidence: evidence(supersession.branch),
+      name: supersession.branch,
+      supersession: {
+        approvedBy: supersession.approvedBy,
+        initialHeadRevision: supersession.initialHeadRevision,
+        reason: supersession.reason,
+        replacementRevisions: [...supersession.replacementRevisions],
+      },
+    })),
+  ];
+  return deletedBranches.length === 0
+    ? null
+    : validateSchema<RemoteInventoryDecisions>("remote-inventory-decisions", {
+        deletedBranches,
+        schemaVersion: 1,
+      });
+};
+
+/**
  * Builds the opening receipt from one snapshot, or, given the exact opening
  * receipt the run started with, the final reconciliation receipt over the
  * union of both inventories. Either result is validated with the runtime's
- * own receipt validator before it is returned.
+ * own receipt validator before it is returned. `carriedDecisions` are the
+ * recorded receipt's own proven deletions; a decisions file replaces them.
  */
 export const buildRemoteInventory = (
   pages: unknown,
-  options: {
+  options: RemoteInventoryRequirements & {
+    carriedDecisions?: RemoteInventoryDecisions | null;
     decisions?: unknown;
     opening?: unknown;
     resolveHolds?: RemoteInventoryHoldResolver;
@@ -1070,12 +1732,23 @@ export const buildRemoteInventory = (
     }
     return buildOpening(snapshot);
   }
-  const decisions =
-    options.decisions === undefined
-      ? null
-      : validateSchema<RemoteInventoryDecisions>(
-          "remote-inventory-decisions",
-          options.decisions
-        );
-  return buildFinal(snapshot, options.opening, decisions, options.resolveHolds);
+  let decisions: DecisionSet | null = null;
+  if (options.decisions !== undefined) {
+    decisions = {
+      carried: false,
+      value: validateSchema<RemoteInventoryDecisions>(
+        "remote-inventory-decisions",
+        options.decisions
+      ),
+    };
+  } else if (options.carriedDecisions) {
+    decisions = { carried: true, value: options.carriedDecisions };
+  }
+  return buildFinal(
+    snapshot,
+    options.opening,
+    decisions,
+    options.resolveHolds,
+    options
+  );
 };

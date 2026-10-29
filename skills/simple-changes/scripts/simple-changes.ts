@@ -15,6 +15,10 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { sleep, stdin } from "bun";
 import {
+  fetchGitLabRemoteInventory,
+  RemoteInventoryFetchError,
+} from "./adapters/gitlab-remote-inventory.ts";
+import {
   type AuthorCoverage,
   authorCoverage,
   COVERAGE_NEXT_STEP,
@@ -122,7 +126,25 @@ import {
   withLoopStateLock,
   withLoopStateLockWaiting,
 } from "./lib/loop-lease.ts";
-import type { LoopFinalizationResult } from "./lib/loop-lease-finalize.ts";
+import {
+  controllerLifecycle,
+  currentTargetRevision,
+  gitLabHostnameForTargetRef,
+  gitLabProjectForTargetRef,
+  REMOTE_RECONCILIATION_MODES,
+  targetBranchForRef,
+  targetUsesGitLab,
+} from "./lib/loop-lease-core.ts";
+import type {
+  FinalizationRemoteReconciliation,
+  LoopFinalizationResult,
+} from "./lib/loop-lease-finalize.ts";
+import {
+  type FinalRemoteInventory,
+  reconcileRemoteBranchesFromPages,
+  reconciliationFailure,
+} from "./lib/loop-lease-remote.ts";
+import { isUnmutatedScopelessRun } from "./lib/loop-lease-verify.ts";
 import { auditMarkdown } from "./lib/markdown.ts";
 import {
   applyMigrationAuthorization,
@@ -210,6 +232,7 @@ import {
 import {
   buildRemoteInventory,
   type RemoteInventoryBuild,
+  type RemoteInventoryPages,
 } from "./lib/remote-inventory.ts";
 import type { ReplacementLineageOutcome } from "./lib/replacement-lineage.ts";
 import { renderInventory, renderPlan } from "./lib/report.ts";
@@ -473,7 +496,7 @@ Usage:
   simple-changes loop accept-paused-change --run-id ID --agent-id ID
     --pause-receipt ID [--json] [--repo PATH]
   simple-changes loop reconcile-remote-branches --run-id ID --agent-id ID
-    --receipt FILE [--json] [--repo PATH]
+    (--receipt FILE | --fetch [--decisions FILE]) [--json] [--repo PATH]
   simple-changes loop recover-post-cleanup --run-id ID --agent-id ID
     --receipt FILE [--json] [--repo PATH]
   simple-changes loop close-equivalent --run-id ID --agent-id ID
@@ -484,8 +507,9 @@ Usage:
   simple-changes loop end --run-id ID --agent-id ID [--reason TEXT]
     [--json] [--repo PATH]
   simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT
-    [--awaiting-user TEXT ...] [--authoring-request JSON|@FILE] [--json]
-    [--repo PATH]
+    [--awaiting-user TEXT ...] [--authoring-request JSON|@FILE]
+    [--decisions FILE] [--final-remote-pages FILE | --no-remote-fetch]
+    [--json] [--repo PATH]
   simple-changes loop turn-check [--hook] [--harness ID] [--json]
   simple-changes harness stop-hook [--harness claude-code|codex] [--write]
     [--json]
@@ -714,7 +738,11 @@ interface CliOptions {
   dryRun: boolean;
   evidencePaths: string[];
   extractTo?: string;
+  // reconcile-remote-branches --fetch: read GitLab in-process.
+  fetch: boolean;
   filePath?: string;
+  // loop finalize --final-remote-pages: use these pages, no provider call.
+  finalRemotePagesPath?: string;
   forkDeltas?: string;
   forkDestination?: string;
   forkName?: string;
@@ -745,6 +773,8 @@ interface CliOptions {
   migrationHandling?: RepoPolicy["migrationHandling"];
   migrationTargets: RepoPolicy["migrationTargets"];
   mode?: InitializationMode;
+  // loop finalize --no-remote-fetch: no automatic reconciliation.
+  noRemoteFetch: boolean;
   // loop hold-unit --observation-digest: the observation the user approved.
   observationDigest?: string;
   olderThanDays?: number;
@@ -853,6 +883,7 @@ const VALUED_OPTIONS = new Set([
   "--disposition",
   "--evidence",
   "--file",
+  "--final-remote-pages",
   "--finish",
   "--for",
   "--fork-discovery",
@@ -949,9 +980,11 @@ const BOOLEAN_OPTIONS = new Set([
   "--complete-identity",
   "--detached",
   "--dry-run",
+  "--fetch",
   "--hook",
   "--json",
   "--local-only",
+  "--no-remote-fetch",
   "--override-halt",
   "--ready",
   "--release",
@@ -1337,6 +1370,7 @@ const applyLoopValuedOption = (
     "--deltas": "forkDeltas",
     "--destination": "forkDestination",
     "--file": "filePath",
+    "--final-remote-pages": "finalRemotePagesPath",
     "--fork-discovery": "releaseForkDiscoveryPath",
     "--head": "headRef",
     "--hold-id": "holdId",
@@ -1675,6 +1709,23 @@ const applyTurnGuardBooleanOption = (
   return false;
 };
 
+// The remote reconciliation flags of `loop finalize` and `loop
+// reconcile-remote-branches`.
+const applyRemoteBooleanOption = (
+  options: CliOptions,
+  option: string
+): boolean => {
+  if (option === "--fetch") {
+    options.fetch = true;
+    return true;
+  }
+  if (option === "--no-remote-fetch") {
+    options.noRemoteFetch = true;
+    return true;
+  }
+  return false;
+};
+
 const applyBooleanOption = (options: CliOptions, option: string): void => {
   if (option === "--acknowledge-push-scope") {
     options.acknowledgePushScope = true;
@@ -1732,12 +1783,14 @@ const parseOptions = (args: string[]): CliOptions => {
     detached: false,
     dryRun: false,
     evidencePaths: [],
+    fetch: false,
     help: false,
     hook: false,
     json: false,
     leaveUncovered: [],
     localOnly: false,
     migrationTargets: [],
+    noRemoteFetch: false,
     overrideHalt: false,
     positional: [],
     productionAuthorized: false,
@@ -1771,7 +1824,12 @@ const parseOptions = (args: string[]): CliOptions => {
       continue;
     }
     if (argument && BOOLEAN_OPTIONS.has(argument)) {
-      if (!applyTurnGuardBooleanOption(options, argument)) {
+      if (
+        !(
+          applyTurnGuardBooleanOption(options, argument) ||
+          applyRemoteBooleanOption(options, argument)
+        )
+      ) {
         applyBooleanOption(options, argument);
       }
       index += 1;
@@ -4382,6 +4440,14 @@ export const renderRemoteBranchCleanup = (
       (item) =>
         `Remote branch deleted outside this run: ${item.name}. ${item.note}\n`
     ),
+    ...(report.deletedWithOpenProposal ?? []).map(
+      (item) =>
+        `Remote branch deleted while an open merge request needs it: ${item.name}. ${item.note}\n`
+    ),
+    ...(report.branchlessProposals ?? []).map(
+      (item) =>
+        `Open merge request without its branch: !${item.objectId}. ${item.note}\n`
+    ),
     ...report.pending.map(
       (item) =>
         `Remote branch pending cleanup: ${item.name} at ${item.headRevision}, ${remoteBranchProofText(item)}.\n`
@@ -4416,6 +4482,26 @@ export const renderNextStep = (
     ? ` Next: ${step.summary}${step.command ? ` Run: ${step.command}` : ""}`
     : "";
 
+// Records of earlier runs that expired with their pins.
+export const renderExpiredExternalDeletionRecords = (
+  expired: LoopFinalizationResult["expiredExternalDeletionRecords"]
+): string =>
+  [
+    ...(expired?.removed ?? []).map(
+      (path) => `Removed expired remote-branch record ${path}.\n`
+    ),
+    ...(expired?.errors ?? []).map((error) => `Record expiry: ${error}\n`),
+  ].join("");
+
+// A relinquished run's message keeps the reconciliation's own step when it
+// differs from the run's next step.
+const remoteReconciliationSuffix = (
+  field: FinalizationRemoteReconciliation | undefined
+): string =>
+  field?.failure && field.result === "kept-after-failure" && field.next
+    ? ` Remote-branch reconciliation was not refreshed (${field.failure.kind}); ${field.next.summary}`
+    : "";
+
 // Pins of branches deleted outside earlier runs that this close removed.
 export const renderExpiredExternalDeletionPins = (
   expired: LoopFinalizationResult["expiredExternalDeletionPins"]
@@ -4428,6 +4514,206 @@ export const renderExpiredExternalDeletionPins = (
     ...(expired?.errors ?? []).map((error) => `Pin expiry: ${error}\n`),
   ].join("");
 
+type GatheredPages = Exclude<FinalRemoteInventory, { kind: "skipped" }>;
+
+const DECISIONS_REMINDER =
+  "Pass the same `--decisions` file to `loop finalize` after deleting these branches; the receipt does not keep a decision for a branch that is still present.";
+
+/**
+ * Reads the final pages for a run: the supplied file, or one stable
+ * snapshot from GitLab with read-only `glab api` GET calls, made here in the
+ * CLI layer before any loop lock. Pages whose target head is not the run's
+ * local target are not used, because finalize never moves local refs and
+ * such a receipt could never bind. Any failure becomes a redacted failure,
+ * so finalize can always finish.
+ */
+const gatherFinalRemotePages = (
+  options: CliOptions,
+  lease: LoopLease
+): GatheredPages => {
+  const source = options.finalRemotePagesPath ? "supplied" : "fetched";
+  const decisions = options.decisionsPath
+    ? { decisions: readJsonFile(options.decisionsPath) }
+    : {};
+  let pages: unknown;
+  try {
+    if (options.finalRemotePagesPath) {
+      pages = readJsonFile(options.finalRemotePagesPath);
+    } else {
+      const project = gitLabProjectForTargetRef(
+        lease.primaryCheckout,
+        lease.targetRef
+      );
+      const targetBranch = targetBranchForRef(
+        lease.primaryCheckout,
+        lease.targetRef
+      );
+      if (!(project && targetBranch)) {
+        return {
+          failure: reconciliationFailure(
+            "provider-unavailable",
+            `the target ${lease.targetRef} names no GitLab project and branch`
+          ),
+          kind: "failed",
+          source,
+        };
+      }
+      const hostname = gitLabHostnameForTargetRef(
+        lease.primaryCheckout,
+        lease.targetRef
+      );
+      pages = fetchGitLabRemoteInventory({
+        confirmAbsent:
+          lease.openingRemoteInventory?.branches.map((branch) => branch.name) ??
+          [],
+        ...(hostname ? { hostname } : {}),
+        output: "-",
+        project,
+        targetBranch,
+      });
+    }
+  } catch (error) {
+    return {
+      failure: reconciliationFailure(
+        error instanceof RemoteInventoryFetchError
+          ? error.kind
+          : "incomplete-listing",
+        error instanceof Error ? error.message : String(error)
+      ),
+      kind: "failed",
+      source,
+    };
+  }
+  const mismatch = targetMismatch(lease, pages);
+  return mismatch
+    ? {
+        failure: reconciliationFailure("target-mismatch", mismatch),
+        kind: "failed",
+        source,
+      }
+    : { ...decisions, kind: "pages", pages, source };
+};
+
+// Why GitLab's target head and the run's local target differ, if they do.
+const targetMismatch = (lease: LoopLease, pages: unknown): string | null => {
+  const value = pages as Partial<RemoteInventoryPages> | null;
+  const branch = value?.targetBranch;
+  const provider = (value?.branchPages ?? [])
+    .flatMap((page) => page.branches ?? [])
+    .find((item) => item.name === branch)?.headRevision;
+  let local: string;
+  try {
+    local = currentTargetRevision(lease);
+  } catch {
+    // The locked record refuses an unresolved target.
+    return null;
+  }
+  return provider && provider !== local
+    ? `${branch} is at ${provider}, but the run's target ref is at ${local}`
+    : null;
+};
+
+/**
+ * Phase A of `loop finalize`: read the lease without a lock, decide whether
+ * the run gets automatic reconciliation, and gather its pages. The locked
+ * core checks eligibility again.
+ */
+const finalRemoteInventoryForFinalize = (
+  options: CliOptions,
+  runId: string,
+  agentId: string
+): FinalRemoteInventory | undefined => {
+  if (options.finalRemotePagesPath && options.noRemoteFetch) {
+    throw new SimpleChangesError(
+      "Pass --final-remote-pages or --no-remote-fetch, not both.",
+      EXIT_CODES.usage
+    );
+  }
+  const lease = readLoopLease(options.repo);
+  if (!lease || lease.runId !== runId) {
+    // finalizeLoop refuses the run itself.
+    return undefined;
+  }
+  const inventory = captureInventory(options.repo, {
+    skipWorktreeStatus: true,
+  });
+  const skip = finalizeSkip(options, lease, inventory, agentId);
+  if (skip) {
+    if (options.finalRemotePagesPath) {
+      process.stderr.write(
+        `Note: --final-remote-pages was ignored; this run gets no automatic reconciliation (${skip}).\n`
+      );
+    }
+    return { because: skip, kind: "skipped" };
+  }
+  return gatherFinalRemotePages(options, lease);
+};
+
+const remoteInventoryOption = (
+  remoteInventory: FinalRemoteInventory | undefined
+): { remoteInventory?: FinalRemoteInventory } =>
+  remoteInventory ? { remoteInventory } : {};
+
+const finalizeSkip = (
+  options: CliOptions,
+  lease: LoopLease,
+  inventory: ReturnType<typeof captureInventory>,
+  agentId: string
+): Extract<FinalRemoteInventory, { kind: "skipped" }>["because"] | null => {
+  if (!targetUsesGitLab(inventory)) {
+    return "not-gitlab";
+  }
+  if (!REMOTE_RECONCILIATION_MODES.has(lease.mode)) {
+    return "mode";
+  }
+  if (!lease.openingRemoteInventory) {
+    return "legacy";
+  }
+  if (
+    isUnmutatedScopelessRun(lease) ||
+    lease.ownerAgentId !== agentId ||
+    controllerLifecycle(lease).status !== "active"
+  ) {
+    return "untouched";
+  }
+  if (options.awaitingUser.length > 0) {
+    return "paused";
+  }
+  return options.noRemoteFetch ? "opted-out" : null;
+};
+
+// What finalize did about the final remote-branch reconciliation.
+export const renderRemoteReconciliation = (
+  field: FinalizationRemoteReconciliation | undefined
+): string => {
+  if (!field || field.result === "skipped") {
+    return "";
+  }
+  const from =
+    field.source === "fetched" ? "from GitLab" : "from the supplied pages";
+  const lines: string[] = [];
+  if (field.failure) {
+    lines.push(
+      `Remote-branch reconciliation ${field.result === "failed" ? "failed" : "was not refreshed; the recorded receipt still validates"} (${field.failure.kind}): ${field.failure.detail}`
+    );
+    if (field.next) {
+      lines.push(
+        `Next for the reconciliation: ${field.next.summary}${field.next.command ? ` Run: ${field.next.command}` : ""}`
+      );
+    }
+  } else {
+    lines.push(
+      `Remote-branch reconciliation ${field.result} ${from}${field.observedAt ? ` observed at ${field.observedAt}` : ""}.`
+    );
+  }
+  for (const proposal of field.summary?.deletionProposals ?? []) {
+    lines.push(
+      `Proposed deletion: ${proposal.name} at ${proposal.headRevision} (${proposal.proof}); run \`loop guard\`, delete exactly that branch at that head, run \`loop verify\`, then finalize again.${proposal.basis === "decision" ? ` ${DECISIONS_REMINDER}` : ""}`
+    );
+  }
+  return lines.map((line) => `${line}\n`).join("");
+};
+
 // `loop finalize --authoring-request`: the run's request layer, which
 // finalization applies to review revalidation as a resume does.
 const finalizationRequest = (
@@ -4436,6 +4722,91 @@ const finalizationRequest = (
   options.authoringRequest === undefined
     ? {}
     : { authoringRequest: parseAuthoringRequest(options.authoringRequest) };
+
+/**
+ * `loop reconcile-remote-branches --fetch`: Phase A and Phase B without
+ * finalizing, under the command's strict manifest check. It prints the
+ * build summary with the decisions-file reminder beside every
+ * decision-basis proposal.
+ */
+const runReconcileWithFetch = (
+  options: CliOptions,
+  runId: string,
+  agentId: string
+): void => {
+  if (options.receiptPath || options.finalRemotePagesPath) {
+    throw new SimpleChangesError(
+      "--fetch reads GitLab itself; pass it without --receipt or --final-remote-pages.",
+      EXIT_CODES.usage
+    );
+  }
+  const lease = readLoopLease(options.repo);
+  if (!lease || lease.runId !== runId) {
+    throw new SimpleChangesError(
+      `No active loop ${runId} to reconcile.`,
+      EXIT_CODES.unsafe
+    );
+  }
+  const gathered = gatherFinalRemotePages(options, lease);
+  const result = reconcileRemoteBranchesFromPages(
+    options.repo,
+    runId,
+    agentId,
+    gathered
+  );
+  const { attempt, build } = result;
+  writeOutput(
+    {
+      lease: result.lease,
+      manifestDigest: loopManifestDigest(result.lease),
+      result: attempt.result,
+      summary: build?.summary ?? null,
+    },
+    options.json,
+    `${attempt.result === "recorded" ? "Recorded" : `Kept (${attempt.result})`} the GitLab remote-branch reconciliation for ${runId}.\n${
+      build ? renderRemoteInventoryBuild(build) : ""
+    }${
+      build?.summary.deletionProposals.some(
+        (proposal) => proposal.basis === "decision"
+      )
+        ? `${DECISIONS_REMINDER}\n`
+        : ""
+    }Manifest: ${loopManifestDigest(result.lease)}\n`
+  );
+};
+
+// `loop reconcile-remote-branches`: a built --receipt, or --fetch.
+const runReconcileRemoteBranches = (
+  options: CliOptions,
+  runId: string,
+  agentId: string
+): void => {
+  if (options.fetch) {
+    runReconcileWithFetch(options, runId, agentId);
+    return;
+  }
+  if (options.decisionsPath) {
+    throw new SimpleChangesError(
+      "--decisions applies to `remote-inventory build` or `reconcile-remote-branches --fetch`, not to a built --receipt.",
+      EXIT_CODES.usage
+    );
+  }
+  const receiptPath = requireCliOption(options.receiptPath, "--receipt");
+  const receipt = JSON.parse(
+    readFileSync(resolve(receiptPath), "utf8")
+  ) as unknown;
+  const updated = recordRemoteBranchReconciliation(
+    options.repo,
+    runId,
+    agentId,
+    receipt
+  );
+  writeOutput(
+    { lease: updated, manifestDigest: loopManifestDigest(updated) },
+    options.json,
+    `Recorded a complete GitLab remote-branch reconciliation for ${updated.remoteBranchReconciliation.project}.\nManifest: ${loopManifestDigest(updated)}\n`
+  );
+};
 
 const runLoopFinalizationAction = (
   action: string,
@@ -4458,21 +4829,7 @@ const runLoopFinalizationAction = (
     return true;
   }
   if (action === "reconcile-remote-branches") {
-    const receiptPath = requireCliOption(options.receiptPath, "--receipt");
-    const receipt = JSON.parse(
-      readFileSync(resolve(receiptPath), "utf8")
-    ) as unknown;
-    const updated = recordRemoteBranchReconciliation(
-      options.repo,
-      runId,
-      agentId,
-      receipt
-    );
-    writeOutput(
-      { lease: updated, manifestDigest: loopManifestDigest(updated) },
-      options.json,
-      `Recorded a complete GitLab remote-branch reconciliation for ${updated.remoteBranchReconciliation.project}.\nManifest: ${loopManifestDigest(updated)}\n`
-    );
+    runReconcileRemoteBranches(options, runId, agentId);
     return true;
   }
   if (action === "end") {
@@ -4504,23 +4861,22 @@ const runLoopFinalizationAction = (
     // The run's request layer, validated before anything else is read: an
     // invalid request is a usage error that changes nothing.
     const request = finalizationRequest(options);
+    const reason = requireCliOption(options.reason, "--reason");
     const workRepository = locateWorkDirectoryRepository(options.repo);
     let removedWorkDirectories: string[] = [];
-    const result = finalizeLoop(
-      options.repo,
-      runId,
-      agentId,
-      requireCliOption(options.reason, "--reason"),
-      {
-        ...request,
-        awaitingUser: options.awaitingUser,
-        onClosed: () => {
-          removedWorkDirectories = removeClosedRunWorkDirectories(() =>
-            removeRunWorkDirectories(workRepository, runId)
-          );
-        },
-      }
-    );
+    const result = finalizeLoop(options.repo, runId, agentId, reason, {
+      ...request,
+      awaitingUser: options.awaitingUser,
+      // Phase A: provider reads happen here, before finalize's locks.
+      ...remoteInventoryOption(
+        finalRemoteInventoryForFinalize(options, runId, agentId)
+      ),
+      onClosed: () => {
+        removedWorkDirectories = removeClosedRunWorkDirectories(() =>
+          removeRunWorkDirectories(workRepository, runId)
+        );
+      },
+    });
     if (result.outcome === "relinquished" && options.awaitingUser.length > 0) {
       writeOutput(
         {
@@ -4536,7 +4892,7 @@ const runLoopFinalizationAction = (
     }
     if (result.outcome === "relinquished") {
       throw new SimpleChangesError(
-        `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}`,
+        `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}${remoteReconciliationSuffix(result.receipt.remoteReconciliation)}`,
         EXIT_CODES.unsafe
       );
     }
@@ -4555,7 +4911,7 @@ const runLoopFinalizationAction = (
         removedWorkDirectories,
       },
       options.json,
-      `Completed and released ${runId}. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderReleaseInstallDelivery(result.receipt.releaseInstall)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
+      `Completed and released ${runId}. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderReleaseInstallDelivery(result.receipt.releaseInstall)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteReconciliation(result.receipt.remoteReconciliation)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderExpiredExternalDeletionRecords(result.expiredExternalDeletionRecords)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
     );
     return true;
   }
@@ -6183,6 +6539,15 @@ const renderRemoteInventoryBuild = (build: RemoteInventoryBuild): string => {
   const { receipt, summary } = build;
   const lines = [
     `Built the ${build.phase} remote inventory for ${receipt.provider} ${receipt.project} ${receipt.targetBranch} at ${summary.targetRevision}: ${summary.branches} branch(es), ${summary.proposals} accounted proposal(s).`,
+    ...(summary.branchlessProposals.length > 0
+      ? [
+          "Open merge requests whose source branch no inventory lists (GitLab confirmed each branch gone; reported as pending):",
+          ...summary.branchlessProposals.map(
+            (item) =>
+              `  !${item.objectId} from ${item.sourceBranch}, head ${item.headRevision ?? "none recorded"}`
+          ),
+        ]
+      : []),
   ];
   if (build.phase === "final") {
     for (const [label, names] of [
@@ -6212,6 +6577,15 @@ const renderRemoteInventoryBuild = (build: RemoteInventoryBuild): string => {
         "Deleted outside this run (recorded without claiming delivery or obsolescence; `loop reconcile-remote-branches` pins each last head that is present locally, and `loop finalize` reports each one as needing attention):",
         ...summary.externallyDeletedBranches.map(
           (branch) => `  ${branch.name}, last head ${branch.lastHeadRevision}`
+        )
+      );
+    }
+    if (summary.deletedWithOpenProposal.length > 0) {
+      lines.push(
+        "Deleted while an open merge request needs it (recorded without claiming delivery or obsolescence, pinned where this clone has the head, and reported as pending):",
+        ...summary.deletedWithOpenProposal.map(
+          (branch) =>
+            `  ${branch.name}, last head ${branch.lastHeadRevision}: ${branch.openProposals.map((item) => `!${item.objectId} ${item.relation === "source" ? "from" : "into"} it`).join(", ")}`
         )
       );
     }

@@ -76,7 +76,9 @@ import {
 import {
   automaticFinalizationCleanup,
   emptyFinalizationCleanup,
+  expiredEvidenceFields,
   type FinalizationCleanupResult,
+  type LoopFinalizationResult,
   loopCompletionBlockers,
   reconcilePrimarySynchronization,
   recordedOutcomeIntact,
@@ -956,7 +958,11 @@ export const acceptPausedWorktreeChange = (
   );
 };
 
-export interface PostCleanupRecoveryResult {
+export interface PostCleanupRecoveryResult
+  extends Pick<
+    LoopFinalizationResult,
+    "expiredExternalDeletionPins" | "expiredExternalDeletionRecords"
+  > {
   active: false;
   archivedAt: string;
   ok: true;
@@ -1325,6 +1331,12 @@ export const recoverPostCleanupLoop = (
         return {
           active: false,
           archivedAt: completed.archivedAt,
+          ...expiredEvidenceFields(
+            repositoryPath,
+            commonGitDirectory,
+            runId,
+            inventory
+          ),
           ok: true,
           retiredClaimIds: completed.retiredClaimIds,
           runId,
@@ -1396,7 +1408,11 @@ export interface LoopCloseEquivalentRecord {
   worktrees: LoopCloseEquivalentWorktreeProof[];
 }
 
-export interface LoopTargetEquivalentCloseResult {
+export interface LoopTargetEquivalentCloseResult
+  extends Pick<
+    LoopFinalizationResult,
+    "expiredExternalDeletionPins" | "expiredExternalDeletionRecords"
+  > {
   archivedAt: string;
   cleanup: FinalizationCleanupResult;
   outcome: "target-equivalent";
@@ -1880,9 +1896,16 @@ export const closeLoopTargetEquivalent = (
         writeImmutableRecoveryEvent(archivePath, record);
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
         removeIdentityBaselines(lease);
+        // Only a fresh close prunes; a replay returns the earlier result.
         return {
           archivedAt: recordedAt,
           cleanup: automaticCleanup.cleanup,
+          ...expiredEvidenceFields(
+            repositoryPath,
+            commonGitDirectory,
+            runId,
+            inventory
+          ),
           outcome: "target-equivalent",
           runId,
           worktrees: proofs,

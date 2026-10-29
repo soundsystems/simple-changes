@@ -80,6 +80,11 @@ const REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY = "remote-branch-open-targets";
 const REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY =
   "remote-branch-external-deletions";
 
+// One immutable record per receipt digest, like external deletions: open
+// merge requests that lost a branch. Older runtimes never open it.
+const REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY =
+  "remote-branch-orphaned-proposals";
+
 const PRESERVED_SOURCE_OVERRIDE_DIRECTORY = "preserved-source-override";
 
 // Its own sidecar, so an older runtime's strict override reader never sees a
@@ -1525,6 +1530,45 @@ const gitLabProjectForTargetRef = (
   return gitLabProjects.length === 1 ? (gitLabProjects[0] ?? null) : null;
 };
 
+const hostFromRemoteUrl = (remoteUrl: string): string | null => {
+  const scpLike = remoteUrl.match(SCP_REMOTE_URL_PATTERN);
+  if (scpLike) {
+    return scpLike[1] ?? null;
+  }
+  try {
+    return new URL(remoteUrl).hostname || null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The GitLab host of the target remote, for `glab api --hostname`, or null
+ * for gitlab.com or a remote whose host cannot be read.
+ */
+const gitLabHostnameForTargetRef = (
+  repositoryPath: string,
+  targetRef: string
+): string | null => {
+  const urlOf = (name: string): string =>
+    runGit(repositoryPath, [
+      "config",
+      "--get",
+      `remote.${name}.url`,
+    ]).stdout.trim();
+  // The same remote gitLabProjectForTargetRef reads the project from.
+  const remote = targetRemoteForRef(repositoryPath, targetRef);
+  const urls = remote
+    ? [urlOf(remote)]
+    : runGit(repositoryPath, ["remote"])
+        .stdout.split("\n")
+        .filter(Boolean)
+        .map(urlOf)
+        .filter((url) => url.toLowerCase().includes("gitlab"));
+  const host = urls.length === 1 && urls[0] ? hostFromRemoteUrl(urls[0]) : null;
+  return host && host.toLowerCase() !== "gitlab.com" ? host : null;
+};
+
 const currentTargetRevision = (lease: LoopLease): string => {
   const revision = resolvedCurrentTargetRevision(lease);
   if (!revision) {
@@ -1545,7 +1589,8 @@ type ReceiptSidecarDirectory =
   | typeof REMOTE_BRANCH_ANCESTRY_DIRECTORY
   | typeof REMOTE_BRANCH_SUPERSESSION_DIRECTORY
   | typeof REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY
-  | typeof REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY;
+  | typeof REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY
+  | typeof REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY;
 
 /**
  * A receipt sidecar's path: `<directory>/<runId>.json`, or, for a sidecar
@@ -1898,6 +1943,7 @@ export {
   effectiveShipmentScopeFrozenAt,
   exactWorktreeLease,
   forgetLeaseSession,
+  gitLabHostnameForTargetRef,
   gitLabProjectForTargetRef,
   HELD_UNITS_DIRECTORY,
   MISSING_OPENING_REMOTE_INVENTORY_BLOCKER,
@@ -1915,6 +1961,7 @@ export {
   REMOTE_BRANCH_ANCESTRY_DIRECTORY,
   REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY,
   REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY,
+  REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY,
   REMOTE_BRANCH_SUPERSESSION_DIRECTORY,
   REMOTE_RECONCILIATION_MODES,
   readImmutableRecoveryEvent,

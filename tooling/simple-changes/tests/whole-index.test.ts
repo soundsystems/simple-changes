@@ -189,6 +189,38 @@ describe("a checkout's whole index, read once and checked against its index file
     }
   });
 
+  test("a large version 4 index split into blocks Git reads in parallel is read whole", () => {
+    // Git starts each block's first name afresh in version 4, and records
+    // where blocks start (IEOT) and where entries end (EOIE).
+    const { root } = repository();
+    const blob = gitWithInput(
+      root,
+      ["hash-object", "-w", "--stdin"],
+      Buffer.from("x\n")
+    );
+    const lines = Array.from(
+      { length: 25_000 },
+      (_, at) =>
+        `100644 ${blob} 0\tdir${Math.floor(at / 100)}/sub/file-${String(at).padStart(6, "0")}.txt\n`
+    ).join("");
+    gitWithInput(root, ["update-index", "--index-info"], Buffer.from(lines));
+    git(root, [
+      "-c",
+      "index.threads=4",
+      "-c",
+      "index.recordOffsetTable=true",
+      "-c",
+      "index.recordEndOfIndexEntries=true",
+      "update-index",
+      "--index-version",
+      "4",
+    ]);
+    const stored = readFileSync(join(root, ".git", "index"));
+    expect(stored.includes(Buffer.from("IEOT"))).toBe(true);
+
+    expect(asListed(root)).toEqual(listed(root));
+  });
+
   test("a sparse index lists its sparse directories as stored", () => {
     const { root } = repository();
     writeFixture(root, "docs/guide.md", "guide\n");
@@ -404,6 +436,24 @@ describe("an index entry Git is told not to compare with its file", () => {
     rmSync(join(root, "link"));
     symlinkSync("elsewhere", join(root, "link"));
     expect(hiddenIndexChange(root)).toBe("link");
+  });
+
+  test("a flagged name that is not UTF-8 is hashed at its exact bytes", () => {
+    const { root } = repository();
+    const name = Buffer.concat([Buffer.from("notes-"), Buffer.from([0x80])]);
+    const path = Buffer.concat([Buffer.from(`${root}/`), name]);
+    writeFileSync(path, "notes\n");
+    for (const flag of ["--add", "--assume-unchanged"]) {
+      gitWithInput(
+        root,
+        ["update-index", flag, "-z", "--stdin"],
+        Buffer.concat([name, Buffer.from([0])])
+      );
+    }
+    expect(hiddenIndexChange(root)).toBeNull();
+
+    writeFileSync(path, "edited\n");
+    expect(hiddenIndexChange(root)).toBe("notes-\uFFFD");
   });
 
   test("a flagged path under a symbolic link is not proven, since only lstat's absence is absence", () => {

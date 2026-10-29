@@ -19,6 +19,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
+  completeConfigListing,
+  completeLine,
   completeObjectId,
   LostGitAnswerError,
   remoteIsConfigured,
@@ -42,6 +44,11 @@ import {
 } from "./inventory.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { runGit } from "./process.ts";
+import {
+  type GitLabRemoteIdentity,
+  gitLabIdentityFromRemoteUrl,
+  UNSUPPORTED_GITLAB_REMOTE,
+} from "./remote-inventory.ts";
 import { RUN_ID_PATTERN } from "./run-id.ts";
 import { validateSchema } from "./schema.ts";
 import type {
@@ -79,6 +86,11 @@ const REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY = "remote-branch-open-targets";
 
 const REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY =
   "remote-branch-external-deletions";
+
+// One immutable record per receipt digest, like external deletions: open
+// merge requests that lost a branch. Older runtimes never open it.
+const REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY =
+  "remote-branch-orphaned-proposals";
 
 const PRESERVED_SOURCE_OVERRIDE_DIRECTORY = "preserved-source-override";
 
@@ -1477,23 +1489,6 @@ const targetUsesGitLab = (inventory: RepositoryInventory): boolean => {
   );
 };
 
-const targetRemoteForRef = (
-  repositoryPath: string,
-  targetRef: string
-): string | null => {
-  const symbolicRef = runGit(repositoryPath, [
-    "rev-parse",
-    "--symbolic-full-name",
-    targetRef,
-  ]).stdout.trim();
-  if (!symbolicRef.startsWith("refs/remotes/")) {
-    return null;
-  }
-  const remoteAndBranch = symbolicRef.slice("refs/remotes/".length);
-  const separator = remoteAndBranch.indexOf("/");
-  return separator === -1 ? null : remoteAndBranch.slice(0, separator);
-};
-
 const projectPathFromRemoteUrl = (remoteUrl: string): string | null => {
   const scpLike = remoteUrl.match(SCP_REMOTE_URL_PATTERN);
   let path: string;
@@ -1510,33 +1505,150 @@ const projectPathFromRemoteUrl = (remoteUrl: string): string | null => {
   return normalized.includes("/") ? normalized : null;
 };
 
+const REMOTE_URL_KEY = /^remote\.(.+)\.url$/u;
+
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+/**
+ * The remote the target ref tracks, or else the only remote with a URL that
+ * names GitLab, with every `url` value the configuration gives it, or why
+ * neither can be named. Every answer is read whole (lib/git-complete.ts):
+ * the configuration as one self-checking listing, so a remote or a URL left
+ * out of a lost or cut answer never makes another remote look like the only
+ * GitLab one, or a remote look like it has one URL.
+ */
+const targetRemoteUrls = (
+  repositoryPath: string,
+  targetRef: string
+): { remote: string; urls: (string | null)[] } | { failure: string } => {
+  let symbolic: string | null;
+  const urls = new Map<string, (string | null)[]>();
+  try {
+    symbolic = symbolicFullName(repositoryPath, targetRef);
+    for (const { key, value } of completeConfigListing(repositoryPath)) {
+      const remote = REMOTE_URL_KEY.exec(key)?.[1];
+      if (remote !== undefined) {
+        urls.set(remote, [...(urls.get(remote) ?? []), value]);
+      }
+    }
+  } catch (error) {
+    return {
+      failure: `the target remote could not be read (${errorText(error)})`,
+    };
+  }
+  if (symbolic === null) {
+    return { failure: `Git cannot resolve target ${targetRef}` };
+  }
+  const remoteAndBranch = symbolic.startsWith("refs/remotes/")
+    ? symbolic.slice("refs/remotes/".length)
+    : "";
+  const separator = remoteAndBranch.indexOf("/");
+  if (separator > 0) {
+    const remote = remoteAndBranch.slice(0, separator);
+    const configured = urls.get(remote);
+    return configured
+      ? { remote, urls: configured }
+      : {
+          failure: `target ${targetRef} tracks remote ${remote}, which has no URL`,
+        };
+  }
+  const gitLab = [...urls].filter(([, values]) =>
+    values.some((url) => url?.toLowerCase().includes("gitlab"))
+  );
+  const [only] = gitLab;
+  return gitLab.length === 1 && only
+    ? { remote: only[0], urls: only[1] }
+    : {
+        failure: `target ${targetRef} tracks no remote, and ${gitLab.length === 0 ? "no remote names" : `${gitLab.length} remotes name`} GitLab`,
+      };
+};
+
+/**
+ * The URL Git fetches the target remote from, as `git remote get-url` names
+ * it with `url.<base>.insteadOf` applied (one whole line), and how many
+ * `url` values the configuration gives that remote, or why neither can be
+ * read. A `pushurl` is never read, because nothing here pushes.
+ */
+const targetRemoteFetchUrl = (
+  repositoryPath: string,
+  targetRef: string
+): { remote: string; url: string; urlCount: number } | { failure: string } => {
+  const target = targetRemoteUrls(repositoryPath, targetRef);
+  if ("failure" in target) {
+    return target;
+  }
+  const { remote, urls } = target;
+  let answer: ReturnType<typeof completeLine>;
+  try {
+    // `remote get-url` exits 2 for a name that is not a remote, where
+    // `ls-remote --get-url` would print the name back as a URL.
+    answer = completeLine(repositoryPath, ["remote", "get-url", "--", remote]);
+  } catch (error) {
+    return {
+      failure: `the target remote could not be read (${errorText(error)})`,
+    };
+  }
+  return answer.line
+    ? { remote, url: answer.line, urlCount: urls.length }
+    : {
+        failure: `Git could not name the URL of the target remote ${remote} (exit ${answer.exitCode})`,
+      };
+};
+
+/**
+ * The project path a receipt binds: the project of the URL Git fetches the
+ * target remote from. For a remote automatic reconciliation reads, that is
+ * the project its calls name. Any other remote, such as one with a port,
+ * credentials, or a second URL, still binds that URL's path, so a receipt
+ * recorded by hand keeps the manual path open while nothing is read
+ * automatically.
+ */
 const gitLabProjectForTargetRef = (
   repositoryPath: string,
   targetRef: string
 ): string | null => {
-  const remote = targetRemoteForRef(repositoryPath, targetRef);
-  if (remote) {
-    const remoteUrl = runGit(repositoryPath, [
-      "config",
-      "--get",
-      `remote.${remote}.url`,
-    ]).stdout.trim();
-    return remoteUrl ? projectPathFromRemoteUrl(remoteUrl) : null;
+  const target = targetRemoteFetchUrl(repositoryPath, targetRef);
+  if ("failure" in target) {
+    return null;
   }
-  const gitLabProjects = runGit(repositoryPath, ["remote"])
-    .stdout.split("\n")
-    .filter(Boolean)
-    .map((candidate) =>
-      runGit(repositoryPath, [
-        "config",
-        "--get",
-        `remote.${candidate}.url`,
-      ]).stdout.trim()
-    )
-    .filter((remoteUrl) => remoteUrl.toLowerCase().includes("gitlab"))
-    .map(projectPathFromRemoteUrl)
-    .filter((project): project is string => project !== null);
-  return gitLabProjects.length === 1 ? (gitLabProjects[0] ?? null) : null;
+  const identity = gitLabIdentityFromRemoteUrl(target.url);
+  return "project" in identity
+    ? identity.project
+    : projectPathFromRemoteUrl(target.url);
+};
+
+/**
+ * The GitLab endpoint of the target remote, host and project, for
+ * everything automatic reconciliation does: every `glab api --hostname
+ * HOST` call, gitlab.com included, on `projects/<project>`; the check that
+ * pages came from that host and project; and the recovery command. The
+ * remote needs exactly one `url` value, whatever the order of several: Git
+ * fetches from the first and pushes to every one, and an empty value resets
+ * the list, so a second URL leaves no single endpoint. That URL must have a
+ * shape `gitLabIdentityFromRemoteUrl` reads. Otherwise this says why and no
+ * call is made, because glab would reach another endpoint or choose a host
+ * itself.
+ */
+const gitLabRemoteForTargetRef = (
+  repositoryPath: string,
+  targetRef: string
+): GitLabRemoteIdentity | { failure: string } => {
+  const target = targetRemoteFetchUrl(repositoryPath, targetRef);
+  if ("failure" in target) {
+    return target;
+  }
+  if (target.urlCount !== 1) {
+    return {
+      failure: `the target remote ${target.remote} has ${target.urlCount} URLs, so it names no GitLab host; ${UNSUPPORTED_GITLAB_REMOTE}`,
+    };
+  }
+  const identity = gitLabIdentityFromRemoteUrl(target.url);
+  return "shape" in identity
+    ? {
+        failure: `the target remote ${target.remote}'s URL is ${identity.shape}, so it names no GitLab host; ${UNSUPPORTED_GITLAB_REMOTE}`,
+      }
+    : identity;
 };
 
 const currentTargetRevision = (lease: LoopLease): string => {
@@ -1560,7 +1672,8 @@ type ReceiptSidecarDirectory =
   | typeof REMOTE_BRANCH_ANCESTRY_DIRECTORY
   | typeof REMOTE_BRANCH_SUPERSESSION_DIRECTORY
   | typeof REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY
-  | typeof REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY;
+  | typeof REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY
+  | typeof REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY;
 
 /**
  * A receipt sidecar's path: `<directory>/<runId>.json`, or, for a sidecar
@@ -1919,6 +2032,7 @@ export {
   exactWorktreeLease,
   forgetLeaseSession,
   gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   HELD_UNITS_DIRECTORY,
   MISSING_OPENING_REMOTE_INVENTORY_BLOCKER,
   MISSING_REMOTE_RECONCILIATION_BLOCKER,
@@ -1935,6 +2049,7 @@ export {
   REMOTE_BRANCH_ANCESTRY_DIRECTORY,
   REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY,
   REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY,
+  REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY,
   REMOTE_BRANCH_SUPERSESSION_DIRECTORY,
   REMOTE_RECONCILIATION_MODES,
   readImmutableRecoveryEvent,

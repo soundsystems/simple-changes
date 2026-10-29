@@ -1,13 +1,6 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
-import {
-  chmodSync,
-  linkSync,
-  mkdirSync,
-  readFileSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { linkSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
@@ -22,6 +15,12 @@ import {
   buildRemoteInventory,
   type RemoteInventoryPages,
 } from "../../../skills/simple-changes/scripts/lib/remote-inventory.ts";
+import {
+  branchRow,
+  fakeGet,
+  installFakeGlab,
+  mergeRequestRow,
+} from "./fake-glab.ts";
 import {
   createTestRepository,
   git,
@@ -579,75 +578,46 @@ describe("remote-inventory build", () => {
 });
 
 describe("GitLab fetcher listing stability", () => {
-  const encoder = new TextEncoder();
-  const listing =
-    (reads: () => { branches: unknown[]; requests: unknown[] }) =>
-    (endpoint: string): Uint8Array => {
-      const { branches, requests } = reads();
-      return encoder.encode(
-        JSON.stringify(
-          endpoint.includes("repository/branches") ? branches : requests
-        )
-      );
-    };
-  const main = { commit: { id: SHA.target }, name: "main", protected: true };
+  const main = branchRow("main", SHA.target, true);
   const options = {
+    hostname: "gitlab.com",
     output: "unused.json",
     project: "group/project",
     targetBranch: "main",
   };
 
   test("reads again until two reads agree", () => {
-    let calls = 0;
+    const calls: string[] = [];
     const pages = fetchGitLabRemoteInventory(
       options,
-      listing(() => {
-        calls += 1;
-        // The first read sees a branch that is gone by the second.
-        return {
-          branches:
-            calls === 1
-              ? [
-                  main,
-                  {
-                    commit: { id: SHA.feature },
-                    name: "gone",
-                    protected: false,
-                  },
-                ]
-              : [main],
-          requests: [],
-        };
-      })
+      fakeGet(
+        {
+          branches: [main],
+          mergeRequests: [],
+          // The first read sees a branch that is gone by the second.
+          reads: [{ branches: [main, branchRow("gone", SHA.feature)] }],
+        },
+        calls
+      )
     );
     expect(pages.branchPages[0]?.branches.map((branch) => branch.name)).toEqual(
       ["main"]
     );
-    expect(calls).toBe(6);
+    // Three reads of a project, a branch page, a merge request page, and
+    // two counts each.
+    expect(calls).toHaveLength(15);
   });
 
   test("refuses a listing that never settles", () => {
-    let calls = 0;
+    const reads = [1, 2, 3, 4].map((iid) => ({
+      mergeRequests: [
+        mergeRequestRow(iid, "main", "opened", SHA.feature, "next"),
+      ],
+    }));
     expect(() =>
       fetchGitLabRemoteInventory(
         options,
-        listing(() => {
-          calls += 1;
-          return {
-            branches: [main],
-            requests: [
-              {
-                iid: calls,
-                sha: SHA.feature,
-                source_branch: "main",
-                source_project_id: 1,
-                state: "opened",
-                target_branch: "next",
-                target_project_id: 1,
-              },
-            ],
-          };
-        })
+        fakeGet({ branches: [main], mergeRequests: [], reads })
       )
     ).toThrow("changed between every one of 4 reads");
   });
@@ -851,74 +821,143 @@ describe("remote inventory through the CLI and a loop", () => {
     expect(readFileSync(pages, "utf8")).toBe(original);
   });
 
+  test("glab's exit status must agree with GitLab's answer; only a 404 passes at exit 1", () => {
+    const fixture = createTestRepository();
+    repositories.push(fixture);
+    // A glab that prints valid 200 answers while exiting 1 on every call.
+    const fake = installFakeGlab(fixture.base, {
+      branches: [branchRow("main", SHA.target, true)],
+      exitCode: 1,
+      mergeRequests: [],
+    });
+    expect(() =>
+      fetchGitLabRemoteInventory({
+        glab: fake.glab,
+        hostname: "gitlab.com",
+        output: join(fixture.base, "pages.json"),
+        project: "group/project",
+        targetBranch: "main",
+      })
+    ).toThrow("GitLab answered 200, and glab exited 1");
+    expect(fake.calls()).toHaveLength(1);
+    // A branch-absence 404 that glab reports as a success is not trusted.
+    fake.update({
+      branches: [branchRow("main", SHA.target, true)],
+      exitCode: 0,
+      mergeRequests: [],
+    });
+    expect(() =>
+      fetchGitLabRemoteInventory({
+        confirmAbsent: ["gone"],
+        glab: fake.glab,
+        hostname: "gitlab.com",
+        output: join(fixture.base, "pages.json"),
+        project: "group/project",
+        targetBranch: "main",
+      })
+    ).toThrow("GitLab answered 404, and glab exited 0");
+  });
+
+  test("23d. the standalone fetcher names its host: --hostname is required, and every call passes it", () => {
+    const fixture = createTestRepository();
+    repositories.push(fixture);
+    // Run from a self-managed GitLab's checkout, whose host glab would
+    // otherwise pick for itself.
+    git(fixture.root, [
+      "remote",
+      "add",
+      "origin",
+      "git@gitlab.example.com:group/project.git",
+    ]);
+    const fake = installFakeGlab(fixture.base, {
+      branches: [branchRow("main", SHA.target, true)],
+      mergeRequests: [],
+    });
+    const adapter = fileURLToPath(
+      new URL(
+        "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts",
+        import.meta.url
+      )
+    );
+    const output = join(fixture.base, "pages.json");
+    const fetchFrom = (extra: string[]) =>
+      spawnSync(
+        [
+          process.execPath,
+          adapter,
+          "--project",
+          "group/project",
+          "--target-branch",
+          "main",
+          "--output",
+          output,
+          ...extra,
+        ],
+        {
+          cwd: fixture.root,
+          env: { ...process.env, PATH: `${fake.bin}:${process.env.PATH}` },
+          stderr: "pipe",
+          stdout: "pipe",
+        }
+      );
+    const missing = fetchFrom([]);
+    expect(missing.exitCode).toBe(2);
+    expect(new TextDecoder().decode(missing.stderr)).toContain(
+      "--hostname is required"
+    );
+    expect(fake.calls()).toEqual([]);
+    const named = fetchFrom(["--hostname", "gitlab.com"]);
+    expect(new TextDecoder().decode(named.stderr)).toBe("");
+    expect(named.exitCode).toBe(0);
+    expect(fake.calls().length).toBeGreaterThan(0);
+    for (const call of fake.calls()) {
+      expect(call.host).toBe("gitlab.com");
+      expect(call.args.slice(0, 3)).toEqual([
+        "api",
+        "--hostname",
+        "gitlab.com",
+      ]);
+    }
+    // The pages record the host, which finalize checks against the
+    // target remote's own before it uses them.
+    expect(JSON.parse(readFileSync(output, "utf8")).hostname).toBe(
+      "gitlab.com"
+    );
+    const invalid = fetchFrom(["--hostname", "-x"]);
+    expect(invalid.exitCode).toBe(2);
+    expect(new TextDecoder().decode(invalid.stderr)).toContain(
+      "is not a GitLab host name"
+    );
+  });
+
   test("the GitLab fetcher pages read-only API calls into valid pages", () => {
     const fixture = createTestRepository();
     repositories.push(fixture);
-    const fakeBin = join(fixture.base, "bin");
-    const served = join(fixture.base, "served");
-    mkdirSync(served);
-    mkdirSync(fakeBin);
-    const branches = Array.from({ length: 100 }, (_, index) => ({
-      commit: { id: index.toString(16).padStart(40, "0") },
-      name: `branch-${String(index).padStart(3, "0")}`,
-      protected: false,
-    }));
-    writeFixture(served, "branches-1.json", JSON.stringify(branches));
-    writeFixture(
-      served,
-      "branches-2.json",
-      JSON.stringify([
-        { commit: { id: SHA.target }, name: "main", protected: true },
-      ])
-    );
-    writeFixture(
-      served,
-      "merge-requests-1.json",
-      JSON.stringify([
+    const branches = [
+      ...Array.from({ length: 100 }, (_, index) =>
+        branchRow(
+          `branch-${String(index).padStart(3, "0")}`,
+          index.toString(16).padStart(40, "0")
+        )
+      ),
+      branchRow("main", SHA.target, true),
+    ];
+    const fake = installFakeGlab(fixture.base, {
+      branches,
+      mergeRequests: [
+        mergeRequestRow(5, "branch-001", "locked", SHA.feature),
         {
-          iid: 5,
-          sha: SHA.feature,
-          source_branch: "branch-001",
-          source_project_id: 7,
-          state: "locked",
-          target_branch: "main",
-          target_project_id: 7,
+          ...mergeRequestRow(8, "branch-002", "closed", null),
+          target_branch: undefined,
         },
-        {
-          iid: 8,
-          sha: null,
-          source_branch: "branch-002",
-          source_project_id: 7,
-          state: "closed",
-          target_project_id: 7,
-        },
-        {
-          iid: 9,
-          source_branch: "branch-003",
-          source_project_id: 7,
-          state: "merged",
-          target_project_id: 7,
-        },
-        {
-          iid: 6,
-          sha: SHA.merged,
-          source_branch: "main",
-          source_project_id: 99,
-          state: "opened",
-          target_branch: "branch-004",
-          target_project_id: 7,
-        },
-      ])
-    );
-    const calls = join(fixture.base, "calls.log");
-    writeFixture(
-      fakeBin,
-      "glab",
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\nfor arg; do endpoint=$arg; done\npage=$(printf '%s' "$endpoint" | sed -n 's/.*[?&]page=\\([0-9]*\\).*/\\1/p')\ncase "$endpoint" in\n  *repository/branches*) cat '${served}'/branches-$page.json ;;\n  *merge_requests*) cat '${served}'/merge-requests-$page.json ;;\n  *) exit 1 ;;\nesac\n`
-    );
-    chmodSync(join(fakeBin, "glab"), 0o755);
+        mergeRequestRow(9, "branch-003", "merged", null),
+        // A fork's open merge request into branch-004.
+        mergeRequestRow(6, "main", "opened", SHA.merged, "branch-004", 99),
+      ],
+    });
     const pages = fetchGitLabRemoteInventory({
-      glab: join(fakeBin, "glab"),
+      glab: fake.glab,
+      hostname: "gitlab.com",
       output: join(fixture.base, "pages.json"),
       project: "group/project",
       rawDirectory: join(fixture.base, "raw"),
@@ -927,6 +966,9 @@ describe("remote inventory through the CLI and a loop", () => {
     expect(pages.branchPages.map((page) => page.cursorOut)).toEqual([
       "2",
       null,
+    ]);
+    expect(pages.branchPages.map((page) => page.rawItemCount)).toEqual([
+      100, 1,
     ]);
     expect(pages.branchPages[0]?.responseDigest).toBe(
       createHash("sha256")
@@ -941,7 +983,7 @@ describe("remote inventory through the CLI and a loop", () => {
         sourceBranch: "branch-001",
         state: "open",
       },
-      // A null or missing sha stays null rather than becoming a guess.
+      // A null sha stays null rather than becoming a guess.
       {
         headRevision: null,
         objectId: "8",
@@ -955,21 +997,47 @@ describe("remote inventory through the CLI and a loop", () => {
         state: "merged",
       },
     ]);
-    // Every open merge request names its target, a fork's included.
+    // Every open merge request names its target, a fork's included, and
+    // the fork's row is named among the set-aside rows.
     expect(pages.proposalPages[0]?.openProposalTargets).toEqual([
       { objectId: "5", targetBranch: "main" },
       { objectId: "6", targetBranch: "branch-004" },
     ]);
+    expect(pages.proposalPages[0]?.setAside).toEqual([
+      { objectId: "6", reason: "fork", state: "open" },
+    ]);
+    expect(pages.listing).toEqual({
+      branches: { advertisedTotal: 101 },
+      perPage: 100,
+      projectId: 7,
+      proposals: { advertisedTotal: 4, openCount: 2 },
+    });
     expect(buildRemoteInventory(pages).summary).toMatchObject({
       branches: 101,
       proposals: 3,
     });
-    const log = readFileSync(calls, "utf8").trim().split("\n");
-    // Two full reads that normalize identically.
-    expect(log).toHaveLength(6);
-    for (const line of log) {
-      expect(line.startsWith("api projects/group%2Fproject/")).toBe(true);
-      expect(line).not.toContain("-X");
+    const log = fake.calls().map((call) => call.args);
+    // Two full reads: the project, two branch pages, one merge request page,
+    // and the two open counts.
+    expect(log).toHaveLength(12);
+    for (const args of log) {
+      expect(args.slice(0, 4)).toEqual([
+        "api",
+        "--hostname",
+        "gitlab.com",
+        "--include",
+      ]);
+      expect(args.at(-1)?.startsWith("projects/group%2Fproject")).toBe(true);
+      for (const forbidden of [
+        "-X",
+        "--method",
+        "-f",
+        "-F",
+        "--input",
+        "--paginate",
+      ]) {
+        expect(args).not.toContain(forbidden);
+      }
     }
   });
 });

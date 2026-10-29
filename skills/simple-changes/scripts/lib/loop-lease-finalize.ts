@@ -1,5 +1,6 @@
 import { existsSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AuthoringSidecar } from "./authoring.ts";
 import {
   deleteTargetContainedBranches,
@@ -17,7 +18,10 @@ import {
   DELIVERY_UNVERIFIED_BLOCKER,
   FINALIZE_INCOMPLETE_GUARD,
   type FinalizationNextStep,
+  finalizationBlockerKind,
   finalizationNextStep,
+  remoteAttemptSentence,
+  remoteReconciliationNextStep,
 } from "./finalization-next-step.ts";
 import {
   type FinalizationOutcomeRecording,
@@ -40,8 +44,10 @@ import {
   currentTargetRevision,
   effectiveShipmentScopeFrozenAt,
   forgetLeaseSession,
+  gitLabRemoteForTargetRef,
   loopLeasePath,
   loopManifestDigest,
+  MISSING_REMOTE_RECONCILIATION_BLOCKER,
   matchingOverride,
   matchingRemovalDisposition,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
@@ -70,8 +76,16 @@ import {
 import {
   assertCurrentRemoteBranchReconciliation,
   type ExpiredExternalDeletionPins,
-  pruneExpiredExternalDeletionPins,
+  type ExpiredRemoteBranchRecords,
+  type FinalRemoteInventory,
+  pruneExpiredRemoteBranchEvidence,
+  type RemoteReconciliationAttempt,
+  type RemoteReconciliationFailure,
+  type RemoteReconciliationSkip,
+  type RemoteReconciliationSummary,
+  reconcileRemoteBranchesAtFinalize,
   recordedOpenProposalTargets,
+  recordedOrphanedProposals,
 } from "./loop-lease-remote.ts";
 import {
   preservedSourceHandoffIssue,
@@ -81,6 +95,7 @@ import {
   worktreeSourceEntry,
 } from "./loop-lease-shipment.ts";
 import {
+  commandWord,
   completedReleaseMatches,
   isUnmutatedScopelessRun,
   liveClaimFor,
@@ -111,6 +126,11 @@ import {
   type RemoteBranchCleanupReport,
   remoteBranchCleanupReport,
 } from "./remote-branch-prune.ts";
+import { remoteBranchReconciliationDigest } from "./remote-branch-reconciliation.ts";
+import {
+  type GitLabRemoteIdentity,
+  UNSUPPORTED_GITLAB_REMOTE,
+} from "./remote-inventory.ts";
 import {
   type ReviewAttemptsReport,
   reviewAttemptsForFinalization,
@@ -2412,6 +2432,11 @@ export interface LoopFinalizationResult {
    * removed once their retention passed. Not persisted in the receipt.
    */
   expiredExternalDeletionPins?: ExpiredExternalDeletionPins;
+  /**
+   * Per-receipt records of earlier runs that expired with their pins.
+   * Not persisted in the receipt.
+   */
+  expiredExternalDeletionRecords?: ExpiredRemoteBranchRecords;
   lease: LoopLease | null;
   outcome: "completed" | "relinquished" | "closed-without-mutation";
   receipt: LoopFinalizationReceipt;
@@ -2478,12 +2503,43 @@ export interface LoopFinalizationReceipt {
    * error makes `cleanupStatus` pending; none of them blocks closing.
    */
   remoteBranches?: RemoteBranchCleanupReport;
+  /**
+   * What finalize did about the final remote-branch reconciliation: read
+   * GitLab and recorded it, found it unchanged, kept a newer or a still
+   * valid one after a failure, skipped it, or failed. Absent when finalize
+   * was given nothing to reconcile with, and on an untouched Ship run, whose
+   * close comes before this step and keeps the older receipt shape.
+   */
+  remoteReconciliation?: FinalizationRemoteReconciliation;
   /** Review attempts recorded during the run, per proposal, when a ledger exists. */
   reviewAttempts?: ReviewAttemptsReport;
   runId: string;
   schemaVersion: 1;
   shipmentStatus: "closed" | "open" | "unstarted";
   targetRevision: string | null;
+}
+
+export interface FinalizationRemoteReconciliation {
+  failure?: RemoteReconciliationFailure;
+  /** Only with `failure`: the step that fits whether the run closed. */
+  next?: { command: string | null; summary: string };
+  observedAt?: string;
+  /** The digest of the receipt the lease holds after this step. */
+  receiptDigest?: string;
+  result:
+    | "recorded"
+    | "unchanged"
+    | "kept-newer"
+    | "kept-after-failure"
+    | "skipped"
+    | "failed";
+  skippedBecause?: RemoteReconciliationSkip;
+  source: "fetched" | "supplied" | "none";
+  /**
+   * Only for `recorded` and `unchanged`: an older or refused snapshot's
+   * proposals are never shown as instructions.
+   */
+  summary?: RemoteReconciliationSummary;
 }
 
 // Whether a held source still has exactly what its hold recorded.
@@ -2546,7 +2602,8 @@ const heldUnitsField = (
  */
 const remoteBranchesField = (
   lease: LoopLease,
-  inventory: RepositoryInventory
+  inventory: RepositoryInventory,
+  runCloses: boolean
 ): Pick<LoopFinalizationReceipt, "remoteBranches"> => {
   const receipt = lease.remoteBranchReconciliation;
   if (!receipt) {
@@ -2560,7 +2617,10 @@ const remoteBranchesField = (
         ).claims,
         inventory,
         openTargets: recordedOpenProposalTargets(lease),
+        orphaned: recordedOrphanedProposals(lease),
         receipt,
+        retentionDays: archiveRetentionPolicy(inventory.policy.value).days,
+        runCloses,
         runId: lease.runId,
       }),
     };
@@ -2981,49 +3041,195 @@ const followUpFields = (
   };
 };
 
-const finalizationDecision = (
-  lease: LoopLease,
-  finalInventory: RepositoryInventory,
-  cleanup: FinalizationCleanupResult,
-  reason: string,
-  awaitingUser: string[] | null = null,
-  outcomeRecording: FinalizationOutcomeRecording | null = null
-): {
-  blockers: string[];
+interface ClosureVerification {
+  scopedCompletion: boolean;
+  strictVerification: LoopVerification;
   verification: LoopVerification;
-  receipt: LoopFinalizationReceipt;
-} => {
+  verifiedDelivery: boolean;
+}
+
+/**
+ * The verification a run closes under: the strict manifest check, relaxed
+ * by `shipmentFinalizationVerification` only for a verified delivery or a
+ * run that held every unit (`scopedCompletion`). The decision and finalize's
+ * own remote reconciliation (decision 8) both judge the run with this one
+ * computation.
+ */
+const closureVerification = (
+  lease: LoopLease,
+  finalInventory: RepositoryInventory
+): ClosureVerification => {
   const strictVerification = verificationAgainst(lease, finalInventory);
   let verifiedDelivery = false;
   try {
     verifiedDelivery = hasVerifiedDelivery(lease, finalInventory);
   } catch {
-    // The ordinary blockers below report unresolved target evidence.
+    // The ordinary blockers report unresolved target evidence.
   }
   let heldOnly = false;
   if (!verifiedDelivery) {
     try {
       heldOnly = allHeldCompletion(lease, finalInventory);
     } catch {
-      // The ordinary blockers below report unresolved target evidence.
+      // The ordinary blockers report unresolved target evidence.
     }
   }
   // A run that held every unit closes like a scoped delivery, with its held
   // work preserved in place, but never reports verified delivery. Verified
   // delivery already proves any primary clean or unchanged.
   const scopedCompletion = heldOnly || verifiedDelivery;
-  const verification = shipmentFinalizationVerification(
-    lease,
-    finalInventory,
+  return {
+    scopedCompletion,
     strictVerification,
-    scopedCompletion
+    verification: shipmentFinalizationVerification(
+      lease,
+      finalInventory,
+      strictVerification,
+      scopedCompletion
+    ),
+    verifiedDelivery,
+  };
+};
+
+const SKILL_DIRECTORY = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../.."
+);
+
+// Appends why finalize could not refresh the reconciliation to the gate's
+// line for a missing or stale receipt, so the next step can name it.
+const withRemoteAttempt = (
+  blockers: string[],
+  failure: RemoteReconciliationFailure | undefined
+): string[] => {
+  if (!failure) {
+    return blockers;
+  }
+  return blockers.map((blocker) =>
+    blocker.startsWith(MISSING_REMOTE_RECONCILIATION_BLOCKER) ||
+    blocker.startsWith(
+      "Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt"
+    )
+      ? `${blocker} ${remoteAttemptSentence(failure.kind, failure.detail)}`
+      : blocker
   );
-  const blockers = loopCompletionBlockers(
-    lease,
-    finalInventory,
+};
+
+/**
+ * Resolves finalize's reconciliation attempt once the lifecycle is known:
+ * a failed refresh is `kept-after-failure` when no blocker is a remote
+ * reconciliation kind, and `failed` otherwise. The next step leads back to
+ * finalize for a run that stays open, and names what will refresh it for a
+ * run that closed.
+ */
+const remoteReconciliationField = (
+  attempt: RemoteReconciliationAttempt | null,
+  closed: boolean,
+  blockers: readonly string[],
+  lease: LoopLease
+): Pick<LoopFinalizationReceipt, "remoteReconciliation"> => {
+  if (!attempt) {
+    return {};
+  }
+  const { failure, result: attempted, ...rest } = attempt;
+  const receiptDigest = lease.remoteBranchReconciliation
+    ? remoteBranchReconciliationDigest(lease.remoteBranchReconciliation)
+    : undefined;
+  const base = {
+    ...rest,
+    ...(receiptDigest ? { receiptDigest } : {}),
+  };
+  if (!failure) {
+    return {
+      remoteReconciliation: {
+        ...base,
+        result: attempted as Exclude<typeof attempted, "attempted">,
+      },
+    };
+  }
+  const result = blockers.some((blocker) =>
+    finalizationBlockerKind(blocker).startsWith("remote-reconciliation-")
+  )
+    ? "failed"
+    : "kept-after-failure";
+  return {
+    remoteReconciliation: {
+      ...base,
+      failure,
+      next: closed
+        ? closedRunRemoteNext(lease, failure)
+        : remoteReconciliationNextStep(lease, failure),
+      result,
+    },
+  };
+};
+
+// For a run that closed, nothing is resumed: a later GitLab run refreshes
+// the reconciliation, or a Reconcile run does now. The command names the
+// endpoint automatic reconciliation reads, and no command is given when the
+// target remote names none, since a host filled in by hand could be another
+// endpoint's.
+const closedRunRemoteNext = (
+  lease: LoopLease,
+  failure: RemoteReconciliationFailure
+): { command: string | null; summary: string } => {
+  let target: GitLabRemoteIdentity | { failure: string };
+  let branch: string | null = null;
+  try {
+    target = gitLabRemoteForTargetRef(lease.primaryCheckout, lease.targetRef);
+    branch = targetBranchForRef(lease.primaryCheckout, lease.targetRef);
+  } catch (error) {
+    target = {
+      failure: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const closedPrefix = `The run closed. Finalize could not refresh the remote-branch reconciliation (${failure.detail}), so cleanup stays pending on the receipt recorded at ${lease.remoteBranchReconciliation?.observedAt ?? "an earlier time"}. Nothing needs resuming:`;
+  if (
+    "failure" in target &&
+    `${failure.detail} ${target.failure}`.includes(UNSUPPORTED_GITLAB_REMOTE)
+  ) {
+    return {
+      command: null,
+      summary: `${closedPrefix} automatic reconciliation reads nothing for this remote until it has one supported URL. Until then, a run records its reconciliation with \`loop reconcile-remote-branches --receipt\` and finalizes with \`--no-remote-fetch\`.`,
+    };
+  }
+  return {
+    command:
+      "failure" in target
+        ? null
+        : `bun ${commandWord(resolve(SKILL_DIRECTORY, "scripts/adapters/gitlab-remote-inventory.ts"))} --hostname ${commandWord(target.hostname)} --project ${commandWord(target.project)} --target-branch ${branch ? commandWord(branch) : "<branch>"} --output <opening-pages.json>`,
+    summary: `${closedPrefix} the next Ship, Integrate, or Reconcile run on this repository records a fresh reconciliation when it finalizes. To check sooner, fetch an opening inventory and start a Reconcile run: \`remote-inventory build\`, then \`loop start --mode reconcile --opening-remote-inventory <file>\`.`,
+  };
+};
+
+const finalizationDecision = (
+  lease: LoopLease,
+  finalInventory: RepositoryInventory,
+  cleanup: FinalizationCleanupResult,
+  reason: string,
+  awaitingUser: string[] | null = null,
+  outcomeRecording: FinalizationOutcomeRecording | null = null,
+  remoteAttempt: RemoteReconciliationAttempt | null = null
+): {
+  blockers: string[];
+  verification: LoopVerification;
+  receipt: LoopFinalizationReceipt;
+} => {
+  const {
+    scopedCompletion,
+    strictVerification,
     verification,
-    cleanup.errors,
-    scopedCompletion
+    verifiedDelivery,
+  } = closureVerification(lease, finalInventory);
+  const blockers = withRemoteAttempt(
+    loopCompletionBlockers(
+      lease,
+      finalInventory,
+      verification,
+      cleanup.errors,
+      scopedCompletion
+    ),
+    remoteAttempt?.failure
   );
   if (
     lease.shipmentOutcome?.receipt.units.some(
@@ -3053,7 +3259,13 @@ const finalizationDecision = (
           controllerStatus: "relinquished",
           shipmentStatus: "open",
         };
-  const remoteBranches = remoteBranchesField(lease, finalInventory);
+  const remoteBranches = remoteBranchesField(
+    lease,
+    finalInventory,
+    blockers.length === 0
+  );
+  const report = remoteBranches.remoteBranches;
+  // A failed refresh keeps cleanup pending even on a receipt kept valid.
   const cleanupPending =
     loopCompletionBlockers(
       lease,
@@ -3061,9 +3273,12 @@ const finalizationDecision = (
       strictVerification,
       cleanup.errors
     ).length > 0 ||
-    (remoteBranches.remoteBranches?.pending.length ?? 0) > 0 ||
-    (remoteBranches.remoteBranches?.deletedExternally?.length ?? 0) > 0 ||
-    (remoteBranches.remoteBranches?.errors.length ?? 0) > 0;
+    (report?.pending.length ?? 0) > 0 ||
+    (report?.deletedExternally?.length ?? 0) > 0 ||
+    (report?.deletedWithOpenProposal?.length ?? 0) > 0 ||
+    (report?.branchlessProposals?.length ?? 0) > 0 ||
+    (report?.errors.length ?? 0) > 0 ||
+    remoteAttempt?.failure !== undefined;
   const now = new Date().toISOString();
   // Skill repositories: delivery is verified only with the release install.
   const releaseInstall = releaseInstallDelivery(
@@ -3096,6 +3311,12 @@ const finalizationDecision = (
     reason,
     ...releaseInstall.field,
     ...remoteBranches,
+    ...remoteReconciliationField(
+      remoteAttempt,
+      blockers.length === 0,
+      blockers,
+      lease
+    ),
     ...reviewAttemptsField(lease),
     runId: lease.runId,
     schemaVersion: 1,
@@ -3257,7 +3478,8 @@ const finalizeOwnedLoop = (
   inventory: RepositoryInventory,
   reason: string,
   awaitingUser: string[] | null,
-  authoringRequest: AuthoringSidecar | undefined
+  authoringRequest: AuthoringSidecar | undefined,
+  remoteInventory: FinalRemoteInventory | undefined
 ): LoopFinalizationResult => {
   let lease = reconcileAbsentRetainedWorktrees(openingLease, inventory);
   lease = reconcilePrimarySynchronization(lease, inventory);
@@ -3293,13 +3515,27 @@ const finalizeOwnedLoop = (
         );
   ({ lease } = automaticCleanup);
   const finalInventory = captureInventory(repositoryPath);
+  // The final reconciliation binds the final target, so it comes last,
+  // before the decision judges the run with it. Recording changes neither
+  // worktrees nor the manifest.
+  let remoteAttempt: RemoteReconciliationAttempt | null = null;
+  if (remoteInventory) {
+    ({ attempt: remoteAttempt, lease } = reconcileRemoteBranchesAtFinalize(
+      lease,
+      finalInventory,
+      remoteInventory,
+      closureVerification(lease, finalInventory).verification,
+      awaitingUser !== null
+    ));
+  }
   const { blockers, verification, receipt } = finalizationDecision(
     lease,
     finalInventory,
     automaticCleanup.cleanup,
     reason,
     awaitingUser,
-    proven.recording
+    proven.recording,
+    remoteAttempt
   );
   const now = receipt.finalizedAt;
   if (blockers.length === 0 && targetDeliveryVerified(receipt)) {
@@ -3394,6 +3630,11 @@ export interface LoopFinalizationOptions {
    * without mutation), never when it pauses or relinquishes.
    */
   onClosed?: () => void;
+  /**
+   * The final remote inventory the CLI layer read before any lock, or why
+   * it has none. Without it finalize records no reconciliation, as 0.33.0.
+   */
+  remoteInventory?: FinalRemoteInventory;
 }
 
 const MAX_AWAITING_USER_QUESTIONS = 10;
@@ -3429,7 +3670,8 @@ const finalizeRun = (
   inventory: RepositoryInventory,
   reason: string,
   awaitingUser: string[] | null,
-  authoringRequest: AuthoringSidecar | undefined
+  authoringRequest: AuthoringSidecar | undefined,
+  remoteInventory: FinalRemoteInventory | undefined
 ): LoopFinalizationResult => {
   const untouched = finalizeUnmutatedRun(
     lease,
@@ -3447,7 +3689,8 @@ const finalizeRun = (
       inventory,
       reason,
       awaitingUser,
-      authoringRequest
+      authoringRequest,
+      remoteInventory
     );
   } catch (error) {
     return relinquishAfterFinalizationError(lease, error, awaitingUser);
@@ -3487,6 +3730,53 @@ const pruneArchivesAtFinalize = (
   }
 };
 
+/**
+ * Pins and records of earlier runs that expired, as result fields: each is
+ * present only when it removed something or reported an error. A note on
+ * the retention policy goes with the records.
+ */
+export const expiredEvidenceFields = (
+  repositoryPath: string,
+  commonGitDirectory: string,
+  runId: string,
+  inventory: Pick<RepositoryInventory, "policy">
+): Pick<
+  LoopFinalizationResult,
+  "expiredExternalDeletionPins" | "expiredExternalDeletionRecords"
+> => {
+  let expired: ReturnType<typeof pruneExpiredRemoteBranchEvidence>;
+  try {
+    expired = pruneExpiredRemoteBranchEvidence(
+      repositoryPath,
+      commonGitDirectory,
+      runId,
+      archiveRetentionPolicy(inventory.policy.value)
+    );
+  } catch (error) {
+    // A failure is a note and never undoes a close.
+    return {
+      expiredExternalDeletionRecords: {
+        errors: [
+          `Expired remote-branch evidence was not pruned: ${error instanceof Error ? error.message : String(error)}`,
+        ],
+        removed: [],
+      },
+    };
+  }
+  const records = {
+    errors: [...expired.notes, ...expired.records.errors],
+    removed: expired.records.removed,
+  };
+  return {
+    ...(expired.pins.removed.length > 0 || expired.pins.errors.length > 0
+      ? { expiredExternalDeletionPins: expired.pins }
+      : {}),
+    ...(records.removed.length > 0 || records.errors.length > 0
+      ? { expiredExternalDeletionRecords: records }
+      : {}),
+  };
+};
+
 export const finalizeLoop = (
   repositoryPath: string,
   runId: string,
@@ -3523,7 +3813,8 @@ export const finalizeLoop = (
             inventory,
             reason,
             awaitingUser,
-            options.authoringRequest
+            options.authoringRequest,
+            options.remoteInventory
           );
           if (result.outcome !== "relinquished") {
             options.onClosed?.();
@@ -3535,16 +3826,15 @@ export const finalizeLoop = (
           // not over, so its archives and pins wait. Pins kept for branches
           // deleted outside earlier runs clean themselves up once their
           // retention passes.
-          const expired = pruneExpiredExternalDeletionPins(
-            repositoryPath,
-            lease.runId
-          );
           return {
             ...result,
             archivePruning: pruneArchivesAtFinalize(inventory),
-            ...(expired.removed.length > 0 || expired.errors.length > 0
-              ? { expiredExternalDeletionPins: expired }
-              : {}),
+            ...expiredEvidenceFields(
+              repositoryPath,
+              lease.commonGitDirectory,
+              lease.runId,
+              inventory
+            ),
           };
         }
       )
@@ -3553,6 +3843,8 @@ export const finalizeLoop = (
 
 export interface LoopEndResult extends LoopVerification {
   closedWithoutMutation?: LoopUnmutatedClose;
+  expiredExternalDeletionPins?: ExpiredExternalDeletionPins;
+  expiredExternalDeletionRecords?: ExpiredRemoteBranchRecords;
 }
 
 export const endLoop = (
@@ -3591,7 +3883,17 @@ export const endLoop = (
             "loop end"
           );
           onClosed?.();
-          return { ...verification, closedWithoutMutation };
+          // Expiry follows every close, this early one included.
+          return {
+            ...verification,
+            closedWithoutMutation,
+            ...expiredEvidenceFields(
+              repositoryPath,
+              lease.commonGitDirectory,
+              lease.runId,
+              inventory
+            ),
+          };
         }
         const blockers = loopCompletionBlockers(lease, inventory, verification);
         if (blockers.length > 0) {
@@ -3604,7 +3906,15 @@ export const endLoop = (
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
         removeIdentityBaselines(lease);
         onClosed?.();
-        return verification;
+        return {
+          ...verification,
+          ...expiredEvidenceFields(
+            repositoryPath,
+            lease.commonGitDirectory,
+            lease.runId,
+            inventory
+          ),
+        };
       }
     )
   );

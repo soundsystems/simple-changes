@@ -42,26 +42,100 @@ reconciliation receipt. The receipt's `project`, `targetBranch`, and
 [`remote-inventory build`](../cleanup-and-completion.md#build-the-receipts-from-provider-pages).
 It pages through every project branch and every open, merged, and closed merge
 request with read-only `glab api` GET calls (100 per page, merge requests
-oldest first so one opened mid-listing lands on a later page). Offset paging
-can skip or repeat an item while the listing changes, so it reads the whole
-listing until two consecutive reads agree, refuses when four never do, and
-writes the normalized pages the builder reads:
+oldest first so one opened mid-listing lands on a later page), and writes the
+normalized pages the builder reads:
 
 ```sh
 bun skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts \
-  --project group/project --target-branch main \
+  --hostname gitlab.com --project group/project --target-branch main \
   --raw-dir "$WORK_DIR/opening-raw" --output "$WORK_DIR/opening-pages.json"
 ```
 
-`--project` is the project path from the target remote URL, not a local path or
-numeric ID. `--raw-dir` keeps each raw page; its `responseDigest` is the SHA-256
-of those saved bytes. A `locked` merge request counts as open, which preserves
-its branch, and merge requests from forks are left out because their source
-branches belong to the fork. Each proposal page also lists
-`openProposalTargets`, every open merge request on that page with its
-`target_branch`, forks included, because a fork's merge request still targets
-this project's branch. The builder never proposes deleting a branch an open
-merge request targets. Pass `--hostname` for a self-managed instance.
+`--hostname` and `--project` are the host and project path from the target
+remote URL, gitlab.com included, not a local path or numeric ID. `--hostname`
+is required, so glab never picks a host from the directory it runs in or from
+`GITLAB_HOST`, and the pages record it as `hostname`. `--raw-dir` keeps each
+raw body; its `responseDigest` is the SHA-256 of those saved bytes.
+`--opening-remote-inventory FILE` also confirms each opening branch the
+listing lacks. `loop finalize` and `loop reconcile-remote-branches --fetch`
+run the same fetcher in-process, before any loop lock, with glab in the
+target's own checkout.
+
+### Remotes finalize reads
+
+Finalize and `--fetch` read GitLab only for a target remote with one
+endpoint. That remote is the one the target ref tracks, else the only GitLab
+remote. It
+must have exactly one `url`, and the URL Git fetches from (`git remote
+get-url`, after any `insteadOf` rewrite) must have one of these shapes, with
+or without `.git`:
+
+- `https://HOST/GROUP/PROJECT`, with no port or `:443`, and no user or
+  credentials;
+- `git@HOST:GROUP/PROJECT`;
+- `ssh://git@HOST/GROUP/PROJECT`, with no port or `:22`.
+
+Every call names that host and project. Pages, supplied ones included, are
+used only when their `hostname` and `project` are the same. A `pushurl` does
+not matter, because nothing here pushes, so keep extra push destinations
+there rather than as a second `url`.
+
+Any other remote gets no automatic call. That includes a second `url` in
+either order, another port, credentials or another user in the URL, and
+another scheme. They record `provider-unavailable` naming the shape,
+and a receipt still binds the project of the URL Git fetches from. Either
+give the remote one supported URL (an `insteadOf` rewrite counts), or record
+each run's reconciliation by hand: build the receipt from pages read from
+that remote's own endpoint, record it with `loop reconcile-remote-branches
+--receipt`, and finalize with `--no-remote-fetch`. The standalone fetcher
+cannot name a port, so for an https URL with one, fetch those pages another
+way.
+
+Every call is `glab api --hostname H --include ENDPOINT`, a GET from a fixed
+argument array, with stdin closed, a 30-second limit, and a 180-second
+deadline for the whole fetch. glab gets the user's environment without the
+variables that would choose a host, an API host, a project, or another
+checkout (`GITLAB_HOST`, `GL_HOST`, `GITLAB_URI`, `GITLAB_API_HOST`,
+`GITLAB_REPO`, `REMOTE_ALIAS`, `GIT_REMOTE_URL_VAR`, `GIT_DIR`, and Git's other
+redirecting variables); its credentials stay the user's. glab's stderr and any
+failing body are redacted before they reach a message or receipt. Completeness
+comes from GitLab's own counts, not from page length:
+
+- **Each read** starts with `GET projects/<project>` for the project's own
+  ID, then lists every branch and every merge request, then asks GitLab to
+  count the `opened` and `locked` merge requests (both, since a double count
+  can only refuse). Two consecutive reads must pass every check and agree, and
+  four reads that never do refuse.
+- **Pages** must carry `X-Page`, `X-Per-Page`, `X-Prev-Page`, and
+  `X-Next-Page` once each, and a page with a next page has exactly 100 rows.
+  `X-Total` and `X-Total-Pages`, on every page or none, must add up to the
+  rows returned. GitLab leaves them out over 10,000 items: a branch listing
+  without them is refused, and a merge request listing without them is
+  accepted only when the open count matches.
+- **Raw rows** are checked before anything filters or counts them. A branch
+  needs a name, a full commit ID, and a boolean `protected`. Every merge
+  request needs a positive integer `iid`, a known `state`, `target_project_id`
+  equal to the project's ID, and `source_project_id` as a positive integer or
+  `null`; an open one needs `target_branch`, and a same-project one needs
+  `source_branch` and `sha` (a full head or `null`). A row that fails refuses
+  the fetch at once, naming the merge request or branch and the field.
+- **Set-aside rows.** A merge request from a fork, or whose source project
+  GitLab deleted (`source_project_id: null`), is named under `setAside` and
+  left out of `proposals`, because its source branch is not this project's.
+  Every open one still lists its `target_branch` under `openProposalTargets`,
+  so the branch it targets is never proposed for deletion. A `locked` merge
+  request counts as open.
+- **Absence checks.** Each open merge request source and target, and each
+  requested opening branch, that the listing lacks is read directly. Its name
+  must pass `git check-ref-format`, and is encoded as one path segment with
+  every `.` as `%2E`. Only GitLab's `404 Branch Not Found` confirms it gone;
+  `200` means the listing skipped it, and anything else refuses.
+
+The fetcher never reads a merge request head ref
+(`refs/merge-requests/<iid>/head`). GitLab moves that ref with the merge
+request's head and deletes it 14 days after the merge request merges or
+closes, so the report names one only as a route to check against an exact
+head, never as kept.
 
 ## Gate merges on hosted CI
 

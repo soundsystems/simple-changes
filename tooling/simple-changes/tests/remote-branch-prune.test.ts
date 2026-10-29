@@ -1025,7 +1025,9 @@ describe("branches deleted outside the run", () => {
       pinRef: null,
     });
     expect(items[0]?.pinExpiresAt).toBeUndefined();
-    expect(items[0]?.note).toContain("not present locally, so nothing pins it");
+    expect(items[0]?.note).toContain(
+      "is not in this clone, so nothing pins it"
+    );
     expect(
       renderRemoteBranchCleanup(finalized.receipt.remoteBranches)
     ).toContain(

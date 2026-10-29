@@ -43,6 +43,7 @@ export const SCHEMA_NAMES = [
   "replacement-lineage-removal",
   "replacement-lineage-instances",
   "remote-branch-external-deletions",
+  "remote-branch-orphaned-proposals",
   "remote-inventory-pages",
   "remote-inventory-decisions",
   "release-consistency",

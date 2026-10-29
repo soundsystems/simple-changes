@@ -1440,6 +1440,49 @@ export interface RemoteBranchExternalDeletionRecord {
   schemaVersion: 1;
 }
 
+/**
+ * An open merge request that needs a branch no inventory still has: from it
+ * (`source`, with that merge request's own final head) or into it
+ * (`target`).
+ */
+export interface RemoteBranchOrphanedProposal {
+  /** A `source` relation's merge request head; never on a `target` one. */
+  headRevision?: string | null;
+  objectId: string;
+  relation: "source" | "target";
+}
+
+/** GitLab's direct answer that a branch is gone. */
+export interface RemoteBranchAbsence {
+  observedAt: string;
+  responseDigest: string;
+  status: 404;
+}
+
+/**
+ * One branch an open merge request lost: an opening branch deleted while an
+ * open merge request comes from or goes into it (`deleted-branch`, at its
+ * opening head), or a source branch in neither inventory (`branchless`).
+ */
+export interface RemoteBranchOrphanedProposalEntry {
+  absence: RemoteBranchAbsence;
+  branch: string;
+  kind: "deleted-branch" | "branchless";
+  lastHeadRevision: string | null;
+  openProposals: RemoteBranchOrphanedProposal[];
+}
+
+/**
+ * The orphaned-proposal entries one recorded receipt carries, kept in its
+ * own immutable file named by the receipt's digest.
+ */
+export interface RemoteBranchOrphanedProposalsRecord {
+  entries: RemoteBranchOrphanedProposalEntry[];
+  receiptDigest: string;
+  runId: string;
+  schemaVersion: 1;
+}
+
 export interface RemoteBranchReconciliationEntry {
   classification:
     | "canonical-target"

@@ -160,7 +160,9 @@ discovered:
    merged-head ancestry proof (below). Verify that every remaining branch has a
    preserved ledger disposition and every deleted branch is absent.
 8. Validate and bind the complete receipt to the final canonical target, then
-   record the completion gate:
+   record the completion gate. `loop finalize` does steps 7 and 8 itself (see
+   [Finalize records the reconciliation](#finalize-records-the-reconciliation));
+   record by hand only with `--no-remote-fetch` or pages you built yourself:
 
    ```sh
    bun skills/simple-changes/scripts/simple-changes.ts loop reconcile-remote-branches \
@@ -171,6 +173,85 @@ Pagination evidence must include a consolidated ledger digest plus complete
 branch and open/merged/closed proposal page chains (a terminal cursor chain
 and response digest for every page and every proposal state) from the
 persisted opening and final inventories.
+
+### Finalize records the reconciliation
+
+For a run whose target remote is GitLab, in Integrate, Ship, Reconcile, or
+Resume mode, with opening evidence and an active controller you own, `loop
+finalize` records the final reconciliation itself. Before it takes any lock it
+reads one stable final snapshot with the
+[GitLab fetcher](providers/gitlab.md#remote-inventory-fetcher), confirming
+every opening branch the listing lacks. Under the locks it builds the receipt
+over the lease's exact opening and records it through the same checks as
+`loop reconcile-remote-branches`: an active controller, opening evidence,
+provider, project, branch, and target binding, the opening digest, the Git
+proofs, pins, and sidecars. Only the manifest check differs: it uses the
+verification the run closes under. It never deletes, creates, restores, or
+moves a provider branch, runs no `git fetch`, and writes no decision. Every
+call names the target remote's own host and project, which only a remote
+with one URL of a [shape finalize reads](providers/gitlab.md#remotes-finalize-reads)
+has. For any other remote, finalize makes no call and records
+`provider-unavailable` naming the shape. Its next step is the manual path:
+`loop reconcile-remote-branches --receipt`, then `loop finalize
+--no-remote-fetch`.
+
+It skips an untouched Ship run, a legacy run, `--awaiting-user`, a run whose
+closing verification fails, and `--no-remote-fetch`. `--final-remote-pages
+FILE` uses pages this runtime's fetcher wrote, for the target remote's own
+host and project, instead of calling GitLab. When
+GitLab's target head is not the run's target ref, the pages are not used:
+fetch the target, then resume and finalize again.
+
+The receipt's `remoteReconciliation` says what happened: `recorded`;
+`unchanged`, when the recorded receipt is current and holds the same ledger
+(nothing is written); `kept-newer`, when the recorded receipt was observed
+later; `skipped`, with `skippedBecause`; `kept-after-failure`, when the
+refresh failed but the gate still accepts the recorded receipt; or `failed`.
+Its `summary`, with the deletion proposals, appears only for `recorded` and
+`unchanged`: a snapshot the lease does not keep proposes nothing. An untouched
+Ship run closes before this step, so its receipt has no `remoteReconciliation`.
+A failure names its `kind` and redacted `detail` and keeps cleanup pending.
+Its `next` fits the lifecycle: a run left open resumes and finalizes again,
+while a closed run needs nothing resumed, because the next GitLab run
+refreshes the reconciliation when it finalizes. For a remote finalize does
+not read, a closed run's `next` has no command, since no run refreshes it
+automatically. A recorded receipt counts only
+while the gate accepts it, so one whose records no longer re-join is reported
+as `remote-reconciliation-invalid` and recorded again by the next finalize
+that can read GitLab.
+
+**Decisions.** A decision for a branch that is still present is not
+remembered: the receipt keeps the branch preserved. After its guarded
+deletion, pass the same file again, to `loop finalize --decisions FILE`. A
+file replaces what finalize carries forward, so it names every decision.
+Without one, finalize carries forward only deletions the recorded receipt
+already proves (`target-contains-head`, `provider-diff-empty`, or a
+supersession it can re-join), only for a branch still absent and free of open
+MRs, and records them only after Git checks them again. A deletion this run
+made under a decisions file it did not pass again is recorded as deleted
+outside the run, which keeps it pending.
+
+To delete proposals in the same run, record first, then delete, then finalize:
+
+```sh
+simple-changes loop reconcile-remote-branches --run-id "$RUN_ID" \
+  --agent-id "$AGENT_ID" --fetch [--decisions "$WORK_DIR/decisions.json"]
+# loop guard, delete exactly one proposal at its head, loop verify; repeat
+simple-changes loop finalize --run-id "$RUN_ID" --agent-id "$AGENT_ID" \
+  --reason "$REASON" [--decisions "$WORK_DIR/decisions.json"]
+```
+
+`--fetch` keeps the command's strict manifest check, even when it keeps the
+recorded receipt, and prints the deletion proposals, with a reminder to pass
+the decisions file again beside each one a decision approved. When it keeps a
+newer recorded receipt, it prints none.
+
+Once finalize has closed the run, nothing can guard, delete, or verify in it.
+Delete what it still proposes from a fresh Reconcile run: fetch and build an
+opening inventory, `loop start --mode reconcile --opening-remote-inventory
+FILE`, then `loop reconcile-remote-branches --fetch`. Delete only a branch
+that run proposes, at the head it names, then finalize that run. A closed
+run's report notes name only what remains possible.
 
 ### Build the receipts from provider pages
 
@@ -214,6 +295,20 @@ as `{ objectId, targetBranch }`. It must name every open proposal the page
 carries. Only when every page has the list does the final receipt carry
 `openProposalTargets` and the build propose deletions.
 
+This runtime's fetcher also writes what it checked: `rawItemCount` on every
+page (rows as GitLab returned them), `setAside` on every proposal page (each
+row left out of `proposals`, with `reason` `fork` or
+`source-project-deleted`), a top-level `listing` (`perPage`, `projectId`, and
+GitLab's advertised totals and open count), and `absenceChecks` (GitLab's
+direct 404 for each branch it confirmed gone). With `listing`, the builder
+checks the pages' own accounting again: page-number cursors, raw rows per
+page, every row named once, each page's open targets, and the totals. `loop
+finalize` and `--fetch` refuse pages without `listing`, open targets, or an
+absence check for every missing opening branch; `remote-inventory build`
+still accepts them. A branch listing without GitLab's total (over 10,000
+branches) is refused, because a short last page could not be told from a
+complete one.
+
 Without `--opening-remote-inventory` the builder writes an opening receipt:
 one snapshot, every branch preserved (the target, protected branches, branches
 with an open proposal, and every other branch as ambiguous). With it, the
@@ -234,8 +329,9 @@ evidence or the user's approval does prove it obsolete, pass `--decisions FILE`
 `evidence`. The builder never makes that judgment, and the reconciliation
 command still checks every proof. It also refuses a branch or proposal listed
 twice (the listing shifted while paging; fetch again), a broken cursor chain,
-a missing target, a deleted branch with an open proposal, and a branch whose
-protection changed during the run.
+a missing target, a branch an open proposal needs that the pages do not
+confirm gone with a direct read, and a branch whose protection changed during
+the run.
 
 ### Branches deleted outside the run
 
@@ -246,8 +342,7 @@ records it with classification `ambiguous`, disposition
 `deleted-proven-obsolete`, a null `obsoleteProof`, and `externalDeletion: {
 lastHeadRevision }` naming its opening head, and lists it under
 `externallyDeletedBranches` in the summary. It never counts as delivered,
-merged, or obsolete. A branch deleted while a proposal on it is still open
-still stops the build.
+merged, or obsolete.
 
 `loop reconcile-remote-branches` keeps the record beside the lease in its own
 immutable file per receipt,
@@ -261,11 +356,66 @@ a pin. `loop finalize` lists each branch under
 unless the pin exists now at that head), `pinExpiresAt`, and a `note` that
 starts "This branch was deleted outside this run; its last head was ...". Any
 entry makes `cleanupStatus` `pending`; it never blocks closing the run. Tell
-the user, and restore the branch from the pin or fetch its head (GitLab keeps
-a merge request's head at `refs/merge-requests/<iid>/head`) if the work is
-still needed. When a later run closes, `loop finalize` removes each pin of
-another run 14 days after the time in its name, by exact value, and reports
-what it removed under `expiredExternalDeletionPins`.
+the user, and restore the branch if the work is still needed.
+
+The note says which of four states its last head is in, checked live, never
+inferred from a record: pinned (`pinRef` and `pinExpiresAt`); in this clone
+but unpinned, so create a branch or tag at it now; not in this clone; or
+unchecked, because the pin listing failed (an error, so pending). A head is
+pinned only when this clone has it; nothing fetches a head to pin it. For a
+head not in this clone the note names a merge request head ref only from a
+merge request from this branch whose final observation in this run is at
+exactly that head: likely to exist while that merge request was open, of
+unknown availability once it merged or closed. A merge request head ref is
+only a route to check: GitLab moves it with the merge request's head and
+deletes it 14 days after a merge or close. So fetch it, and restore the
+branch only if the fetched commit is exactly the head the note names:
+
+```sh
+git fetch <remote> refs/merge-requests/<iid>/head
+git rev-parse FETCH_HEAD   # must print exactly the head the note names
+```
+
+Pins and these records expire after the policy's `archiveRetention.days`
+(default 14). When a later run closes, by `loop finalize`, `loop
+close-equivalent`, `loop end`, or `loop recover-post-cleanup`, it removes
+each pin of another run older than that by the time in its name, by exact
+value, then each record of a run that is over (not the run closing, not the
+lease present now) once no ref of that run remains under its pin prefix and
+the file is older than that. `loop end` and `loop finalize` do this after an
+untouched Ship run's close too. The command reports what it removed under
+`expiredExternalDeletionPins` and `expiredExternalDeletionRecords` in its
+result, and its text names each one. The pin listing is a whole answer: an
+empty one counts only when a second question that carries its own end
+finds no ref of any object type under that prefix, and one lost or cut
+short twice keeps the run's records and is reported. Anything unexpected in those folders is kept and reported.
+
+### Open merge requests that lost a branch
+
+An open MR can lose a branch it needs, and the final build records it instead
+of refusing, only with GitLab's direct 404 for the branch:
+
+- **Deleted with an open MR from it or into it.** An opening branch deleted
+  during the run while an MR from it (relation `source`), or into it from any
+  project (relation `target`), is still open. It takes the shape of a deletion
+  outside the run and is never `deleted-merged`, even when its own MR merged
+  at its head. An explicit decision for it refuses the build; a carried one is
+  dropped.
+- **Branchless.** A same-project open MR whose source branch is in neither
+  inventory becomes one ledger entry with both heads null, preserved for that
+  MR. At the opening it no longer stops `loop start`.
+
+`loop reconcile-remote-branches` keeps them in their own immutable record per
+receipt, `remote-branch-orphaned-proposals/<run-id>/<receipt digest>.json`,
+under the same rules as external deletions. `loop finalize` lists them under
+`remoteBranches.deletedWithOpenProposal` (with each `openProposals` relation
+and the last-head states above) and `remoteBranches.branchlessProposals`.
+Both keep `cleanupStatus` pending and never block closing. A `target`
+relation is restored from the deleted branch's own last head, never from the
+dependent MR's head. A record that exists but does not re-join, or a missing
+one for a branchless or `source` entry, is an error the gate refuses; a
+deletion recorded as proven that a recorded open target names is refused too.
+Older runtimes refuse the branchless and `source` shapes at their gate.
 
 Older runtimes cannot read the record, so they refuse that receipt at `loop
 end` and cannot record it; they still read the lease.
@@ -371,8 +521,8 @@ record it as `deleted-proven-obsolete` with `obsoleteProof: null`, and add
 `initialHeadRevision`, `replacementRevisions` (the target commits),
 `approvedBy` (the user), and `reason`. `loop reconcile-remote-branches` refuses
 a shallow clone and verifies with Git that the deleted head is still present
-locally (fetch it at full depth first; GitLab keeps an MR's head at
-`refs/merge-requests/<iid>/head`), shares history with the target, is not
+locally (fetch it at full depth first, from a merge request head ref only after
+the check above), shares history with the target, is not
 contained by the target through ancestry or patch equivalence (record
 `target-contains-head` when it is), and that every replacement is in the target
 and is not an ancestor of the deleted head. It pins the deleted head at
@@ -643,9 +793,11 @@ moved or arrived during the run. Entries go into `pending` or `held`:
 Open MR targets come from the final receipt's `openProposalTargets`, which
 `loop reconcile-remote-branches` keeps in a sidecar beside the lease. Without
 that sidecar, `openProposalTargets` is `unknown`, so an open MR's target
-cannot be held and is reported as pending. A check that fails is listed in
+cannot be held and is reported as pending, and any recorded deletion is an
+error, because it cannot be shown free of an open MR into it. A check that fails is listed in
 `errors` and also makes cleanup pending: a head missing locally (fetch it and
-finalize again), a head with more than 200 commits outside the target (too
+finalize again, or, once the run closed, let the next run's finalize check
+it), a head with more than 200 commits outside the target (too
 many to prove by patch equivalence, so classify it yourself), any other Git
 failure while settling containment (such as a missing ancestor object, or a
 merge base, commit listing, diff or patch ID Git lost or cut short twice

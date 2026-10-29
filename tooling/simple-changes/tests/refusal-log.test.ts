@@ -1643,6 +1643,36 @@ describe("command classification", () => {
     expect([...checks].sort()).toEqual(of("guard-check"));
   });
 
+  // Remote reconciliation adds options, not commands: `loop finalize` and
+  // `loop reconcile-remote-branches` keep their classification, and a value
+  // that reads like a subcommand stays its option's value.
+  test("finalize's and reconcile's remote options never change which command is logged", () => {
+    expect(
+      refusalCommandLine(
+        "loop",
+        parseCommandLine([
+          "--final-remote-pages",
+          "end",
+          "finalize",
+          "--decisions",
+          "reconcile-remote-branches",
+          "--no-remote-fetch",
+        ]).options
+      )
+    ).toEqual({ logged: true, name: "loop finalize" });
+    expect(
+      refusalCommandLine(
+        "loop",
+        parseCommandLine([
+          "--fetch",
+          "reconcile-remote-branches",
+          "--decisions",
+          "finalize",
+        ]).options
+      )
+    ).toEqual({ logged: true, name: "loop reconcile-remote-branches" });
+  });
+
   test("the log names the command from the parser's own options, for a line it accepts or refuses", () => {
     const parsed = parseCommandLine([
       "--reason",

@@ -7,6 +7,11 @@ import {
   finalizationBlockerKind,
   finalizationNextStep,
   type NextStepContext,
+  REMOTE_ATTEMPT_MARKERS,
+  type RemoteAttemptBlockerKind,
+  type RemoteAttemptFailureKind,
+  remoteAttemptBlockerKind,
+  remoteAttemptSentence,
 } from "../../../skills/simple-changes/scripts/lib/finalization-next-step.ts";
 import {
   captureInventory,
@@ -122,10 +127,20 @@ const BLOCKERS: Record<
     "Clean primary checkout /work/repo before ending the loop; preserve uncertain changes instead of discarding them.",
   "primary-off-target":
     "Restore primary checkout /work/repo to local target branch main before ending the loop.",
+  "remote-reconciliation-decisions":
+    "Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt. Finalize could not carry a recorded decision forward: the recorded supersession approval could not be re-joined.",
+  "remote-reconciliation-invalid":
+    "Cannot end the loop with a remote-branch reconciliation receipt that no longer validates: Invalid remote branch reconciliation for topic: a branch in neither inventory needs its orphaned-proposal record",
   "remote-reconciliation-missing":
     "Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt.",
+  "remote-reconciliation-refused":
+    "Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt; refresh every GitLab branch and record the final accounted inventory again. Finalize could not record the reconciliation: Cannot build the remote inventory: the decision for topic cannot record its deletion.",
   "remote-reconciliation-stale":
     "Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt; refresh every GitLab branch and record the final accounted inventory again.",
+  "remote-reconciliation-target-moved":
+    "Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt. Finalize did not use GitLab's listing because its main is at b, but the run's target ref is at a.",
+  "remote-reconciliation-unreadable":
+    "Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt. Finalize could not read a complete listing from GitLab: glab api projects/group%2Fproject failed: 401 Unauthorized.",
   "run-created-worktrees":
     "Remove run-created worktrees before ending the loop: /work/author",
   "scope-missing":
@@ -230,6 +245,45 @@ describe("finalization blocker kinds", () => {
     for (const [, pattern] of FINALIZATION_BLOCKER_PATTERNS) {
       expect(pattern.dotAll).toBe(true);
     }
+  });
+
+  // Finalize appends why it could not refresh right after the whole gate
+  // line, and the detail can hold any text GitLab, Git, or a path gives:
+  // every marker, a gate line, quotes, and line terminators. Only the marker
+  // right after the gate line decides the kind, which is also the guard
+  // `loop reconcile-remote-branches --fetch` refuses under.
+  const detail = `branch "topic\u2028x\ny" ${Object.values(
+    REMOTE_ATTEMPT_MARKERS
+  ).join(":\r\n ")}: ${BLOCKERS["remote-reconciliation-missing"]}`;
+  test.each([
+    ["provider-unavailable", "remote-reconciliation-unreadable"],
+    ["incomplete-listing", "remote-reconciliation-unreadable"],
+    ["target-mismatch", "remote-reconciliation-target-moved"],
+    ["carry-forward-incomplete", "remote-reconciliation-decisions"],
+    ["build-refused", "remote-reconciliation-refused"],
+    ["record-refused", "remote-reconciliation-refused"],
+    ["stale-snapshot", "remote-reconciliation-refused"],
+  ] satisfies [RemoteAttemptFailureKind, RemoteAttemptBlockerKind][])(
+    "a refresh that failed as %s keeps its kind whatever its detail holds",
+    (failure, kind) => {
+      expect(remoteAttemptBlockerKind(failure)).toBe(kind);
+      for (const gate of [
+        BLOCKERS["remote-reconciliation-missing"],
+        BLOCKERS["remote-reconciliation-stale"],
+      ]) {
+        const line = `${gate} ${remoteAttemptSentence(failure, detail)}`;
+        expect(finalizationBlockerKind(line)).toBe(kind);
+        expect(finalizationNextStep(lease, [line], context())?.kind).toBe(kind);
+      }
+    }
+  );
+
+  test("a marker that does not follow a whole gate line names no failed refresh", () => {
+    expect(
+      finalizationBlockerKind(
+        `Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt ${REMOTE_ATTEMPT_MARKERS.unreadable}: 401.`
+      )
+    ).toBe("remote-reconciliation-stale");
   });
 });
 
@@ -399,15 +453,65 @@ describe("the next step", () => {
     );
   });
 
-  test("names the reconciliation command for a GitLab run", () => {
-    const step = finalizationNextStep(
-      lease,
-      [BLOCKERS["remote-reconciliation-missing"]],
-      context()
+  test("a GitLab run without a current reconciliation resumes, since finalize records it itself", () => {
+    const resume = `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`;
+    for (const kind of [
+      "remote-reconciliation-missing",
+      "remote-reconciliation-stale",
+    ] as const) {
+      const step = finalizationNextStep(lease, [BLOCKERS[kind]], context());
+      expect(step?.command).toBe(resume);
+      expect(step?.summary).toContain(
+        "finalize reads GitLab and records the reconciliation itself (unless `--no-remote-fetch`)"
+      );
+    }
+  });
+
+  test("a failed refresh names why, and leads back to finalize", () => {
+    const resume = `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`;
+    const step = (kind: FinalizationBlockerKind) =>
+      finalizationNextStep(
+        lease,
+        [BLOCKERS[kind as keyof typeof BLOCKERS]],
+        context()
+      );
+    expect(step("remote-reconciliation-unreadable")).toEqual({
+      command: resume,
+      kind: "remote-reconciliation-unreadable",
+      summary:
+        "Finalize could not read a complete listing from GitLab: glab api projects/group%2Fproject failed: 401 Unauthorized. Resume the run and finalize again once GitLab answers; finalize reads it itself.",
+    });
+    expect(step("remote-reconciliation-target-moved")).toEqual({
+      command: `git -C ${PRIMARY} fetch origin`,
+      kind: "remote-reconciliation-target-moved",
+      summary:
+        "GitLab's main is at b, but the run's target ref is at a. Fetch the target, then resume the run and finalize again; finalize checks the shipment outcome against the new target.",
+    });
+    expect(step("remote-reconciliation-refused")).toMatchObject({
+      command: resume,
+      summary:
+        "Cannot build the remote inventory: the decision for topic cannot record its deletion. Fix what it names, then resume the run and finalize again.",
+    });
+    expect(step("remote-reconciliation-decisions")).toMatchObject({
+      command: resume,
+      summary:
+        "A recorded decision could not be carried forward. Resume the run and finalize again with `--decisions <file>`.",
+    });
+    expect(step("remote-reconciliation-invalid")?.summary).toBe(
+      "The recorded receipt or one of its records no longer matches (Invalid remote branch reconciliation for topic: a branch in neither inventory needs its orphaned-proposal record). Resume the run and finalize again; finalize reads GitLab and records the receipt and its records again."
     );
-    expect(step?.command).toBe(
-      `simple-changes loop reconcile-remote-branches --run-id ${RUN} --agent-id controller --receipt <final-inventory.json> --repo ${PRIMARY}`
-    );
+    // A failed refresh is addressed before the generic gate kinds and after
+    // every delivery and outcome kind.
+    expect(
+      finalizationNextStep(
+        lease,
+        [
+          BLOCKERS["remote-reconciliation-unreadable"],
+          BLOCKERS["primary-dirty"],
+        ],
+        context()
+      )?.kind
+    ).toBe("primary-dirty");
   });
 
   test("quotes paths a shell would split", () => {

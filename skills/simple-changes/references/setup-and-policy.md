@@ -731,6 +731,7 @@ one rule.
 | `ready-receipts-malformed` | Stored ready-work receipts are a record list. |
 | `rebaseline-nothing` | `loop rebaseline` needs an unregistered late-arrival worktree to re-baseline. |
 | `redesign-already-chosen` | A proposal gets one automatic redesign; after it the user decides. |
+| `ref-prefix-unsafe` | Refs are counted only under a literal prefix that ends with a slash, so Git's pattern matches no ref outside it. |
 | `refusal-log-unlocated` | `report refusals` finds its repository from `.git` entries, with `GIT_DIR` and `GIT_COMMON_DIR` unset. |
 | `release-approval-mismatch` | A receipt's version and decision digest match the approval and the selected version, and a verified receipt names the finalized target. |
 | `release-decision-digest-incomplete` | A decision digest covers the version line's state. |
@@ -757,11 +758,16 @@ one rule.
 | `remote-deleted-head-unpinned` | A branch head deleted outside the run is pinned locally before its reconciliation is recorded. |
 | `remote-deletion-decision-invalid` | A deleted branch gets exactly one valid decision only when it can be recorded: no open proposal, no merged proof already, and approval it can give. |
 | `remote-open-proposal-unlisted` | An open proposal's branch is in an inventory. |
-| `remote-pages-incomplete` | Remote inventory pages run from the first page to the last as one stable listing: no gaps, repeats, or missing open proposal targets. |
+| `remote-pages-incomplete` | Remote inventory pages run from the first page to the last as one stable listing: no gaps, repeats, or missing open proposal targets, and every count and check a caller requires adds up. |
+| `remote-reconciliation-decisions` | A refreshed reconciliation keeps every deletion decision the recorded receipt proves; one whose recorded approval cannot be re-joined stops the refresh until the decisions are given again with `--decisions`. |
 | `remote-reconciliation-invalid` | A remote branch reconciliation receipt is complete and internally consistent: full pagination, bound coverage, one ledger entry per branch. |
 | `remote-reconciliation-mismatch` | A remote reconciliation binds the target GitLab remote, project, refreshed target branch and revision, and the exact opening inventory. |
 | `remote-reconciliation-missing` | A GitLab integration loop records a complete remote-branch reconciliation receipt before it ends or closes as equivalent. |
+| `remote-reconciliation-not-owed` | `loop reconcile-remote-branches --fetch` records a reconciliation only for a Ship, Integrate, Reconcile, or resumed run whose target is on GitLab. |
+| `remote-reconciliation-refused` | A reconciliation built from GitLab's listing is recorded only when the build and every check a recorded receipt must pass accept it. |
 | `remote-reconciliation-stale` | The remote-branch reconciliation receipt and its proofs, approvals, and deletion records are current and match the run. |
+| `remote-reconciliation-target-moved` | GitLab's listing is used only when its target head is the run's local target ref; a moved target is fetched before the reconciliation is refreshed. |
+| `remote-reconciliation-unreadable` | Finalize and `loop reconcile-remote-branches --fetch` record a reconciliation only from a listing GitLab gives in full, through `glab`, within its time limits. |
 | `replan-archive-corrupt` | An archived replan lease passes its integrity check. |
 | `replan-digest-changed` | A replan proceeds only while the manifest still has the digest its approval observed. |
 | `replan-evidence-mismatch` | A replan's intent, approval delta, archive, and recorded inventory all match its exact approved request and observation in this repository. |

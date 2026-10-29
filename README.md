@@ -340,7 +340,7 @@ simple-changes loop adopt-worktree --run-id ID --agent-id ID
 simple-changes loop accept-paused-change --run-id ID --agent-id ID
   --pause-receipt ID [--json] [--repo PATH]
 simple-changes loop reconcile-remote-branches --run-id ID --agent-id ID
-  --receipt FILE [--json] [--repo PATH]
+  (--receipt FILE | --fetch [--decisions FILE]) [--json] [--repo PATH]
 simple-changes loop recover-post-cleanup --run-id ID --agent-id ID
   --receipt FILE [--json] [--repo PATH]
 simple-changes loop close-equivalent --run-id ID --agent-id ID
@@ -355,8 +355,9 @@ simple-changes loop archive-recorded --run-id ID --agent-id ID
 simple-changes loop end --run-id ID --agent-id ID [--reason TEXT]
   [--json] [--repo PATH]
 simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT
-  [--awaiting-user TEXT ...] [--authoring-request JSON|@FILE] [--json]
-  [--repo PATH]
+  [--awaiting-user TEXT ...] [--authoring-request JSON|@FILE]
+  [--decisions FILE] [--final-remote-pages FILE | --no-remote-fetch]
+  [--json] [--repo PATH]
 simple-changes worktree status [--json] [--repo PATH]
 simple-changes worktree observe [--json] [--repo PATH]
 simple-changes worktree request --claim-id ID --run-id ID
@@ -852,17 +853,25 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   pushes it runs (both pass `--no-follow-tags`, so `push.followTags` never
   adds another tag), and its reference GitLab inventory
   adapter (`skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts`)
-  makes only read-only `glab api` GET calls.
+  makes only read-only `glab api` GET calls, each naming its host with
+  `--hostname`. `loop finalize` and `loop reconcile-remote-branches --fetch`
+  run that adapter themselves for a GitLab run, before taking any loop lock,
+  to record the final remote-branch reconciliation; they never delete,
+  create, or move a provider branch.
 - Can touch: every remote and project the user's Git credentials, SSH keys, and
   `glab` login can reach.
 - Opt out: with `gitPushAuthorization` set to `never`, agents stop with local
   work ready and the CLI refuses to push hold refs or release tags. Preview
   mode never pushes, opens, or merges anything, and Sync fetches but never
-  publishes local work.
+  publishes local work. `loop finalize --no-remote-fetch` makes no `glab`
+  call, and `--final-remote-pages FILE` uses pages you fetched instead.
 - Enforced by: `runGitRemote` in `process.ts` disables terminal credential
   prompts, runs SSH in batch mode unless the user configured their own SSH
   command, and stops after a bounded time; `redactSecrets` removes likely
-  credentials from the Git failure details the CLI reports; and
+  credentials from the Git failure details the CLI reports; the GitLab adapter
+  runs `glab api` only from a fixed GET argument array that names the target
+  remote's host, with stdin closed and a time limit, redacts glab's output, and
+  its tests check that no write flag ever appears; and
   `configure-harness` asks the harness only for its narrowest push rule for one
   verified remote, never for credentials or force-push (see
   [push authorization](skills/simple-changes/references/harness-push-authorization.md)).

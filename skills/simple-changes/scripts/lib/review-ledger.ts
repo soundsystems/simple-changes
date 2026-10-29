@@ -4881,8 +4881,11 @@ const refuseDecision = (code: string, message: string): never => {
  * The independence a decision needs: the decider is a different agent
  * instance from every recorded author of the head (the effective authors
  * must show an instance or session to compare), from the executing instance
- * that records it, and from the controller session the run's lease binds.
- * The rule is executor independence, the reviewer's.
+ * that records it, and from the run's controller. The rule is executor
+ * independence, the reviewer's, so a fresh child in the controller's session
+ * is independent when both name different instances. Where one session
+ * matched and only one side names an instance, the two cannot be told
+ * apart, which is refused as unproven rather than as the controller.
  */
 const assertDeciderIndependent = (
   decider: RuntimeIdentity,
@@ -4899,11 +4902,16 @@ const assertDeciderIndependent = (
       "the decider is an author of this head; start a fresh instance that wrote none of it."
     );
   }
-  if (
-    controllers.some(
-      (controller) => executorIndependence(decider, controller) === "same"
-    )
-  ) {
+  for (const controller of controllers) {
+    if (executorIndependence(decider, controller) !== "same") {
+      continue;
+    }
+    if ((decider.instance === null) !== (controller.instance === null)) {
+      refuseDecision(
+        "independence-unproven",
+        "the decider shares the controller's session, and only one of them names an instance; record the decider's instance, and record its answer from the controller's own session with --instance."
+      );
+    }
     refuseDecision(
       "decider-is-controller",
       "the decider is the instance recording the decision or the run's controller; start a fresh instance, and record its answer from the controller."
@@ -4922,24 +4930,33 @@ const assertDeciderIndependent = (
 };
 
 // The controller identities a decider must differ from: the executing one,
-// and the session the run's lease binds, when there is one.
+// and the session the run's lease binds, when there is one. The binding names
+// no instance, so when the recorder runs in the bound session its own
+// identity, with any --instance, is the controller's evidence; a
+// session-only copy beside it would compare sessions and override it. From
+// any other session the bound controller's instance is unknown.
 const controllerIdentities = (
   commonGitDirectory: string,
   recorder: RuntimeIdentity
 ): RuntimeIdentity[] => {
   const lease = readLeaseFromCommonDirectory(commonGitDirectory);
   const session = lease ? readControllerBinding(lease)?.session : null;
-  return session
-    ? [
-        recorder,
-        {
-          agent: null,
-          harness: session.harness,
-          instance: null,
-          session: session.sessionId,
-        },
-      ]
-    : [recorder];
+  if (
+    !session ||
+    (recorder.session === session.sessionId &&
+      recorder.harness === session.harness)
+  ) {
+    return [recorder];
+  }
+  return [
+    recorder,
+    {
+      agent: null,
+      harness: session.harness,
+      instance: null,
+      session: session.sessionId,
+    },
+  ];
 };
 
 const FIRST_LETTER = /^./u;

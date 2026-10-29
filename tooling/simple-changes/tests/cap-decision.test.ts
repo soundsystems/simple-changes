@@ -277,12 +277,14 @@ const decideAt = (
     authoring?: RepositoryAuthoring;
     decisionId?: string;
     environment?: Record<string, string>;
+    instance?: string;
   } = {}
 ) =>
   recordCapDecision({
     authoring: options.authoring ?? stubAuthoring(),
     decisionId: options.decisionId ?? randomUUID(),
     environment: options.environment ?? CONTROLLER_ENV,
+    ...(options.instance === undefined ? {} : { instance: options.instance }),
     head: run.commit,
     proposalId: PROPOSAL,
     receipt: decisionReceipt(overrides),
@@ -730,7 +732,7 @@ describe("round-cap decisions in the ledger", () => {
     ]);
   });
 
-  test("refuses a decider the run's lease binds as its controller", () => {
+  test("judges a decider in the controller's bound session per instance, failing closed when either instance is unknown", () => {
     const previous = process.env.CLAUDE_CODE_SESSION_ID;
     process.env.CLAUDE_CODE_SESSION_ID = "controller-session";
     let run: CapRun;
@@ -743,18 +745,69 @@ describe("round-cap decisions in the ledger", () => {
         process.env.CLAUDE_CODE_SESSION_ID = previous;
       }
     }
-    // Recorded from another session, the decider still shares the bound
-    // controller session with no instance to tell them apart.
+    const inSession = (instance: string | null) => ({
+      decider: {
+        ...DECIDER_C,
+        harness: "claude-code",
+        instance,
+        session: "controller-session",
+      },
+    });
+    const fromController = {
+      environment: { CLAUDE_CODE_SESSION_ID: "controller-session" },
+      instance: "controller-instance",
+    };
+    // Recorded from another session, the bound session's controller
+    // instance is unknown, so a decider in it cannot be told apart.
+    expect(() => decideAt(run, inSession("decider-c"))).toThrow(
+      "independence-unproven"
+    );
+    // Recorded from the bound session without --instance: the same.
     expect(() =>
-      decideAt(run, {
-        decider: {
-          ...DECIDER_C,
-          harness: "claude-code",
-          session: "controller-session",
-        },
+      decideAt(run, inSession("decider-c"), {
+        environment: fromController.environment,
+      })
+    ).toThrow("independence-unproven");
+    // From the controller's own instance: a decider naming no instance, or
+    // that same instance, is refused.
+    expect(() => decideAt(run, inSession(null), fromController)).toThrow(
+      "independence-unproven"
+    );
+    expect(() =>
+      decideAt(run, inSession("controller-instance"), fromController)
+    ).toThrow("decider-is-controller");
+    // Neither naming an instance in one session is the same agent.
+    expect(() =>
+      decideAt(run, inSession(null), {
+        environment: fromController.environment,
       })
     ).toThrow("decider-is-controller");
-    expect(decideAt(run).status).toBe("recorded");
+    // A fresh child in the controller's session, with a different instance
+    // from the controller's own, is independent.
+    expect(
+      decideAt(run, inSession("decider-c"), fromController).decision.recordedBy
+    ).toMatchObject({
+      instance: "controller-instance",
+      session: "controller-session",
+    });
+  });
+
+  test("an author instance stays refused as a decider in any session", () => {
+    const run = capRun(5);
+    expect(() =>
+      decideAt(
+        run,
+        {
+          decider: {
+            ...DECIDER_C,
+            harness: "claude-code",
+            instance: "instance-a",
+            session: "session-a",
+          },
+        },
+        { environment: ENV_A, instance: "controller-instance" }
+      )
+    ).toThrow("decider-is-author");
   });
 
   test("every write keeps each decision and the other root members exactly; an unreadable member counts no decision and records none", () => {

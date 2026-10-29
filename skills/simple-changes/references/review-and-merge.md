@@ -293,12 +293,14 @@ the run's `--authoring-request`. The receipt holds `decider` (`instance`,
 `session`, `harness`, and `agent`, the model ID that actually ran, as the
 decider reported them), `effort`, `clause`, `outcome`, and `reason`, the one
 line the user reads. The decision answers the proposal's latest round, and
-each round past the cap gets its own. Nothing is recorded, and a reason code
-says why, when the decider is an author of the head (`decider-is-author`),
-the recording instance or the run's controller session
-(`decider-is-controller`), or cannot be told apart from them
-(`independence-unproven`; pass `--instance` when the controller shares a
-session with the decider); when it reports no harness or model ID
+each round past the cap gets its own. Independence is per instance, as for
+a reviewer: a fresh child in the controller's session qualifies when the
+controller records from that session with `--instance` and the decider names
+a different instance. Nothing is recorded, and a reason code says why, when
+the decider is an author of the head (`decider-is-author`), the recording
+instance or the run's controller (`decider-is-controller`), or cannot be told
+apart from them (`independence-unproven`, as when either side of a shared
+session names no instance); when it reports no harness or model ID
 (`decider-identity-missing`); when `ask` is in force (`cap-decision-ask`) or
 no decider resolves (`decider-unresolved`); when the cap is not reached, the
 head is stale, its coverage is incomplete, or the round is already decided;

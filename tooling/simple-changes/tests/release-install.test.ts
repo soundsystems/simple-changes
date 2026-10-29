@@ -17,6 +17,7 @@ import {
   recordReleaseInstall,
 } from "../../../skills/simple-changes/scripts/lib/release-install.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
+import { runWithFakeGit } from "./fake-git.ts";
 import {
   createTestRepository,
   git,
@@ -33,12 +34,24 @@ const cliPath = resolve(
 const decoder = new TextDecoder();
 
 const fixtures: TestRepository[] = [];
+let cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const fixture of fixtures) {
     fixture.cleanup();
   }
   fixtures.length = 0;
+  for (const cleanup of cleanups.reverse()) {
+    cleanup();
+  }
+  cleanups = [];
 });
+
+const releaseInstallModule = fileURLToPath(
+  new URL(
+    "../../../skills/simple-changes/scripts/lib/release-install.ts",
+    import.meta.url
+  )
+);
 
 const SKILL_FILES: Record<string, string> = {
   "references/guide.md": "# Guide\n",
@@ -373,5 +386,67 @@ describe("release install receipt", () => {
     expect(readdirSync(dirname(output.receiptPath))).toContain(
       output.receiptPath.slice(dirname(output.receiptPath).length + 1)
     );
+  });
+});
+
+describe("release install Git answers lost or cut short", () => {
+  // Each answer is cut to its first twelve bytes, as seen under heavy load;
+  // `lost` of them are cut, then Git answers truthfully.
+  const inChild = (body: string, flag: string, lost: number) =>
+    runWithFakeGit(
+      {
+        body: `import * as install from ${JSON.stringify(releaseInstallModule)};
+try {
+  console.log(JSON.stringify({ value: await (${body}) }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.message, exitCode: error.exitCode }));
+}
+`,
+        flag,
+        lost,
+        mode: "bytes:12",
+      },
+      (cleanup) => cleanups.push(cleanup)
+    );
+
+  test("a tag's commit cut short is asked again, then refused", () => {
+    const fixture = skillReleaseFixture();
+    const tag = `install.releaseTagCommit(${JSON.stringify(fixture.root)}, "v1.0.0")`;
+    const once = inChild(tag, "refs/tags/v1.0.0^{commit}", 1);
+    expect(once).toEqual({ remaining: 0, reply: { value: fixture.release } });
+    const twice = inChild(tag, "refs/tags/v1.0.0^{commit}", 2);
+    expect(twice.remaining).toBe(0);
+    expect(twice.reply).toMatchObject({
+      error: expect.stringContaining("Refusing to act on a partial answer"),
+      exitCode: 4,
+    });
+  });
+
+  test("a recorded install reads the skill tree and the target whole", () => {
+    const fixture = skillReleaseFixture();
+    const call = `install.recordReleaseInstall(${JSON.stringify({
+      agentId: "controller",
+      approvedBy: "user",
+      installPath: fixture.install,
+      repositoryPath: fixture.root,
+      runId: fixture.lease.runId,
+      skillPath: "skills/demo",
+      smoke: passingSmoke,
+      tag: "v1.0.0",
+    })}).then((result) => ({ commit: result.receipt.tag.commit, tree: result.receipt.skill.tree }))`;
+    const tree = git(fixture.root, [
+      "rev-parse",
+      `${fixture.release}:skills/demo`,
+    ]);
+    for (const flag of [
+      `--quiet ${fixture.release}:skills/demo`,
+      "--quiet refs/heads/main^{commit}",
+      "--quiet refs/tags/v1.0.0^{commit}",
+    ]) {
+      expect(inChild(call, flag, 1)).toEqual({
+        remaining: 0,
+        reply: { value: { commit: fixture.release, tree } },
+      });
+    }
   });
 });

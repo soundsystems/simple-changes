@@ -1801,6 +1801,7 @@ export {
   scopeInvariantDigest,
   staleLeaseRecoveryCommand,
   targetBranchForRef,
+  targetFullRefs,
   targetUsesGitLab,
   transferController,
   withAsyncStateLock,

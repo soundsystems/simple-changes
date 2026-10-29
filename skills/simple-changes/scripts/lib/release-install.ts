@@ -9,18 +9,23 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { targetContainsRevision } from "./cleanup-core.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { completeListing } from "./git-complete.ts";
+import {
+  completeLine,
+  completeListing,
+  completeObjectId,
+  LostGitAnswerError,
+} from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
 import {
   readImmutableRecoveryEvent,
   recoveryHistoryDirectory,
-  resolvedCurrentTargetRevision,
+  targetFullRefs,
   withStateLock,
   writeImmutableRecoveryEvent,
 } from "./loop-lease-core.ts";
 import { readControllerLease } from "./loop-lease-mutation.ts";
 import { type LoadedPolicy, loadPolicy, repositoryKindOf } from "./policy.ts";
-import { runGit, runGuardInProcessGroup } from "./process.ts";
+import { runGit, runGitBytes, runGuardInProcessGroup } from "./process.ts";
 import { redactArgv } from "./redact.ts";
 import { validateSchema } from "./schema.ts";
 import type { LoopLease, RepositoryKind } from "./types.ts";
@@ -91,6 +96,8 @@ const TREE_ENTRY_PATTERN =
 const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u;
 const SKILL_NAME_PATTERN = /^name:[ \t]*["']?([A-Za-z0-9._-]+)["']?[ \t]*$/mu;
 const TRAILING_SLASHES_PATTERN = /\/+$/u;
+const OBJECT_FORMAT_PATTERN = /^(?:sha1|sha256)$/u;
+const OBJECT_TYPE_PATTERN = /^(?:blob|tree|commit|tag)$/u;
 const FORKED_SKILL = "simple-changes";
 const LISTED_DIFFERENCES = 20;
 
@@ -111,12 +118,6 @@ const requiredText = (value: string, label: string): string => {
     throw new SimpleChangesError(`${label} is required.`, EXIT_CODES.usage);
   }
   return text;
-};
-
-const gitLine = (cwd: string, args: string[]): string | null => {
-  const result = runGit(cwd, args, true);
-  const line = result.stdout.trim();
-  return result.exitCode === 0 && line ? line : null;
 };
 
 /** A packaged skill path inside the tagged tree, in Git's form. */
@@ -149,11 +150,22 @@ const isInside = (parent: string, child: string): boolean => {
 
 type ObjectHasher = (type: "blob" | "tree", bytes: Buffer) => string;
 
+// Every Git answer that decides a receipt or a delivery is read whole
+// (git-complete.ts): one lost or cut short is asked again, then refused, so
+// it never stands in for a tag, tree, or target it does not name.
 const objectHasher = (cwd: string): ObjectHasher => {
-  const format = gitLine(cwd, ["rev-parse", "--show-object-format"]);
-  const algorithm = format === "sha256" ? "sha256" : "sha1";
+  const format = completeLine(
+    cwd,
+    ["rev-parse", "--show-object-format"],
+    OBJECT_FORMAT_PATTERN
+  ).line;
+  if (!format) {
+    throw refused(
+      "Could not read this repository's object format; retry the command."
+    );
+  }
   return (type, bytes) =>
-    createHash(algorithm)
+    createHash(format)
       .update(`${type} ${bytes.length}\0`)
       .update(bytes)
       .digest("hex");
@@ -420,40 +432,58 @@ export const forkSyncFollowUps = (
   };
 };
 
+// The skill's name from its tagged SKILL.md, whose bytes must hash to the
+// blob ID Git named, so a file cut short never reads as another name.
 const skillNameAt = (
   cwd: string,
   commit: string,
-  skillPath: string
+  skillPath: string,
+  hash: ObjectHasher
 ): string | null => {
-  const result = runGit(cwd, ["show", `${commit}:${skillPath}/SKILL.md`], true);
-  if (result.exitCode !== 0) {
+  const blob = completeObjectId(cwd, `${commit}:${skillPath}/SKILL.md`);
+  if (!blob) {
     return null;
   }
-  const frontmatter = FRONTMATTER_PATTERN.exec(result.stdout)?.[1] ?? "";
-  return SKILL_NAME_PATTERN.exec(frontmatter)?.[1] ?? null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = runGitBytes(cwd, ["cat-file", "blob", blob]);
+    if (result.exitCode !== 0) {
+      return null;
+    }
+    if (hash("blob", result.stdout) === blob) {
+      const text = result.stdout.toString("utf8");
+      const frontmatter = FRONTMATTER_PATTERN.exec(text)?.[1] ?? "";
+      return SKILL_NAME_PATTERN.exec(frontmatter)?.[1] ?? null;
+    }
+  }
+  throw new LostGitAnswerError(
+    `git cat-file blob ${blob} twice gave bytes that do not hash to that ID, so the answer was cut short.`
+  );
 };
 
 /** The commit a release tag names, when the tag exists locally. */
 export const releaseTagCommit = (cwd: string, tag: string): string | null =>
-  gitLine(cwd, [
-    "rev-parse",
-    "--verify",
-    "--quiet",
-    `refs/tags/${tag}^{commit}`,
-  ]);
+  completeObjectId(cwd, `refs/tags/${tag}^{commit}`);
+
+// The run's target as it is now, each candidate ref read whole.
+const currentTarget = (lease: LoopLease): string | null => {
+  for (const ref of targetFullRefs(lease)) {
+    const revision = completeObjectId(lease.primaryCheckout, `${ref}^{commit}`);
+    if (revision) {
+      return revision;
+    }
+  }
+  return null;
+};
 
 const skillTreeAt = (
   cwd: string,
   commit: string,
   skillPath: string
 ): string | null => {
-  const tree = gitLine(cwd, [
-    "rev-parse",
-    "--verify",
-    "--quiet",
-    `${commit}:${skillPath}`,
-  ]);
-  return tree && gitLine(cwd, ["cat-file", "-t", tree]) === "tree"
+  const tree = completeObjectId(cwd, `${commit}:${skillPath}`);
+  return tree &&
+    completeLine(cwd, ["cat-file", "-t", tree], OBJECT_TYPE_PATTERN).line ===
+      "tree"
     ? tree
     : null;
 };
@@ -565,7 +595,7 @@ export const recordReleaseInstall = async (
       `No local tag ${tag} names a commit. Tag the release with release-tag first.`
     );
   }
-  const target = resolvedCurrentTargetRevision(lease);
+  const target = currentTarget(lease);
   if (!(target && targetContainsRevision(cwd, target, commit))) {
     throw refused(
       `Tag ${tag} (${commit}) is not on ${lease.targetRef}. Install only a release the target branch contains.`
@@ -579,7 +609,7 @@ export const recordReleaseInstall = async (
   if ("reason" in before) {
     throw refused(before.reason);
   }
-  const skillName = skillNameAt(cwd, commit, skillPath);
+  const skillName = skillNameAt(cwd, commit, skillPath, objectHasher(cwd));
   const forkSyncs = forkSyncFollowUps(input.forkDiscovery, skillName, commit);
   const exitCode = await runSmoke(smoke, recordedSmoke, installPath);
   if (exitCode !== 0) {
@@ -702,7 +732,7 @@ const installMismatch = (
   if (!targetContainsRevision(cwd, receipt.tag.commit, delivered)) {
     return `The installed release ${receipt.tag.name} does not contain this run's delivery at ${delivered}; install a release tagged at or after it.`;
   }
-  const target = resolvedCurrentTargetRevision(lease);
+  const target = currentTarget(lease);
   if (!(target && targetContainsRevision(cwd, target, receipt.tag.commit))) {
     return `Tag ${receipt.tag.name} is no longer on ${lease.targetRef}.`;
   }

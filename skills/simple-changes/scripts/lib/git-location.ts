@@ -78,7 +78,8 @@ export const gitLocationDiagnostics = (context: GitLocationContext): string => {
 const refuse = (reason: string, context: GitLocationContext): never => {
   throw new SimpleChangesError(
     `${reason} Refusing to use it for Simple Changes state; nothing was written. ${gitLocationDiagnostics(context)}`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-location-unsafe" }
   );
 };
 

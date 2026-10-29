@@ -644,7 +644,10 @@ const expectRefusal = (run: () => unknown, pattern: RegExp): void => {
   // under that rule in the refusal log.
   const code = RULE_CODE_PATTERN.exec((caught as Error).message)?.[1];
   if (code !== undefined) {
-    expect(refusalGuard(caught as SimpleChangesError).guard).toBe(code);
+    const { guard }: { guard: string } = refusalGuard(
+      caught as SimpleChangesError
+    );
+    expect(guard).toBe(code);
   }
 };
 

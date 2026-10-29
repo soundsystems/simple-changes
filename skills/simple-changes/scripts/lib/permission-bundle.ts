@@ -38,7 +38,8 @@ const normalizedField = (value: string, label: string): string => {
   if (normalized.length === 0) {
     throw new SimpleChangesError(
       `Permission ${label} must be explicit`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "permission-request-invalid" }
     );
   }
   return normalized;
@@ -67,13 +68,15 @@ export const buildPermissionBundle = (
     if (!expected) {
       throw new SimpleChangesError(
         `Permission operation ${normalized.operation} has no closed authority mapping`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "permission-request-invalid" }
       );
     }
     if (normalized.authority !== expected) {
       throw new SimpleChangesError(
         `Permission operation ${normalized.operation} requires authority ${expected}, not ${normalized.authority}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "permission-request-invalid" }
       );
     }
     const id = requestId(normalized);

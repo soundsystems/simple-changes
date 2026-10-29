@@ -101,6 +101,7 @@ import {
   controllerParties,
   preservedSourceEntries,
 } from "./receipt-instances.ts";
+import { isFinalizationGuard } from "./refusal-guards.ts";
 import {
   type ReleaseInstallDelivery,
   releaseInstallDelivery,
@@ -445,7 +446,8 @@ const automaticRemovalDisposition = (
   if (!worktree.headSha) {
     throw new SimpleChangesError(
       `Cannot record automatic cleanup without a commit identity for ${worktree.path}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "cleanup-evidence-missing" }
     );
   }
   assertExactBranch(
@@ -460,7 +462,8 @@ const automaticRemovalDisposition = (
   if (!containment.method) {
     throw new SimpleChangesError(
       `Cannot record automatic cleanup without target containment evidence for ${worktree.path}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "cleanup-evidence-missing" }
     );
   }
   return {
@@ -1559,7 +1562,8 @@ const reconcilePrimarySynchronization = (
   if (sha256Json(recorded) !== sha256Json(intent.record)) {
     throw new SimpleChangesError(
       "Primary synchronization intent does not match this run and target.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "primary-sync-intent-mismatch" }
     );
   }
   const expected = intent.record.after;
@@ -1625,7 +1629,8 @@ const preparePrimarySynchronization = (
   if (sha256Json(recorded) !== sha256Json(intent.record)) {
     throw new SimpleChangesError(
       "Primary synchronization intent does not match this run and target.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "primary-sync-intent-mismatch" }
     );
   }
   return true;
@@ -1844,7 +1849,8 @@ const automaticFinalizationCleanup = (
     ) {
       throw new SimpleChangesError(
         "Injected failure after primary synchronization.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "test-injected-failure" }
       );
     }
     inventory = captureInventory(repositoryPath);
@@ -3506,7 +3512,8 @@ export const finalizeLoop = (
           if (lease.ownerAgentId !== ownerAgentId) {
             throw new SimpleChangesError(
               `Only loop owner ${lease.ownerAgentId} may finalize this loop.`,
-              EXIT_CODES.unsafe
+              EXIT_CODES.unsafe,
+              { guard: "not-loop-owner" }
             );
           }
           assertControllerActive(lease);
@@ -3591,9 +3598,7 @@ export const endLoop = (
           const kinds = blockerKindsByPriority(blockers);
           throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe, {
             blockers: kinds,
-            guard:
-              kinds.find((kind) => kind !== "other") ??
-              FINALIZE_INCOMPLETE_GUARD,
+            guard: kinds.find(isFinalizationGuard) ?? FINALIZE_INCOMPLETE_GUARD,
           });
         }
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });

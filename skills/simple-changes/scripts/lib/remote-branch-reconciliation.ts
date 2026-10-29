@@ -87,7 +87,8 @@ export const validateOpeningRemoteInventory = (
   ) {
     throw new SimpleChangesError(
       "Opening remote inventory must describe one unchanged complete provider snapshot.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "opening-inventory-mismatch" }
     );
   }
   if (
@@ -99,7 +100,8 @@ export const validateOpeningRemoteInventory = (
   ) {
     throw new SimpleChangesError(
       "Opening remote inventory cannot claim a deletion or branch movement.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "opening-inventory-mismatch" }
     );
   }
   return receipt;
@@ -119,7 +121,8 @@ export const validatePostCleanupRecovery = (
   if (!(approvedBy && reason && openingEvidenceUnavailableReason)) {
     throw new SimpleChangesError(
       "Post-cleanup recovery requires a nonblank approver and audit reasons.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "post-cleanup-evidence-invalid" }
     );
   }
   const first = validateOpeningRemoteInventory(receipt.firstFinalInventory);
@@ -130,7 +133,8 @@ export const validatePostCleanupRecovery = (
   ) {
     throw new SimpleChangesError(
       "Post-cleanup recovery requires two matching complete inventories observed at distinct increasing times.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "post-cleanup-evidence-invalid" }
     );
   }
   if (
@@ -143,7 +147,8 @@ export const validatePostCleanupRecovery = (
   ) {
     throw new SimpleChangesError(
       "Post-cleanup recovery requires two matching ordered worktree-claim observations.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "post-cleanup-evidence-invalid" }
     );
   }
   for (const snapshot of [first, second]) {
@@ -155,7 +160,8 @@ export const validatePostCleanupRecovery = (
     ) {
       throw new SimpleChangesError(
         "Post-cleanup recovery inventories must bind the exact provider project and target.",
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "post-cleanup-evidence-invalid" }
       );
     }
     if (
@@ -165,7 +171,8 @@ export const validatePostCleanupRecovery = (
     ) {
       throw new SimpleChangesError(
         "Post-cleanup recovery cannot close while an open proposal remains.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "post-cleanup-open-proposal" }
       );
     }
   }
@@ -191,7 +198,8 @@ const validatePagination = (
     if (pages[0]?.cursorIn !== null || pages.at(-1)?.cursorOut !== null) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: ${label} ${kind} pagination must start at the first page and terminate`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
     // A null cursor marks only the first page's start and the last page's
@@ -201,14 +209,16 @@ const validatePagination = (
       if (cursor === null || cursor !== pages[index - 1]?.cursorOut) {
         throw new SimpleChangesError(
           `Invalid remote branch reconciliation: ${label} ${kind} pagination cursor chain is incomplete`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "remote-reconciliation-invalid" }
         );
       }
     }
     if (pages.reduce((total, page) => total + page.itemCount, 0) !== expected) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: ${label} ${kind} pagination count does not match the accounted ledger`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
   }
@@ -286,7 +296,8 @@ const validateCoverageDigests = (
       ) {
         throw new SimpleChangesError(
           `Invalid remote branch reconciliation: ${phase} ${kind} coverage digest does not bind the accounted ledger`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "remote-reconciliation-invalid" }
         );
       }
     }
@@ -296,7 +307,8 @@ const validateCoverageDigests = (
 const fail = (branch: string, message: string): never => {
   throw new SimpleChangesError(
     `Invalid remote branch reconciliation for ${branch}: ${message}`,
-    EXIT_CODES.validation
+    EXIT_CODES.validation,
+    { guard: "remote-reconciliation-invalid" }
   );
 };
 
@@ -704,7 +716,8 @@ const ancestryProofsByBranch = (
     if (!names.has(proof.branch) || byBranch.has(proof.branch)) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: merged-head ancestry proof for ${proof.branch} must name exactly one ledger branch`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
     byBranch.set(proof.branch, proof);
@@ -727,7 +740,8 @@ const externalDeletionsByBranch = (
     if (!names.has(deletion.branch) || byBranch.has(deletion.branch)) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: external deletion record for ${deletion.branch} must name exactly one ledger branch`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
     byBranch.set(deletion.branch, deletion);
@@ -750,7 +764,8 @@ const supersessionsByBranch = (
     if (!names.has(supersession.branch) || byBranch.has(supersession.branch)) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: supersession approval for ${supersession.branch} must name exactly one ledger branch`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
     byBranch.set(supersession.branch, supersession);
@@ -798,7 +813,8 @@ const splitSupersession = (
   if (!isRecord(value) || "branch" in value) {
     throw new SimpleChangesError(
       `Invalid remote branch reconciliation: supersession for ${name} must be an object naming initialHeadRevision, replacementRevisions, approvedBy, and reason`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   const approval = validateSchemaDocument<RemoteBranchSupersession>(
@@ -826,7 +842,8 @@ const splitExternalDeletion = (
   if (!isRecord(value) || "branch" in value) {
     throw new SimpleChangesError(
       `Invalid remote branch reconciliation: externalDeletion for ${name} must be an object naming lastHeadRevision`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   return validateSchemaDocument<RemoteBranchExternalDeletion>(
@@ -889,7 +906,8 @@ export const splitRemoteBranchReconciliationInput = (
       if (!isRecord(mergedHeadAncestry) || "branch" in mergedHeadAncestry) {
         throw new SimpleChangesError(
           `Invalid remote branch reconciliation: mergedHeadAncestry for ${String(entry.name)} must be an object naming proposalObjectId, initialHeadRevision, and mergedHeadRevision`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "remote-reconciliation-invalid" }
         );
       }
       ancestryProofs.push(
@@ -964,7 +982,8 @@ export const validateRemoteBranchAncestryRecord = (
   ) {
     throw new SimpleChangesError(
       "Remote-branch ancestry proofs do not match this run's recorded reconciliation receipt; record the final reconciliation again.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-stale" }
     );
   }
   return record.proofs;
@@ -990,7 +1009,8 @@ export const validateRemoteBranchSupersessionRecord = (
   ) {
     throw new SimpleChangesError(
       "Remote-branch supersession approvals do not match this run's recorded reconciliation receipt; record the final reconciliation again.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-stale" }
     );
   }
   return record.supersessions;
@@ -1016,7 +1036,8 @@ export const externalDeletionsForReceipt = (
   ) {
     throw new SimpleChangesError(
       "The remote-branch external deletion record does not match this run's recorded reconciliation receipt; record the final reconciliation again.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-stale" }
     );
   }
   return record.deletions;
@@ -1036,7 +1057,8 @@ export const validateRemoteBranchReconciliation = (
   if (new Set(names).size !== names.length) {
     throw new SimpleChangesError(
       "Invalid remote branch reconciliation: branch names must be unique",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   const initialBranchCount = receipt.branches.filter(
@@ -1051,7 +1073,8 @@ export const validateRemoteBranchReconciliation = (
   ) {
     throw new SimpleChangesError(
       "Invalid remote branch reconciliation: inventory counts must match the accounted branch ledger",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   const initialProposalCount = receipt.branches.reduce(
@@ -1099,7 +1122,8 @@ export const validateRemoteBranchReconciliation = (
   ) {
     throw new SimpleChangesError(
       "Invalid remote branch reconciliation: canonical target is missing",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   return receipt;

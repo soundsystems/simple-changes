@@ -127,7 +127,8 @@ const permissionDeniedLoopStateError = (
   return SimpleChangesError.withCause(
     `Simple Changes could not write local controller state at ${lockPath} because the harness or filesystem denied permission (${code}). This is not lock contention: do not pause other authors or recover/delete controller state. Fix the exact local permission and retry.`,
     EXIT_CODES.unsafe,
-    error
+    error,
+    { guard: "state-permission-denied" }
   );
 };
 
@@ -159,14 +160,16 @@ const readImmutableRecoveryEvent = <T extends object>(path: string): T => {
     throw SimpleChangesError.withCause(
       `Recovery audit event must be an existing regular file, not a link or special file: ${path}`,
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "audit-event-not-regular" }
     );
   }
   try {
     if (!fstatSync(descriptor).isFile()) {
       throw new SimpleChangesError(
         `Recovery audit event must be a regular file: ${path}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "audit-event-not-regular" }
       );
     }
     return JSON.parse(readFileSync(descriptor, "utf8")) as T;
@@ -343,7 +346,8 @@ const acquireStateLock = (
       if (currentOwner?.token !== owner.token) {
         throw new SimpleChangesError(
           "Active-loop lock ownership changed before it could be retained.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "state-lock-ownership-changed" }
         );
       }
       retained = true;
@@ -353,7 +357,8 @@ const acquireStateLock = (
       if (currentOwner?.token !== owner.token) {
         throw new SimpleChangesError(
           "Active-loop lock ownership changed during the guarded operation.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "state-lock-ownership-changed" }
         );
       }
       owner = { ...owner, ...updates };
@@ -997,7 +1002,8 @@ const assertControllerActive = (lease: LoopLease): void => {
   if (controllerLifecycle(lease).status === "relinquished") {
     throw new SimpleChangesError(
       `Integration-controller loop ${lease.runId} was relinquished by ${lease.ownerAgentId}; resume it with a new controller before mutating it. Next: start the loop again in resume mode to continue its frozen shipment, or run \`simple-changes loop close-equivalent --run-id ${lease.runId} --approved-by <you> --reason <why>\` if the work is already contained in the target.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "loop-relinquished" }
     );
   }
 };
@@ -1007,7 +1013,8 @@ const assertNewAuthorPreparationAllowed = (lease: LoopLease): void => {
   if (frozenAt) {
     throw new SimpleChangesError(
       `Shipment scope for ${lease.runId} froze when its controller relinquished at ${frozenAt}. A resumed controller may finish registered work, reconcile, deploy, clean up, and close this shipment, but cannot prepare a new author for a later shipment. Close this loop and start a fresh one. Next: if this work is already contained in the target, run \`simple-changes loop close-equivalent --run-id ${lease.runId} --approved-by <you> --reason <why>\`.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-frozen" }
     );
   }
 };
@@ -1024,7 +1031,8 @@ const transferController = (
   if (!lease.worktrees.some((worktree) => worktree.path === currentPath)) {
     throw new SimpleChangesError(
       `Controller transfer must run from a worktree registered in ${lease.runId}: ${currentPath}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "controller-transfer-unregistered" }
     );
   }
   const now = new Date().toISOString();
@@ -1043,7 +1051,8 @@ const transferController = (
   if (!(lease.remoteBindings || mayRebindLegacyDestinations)) {
     throw new SimpleChangesError(
       "Legacy controller transfer requires an explicit relinquished resume or user-authorized takeover before binding current remote destinations.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "legacy-controller-transfer" }
     );
   }
   forgetLeaseSession(lease);
@@ -1285,7 +1294,8 @@ const assertMatchingRun = (lease: LoopLease, runId: string): void => {
   if (lease.runId !== requiredRunId(runId)) {
     throw new SimpleChangesError(
       `Active loop is ${lease.runId}, not ${runId}. Refusing to act on a different lease.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "run-mismatch" }
     );
   }
 };
@@ -1534,7 +1544,8 @@ const currentTargetRevision = (lease: LoopLease): string => {
   if (!revision) {
     throw new SimpleChangesError(
       `Cannot resolve current target ${lease.targetRef}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "target-unresolved" }
     );
   }
   return revision;
@@ -1564,7 +1575,8 @@ const receiptSidecarPath = (
   if (receiptDigest !== undefined && !DIGEST_PATTERN.test(receiptDigest)) {
     throw new SimpleChangesError(
       `Invalid receipt digest for a ${directory} sidecar: ${receiptDigest}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "sidecar-invalid" }
     );
   }
   return assertNoSymlinkAncestors(
@@ -1632,7 +1644,8 @@ const readStoredReceiptSidecar = (
     throw SimpleChangesError.withCause(
       `The ${directory} sidecar ${path} is not JSON: ${error instanceof Error ? error.message : String(error)}`,
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "sidecar-invalid" }
     );
   }
 };
@@ -1824,7 +1837,8 @@ const requireLease = (inventory: RepositoryInventory): LoopLease => {
   if (!lease) {
     throw new SimpleChangesError(
       "No active Simple Changes integration loop was found.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "no-active-loop" }
     );
   }
   return withConcurrentAuthorAdmissions(lease, inventory);
@@ -1842,7 +1856,8 @@ const requireOwnedLease = (
   if (lease.ownerAgentId !== ownerAgentId) {
     throw new SimpleChangesError(
       `Only loop owner ${lease.ownerAgentId} may ${action}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "not-loop-owner" }
     );
   }
   return { inventory, lease };
@@ -1852,7 +1867,8 @@ const assertShipmentScopeRecorded = (lease: LoopLease): void => {
   if (lease.shipmentScopeRequired && !lease.shipmentScope) {
     throw new SimpleChangesError(
       "Record the comprehensive shipment scope before changing shared integration or worktree state.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-missing" }
     );
   }
 };

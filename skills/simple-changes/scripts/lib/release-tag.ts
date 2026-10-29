@@ -981,7 +981,8 @@ const remoteAndLocal = (
   if (typeof remoteTags === "string") {
     throw new SimpleChangesError(
       `Could not list tags on ${remote}, so nothing was decided: ${remoteTags}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   }
   return classifyExisting(root, tag, remoteTags, localTagNames(root));
@@ -1044,7 +1045,8 @@ export const runReleaseTag = async (
   if (validation.priorReceiptDigestStatus === "unverified") {
     throw new SimpleChangesError(
       "The later release phase is not bound to its prior receipt. Pass the exact prior receipt with --prior-receipt.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "release-prior-receipt-unbound" }
     );
   }
   const request = input.request as ChangelogRequest;

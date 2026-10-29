@@ -46,7 +46,8 @@ const assertAgentMutationAllowed = (
   if (targetUsesGitLab(inventory) && !lease.openingRemoteInventory) {
     throw new SimpleChangesError(
       "This legacy run has no opening remote inventory. It is close-only: use approved post-cleanup recovery after proving cleanup is already complete. Next: run `simple-changes loop recover-post-cleanup` when cleanup is already complete, or `simple-changes loop close-equivalent` when the work is already contained in the target.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "legacy-remote-inventory" }
     );
   }
   assertShipmentScopeRecorded(lease);
@@ -66,13 +67,15 @@ const assertAgentMutationAllowed = (
   ) {
     throw new SimpleChangesError(
       `Agent ${agentId} is not allowed to run guarded integration mutations from ${currentPath}. The controller and its run-prepared authors may use loop guard or loop exec; independent concurrent authors keep ordinary edits and commits outside the integration executor.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "mutation-agent-not-allowed" }
     );
   }
   if (!current || current.branch !== registered.branch) {
     throw new SimpleChangesError(
       `Agent ${agentId} must resume ${currentPath} on registered branch ${registered.branch ?? "(detached)"}; current branch is ${current?.branch ?? "(detached or missing)"}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "mutation-agent-not-allowed" }
     );
   }
 };
@@ -103,7 +106,8 @@ export const guardLoopMutation = (
             .join(
               ", "
             )}. Run \`simple-changes loop status\` for the exact next commands.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "manifest-violations" }
         );
       }
       writeLease({
@@ -161,7 +165,8 @@ export const withLoopMutationLease = <T>(
             .join(
               ", "
             )}. Run \`simple-changes loop status\` for the exact next commands.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "manifest-violations" }
         );
       }
 
@@ -205,7 +210,10 @@ export const withLoopMutationLease = <T>(
             .map((violation) => `${violation.code}:${violation.path}`)
             .join(", ")}`,
           EXIT_CODES.unsafe,
-          operationError === undefined ? undefined : { cause: operationError }
+          {
+            guard: "manifest-violations",
+            ...(operationError === undefined ? {} : { cause: operationError }),
+          }
         );
       }
       if (operationError !== undefined) {
@@ -258,14 +266,16 @@ const assertEmergencyUpdate = (
   ) {
     throw new SimpleChangesError(
       "Emergency Shipping updates cannot replace the recorded mode or candidate revision.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "emergency-state-immutable" }
     );
   }
   for (const field of irreversibleEmergencyFlags) {
     if (previous[field] === true && next[field] !== true) {
       throw new SimpleChangesError(
         `Emergency Shipping updates cannot clear completed evidence: ${field}.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "emergency-state-immutable" }
       );
     }
   }
@@ -280,7 +290,8 @@ const assertEmergencyUpdate = (
     if (previous[field] && previous[field] !== next[field]) {
       throw new SimpleChangesError(
         `Emergency Shipping updates cannot replace recorded identity: ${field}.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "emergency-state-immutable" }
       );
     }
   }
@@ -290,13 +301,15 @@ const assertEmergencyUpdate = (
   ) {
     throw new SimpleChangesError(
       "Emergency Shipping authority source cannot be replaced after recording.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "emergency-state-immutable" }
     );
   }
   if (previous.evidence.some((item) => !next.evidence.includes(item))) {
     throw new SimpleChangesError(
       "Emergency Shipping evidence labels cannot be removed after recording.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "emergency-state-immutable" }
     );
   }
   if (
@@ -305,7 +318,8 @@ const assertEmergencyUpdate = (
   ) {
     throw new SimpleChangesError(
       "Emergency Shipping review evidence cannot be reset or replaced.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "emergency-state-immutable" }
     );
   }
 };
@@ -332,7 +346,8 @@ export const recordEmergencyShipping = async (
       if (!validated) {
         throw new SimpleChangesError(
           "Emergency Shipping state cannot be null.",
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "emergency-state-immutable" }
         );
       }
       const next = {
@@ -361,7 +376,8 @@ export const emergencyShippingStatus = (
   if (!(lease && lease.runId === runId && lease.emergencyShipping)) {
     throw new SimpleChangesError(
       `No Emergency Shipping state is recorded for ${runId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "emergency-state-missing" }
     );
   }
   return {
@@ -408,7 +424,8 @@ export const executeLoopMutation = async (
       if (argument?.startsWith("-")) {
         throw new SimpleChangesError(
           `loop exec cannot safely classify Git global option ${argument}. Run the intended Git subcommand without unrecognized global options.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "exec-git-option-unknown" }
         );
       }
       break;
@@ -421,7 +438,8 @@ export const executeLoopMutation = async (
     if (changesRegisteredBranch) {
       throw new SimpleChangesError(
         "Do not switch the registered controller or author worktree to another branch during loop exec. Prepare the intended branch/worktree first, then start or resume its controller. Path-only git checkout with an explicit -- separator remains available.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "exec-branch-switch" }
       );
     }
   }
@@ -548,7 +566,8 @@ const assertLeaseController = (
   if (lease.ownerAgentId !== agentId) {
     throw new SimpleChangesError(
       `Only the controller of ${lease.runId} (${lease.ownerAgentId}) may run this step; ${agentId} may not.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "not-loop-owner" }
     );
   }
   return lease;
@@ -568,7 +587,8 @@ export const readControllerLease = (
   if (!lease) {
     throw new SimpleChangesError(
       "No active Simple Changes integration loop was found.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "no-active-loop" }
     );
   }
   return assertLeaseController(lease, runId, agentId);

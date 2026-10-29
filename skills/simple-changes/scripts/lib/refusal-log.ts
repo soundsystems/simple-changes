@@ -22,13 +22,7 @@ import {
   resolve,
   sep,
 } from "node:path";
-import { fileURLToPath } from "node:url";
-import type { SimpleChangesError } from "./errors.ts";
-import {
-  FINALIZATION_BLOCKER_PATTERNS,
-  FINALIZE_INCOMPLETE_GUARD,
-  type FinalizationBlockerKind,
-} from "./finalization-next-step.ts";
+import { EXIT_CODES } from "./errors.ts";
 import { isCommonGitDirectory } from "./git-location.ts";
 import { loopLeasePath } from "./loop-lease-core.ts";
 import {
@@ -36,23 +30,29 @@ import {
   redactSecrets,
   URL_CREDENTIALS_PATTERN,
 } from "./redact.ts";
+import {
+  type RefusalGuardId,
+  USAGE_GUARD,
+  type UsageGuard,
+} from "./refusal-guards.ts";
 import { RUN_ID_PATTERN } from "./run-id.ts";
 
 // ---------------------------------------------------------------------------
 // The local refusal log
 //
 // A guard that refuses writes nothing, so nothing counted how often each one
-// fired. The CLI's top-level handler, after it has reported a refusal, hands
-// the error here, and one line naming the command, the guard's stable ID, the
-// time, the run, and repository-relative paths is appended to
-// `<common Git directory>/simple-changes/refusals.jsonl`. No message text,
-// file contents, environment values, or credentials are recorded. The file
-// is outside every strictly validated state file and nothing but
-// `report refusals` reads it. It is written only where that state directory
-// already exists, so a repository that holds no Simple Changes state is left
-// without any. Logging is best effort: every failure is swallowed by the
-// caller, and the refusal it would have recorded was already written and
-// keeps its exit code.
+// fired. The CLI, after it has reported a refusal, hands the refusal's
+// registered guard ID here (`refusal-guards.ts`), and one line naming the
+// command, that ID, the time, the run, and repository-relative paths is
+// appended to `<common Git directory>/simple-changes/refusals.jsonl`. No
+// message text, file contents, environment values, or credentials are
+// recorded, and the ID comes only from the refusal site, never from the
+// message or the stack. The file is outside every strictly validated state
+// file and nothing but `report refusals` reads it. It is written only where
+// that state directory already exists, so a repository that holds no Simple
+// Changes state is left without any. Logging is best effort: every failure
+// is swallowed by the caller, and the refusal it would have recorded was
+// already written and keeps its exit code.
 //
 // Concurrency: each entry is one `write` of one line under 4 KiB to a file
 // opened with O_APPEND, so lines from concurrent writers never interleave.
@@ -106,157 +106,30 @@ export interface RefusalEntry {
 // ---------------------------------------------------------------------------
 // Guard IDs
 
-/** The round-cap decision gate's reason codes (`proposal record-decision`). */
-const CAP_DECISION_GUARDS = [
-  "authoring-repair",
-  "authors-not-recorded",
-  "blocking-open",
-  "cap-decision-ask",
-  "cap-decisions-unreadable",
-  "coverage-incomplete",
-  "decider-identity-missing",
-  "decider-is-author",
-  "decider-is-controller",
-  "decider-unresolved",
-  "decision-conflict",
-  "independence-unproven",
-  "redesign-already-chosen",
-  "round-cap-not-reached",
-  "round-superseded",
-  "stale-head",
-  "stale-round",
-] as const;
-
-/** Agent-instance independence of reviewed receipts. */
-const RECEIPT_INSTANCE_GUARDS = [
-  "approver-is-reviewer",
-  "independence-unproven",
-  "reviewer-not-independent",
-] as const;
-
-/** Review-ledger writes: attestation completion and replay records. */
-const LEDGER_GUARDS = [
-  "identity-completion-conflict",
-  "identity-completion-unanchored",
-  "identity-completion-unmatched",
-  "ledger-cycle",
-  "replay-correction-drops-source",
-  "replay-cycle",
-] as const;
-
-/** Guards the refusal site names explicitly. */
-const RUNTIME_GUARDS = [
-  FINALIZE_INCOMPLETE_GUARD,
-  "git-answer-lost",
-  "state-lock-busy",
-  "state-lock-wait-ended",
-] as const;
-
-const FINALIZATION_GUARDS: readonly FinalizationBlockerKind[] = [
-  ...FINALIZATION_BLOCKER_PATTERNS.map(([kind]) => kind),
-  "cleanup-error",
-];
-
 /**
- * Every named guard ID, each documented with the rule it counts in
- * `references/setup-and-policy.md`. A refusal whose message starts with one
- * of these and `: ` counts under it; any other refusal counts under its
- * site (`site:<module>.<function>`), as `refusalGuard` describes.
+ * What a refusal hands the log: a thrown `SimpleChangesError`, or a result
+ * a command refused with by returning its exit code.
  */
-export const NAMED_GUARDS: ReadonlySet<string> = new Set([
-  ...CAP_DECISION_GUARDS,
-  ...RECEIPT_INSTANCE_GUARDS,
-  ...LEDGER_GUARDS,
-  ...RUNTIME_GUARDS,
-  ...FINALIZATION_GUARDS,
-]);
-
-const MESSAGE_CODE = /^([a-z][a-z0-9]*(?:-[a-z0-9]+)+): /u;
-const SCRIPTS_DIRECTORY = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  ".."
-);
-const ERRORS_MODULE = join(SCRIPTS_DIRECTORY, "lib", "errors.ts");
-const FRAME = /^\s*at (?:(.+?) \((.+)\)|(.+))$/u;
-const FRAME_POSITION = /:(\d+)(?::\d+)?$/u;
-const FUNCTION_NAME = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/u;
-const LEADING_ASYNC = /^async /u;
-const TYPESCRIPT_EXTENSION = /\.ts$/u;
-const LIBRARY_PREFIX = /^lib\//u;
-
-interface StackFrame {
-  file: string;
-  line: string;
-  name: string | null;
+export interface RefusalMetadata {
+  readonly blockers: readonly string[];
+  readonly exitCode: number;
+  readonly guard: RefusalGuardId | UsageGuard;
 }
-
-const stackFrames = (stack: string): StackFrame[] =>
-  stack.split("\n").flatMap((line) => {
-    const match = FRAME.exec(line);
-    if (!match) {
-      return [];
-    }
-    const location = match[2] ?? match[3] ?? "";
-    const name = (match[1] ?? "").replace(LEADING_ASYNC, "");
-    return [
-      {
-        file: location.replace(FRAME_POSITION, ""),
-        line: FRAME_POSITION.exec(location)?.[1] ?? "0",
-        name: FUNCTION_NAME.test(name) ? name : null,
-      },
-    ];
-  });
-
-/**
- * The refusal site's ID: the module that built the error, under
- * `scripts/`, without `lib/` or `.ts`, then `.` and the function that built
- * it (`site:loop-lease-core.requireLease`), or, when the stack names none,
- * as for an async function after its first await, `:` and the line
- * (`site:simple-changes:5231`). A function's ID holds while the function
- * keeps its name; a line's holds only within one version, which every entry
- * records.
- */
-const siteGuard = (stack: string | undefined): string | null => {
-  const frames = stackFrames(stack ?? "").filter(
-    ({ file }) =>
-      file.startsWith(`${SCRIPTS_DIRECTORY}${sep}`) &&
-      TYPESCRIPT_EXTENSION.test(file) &&
-      file !== ERRORS_MODULE
-  );
-  const [site] = frames;
-  if (!site) {
-    return null;
-  }
-  const module = relative(SCRIPTS_DIRECTORY, site.file)
-    .split(sep)
-    .join("/")
-    .replace(TYPESCRIPT_EXTENSION, "")
-    .replace(LIBRARY_PREFIX, "");
-  return site.name === null
-    ? `site:${module}:${site.line}`
-    : `site:${module}.${site.name}`;
-};
 
 /** A refusal's guard ID and, for an unfinished finalization, its blockers. */
 export interface RefusalGuard {
   blockers: string[];
-  guard: string;
+  guard: RefusalGuardId | UsageGuard;
 }
 
 /**
- * Which guard refused: the ID the refusal site named; else the named guard
- * its message starts with, as `<id>: `; else its site; else
- * `unclassified`. Never reads more of the message than that prefix.
+ * Which guard refused: `usage` for a usage error, and otherwise the ID its
+ * refusal site named. Never reads its message.
  */
-export const refusalGuard = (error: SimpleChangesError): RefusalGuard => {
-  const code = MESSAGE_CODE.exec(error.message)?.[1];
-  const guard =
-    error.guard ??
-    (code !== undefined && NAMED_GUARDS.has(code) ? code : null) ??
-    siteGuard(error.stack) ??
-    "unclassified";
-  return { blockers: [...error.blockers], guard };
-};
+export const refusalGuard = (refusal: RefusalMetadata): RefusalGuard => ({
+  blockers: [...refusal.blockers],
+  guard: refusal.exitCode === EXIT_CODES.usage ? USAGE_GUARD : refusal.guard,
+});
 
 // ---------------------------------------------------------------------------
 // Where the log lives
@@ -517,10 +390,10 @@ const activeRunId = (commonGitDirectory: string): string | null => {
 /** What the CLI hands over after it has reported a refusal. */
 export interface RefusalInput {
   command: string;
-  error: SimpleChangesError;
   now?: Date;
   /** Paths the command was asked to act on; only repository-relative forms are kept. */
   paths: readonly string[];
+  refusal: RefusalMetadata;
   /** The directory the command acted on: `--repo`, or the working directory. */
   repository: string;
   /** `--run-id`, when given; otherwise the active loop's run is recorded. */
@@ -640,7 +513,7 @@ export const recordRefusal = (input: RefusalInput): RefusalRecordOutcome => {
   if (!refusalLogSetting(location.primaryCheckout).enabled) {
     return "disabled";
   }
-  const { blockers, guard } = refusalGuard(input.error);
+  const { blockers, guard } = refusalGuard(input.refusal);
   const runId = input.runId ?? activeRunId(location.commonGitDirectory);
   const line = serialized({
     at: (input.now ?? new Date()).toISOString(),
@@ -648,7 +521,7 @@ export const recordRefusal = (input: RefusalInput): RefusalRecordOutcome => {
       ? { blockers: blockers.map((kind) => bounded(kind, 64)) }
       : {}),
     command: bounded(input.command, 64),
-    exitCode: input.error.exitCode,
+    exitCode: input.refusal.exitCode,
     guard: bounded(guard),
     paths: repositoryPaths(location.checkout, input.paths).map((relativePath) =>
       bounded(relativePath, MAX_PATH_LENGTH)

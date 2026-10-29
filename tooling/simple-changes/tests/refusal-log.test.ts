@@ -19,15 +19,22 @@ import {
   EXIT_CODES,
   SimpleChangesError,
 } from "../../../skills/simple-changes/scripts/lib/errors.ts";
-import { FINALIZATION_BLOCKER_PATTERNS } from "../../../skills/simple-changes/scripts/lib/finalization-next-step.ts";
+import {
+  FINALIZATION_BLOCKER_PATTERNS,
+  FINALIZE_INCOMPLETE_GUARD,
+} from "../../../skills/simple-changes/scripts/lib/finalization-next-step.ts";
 import {
   DEFAULT_POLICY,
   parsePolicyRequest,
   withSavedUnaskedSettings,
 } from "../../../skills/simple-changes/scripts/lib/policy.ts";
 import {
+  REFUSAL_GUARD_IDS,
+  type RefusalGuardId,
+  USAGE_GUARD,
+} from "../../../skills/simple-changes/scripts/lib/refusal-guards.ts";
+import {
   locateRefusalLog,
-  NAMED_GUARDS,
   REFUSAL_LOG_FILE,
   REFUSAL_LOG_MAX_BYTES,
   REFUSAL_LOG_PREVIOUS_FILE,
@@ -111,9 +118,11 @@ const entries = (state: string): RefusalEntry[] =>
 const policyText = (extra: Record<string, unknown>): string =>
   `${JSON.stringify({ ...DEFAULT_POLICY, ...extra }, null, 2)}\n`;
 
-// A refusal whose message starts with a named guard, built in this file.
-const named = (code: string, exitCode: number = EXIT_CODES.validation) =>
-  new SimpleChangesError(`${code}: refused for the test.`, exitCode);
+// A refusal naming a registered guard, built in this file.
+const named = (
+  guard: RefusalGuardId,
+  exitCode: number = EXIT_CODES.validation
+) => new SimpleChangesError("Refused for the test.", exitCode, { guard });
 
 describe("refusal log entries", () => {
   test("a CLI refusal appends one entry with only the documented fields, after the unchanged refusal", () => {
@@ -147,7 +156,7 @@ describe("refusal log entries", () => {
     expect(entry).toMatchObject({
       command: "loop finalize",
       exitCode: EXIT_CODES.usage,
-      guard: "site:simple-changes.requireCliOption",
+      guard: USAGE_GUARD,
       paths: [],
       runId: null,
       schemaVersion: 1,
@@ -162,11 +171,6 @@ describe("refusal log entries", () => {
     const token = "glpat-abcdefghijklmnopqrstuvwx";
     const outcome = recordRefusal({
       command: "loop exec",
-      error: new SimpleChangesError(
-        `Refused with token=${token} at ${repository.base}/private`,
-        EXIT_CODES.unsafe,
-        { guard: `custom password=${token}` }
-      ),
       paths: [
         join(repository.root, "docs", "guide.md"),
         join(repository.root, `ghp_${"a1B2c3D4".repeat(3)}`, "file.txt"),
@@ -174,6 +178,13 @@ describe("refusal log entries", () => {
         "/etc/passwd",
         repository.root,
       ],
+      // A guard ID is registered, so it holds no credential; the log still
+      // redacts one, as it does every string it keeps.
+      refusal: new SimpleChangesError(
+        `Refused with token=${token} at ${repository.base}/private`,
+        EXIT_CODES.unsafe,
+        { guard: `custom password=${token}` as RefusalGuardId }
+      ),
       repository: repository.root,
       runId: "run-abc-123",
       version: "9.9.9",
@@ -234,8 +245,8 @@ describe("refusal log entries", () => {
     expect(
       recordRefusal({
         command: "worktree claim",
-        error: named("state-lock-busy"),
         paths: [join(linked, "README.md"), join(repository.root, "README.md")],
+        refusal: named("state-lock-busy"),
         repository: linked,
         runId: null,
         version: "0.0.0",
@@ -256,8 +267,40 @@ describe("refusal log entries", () => {
   });
 });
 
+const GUARD_ID_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u;
+const GUARD_ROW_PATTERN = /^\| `([^`]+)` \| (.+) \|$/gmu;
+
+// The guard table in the reference: each row's ID and rule.
+const guardTable = (): [string, string][] => {
+  const reference = readFileSync(referencePath, "utf8");
+  const section = reference.slice(
+    reference.indexOf("## Refusal log"),
+    reference.indexOf("## Completed-work handoff checkpoint")
+  );
+  return [...section.matchAll(GUARD_ROW_PATTERN)].map(([, id, rule]) => [
+    id ?? "",
+    rule ?? "",
+  ]);
+};
+
+const scriptSources = (): string[] => {
+  const sources: string[] = [];
+  const walk = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        walk(path);
+      } else if (entry.name.endsWith(".ts")) {
+        sources.push(path);
+      }
+    }
+  };
+  walk(scriptsDirectory);
+  return sources;
+};
+
 describe("guard IDs", () => {
-  test("a site's ID beats its message, a registered message code beats the stack, and the stack names the rest", () => {
+  test("the ID is the one its refusal site named, never read from the message or the stack", () => {
     expect(
       refusalGuard(
         new SimpleChangesError("decider-is-author: x", 3, {
@@ -265,15 +308,18 @@ describe("guard IDs", () => {
         })
       ).guard
     ).toBe("state-lock-busy");
-    expect(refusalGuard(named("decider-is-author")).guard).toBe(
-      "decider-is-author"
-    );
-    // A message that starts like a code but names no guard, such as a run ID.
-    const runPrefixed = refusalGuard(
-      new SimpleChangesError("run-abc: the run is closed.", 5)
-    );
-    expect(runPrefixed.guard).not.toBe("run-abc");
-    expect(runPrefixed.guard).toBe("unclassified");
+    expect(
+      refusalGuard(new SimpleChangesError("state-lock-busy: x", 2)).guard
+    ).toBe(USAGE_GUARD);
+    // A message line shaped like a stack frame inside scripts/ names nothing.
+    const frame = `    at npm_${"a1B2c3D4".repeat(4)} (${scriptsDirectory}/lib/policy.ts:1:1)`;
+    expect(
+      refusalGuard(
+        new SimpleChangesError(`Refused.\n${frame}`, 5, {
+          guard: "path-unsafe",
+        })
+      )
+    ).toEqual({ blockers: [], guard: "path-unsafe" });
     let caught: unknown = null;
     try {
       parsePolicyRequest("{");
@@ -282,59 +328,73 @@ describe("guard IDs", () => {
     }
     expect(refusalGuard(caught as SimpleChangesError)).toEqual({
       blockers: [],
-      guard: "site:policy.parsePolicyRequest",
+      guard: USAGE_GUARD,
     });
   });
 
-  test("every named guard has exactly one row in the reference, and every row names a guard", () => {
-    const reference = readFileSync(referencePath, "utf8");
-    const section = reference.slice(
-      reference.indexOf("## Refusal log"),
-      reference.indexOf("## Completed-work handoff checkpoint")
-    );
-    const rows = [...section.matchAll(/^\| `([^`]+)` \| (.+) \|$/gmu)];
-    const ids = rows.map(([, id]) => id ?? "");
-    expect(new Set(ids).size).toBe(ids.length);
-    expect([...ids].sort()).toEqual([...NAMED_GUARDS].sort());
-    for (const [, , rule] of rows) {
-      expect((rule ?? "").trim().length).toBeGreaterThan(20);
-    }
-    for (const [kind] of FINALIZATION_BLOCKER_PATTERNS) {
-      expect(NAMED_GUARDS.has(kind)).toBe(true);
-    }
+  test("a refusal that is not a usage error must name a registered guard to compile", () => {
+    const exitCode: number = EXIT_CODES.unsafe;
+    const omitted = () => [
+      // @ts-expect-error an unsafe refusal names its guard
+      new SimpleChangesError("x", EXIT_CODES.unsafe),
+      // @ts-expect-error so does one whose exit code is a variable
+      new SimpleChangesError("x", exitCode),
+      // @ts-expect-error and a caused one
+      SimpleChangesError.withCause("x", EXIT_CODES.validation, null),
+      // @ts-expect-error a guard is a registered ID
+      new SimpleChangesError("x", EXIT_CODES.unsafe, { guard: "made-up" }),
+      // A usage error names none.
+      new SimpleChangesError("x", EXIT_CODES.usage),
+    ];
+    expect(omitted).toBeFunction();
   });
 
-  test("every message code a refusal site writes is a named guard", () => {
-    // `<code>: ` at the start of a string or template, as refusal sites write
-    // them; the CLI's own `simple-changes: ` prefix and an adapter's stderr
-    // label are not refusals.
-    const notGuards = new Set(["gitlab-remote-inventory", "simple-changes"]);
-    const sources = [
-      cliPath,
-      ...readdirSync(join(scriptsDirectory, "lib"))
-        .filter((name) => name.endsWith(".ts"))
-        .map((name) => join(scriptsDirectory, "lib", name)),
-    ];
-    const found = new Set<string>();
-    for (const source of sources) {
-      const text = readFileSync(source, "utf8");
-      for (const [, code] of text.matchAll(
-        /["`]([a-z][a-z0-9]*(?:-[a-z0-9]+)+): /gu
-      )) {
-        found.add(code ?? "");
-      }
-      for (const [, code] of text.matchAll(
-        /refuseDecision\(\s*"([a-z][a-z0-9-]*)"/gu
-      )) {
-        found.add(code ?? "");
-      }
+  test("a frame-shaped line in a refused command's message never becomes its guard", () => {
+    const repository = usedRepository();
+    const token = `npm_${"a1B2c3D4".repeat(4)}`;
+    const refused = cli([
+      "loop",
+      "finalize",
+      `--x\n    at ${token} (${scriptsDirectory}/lib/policy.ts:9:9)`,
+      "--repo",
+      repository.root,
+    ]);
+    expect(refused.exitCode).toBe(EXIT_CODES.usage);
+    expect(refused.stderr).toContain("Unknown option");
+    expect(entries(repository.state)).toEqual([
+      expect.objectContaining({ command: "loop finalize", guard: USAGE_GUARD }),
+    ]);
+    expect(logLines(repository.state).join("\n")).not.toContain(token);
+  });
+
+  test("every guard ID has exactly one row in the reference, and every row names a guard", () => {
+    const rows = guardTable();
+    const ids = rows.map(([id]) => id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect([...ids].sort()).toEqual([USAGE_GUARD, ...REFUSAL_GUARD_IDS].sort());
+    for (const [id, rule] of rows) {
+      expect(id).toMatch(GUARD_ID_PATTERN);
+      expect(rule.trim().length).toBeGreaterThan(20);
     }
-    const unnamed = [...found].filter(
-      (code) => !(NAMED_GUARDS.has(code) || notGuards.has(code))
+    expect([...REFUSAL_GUARD_IDS]).toEqual(
+      [...new Set(REFUSAL_GUARD_IDS)].sort()
     );
-    expect(unnamed).toEqual([]);
-    expect(found.has("decider-is-author")).toBe(true);
-    expect(found.has("independence-unproven")).toBe(true);
+    const registered: readonly string[] = REFUSAL_GUARD_IDS;
+    for (const [kind] of FINALIZATION_BLOCKER_PATTERNS) {
+      expect(registered).toContain(kind);
+    }
+    expect(registered).toContain("cleanup-error");
+    expect(registered).toContain(FINALIZE_INCOMPLETE_GUARD);
+  });
+
+  test("every registered guard ID is named by some refusal site", () => {
+    const registry = join(scriptsDirectory, "lib", "refusal-guards.ts");
+    const text = scriptSources()
+      .filter((source) => source !== registry)
+      .map((source) => readFileSync(source, "utf8"))
+      .join("\n");
+    const unused = REFUSAL_GUARD_IDS.filter((id) => !text.includes(`"${id}"`));
+    expect(unused).toEqual([]);
   });
 });
 
@@ -471,8 +531,8 @@ describe("size cap", () => {
   const record = (repository: TestRepository) =>
     recordRefusal({
       command: "loop guard",
-      error: named("state-lock-busy"),
       paths: [],
+      refusal: named("state-lock-busy"),
       repository: repository.root,
       runId: null,
       version: "0.0.0",
@@ -539,7 +599,7 @@ const [writer, count, repository] = process.argv.slice(2);
 for (let index = 0; index < Number(count); index += 1) {
   const outcome = recordRefusal({
     command: "loop guard",
-    error: new SimpleChangesError("state-lock-busy: x", 5),
+    refusal: new SimpleChangesError("x", 5, { guard: "state-lock-busy" }),
     paths: [],
     repository,
     runId: \`run-w\${writer}-\${index}\`,
@@ -711,14 +771,14 @@ describe("report refusals", () => {
     const repository = usedRepository();
     const add = (
       command: string,
-      error: SimpleChangesError,
+      refusal: SimpleChangesError,
       at: string
     ): void => {
       recordRefusal({
         command,
-        error,
         now: new Date(at),
         paths: [],
+        refusal,
         repository: repository.root,
         runId: null,
         version: "0.0.0",

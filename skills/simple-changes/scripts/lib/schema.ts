@@ -403,7 +403,8 @@ export const validateSchema = <T>(
   if (!schema) {
     throw new SimpleChangesError(
       `Unknown schema: ${schemaName}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "schema-unknown" }
     );
   }
   return validateSchemaDocument(schemaName, schema, value);
@@ -419,7 +420,8 @@ export const validateSchemaDocument = <T>(
   if (errors.length > 0) {
     throw new SimpleChangesError(
       `Invalid ${schemaName}: ${errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "schema-invalid" }
     );
   }
   return value as T;

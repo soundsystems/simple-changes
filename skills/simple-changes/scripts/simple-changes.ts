@@ -182,6 +182,10 @@ import {
 import { parseReviewerInstanceOption } from "./lib/receipt-instances.ts";
 import { redactSecrets } from "./lib/redact.ts";
 import {
+  isFinalizationGuard,
+  type RefusalGuardId,
+} from "./lib/refusal-guards.ts";
+import {
   locateRefusalLog,
   readRefusalLog,
   recordRefusal,
@@ -1973,12 +1977,14 @@ const runPreview = async (options: CliOptions): Promise<void> => {
 // its next step addresses, and every blocker kind that stood.
 const relinquishedGuard = (
   result: LoopFinalizationResult
-): { blockers: string[]; guard: string } => {
+): { blockers: string[]; guard: RefusalGuardId } => {
   const kind = result.receipt.nextStep?.kind;
   return {
     blockers: blockerKindsByPriority(result.blockers),
     guard:
-      kind === undefined || kind === "other" ? FINALIZE_INCOMPLETE_GUARD : kind,
+      kind !== undefined && isFinalizationGuard(kind)
+        ? kind
+        : FINALIZE_INCOMPLETE_GUARD,
   };
 };
 
@@ -1992,7 +1998,8 @@ const runReport = (options: CliOptions): void => {
   if (location === null) {
     throw new SimpleChangesError(
       `Cannot find the repository of ${options.repo} from its .git entries; run report refusals inside a checkout, with GIT_DIR and GIT_COMMON_DIR unset.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "refusal-log-unlocated" }
     );
   }
   const report = summarizeRefusals(
@@ -3465,7 +3472,8 @@ const migrationDecisionForOptions = (
     if (safePath.symlink) {
       throw new SimpleChangesError(
         `Pending migration revision contains a symlink: ${operation.revision}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "migration-pending-changed" }
       );
     }
     const actualDigest = createHash("sha256")
@@ -3474,7 +3482,8 @@ const migrationDecisionForOptions = (
     if (actualDigest !== operation.contentDigest) {
       throw new SimpleChangesError(
         `Pending migration content changed after evidence capture: ${operation.revision}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "migration-pending-changed" }
       );
     }
   }
@@ -3496,7 +3505,8 @@ const migrationDecisionForOptions = (
   ) {
     throw new SimpleChangesError(
       "This migration authorization has already been consumed; regenerate fresh pending, review, ledger, nonce, and command evidence.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "migration-authorization-consumed" }
     );
   }
   return {
@@ -3538,7 +3548,8 @@ const runMigrationApplyCommand = (options: CliOptions): void => {
   ) {
     throw new SimpleChangesError(
       "This migration authorization has already been consumed.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "migration-authorization-consumed" }
     );
   }
   const result = applyMigrationAuthorization(
@@ -3565,7 +3576,8 @@ const runPermissionCommand = (options: CliOptions): void => {
   if (!Array.isArray(input)) {
     throw new SimpleChangesError(
       "Permission bundle input must be an array of exact request objects.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "permission-request-invalid" }
     );
   }
   const bundle = buildPermissionBundle(input);
@@ -3594,7 +3606,8 @@ const runChangelogNegotiation = (options: CliOptions): void => {
   if (!result.compatible) {
     throw new SimpleChangesError(
       "Changelog protocol negotiation failed",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "changelog-negotiation-failed" }
     );
   }
 };
@@ -3790,7 +3803,8 @@ const runReleaseDelivery = (options: CliOptions): void => {
   if (receipt.status !== "complete") {
     throw new SimpleChangesError(
       `Release delivery is ${receipt.status}: ${receipt.requiredAction}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "release-delivery-incomplete" }
     );
   }
 };
@@ -3864,7 +3878,8 @@ const runMarkdownAudit = (options: CliOptions): void => {
   if (!audit.valid) {
     throw new SimpleChangesError(
       "Markdown audit failed",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "markdown-audit-failed" }
     );
   }
 };
@@ -4750,7 +4765,8 @@ const runLoopStart = (options: CliOptions): void => {
     if (initialization.preLoopActionRequired) {
       throw new SimpleChangesError(
         "Complete Simple Changes initialization and every required update choice before loop start.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "initialization-incomplete" }
       );
     }
   }
@@ -5051,7 +5067,8 @@ const runLoopVerifyAction = (
   if (!verification.ok) {
     throw new SimpleChangesError(
       "Active-loop manifest verification failed.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "manifest-violations" }
     );
   }
   if (holds) {
@@ -5229,7 +5246,8 @@ const runLoopCommand = async (options: CliOptions): Promise<void> => {
   if (!lease || lease.runId !== runId) {
     throw new SimpleChangesError(
       `Active loop does not match ${runId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "run-mismatch" }
     );
   }
   if (runLoopVerifyAction(action, options, turnEndReminder(lease))) {
@@ -5368,7 +5386,8 @@ const runWorktreeRequest = (options: CliOptions): void => {
   if (!claim) {
     throw new SimpleChangesError(
       `Unknown worktree claim: ${claimId}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-unknown" }
     );
   }
   const { requestAction } = options;
@@ -6025,7 +6044,8 @@ const runHoldRelease = (options: CliOptions, agentId: string): void => {
   if (!result.withdrawal.ok) {
     throw new SimpleChangesError(
       `The hold is released locally, but its published ref is still on the remote: ${result.withdrawal.error} Rerun hold release to retry the withdrawal.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "hold-withdrawal-failed" }
     );
   }
 };
@@ -6661,7 +6681,9 @@ const runHarnessCommand = (options: CliOptions): void => {
   }
   const script = hookInstallScript(SCRIPT_FILE, VERSION);
   if (!script && options.write) {
-    throw new SimpleChangesError(notInstallableHere(), EXIT_CODES.unsafe);
+    throw new SimpleChangesError(notInstallableHere(), EXIT_CODES.unsafe, {
+      guard: "hook-target-unsafe",
+    });
   }
   const status = stopHookStatus(
     resolveHarness(options),
@@ -6841,7 +6863,7 @@ const logRefusal = (
   command: string,
   args: readonly string[],
   options: CliOptions | null,
-  error: SimpleChangesError
+  refusal: SimpleChangesError
 ): void => {
   try {
     const [firstArgument] = args;
@@ -6859,7 +6881,6 @@ const logRefusal = (
     const repository = optionValue(args, "--repo");
     recordRefusal({
       command: refusalCommand(command, subcommand),
-      error,
       paths: options
         ? [
             options.worktreePath,
@@ -6868,6 +6889,7 @@ const logRefusal = (
             ...options.evidencePaths,
           ].filter((path) => path !== undefined)
         : [],
+      refusal,
       repository:
         options?.repo ??
         (repository === undefined ? process.cwd() : resolve(repository)),
@@ -7066,30 +7088,26 @@ export const runCli = async (args: string[]): Promise<number> => {
     options = parseOptions(rest);
     return await executeCommand(command, options);
   } catch (error) {
-    const simpleError =
+    const exitCode =
       error instanceof SimpleChangesError
-        ? error
-        : new SimpleChangesError(
-            error instanceof Error ? error.message : String(error),
-            EXIT_CODES.validation,
-            error instanceof Error ? { cause: error } : undefined
-          );
+        ? error.exitCode
+        : EXIT_CODES.validation;
     const wantsJson = args.includes("--json");
-    const message = redactSecrets(simpleError.message);
+    const message = redactSecrets(
+      error instanceof Error ? error.message : String(error)
+    );
     // A bounded lock wait that ended without the lock adds its report.
     const lockWait =
-      simpleError instanceof LoopLockWaitError
-        ? { lockWait: simpleError.lockWait }
-        : {};
+      error instanceof LoopLockWaitError ? { lockWait: error.lockWait } : {};
     process.stderr.write(
       wantsJson
-        ? `${JSON.stringify({ error: message, exitCode: simpleError.exitCode, ok: false, ...lockWait })}\n`
+        ? `${JSON.stringify({ error: message, exitCode, ok: false, ...lockWait })}\n`
         : `simple-changes: ${message}\n`
     );
     if (error instanceof SimpleChangesError) {
       logRefusal(command, rest, options, error);
     }
-    return simpleError.exitCode;
+    return exitCode;
   }
 };
 

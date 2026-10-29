@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { runGit, runGitRemote } from "./process.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 
 const UPSTREAM_URL = "https://gitlab.com/soundsystems/simple-changes.git";
 const SKILL_PATH = "skills/simple-changes";
@@ -126,8 +127,8 @@ const forkCodexMetadata = (original: string, name: string): string => {
     .replaceAll(CODEX_SKILL_MENTION, () => `$${name}`);
 };
 
-const unsafe = (message: string): never => {
-  throw new SimpleChangesError(message, EXIT_CODES.unsafe);
+const unsafe = (message: string, guard: RefusalGuardId): never => {
+  throw new SimpleChangesError(message, EXIT_CODES.unsafe, { guard });
 };
 
 // Capture bytes once: the verified tree is also the tree copied, even if the
@@ -146,7 +147,10 @@ const snapshotSource = (root: string, directory = ""): SourceFile[] => {
     } else if (stat.isFile()) {
       files.push({ content: readFileSync(absolute), mode: stat.mode, path });
     } else {
-      unsafe(`Source contains a symlink or special file: ${path}`);
+      unsafe(
+        `Source contains a symlink or special file: ${path}`,
+        "fork-source-invalid"
+      );
     }
   }
   return files;
@@ -222,7 +226,8 @@ const verifySourceCommit = (upstream: string, files: SourceFile[]): string => {
       ? ` and ${differences.length - MISMATCH_LIMIT} more`
       : "";
   return unsafe(
-    `The installed source does not match an upstream commit (against the latest: ${shown}${more}). Update the global skill, or pass --upstream PATH to its complete source checkout. No fork was created.`
+    `The installed source does not match an upstream commit (against the latest: ${shown}${more}). Update the global skill, or pass --upstream PATH to its complete source checkout. No fork was created.`,
+    "fork-source-invalid"
   );
 };
 
@@ -253,7 +258,8 @@ const locateSourceCommit = (
     ]);
     if (result.exitCode !== 0) {
       return unsafe(
-        "Could not read upstream history. Check connectivity or pass --upstream PATH for offline creation. No fork was created."
+        "Could not read upstream history. Check connectivity or pass --upstream PATH for offline creation. No fork was created.",
+        "fork-upstream-unreadable"
       );
     }
     return verifySourceCommit(upstream, files);
@@ -291,7 +297,10 @@ const reserveDestination = (root: string, destination: string): string[] => {
     }
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      unsafe(`Destination parent must be a real directory: ${directory}`);
+      unsafe(
+        `Destination parent must be a real directory: ${directory}`,
+        "fork-destination-invalid"
+      );
     }
   }
   try {
@@ -299,7 +308,8 @@ const reserveDestination = (root: string, destination: string): string[] => {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       unsafe(
-        `Destination already exists; choose a new name or path: ${destination}`
+        `Destination already exists; choose a new name or path: ${destination}`,
+        "fork-destination-invalid"
       );
     }
     throw error;
@@ -379,7 +389,8 @@ export const createFork = (options: CreateForkOptions): CreatedFork => {
   );
   if (!separated(root, source, destination)) {
     unsafe(
-      "Destination must be inside the repository and separate from the source skill."
+      "Destination must be inside the repository and separate from the source skill.",
+      "fork-destination-invalid"
     );
   }
   const files = snapshotSource(source);
@@ -387,7 +398,8 @@ export const createFork = (options: CreateForkOptions): CreatedFork => {
   const original = skill?.content.toString("utf8") ?? "";
   if (original.includes("\r\n")) {
     unsafe(
-      "The installed SKILL.md uses Windows line endings (for example from core.autocrlf), so its bytes cannot match upstream. Reinstall the skill with LF line endings, then retry."
+      "The installed SKILL.md uses Windows line endings (for example from core.autocrlf), so its bytes cannot match upstream. Reinstall the skill with LF line endings, then retry.",
+      "fork-source-invalid"
     );
   }
   if (
@@ -399,7 +411,8 @@ export const createFork = (options: CreateForkOptions): CreatedFork => {
     original.includes("Forked from `simple-changes` @")
   ) {
     return unsafe(
-      "Source must be the canonical Simple Changes skill, not another fork."
+      "Source must be the canonical Simple Changes skill, not another fork.",
+      "fork-source-invalid"
     );
   }
   const upstreamCommit = locateSourceCommit(options, files);
@@ -422,7 +435,8 @@ export const createFork = (options: CreateForkOptions): CreatedFork => {
   if (!separated(root, source, realpathSync(destination))) {
     removeCreated(created);
     unsafe(
-      "Destination must be inside the repository and separate from the source skill."
+      "Destination must be inside the repository and separate from the source skill.",
+      "fork-destination-invalid"
     );
   }
   try {

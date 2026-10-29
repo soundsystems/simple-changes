@@ -794,7 +794,8 @@ export const loadHarnessDefinitions = (
     throw SimpleChangesError.withCause(
       `The harness data file ${path} is missing or unreadable; reinstall the package.`,
       EXIT_CODES.validation,
-      error
+      error,
+      { guard: "harness-data-invalid" }
     );
   }
   const errors: string[] = [];
@@ -815,7 +816,8 @@ export const loadHarnessDefinitions = (
   if (errors.length > 0 || !isRecord(parsed) || !isRecord(parsed.harnesses)) {
     throw new SimpleChangesError(
       `The harness data file ${path} is malformed: ${errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "harness-data-invalid" }
     );
   }
   return Object.entries(parsed.harnesses).map(([id, value]) => {
@@ -1715,7 +1717,8 @@ const acquireSidecarLock = (path: string): (() => void) => {
   if (!createSidecarLock(lockPath, body)) {
     throw new SimpleChangesError(
       `Another authoring write holds ${lockPath}${describeLockOwner(sidecarLockOwner(lockPath))}. Retry after it finishes; if that process has exited, remove the file and retry.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "authoring-lock-busy" }
     );
   }
   return () => {
@@ -1735,7 +1738,8 @@ const writeLockedSidecar = (
   if (current.state === "malformed") {
     throw new SimpleChangesError(
       `Refusing to overwrite ${path}: ${current.errors.join("; ")} Repair or remove it first.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "authoring-sidecar-invalid" }
     );
   }
   if (
@@ -1760,7 +1764,8 @@ const writeLockedSidecar = (
     if (readAuthoringFile(temporaryPath).state !== "valid") {
       throw new SimpleChangesError(
         `The staged authoring sidecar did not validate: ${temporaryPath}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "authoring-sidecar-invalid" }
       );
     }
     // Cooperating writers hold the lock; this compare also refuses any other
@@ -1769,13 +1774,15 @@ const writeLockedSidecar = (
     if (sidecarSnapshot(path) !== snapshot) {
       throw new SimpleChangesError(
         `${path} changed while this answer was being written; nothing was replaced. Inspect it and retry.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "authoring-sidecar-changed" }
       );
     }
     if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
       throw new SimpleChangesError(
         `Refusing to replace a symlink: ${path}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "authoring-sidecar-changed" }
       );
     }
     renameSync(temporaryPath, path);
@@ -1809,7 +1816,8 @@ export const writeAuthoringSidecar = (
   if (!validation.value || errors.length > 0) {
     throw new SimpleChangesError(
       `The authoring answer is invalid: ${errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "authoring-answer-invalid" }
     );
   }
   const text = `${JSON.stringify(validation.value, null, 2)}\n`;

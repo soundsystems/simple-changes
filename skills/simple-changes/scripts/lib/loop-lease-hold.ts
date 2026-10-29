@@ -38,6 +38,7 @@ import {
 } from "./loop-lease-shipment.ts";
 import { liveClaimFor } from "./loop-lease-verify.ts";
 import { runGit } from "./process.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import { validateSchema } from "./schema.ts";
 import type {
   ChangeUnit,
@@ -82,7 +83,8 @@ const boundedText = (value: string, name: string): string => {
   if (text.includes(OUTCOME_DRAFT_MARKER)) {
     throw new SimpleChangesError(
       `${name} still carries a ${OUTCOME_DRAFT_MARKER} placeholder; write the reviewed text.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-draft-placeholder" }
     );
   }
   return text;
@@ -195,8 +197,8 @@ const approvalInputs = (
   };
 };
 
-const refuse = (message: string): never => {
-  throw new SimpleChangesError(message, EXIT_CODES.unsafe);
+const refuse = (message: string, guard: RefusalGuardId): never => {
+  throw new SimpleChangesError(message, EXIT_CODES.unsafe, { guard });
 };
 
 /** Everything `loop hold-unit` refuses before it observes the source. */
@@ -208,24 +210,28 @@ const heldUnitCandidate = (
   const scope = lease.shipmentScope;
   if (!scope) {
     return refuse(
-      `Loop ${lease.runId} has no recorded shipment scope, so it has no frozen unit to hold. Record the scope first; a unit that was never scoped needs no hold.`
+      `Loop ${lease.runId} has no recorded shipment scope, so it has no frozen unit to hold. Record the scope first; a unit that was never scoped needs no hold.`,
+      "hold-not-allowed"
     );
   }
   if (lease.shipmentOutcome) {
     return refuse(
-      `Loop ${lease.runId} already recorded its shipment outcome at ${lease.shipmentOutcome.recordedAt}, which reports every unit it did not hold. A hold never reinterprets a recorded outcome; replan the run for a new decision.`
+      `Loop ${lease.runId} already recorded its shipment outcome at ${lease.shipmentOutcome.recordedAt}, which reports every unit it did not hold. A hold never reinterprets a recorded outcome; replan the run for a new decision.`,
+      "hold-not-allowed"
     );
   }
   const unit = scope.plan.units.find((item) => item.id === unitId);
   if (!unit) {
     return refuse(
-      `Unit ${unitId} is not in the frozen shipment scope of ${lease.runId}. A hold moves only a scoped unit; new scope needs a new shipment run.`
+      `Unit ${unitId} is not in the frozen shipment scope of ${lease.runId}. A hold moves only a scoped unit; new scope needs a new shipment run.`,
+      "hold-not-allowed"
     );
   }
   const held = heldUnitIds(holds);
   if (held.has(unit.id)) {
     return refuse(
-      `Unit ${unit.id} is already held in ${lease.runId}; a hold is immutable and is never recorded twice.`
+      `Unit ${unit.id} is already held in ${lease.runId}; a hold is immutable and is never recorded twice.`,
+      "hold-not-allowed"
     );
   }
   const dependent = scope.plan.units.find(
@@ -233,7 +239,8 @@ const heldUnitCandidate = (
   );
   if (dependent) {
     return refuse(
-      `Scoped unit ${dependent.id} depends on ${unit.id}, so ${unit.id} cannot be held while ${dependent.id} may still ship. Hold ${dependent.id} first.`
+      `Scoped unit ${dependent.id} depends on ${unit.id}, so ${unit.id} cannot be held while ${dependent.id} may still ship. Hold ${dependent.id} first.`,
+      "hold-not-allowed"
     );
   }
   return { scope, unit };
@@ -252,7 +259,8 @@ const observeHeldUnit = (
   );
   if (!source) {
     return refuse(
-      `Source checkout ${unit.sourceWorktree} of unit ${unit.id} is missing, so there is no exact source to preserve. Restore it, or replan the run.`
+      `Source checkout ${unit.sourceWorktree} of unit ${unit.id} is missing, so there is no exact source to preserve. Restore it, or replan the run.`,
+      "hold-source-missing"
     );
   }
   // The observation digest binds the branch name as Git decodes it, so two
@@ -283,7 +291,8 @@ const observeHeldUnit = (
   const drifted = originalPaths.filter((item) => item.sourceEntry !== null);
   if (drifted.length > 0) {
     return refuse(
-      `Unit ${unit.id} moved ${drifted.map((item) => item.path).join(", ")} away when its scope froze, but ${drifted.length === 1 ? "that path exists" : "those paths exist"} again in ${source.path}, so its frozen result can no longer be judged against the target. Nothing was recorded. Ask the user to replan the run.`
+      `Unit ${unit.id} moved ${drifted.map((item) => item.path).join(", ")} away when its scope froze, but ${drifted.length === 1 ? "that path exists" : "those paths exist"} again in ${source.path}, so its frozen result can no longer be judged against the target. Nothing was recorded. Ask the user to replan the run.`,
+      "hold-source-missing"
     );
   }
   return {
@@ -439,7 +448,8 @@ const recordHold = (
     if (pinned.exitCode !== 0) {
       throw new SimpleChangesError(
         `Could not pin held head ${head} of unit ${unit.id}: ${pinned.stderr.trim()}. Nothing was held.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "held-head-unpinned" }
       );
     }
   }
@@ -494,7 +504,8 @@ export const holdScopedUnit = (
       assertMatchingRun(lease, runId);
       if (lease.ownerAgentId !== agentId) {
         refuse(
-          `Only the controller ${lease.ownerAgentId} may hold a unit of ${lease.runId}.`
+          `Only the controller ${lease.ownerAgentId} may hold a unit of ${lease.runId}.`,
+          "not-loop-owner"
         );
       }
       assertControllerActive(lease);
@@ -508,7 +519,8 @@ export const holdScopedUnit = (
       if (evidenceFailure) {
         throw new SimpleChangesError(
           `Readiness evidence for unit ${unit.id} is missing or ambiguous: ${evidenceFailure}. Cite the independent evidence that this unit failed its readiness condition as --readiness-evidence "${unit.id}: <evidence>".`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "hold-readiness-evidence" }
         );
       }
       const observation = observeHeldUnit(
@@ -523,7 +535,8 @@ export const holdScopedUnit = (
       // delivered or target-equivalent, never held.
       if (openingResultInTarget(lease, observation)) {
         refuse(
-          `Every path of unit ${unit.id} already has its exact opening source result in ${lease.targetRef} at ${observation.target.revision}, so nothing is left to hold. Record it in the outcome as delivered or target-equivalent instead.`
+          `Every path of unit ${unit.id} already has its exact opening source result in ${lease.targetRef} at ${observation.target.revision}, so nothing is left to hold. Record it in the outcome as delivered or target-equivalent instead.`,
+          "hold-nothing-left"
         );
       }
       const observationDigest = sha256Json(observation);
@@ -541,7 +554,8 @@ export const holdScopedUnit = (
       }
       if (approval.observationDigest !== observationDigest) {
         refuse(
-          `The approved observation ${approval.observationDigest} is not the current state of unit ${unit.id}: its source, status, content, paths, claim, target, reason, or evidence changed. Nothing was held. Ask the user to approve the current observation instead:\n${summary}`
+          `The approved observation ${approval.observationDigest} is not the current state of unit ${unit.id}: its source, status, content, paths, claim, target, reason, or evidence changed. Nothing was held. Ask the user to approve the current observation instead:\n${summary}`,
+          "hold-observation-stale"
         );
       }
       if (
@@ -550,7 +564,8 @@ export const holdScopedUnit = (
           sameAgent(approval.approvedBy, observation.claim.ownerAgentId))
       ) {
         refuse(
-          `A hold needs the user's approval; ${approval.approvedBy} is the controller or the claim owner of unit ${unit.id}, not the approving user.`
+          `A hold needs the user's approval; ${approval.approvedBy} is the controller or the claim owner of unit ${unit.id}, not the approving user.`,
+          "hold-approver-not-user"
         );
       }
       const hold = recordHold(

@@ -25,10 +25,12 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "../lib/errors.ts";
 import { redactSecrets } from "../lib/redact.ts";
-import type {
-  RemoteInventoryAbsenceCheck,
-  RemoteInventoryPages,
-  RemoteInventorySetAsideProposal,
+import {
+  // Owner question A: one switch, in remote-inventory.ts.
+  BRANCH_LISTING_REQUIRES_TOTAL,
+  type RemoteInventoryAbsenceCheck,
+  type RemoteInventoryPages,
+  type RemoteInventorySetAsideProposal,
 } from "../lib/remote-inventory.ts";
 import { validateSchema } from "../lib/schema.ts";
 
@@ -42,15 +44,6 @@ export const GLAB_CALL_TIMEOUT_MS = 30_000;
 
 /** The whole fetch's deadline, absence checks included. */
 export const REMOTE_INVENTORY_FETCH_DEADLINE_MS = 180_000;
-
-/**
- * Owner question A (design "Remaining questions for the owner"): GitLab
- * leaves `X-Total` out of listings over 10,000 items, and then a short last
- * branch page cannot be told from a complete one. 0.34.0 refuses such a
- * branch listing, for the manual and the automatic path alike. Revisit here,
- * and only here, if the owner decides otherwise.
- */
-export const BRANCH_LISTING_REQUIRES_TOTAL = true;
 
 const USAGE = `Usage: bun gitlab-remote-inventory.ts --project GROUP/PROJECT
   --target-branch BRANCH --output PAGES_FILE [--raw-dir DIR] [--hostname HOST]

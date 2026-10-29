@@ -4630,14 +4630,19 @@ const finalRemoteInventoryForFinalize = (
     );
   }
   const lease = readLoopLease(options.repo);
-  if (!lease || lease.runId !== runId) {
-    // finalizeLoop refuses the run itself.
+  if (
+    !lease ||
+    lease.runId !== runId ||
+    lease.ownerAgentId !== agentId ||
+    controllerLifecycle(lease).status !== "active"
+  ) {
+    // finalizeLoop refuses the run itself; nothing is read from GitLab.
     return undefined;
   }
   const inventory = captureInventory(options.repo, {
     skipWorktreeStatus: true,
   });
-  const skip = finalizeSkip(options, lease, inventory, agentId);
+  const skip = finalizeSkip(options, lease, inventory);
   if (skip) {
     if (options.finalRemotePagesPath) {
       process.stderr.write(
@@ -4657,8 +4662,7 @@ const remoteInventoryOption = (
 const finalizeSkip = (
   options: CliOptions,
   lease: LoopLease,
-  inventory: ReturnType<typeof captureInventory>,
-  agentId: string
+  inventory: ReturnType<typeof captureInventory>
 ): Extract<FinalRemoteInventory, { kind: "skipped" }>["because"] | null => {
   if (!targetUsesGitLab(inventory)) {
     return "not-gitlab";
@@ -4669,11 +4673,7 @@ const finalizeSkip = (
   if (!lease.openingRemoteInventory) {
     return "legacy";
   }
-  if (
-    isUnmutatedScopelessRun(lease) ||
-    lease.ownerAgentId !== agentId ||
-    controllerLifecycle(lease).status !== "active"
-  ) {
+  if (isUnmutatedScopelessRun(lease)) {
     return "untouched";
   }
   if (options.awaitingUser.length > 0) {

@@ -496,17 +496,43 @@ as reviewed results recorded in the target: delivery is proven when its branch
 and content digest match the baseline, its HEAD is contained in the target, and
 every remaining dirty path is delivered, preserved, or excluded; its bytes and
 index stay in place rather than being normalized. A dirty primary, or a
-user-approved preserved source, counts as unchanged only when proven so apart
-from its status, since a status cut at an entry's end still reads as whole
-and can match the baseline's digest while leaving new work out: the same
-three exit codes, with each listed path excluded by a literal pathspec, must
-find nothing else, and each listed path's index entry, read whole, and its
-file must give the digest again, with a rename's original gone from both. A
-directory, such as a nested repository or submodule, cannot be compared this
-way, so a primary holding one never counts as unchanged. Delivery is never
-verified, and an outcome never recorded automatically, while the primary is
-neither proven clean nor proven unchanged; the receipt names the primary and
-the reason. Missing registrations,
+user-approved preserved source, counts as unchanged only when proven so by
+identity evidence the run recorded when it set the baseline. The content
+digest names each file by its bytes alone and a dangling symbolic link as
+missing, so it cannot tell a retargeted link, a link target differing only
+in bytes that are not UTF-8, a mode change, or a change to an index entry's
+mode or stages apart, and it never changes, because claims, receipts,
+manifests, and overrides compare it across versions. When `loop start`
+registers checkouts, `loop accept-paused-change` accepts one, or `loop allow`
+approves an override, the run reads each dirty checkout's listed paths and
+any rename original again: each path's type, permission bits, and file bytes
+or symbolic-link target bytes, read between two matching lstat calls, and
+its index entries' tags, modes, object IDs, and stages, read whole. It
+records them in `<common-git-dir>/simple-changes/worktree-identity/<run-id>.json`,
+beside the lease and never in it, bound to the content digest those same
+reads give, and only when that is the baseline's digest; otherwise it
+records nothing for that checkout. A later baseline with the same digest but
+other evidence drops the record. Finalization and resume never record
+evidence. A checkout counts as unchanged only when its digest is still its
+baseline's (or its matching override's), its paths read again give that
+digest and exactly the recorded evidence, a rename's original is gone from
+both, and the same three exit codes, with each listed path excluded by a
+literal pathspec, find nothing else, since a status cut at an entry's end
+still reads as whole. Only lstat's "no such file" counts as absence. A
+directory, such as a nested repository or submodule, a special or unreadable
+file, a path under a symbolic link or a file, a name that is not exact, and
+a skip-worktree or assume-unchanged entry cannot be compared, so a checkout
+holding one never counts as unchanged. A run an older runtime started has no
+identity evidence, so its dirty primary or approved preserved source is
+never proven unchanged, and finalization never builds evidence from present
+contents: such a run closes once its primary's changes are shipped or moved
+out, and a clean primary still proves as before. An evidence file that is
+missing, malformed, or another run's is no evidence, never an error.
+Delivery is never verified, and an outcome never recorded automatically,
+while the primary is neither proven clean nor proven unchanged; the receipt
+names the primary and the reason, and says when the baseline has no identity
+evidence or a path cannot be compared. The file is removed when the run
+ends, and a run's first capture removes any file another run left. Missing registrations,
 changed claims, changed preserved bytes, remote destination changes, incomplete
 preparations, and stale outcome evidence still block closure; late arrivals
 are exempt only from the finalization registration check, never from shared

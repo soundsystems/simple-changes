@@ -452,8 +452,25 @@ console.log(JSON.stringify({ clean: checkoutIsClean(${JSON.stringify(root)}) }))
 describe("a dirty checkout's listed changes with its status cut at an entry's end", () => {
   // A status cut at an entry's end still ends with a NUL and reads as whole,
   // so a checkout holds exactly its listed changes only when Git confirms it
-  // apart from the listing. `editLater` edits the listed file once the
+  // apart from the listing. Each child records the checkout's identity
+  // evidence as its baseline, as loop start does, and proves the same
+  // capture unchanged from it. `editLater` edits the listed file once the
   // inventory is captured.
+  const proofChild = (root: string, editLater: boolean, before = "") =>
+    `import { writeFileSync } from "node:fs";
+import { captureInventory } from ${JSON.stringify(libraryPath("inventory.ts"))};
+import { provenUnchangedFrom, recordIdentityBaselines } from ${JSON.stringify(libraryPath("worktree-identity.ts"))};
+const inventory = captureInventory(${JSON.stringify(root)});
+const worktree = inventory.worktrees.find((item) => item.isPrimary);
+const run = { commonGitDirectory: inventory.repository.commonGitDirectory, runId: "run-lost-status" };
+recordIdentityBaselines(run, [{ changeDigest: worktree.changeDigest, worktree }]);
+${editLater ? `writeFileSync(${JSON.stringify(join(root, "personal.txt"))}, "edited\\n");` : ""}
+${before}
+console.log(JSON.stringify({
+  listed: worktree.changes.map((item) => item.path),
+  proof: provenUnchangedFrom(run, worktree, worktree.changeDigest),
+}));
+`;
   const unchanged = (
     change: (root: string) => void,
     lost: number,
@@ -463,21 +480,15 @@ describe("a dirty checkout's listed changes with its status cut at an entry's en
     writeFixture(root, "personal.txt", "kept\n");
     change(root);
     return runInChild(
-      `import { writeFileSync } from "node:fs";
-import { captureInventory, provenUnchangedWorktree } from ${JSON.stringify(libraryPath("inventory.ts"))};
-const root = ${JSON.stringify(root)};
-const worktree = captureInventory(root).worktrees.find((item) => item.isPrimary);
-${editLater ? `writeFileSync(${JSON.stringify(join(root, "personal.txt"))}, "edited\\n");` : ""}
-console.log(JSON.stringify({
-  listed: worktree.changes.map((item) => item.path),
-  unchanged: provenUnchangedWorktree(worktree),
-}));
-`,
+      proofChild(root, editLater),
       "--porcelain=v1",
       lost,
       "",
       "nul:1"
-    ).reply as { listed: string[]; unchanged: boolean };
+    ).reply as {
+      listed: string[];
+      proof: { proven: boolean; reason?: string };
+    };
   };
   const unlisted: [string, (root: string) => void][] = [
     [
@@ -494,10 +505,10 @@ console.log(JSON.stringify({
   test("with every answer kept, a checkout holds exactly what it lists (control)", () => {
     expect(unchanged(() => undefined, 0)).toEqual({
       listed: ["personal.txt"],
-      unchanged: true,
+      proof: { proven: true },
     });
     for (const [, change] of unlisted) {
-      expect(unchanged(change, 0).unchanged).toBe(true);
+      expect(unchanged(change, 0).proof).toEqual({ proven: true });
     }
   });
 
@@ -505,13 +516,16 @@ console.log(JSON.stringify({
     for (const [, change] of unlisted) {
       const reply = unchanged(change, 40);
       expect(reply.listed).toHaveLength(1);
-      expect(reply.unchanged).toBe(false);
+      expect(reply.proof).toEqual({ proven: false, reason: "listing" });
     }
   });
 
   test("a listed path that changed after the status was read is not unchanged", () => {
     const reply = unchanged(() => undefined, 0, true);
-    expect(reply).toEqual({ listed: ["personal.txt"], unchanged: false });
+    expect(reply).toEqual({
+      listed: ["personal.txt"],
+      proof: { proven: false, reason: "listing" },
+    });
   });
 
   test("a listed name is excluded literally, never as a glob or ignoring case", () => {
@@ -519,21 +533,21 @@ console.log(JSON.stringify({
     writeFixture(root, "*", "kept\n");
     writeFixture(root, "zz.txt", "unlisted\n");
     const { reply } = runInChild(
-      `import { captureInventory, provenUnchangedWorktree } from ${JSON.stringify(libraryPath("inventory.ts"))};
-const worktree = captureInventory(${JSON.stringify(root)}).worktrees.find((item) => item.isPrimary);
-process.env.GIT_ICASE_PATHSPECS = "1";
-process.env.GIT_GLOB_PATHSPECS = "1";
-console.log(JSON.stringify({
-  listed: worktree.changes.map((item) => item.path),
-  unchanged: provenUnchangedWorktree(worktree),
-}));
-`,
+      proofChild(
+        root,
+        false,
+        `process.env.GIT_ICASE_PATHSPECS = "1";
+process.env.GIT_GLOB_PATHSPECS = "1";`
+      ),
       "--porcelain=v1",
       40,
       "",
       "nul:1"
     );
-    expect(reply).toEqual({ listed: ["*"], unchanged: false });
+    expect(reply).toEqual({
+      listed: ["*"],
+      proof: { proven: false, reason: "listing" },
+    });
   });
 
   test("a nested repository's content cannot be compared, so it is never unchanged", () => {
@@ -542,7 +556,7 @@ console.log(JSON.stringify({
       writeFixture(root, "nested/inner.txt", "inner\n");
     }, 0);
     expect(reply.listed).toContain("nested/");
-    expect(reply.unchanged).toBe(false);
+    expect(reply.proof).toEqual({ proven: false, reason: "incomparable" });
   });
 });
 

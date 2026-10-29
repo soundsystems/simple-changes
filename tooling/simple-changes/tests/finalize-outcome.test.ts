@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
@@ -85,18 +93,21 @@ const cliPath = fileURLToPath(
 /**
  * A Ship run whose one unit is authored in its own worktree and scoped from
  * its opening bytes, with an unrelated file left in the primary. `seed`
- * prepares the target before the author branches, and `edit` adds the
- * author's other opening changes. The caller then ships it (or not) and
- * finalizes without recording an outcome.
+ * prepares the target before the author branches, `edit` adds the author's
+ * other opening changes, and `personal` makes the primary's preserved
+ * personal.txt. The caller then ships it (or not) and finalizes without
+ * recording an outcome.
  */
 const shipFixture = (
   seed?: (root: string) => void,
-  edit?: (author: string) => void
+  edit?: (author: string) => void,
+  personal = (root: string) =>
+    writeFixture(root, "personal.txt", "unrelated work\n")
 ) => {
   const fixture = repository();
   const { root } = fixture;
   seed?.(root);
-  writeFixture(root, "personal.txt", "unrelated work\n");
+  personal(root);
   const author = join(fixture.base, "shipping");
   git(root, ["worktree", "add", "-q", "-b", "shipping", author]);
   writeFixture(author, "feature.txt", "shipped feature\n");
@@ -1566,6 +1577,236 @@ describe("a primary status cut at an entry's end never proves the primary unchan
       shipmentStatus: "closed",
     });
     expect(reply.nextStep).toBeNull();
+  });
+});
+
+// Why finalize does not count a primary that differs from its baseline, one
+// whose baseline has no identity evidence, and one it cannot compare.
+const CHANGED_PRIMARY_REASON =
+  "has changes not proven unchanged from the run's baseline";
+const UNRECORDED_PRIMARY_REASON =
+  "has changes whose baseline this run recorded without identity evidence";
+const INCOMPARABLE_PRIMARY_REASON =
+  "holds a change whose identity cannot be compared";
+
+describe("finalize proves a dirty primary unchanged by the identity loop start recorded", () => {
+  // Each fixture preserves personal.txt in the primary, ships the author's
+  // scoped feature, then changes personal.txt in a way its change digest
+  // cannot see before finalizing.
+  const changedPrimary = (
+    personal: (root: string) => void,
+    change: (root: string) => void
+  ) => {
+    const fixture = shipFixture(undefined, undefined, personal);
+    ship(fixture.root);
+    const before = captureInventory(fixture.root).worktrees.find(
+      (worktree) => worktree.isPrimary
+    )?.changeDigest;
+    change(fixture.root);
+    const after = captureInventory(fixture.root).worktrees.find(
+      (worktree) => worktree.isPrimary
+    )?.changeDigest;
+    // The change digest alone cannot tell.
+    expect(after).toBe(before);
+    return fixture;
+  };
+  const link = (target: string | Buffer) => (root: string) =>
+    symlinkSync(target, join(root, "personal.txt"));
+  const relink = (target: string | Buffer) => (root: string) => {
+    rmSync(join(root, "personal.txt"));
+    symlinkSync(target, join(root, "personal.txt"));
+  };
+  const expectKeptOpen = (
+    result: ReturnType<typeof finalizeLoop>,
+    root: string,
+    reason: string
+  ) => {
+    expect(result.outcome).toBe("relinquished");
+    expect(result.receipt).toMatchObject({
+      deliveryStatus: "unverified",
+      outcomeRecording: { status: "not-recorded" },
+      shipmentStatus: "open",
+    });
+    const recording = result.receipt.outcomeRecording;
+    expect(
+      recording?.status === "not-recorded" ? recording.reasons[0] : ""
+    ).toContain(`${root} ${reason}`);
+    expect(result.receipt.nextStep?.summary).toContain(reason);
+    expect(readLoopLease(root)?.shipmentOutcome).toBeUndefined();
+  };
+  const finalize = (fixture: ReturnType<typeof shipFixture>) =>
+    finalizeLoop(fixture.author, fixture.lease.runId, CONTROLLER, "Shipped.");
+
+  test("a retargeted dangling link keeps the run open with delivery unverified", () => {
+    const fixture = changedPrimary(link("missing-a"), relink("missing-b"));
+
+    expectKeptOpen(finalize(fixture), fixture.root, CHANGED_PRIMARY_REASON);
+    expect(readlinkSync(join(fixture.root, "personal.txt"))).toBe("missing-b");
+  });
+
+  test("a link retargeted to bytes that are not UTF-8 keeps the run open", () => {
+    const bytes = (last: number) =>
+      Buffer.concat([Buffer.from("missing-"), Buffer.from([last])]);
+    const fixture = changedPrimary(link(bytes(0x80)), relink(bytes(0x81)));
+
+    expectKeptOpen(finalize(fixture), fixture.root, CHANGED_PRIMARY_REASON);
+  });
+
+  test("a same-content mode change keeps the run open", () => {
+    const fixture = changedPrimary(
+      (root) => {
+        writeFixture(root, "personal.txt", "unrelated work\n");
+        chmodSync(join(root, "personal.txt"), 0o644);
+      },
+      (root) => chmodSync(join(root, "personal.txt"), 0o755)
+    );
+
+    expectKeptOpen(finalize(fixture), fixture.root, CHANGED_PRIMARY_REASON);
+  });
+
+  test("an index-mode-only change keeps the run open", () => {
+    const fixture = changedPrimary(
+      (root) => {
+        git(root, ["config", "core.fileMode", "false"]);
+        writeFixture(root, "personal.txt", "unrelated work\n");
+        git(root, ["add", "personal.txt"]);
+      },
+      (root) => git(root, ["update-index", "--chmod=+x", "personal.txt"])
+    );
+
+    expectKeptOpen(finalize(fixture), fixture.root, CHANGED_PRIMARY_REASON);
+  });
+
+  test("dangling, live, file and absent transitions keep the run open", () => {
+    const transitions: [(root: string) => void, (root: string) => void][] = [
+      // The link's target, outside the checkout, appears.
+      [
+        link("../outside"),
+        (root) => writeFileSync(join(root, "..", "outside"), "live\n"),
+      ],
+      [
+        link("missing"),
+        (root) => {
+          rmSync(join(root, "personal.txt"));
+          writeFixture(root, "personal.txt", "missing");
+        },
+      ],
+      [link("missing"), (root) => rmSync(join(root, "personal.txt"))],
+    ];
+    for (const [personal, change] of transitions) {
+      const fixture = shipFixture(undefined, undefined, personal);
+      ship(fixture.root);
+      change(fixture.root);
+      const result = finalize(fixture);
+      expect(result.outcome).toBe("relinquished");
+      expect(result.receipt.deliveryStatus).toBe("unverified");
+      expect(readLoopLease(fixture.root)?.shipmentOutcome).toBeUndefined();
+    }
+  });
+
+  test("an unchanged preserved dangling link still records the outcome and closes verified (control)", () => {
+    const fixture = shipFixture(undefined, undefined, link("missing-a"));
+    ship(fixture.root);
+
+    const result = finalize(fixture);
+
+    expect(result.outcome).toBe("completed");
+    expect(result.receipt).toMatchObject({
+      deliveryStatus: "verified",
+      outcomeRecording: { status: "recorded" },
+      shipmentStatus: "closed",
+    });
+    expect(readlinkSync(join(fixture.root, "personal.txt"))).toBe("missing-a");
+  });
+
+  test("a preserved entry Git is told to look away from is never proven unchanged", () => {
+    const fixture = changedPrimary(
+      (root) => {
+        writeFixture(root, "personal.txt", "unrelated work\n");
+        git(root, ["add", "personal.txt"]);
+        git(root, ["update-index", "--assume-unchanged", "personal.txt"]);
+      },
+      () => undefined
+    );
+
+    expectKeptOpen(
+      finalize(fixture),
+      fixture.root,
+      INCOMPARABLE_PRIMARY_REASON
+    );
+  });
+});
+
+describe("a run an older Simple Changes started, without identity evidence", () => {
+  // The lease and every other record keep their shape, so removing the
+  // identity file leaves exactly the state a 0.33.0 loop start writes.
+  const withoutEvidence = (lease: LoopLease) =>
+    rmSync(
+      join(
+        lease.commonGitDirectory,
+        "simple-changes",
+        "worktree-identity",
+        `${lease.runId}.json`
+      ),
+      { force: true }
+    );
+
+  test("an unchanged dirty primary stays open, says why, and finalize records no evidence", () => {
+    const { author, lease, root } = shipFixture();
+    withoutEvidence(lease);
+    ship(root);
+
+    const result = finalizeLoop(author, lease.runId, CONTROLLER, "Shipped.");
+
+    expect(result.outcome).toBe("relinquished");
+    expect(result.receipt).toMatchObject({
+      deliveryStatus: "unverified",
+      outcomeRecording: { status: "not-recorded" },
+      shipmentStatus: "open",
+    });
+    const recording = result.receipt.outcomeRecording;
+    expect(
+      recording?.status === "not-recorded" ? recording.reasons[0] : ""
+    ).toContain(`${root} ${UNRECORDED_PRIMARY_REASON}`);
+    expect(result.receipt.nextStep).toMatchObject({
+      command: expect.stringContaining("loop draft-outcome"),
+      kind: "outcome-missing",
+      summary: expect.stringContaining(UNRECORDED_PRIMARY_REASON),
+    });
+    expect(
+      existsSync(
+        join(
+          lease.commonGitDirectory,
+          "simple-changes",
+          "worktree-identity",
+          `${lease.runId}.json`
+        )
+      )
+    ).toBe(false);
+    expect(readFileSync(join(root, "personal.txt"), "utf8")).toBe(
+      "unrelated work\n"
+    );
+  });
+
+  test("a clean primary still records the outcome and closes verified", () => {
+    const run = authorRun();
+    withoutEvidence(run.lease);
+    review(run.author, run.head, "clean");
+    merge(run.root, run.head);
+
+    const result = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      CONTROLLER,
+      "Merged."
+    );
+
+    expect(result.outcome).toBe("completed");
+    expect(result.receipt).toMatchObject({
+      deliveryStatus: "verified",
+      outcomeRecording: { status: "recorded" },
+      shipmentStatus: "closed",
+    });
   });
 });
 

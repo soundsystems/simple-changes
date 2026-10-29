@@ -468,47 +468,81 @@ export const checkoutIsCleanOutside = (
   return !changedByExitCodes(cwd, [".", ...exclusions], EXACT_PATHSPECS);
 };
 
+// One `ls-files --stage -v -z` entry: its tag (`H` cached, `M` unmerged,
+// `S` skip-worktree, lowercase when marked assume-unchanged), mode, object
+// ID, stage and name.
 const INDEX_ENTRY =
-  /^[0-7]{6} ([0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t([\s\S]+)$/u;
+  /^([A-Za-z]) ([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t([\s\S]+)$/u;
+
+/** One index entry as `ls-files --stage -v` lists it. */
+export interface IndexEntry {
+  mode: string;
+  name: string;
+  objectId: string;
+  stage: number;
+  tag: string;
+}
+
+// The entries one listing of `paths`, each named literally, gives, or null
+// when it stops inside an entry, so it was cut short.
+const indexListing = (
+  cwd: string,
+  paths: readonly string[]
+): IndexEntry[] | null => {
+  const entries = nulEntries(
+    runGit(
+      cwd,
+      [
+        "--literal-pathspecs",
+        "ls-files",
+        "--stage",
+        "-v",
+        "-z",
+        "--",
+        ...paths,
+      ],
+      false,
+      EXACT_PATHSPECS
+    ).stdout
+  )?.map((entry) => INDEX_ENTRY.exec(entry));
+  if (!entries || entries.some((entry) => !entry)) {
+    return null;
+  }
+  return entries.map((entry) => ({
+    mode: entry?.[2] ?? "",
+    name: entry?.[5] ?? "",
+    objectId: entry?.[3] ?? "",
+    stage: Number(entry?.[4]),
+    tag: entry?.[1] ?? "",
+  }));
+};
 
 /**
- * The index entries Git lists for one exact path (`ls-files --stage -z`),
- * each with its name, stage and object ID, checked whole: every entry must
- * end with a NUL and parse. An empty listing counts as no entry only when
- * `ls-files --error-unmatch` exits 1, which a lost answer cannot fake. A
- * path names everything under it, so a caller compares the names. Anything
- * else is asked once more and then refused.
+ * The index entries Git lists for one exact path (`ls-files --stage -v
+ * -z`), each with its tag, mode, name, stage and object ID, checked whole:
+ * every entry must end with a NUL and parse. An empty listing counts as no
+ * entry only when `ls-files --error-unmatch` exits 1, which a lost answer
+ * cannot fake. A path names everything under it, so a caller compares the
+ * names. Anything else is asked once more and then refused.
  */
 export const completeIndexEntries = (
   cwd: string,
   path: string
-): { name: string; objectId: string; stage: number }[] => {
+): IndexEntry[] => {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const entries = nulEntries(
-      runGit(cwd, [
-        "--literal-pathspecs",
-        "ls-files",
-        "--stage",
-        "-z",
-        "--",
-        path,
-      ]).stdout
-    )?.map((entry) => INDEX_ENTRY.exec(entry));
-    if (!entries || entries.some((entry) => !entry)) {
+    const entries = indexListing(cwd, [path]);
+    if (entries === null) {
       continue;
     }
     if (entries.length > 0) {
-      return entries.map((entry) => ({
-        name: entry?.[3] ?? "",
-        objectId: entry?.[1] ?? "",
-        stage: Number(entry?.[2]),
-      }));
+      return entries;
     }
     if (
       !exitCodeFound(
         cwd,
         ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", path],
-        0
+        0,
+        EXACT_PATHSPECS
       )
     ) {
       return [];
@@ -517,6 +551,72 @@ export const completeIndexEntries = (
   throw new LostGitAnswerError(
     `git ls-files --stage ${quoted(path)} twice gave an index listing that was cut short or that its exit code did not confirm ${LOST_IN_TRANSIT}`
   );
+};
+
+// Beyond this many bytes of paths, one listing may not fit on a command line.
+const INDEX_LISTING_LIMIT_BYTES = 64 * 1024;
+
+const byteOrder = (left: string, right: string): number =>
+  Buffer.compare(Buffer.from(left), Buffer.from(right));
+
+/**
+ * The index entries Git lists for each of `paths`, keyed by the exact name
+ * Git lists, read whole with as few questions as the answer allows. One
+ * listing names every path. Git lists entries by name, byte for byte, then
+ * by stage, and an answer lost or cut short is a prefix of the true one, so
+ * it can leave out only entries after the last one it lists: a path that
+ * sorts after that entry, or that entry's own path while a later stage may
+ * follow it, is asked again on its own (`completeIndexEntries`), unless
+ * `untracked` holds it, since its status, which a cut cannot rewrite, says
+ * it has no entry. A path names everything under it, so names under a path
+ * come back as their own keys for a caller to refuse. Null when the paths
+ * are too long to name on one command line.
+ */
+export const completeIndexEntriesOf = (
+  cwd: string,
+  paths: readonly string[],
+  untracked: ReadonlySet<string>
+): Map<string, IndexEntry[]> | null => {
+  const entries = new Map<string, IndexEntry[]>();
+  if (paths.length === 0) {
+    return entries;
+  }
+  if (
+    paths.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 1, 0) >
+    INDEX_LISTING_LIMIT_BYTES
+  ) {
+    return null;
+  }
+  let listed = indexListing(cwd, paths);
+  if (listed === null) {
+    listed = indexListing(cwd, paths) ?? [];
+  }
+  for (const entry of listed) {
+    entries.set(entry.name, [...(entries.get(entry.name) ?? []), entry]);
+  }
+  const last = listed.at(-1);
+  const uncertain = paths.filter((path) => {
+    if (untracked.has(path)) {
+      return false;
+    }
+    if (!last) {
+      return true;
+    }
+    const order = byteOrder(path, last.name);
+    return order > 0 || (order === 0 && last.stage > 0 && last.stage < 3);
+  });
+  for (const path of uncertain) {
+    entries.delete(path);
+    for (const entry of completeIndexEntries(cwd, path)) {
+      entries.set(entry.name, [
+        ...(entries.get(entry.name) ?? []).filter(
+          (item) => item.stage !== entry.stage
+        ),
+        entry,
+      ]);
+    }
+  }
+  return entries;
 };
 
 const textDecoder = new TextDecoder();

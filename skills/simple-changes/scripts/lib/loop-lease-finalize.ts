@@ -30,7 +30,6 @@ import {
   isLossyName,
   locateRepository,
   provenCleanWorktree,
-  provenUnchangedWorktree,
 } from "./inventory.ts";
 import {
   assertControllerActive,
@@ -122,6 +121,11 @@ import {
   releaseRecordedState,
   withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
+import {
+  provenUnchangedFrom,
+  removeIdentityBaselines,
+  type UnchangedProofFailure,
+} from "./worktree-identity.ts";
 
 const AUTOMATIC_CLEANUP_MODES = REMOTE_RECONCILIATION_MODES;
 
@@ -1928,6 +1932,7 @@ const closeUnmutatedRun = (
     }
   );
   rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
+  removeIdentityBaselines(lease);
   return { receipt, receiptPath };
 };
 
@@ -2558,14 +2563,19 @@ const hasVerifiedDelivery = (
     }
     // A user-approved preserved source stays dirty in its owner's claimed
     // checkout; it counts only while its override or handoff still holds
-    // exactly, which its digest shows only once Git confirms it holds just
-    // what its status listed. The completion blockers above already proved
-    // the sidecars readable.
+    // exactly, which its digest shows only once it is proven unchanged from
+    // its baseline, which those require to be its opening state, apart from
+    // its status. The completion blockers above already proved the sidecars
+    // readable.
     const evidence = storedPreservedSources(lease);
     const recorded = outcome.units.find((item) => item.unitId === unit.id);
+    const registered = lease.worktrees.find(
+      (worktree) => worktree.path === source.path
+    );
     return Boolean(
       recorded &&
-        provenUnchangedWorktree(source) &&
+        provenUnchangedFrom(lease, source, registered?.baselineChangeDigest)
+          .proven &&
         [...evidence.overrides, ...evidence.handoffs].some(
           (item) => item.unitId === unit.id
         ) &&
@@ -2593,10 +2603,44 @@ const unprovenPrimaryReason = (
   ) {
     return null;
   }
-  return primary.changes.length > 0 && !provenUnchangedWorktree(primary)
-    ? `the primary checkout ${primary.path} is not proven to hold only what its status listed: Git found another change, or a listed path changed, so the listing may have been cut short; classify every change in it, then finalize again`
-    : `the primary checkout ${primary.path} has changes not proven unchanged from the run's baseline and delivered, preserved or excluded; classify every change in it, then finalize again`;
+  const proof =
+    primary.changes.length > 0
+      ? provenUnchangedFrom(
+          lease,
+          primary,
+          primaryBaselineDigest(lease, primary)
+        )
+      : null;
+  return UNPROVEN_PRIMARY[proof && !proof.proven ? proof.reason : "baseline"](
+    primary.path
+  );
 };
+
+// Why the primary checkout is not proven clean or unchanged, by proof
+// failure, each ending with the next step.
+const UNPROVEN_PRIMARY: Record<
+  UnchangedProofFailure,
+  (path: string) => string
+> = {
+  baseline: (path) =>
+    `the primary checkout ${path} has changes not proven unchanged from the run's baseline and delivered, preserved or excluded; classify every change in it, then finalize again`,
+  incomparable: (path) =>
+    `the primary checkout ${path} holds a change whose identity cannot be compared, such as a directory, special or unreadable file, or skip-worktree or assume-unchanged entry; ship or move it out, then finalize again`,
+  listing: (path) =>
+    `the primary checkout ${path} is not proven to hold only what its status listed: Git found another change, or a listed path changed, so the listing may have been cut short; classify every change in it, then finalize again`,
+  unrecorded: (path) =>
+    `the primary checkout ${path} has changes whose baseline this run recorded without identity evidence, as runs an older Simple Changes started do, so they are never proven unchanged; ship or move them out, then finalize again`,
+};
+
+// The change digest the primary's baseline records: an approved override of
+// its exact current state, or its registration's.
+const primaryBaselineDigest = (
+  lease: LoopLease,
+  primary: WorktreeInventory
+): string | undefined =>
+  matchingOverride(lease, primary)?.changeDigest ??
+  lease.worktrees.find((worktree) => worktree.path === lease.primaryCheckout)
+    ?.baselineChangeDigest;
 
 // The blocker for a delivered outcome that is not verified, with the
 // primary checkout's reason when it is what keeps delivery open.
@@ -2636,13 +2680,15 @@ const preservesUnchangedPrimary = (
     return false;
   }
   // A status lost on its way, or cut at an entry's end, can still match the
-  // baseline's digest, so the digest counts only once Git confirms, apart
-  // from the listing, that the checkout is clean or holds exactly what it
-  // listed.
+  // baseline's digest, and the digest cannot tell some changes apart, such
+  // as a retargeted dangling link or a mode change, so it counts only once
+  // the checkout is proven clean, or proven unchanged from its baseline by
+  // the identity evidence the run recorded when it set that baseline.
+  const baselineDigest = primaryBaselineDigest(lease, primary);
   if (
     !(primary.changes.length === 0
       ? provenCleanWorktree(primary)
-      : provenUnchangedWorktree(primary))
+      : provenUnchangedFrom(lease, primary, baselineDigest).proven)
   ) {
     return false;
   }
@@ -2669,9 +2715,7 @@ const preservesUnchangedPrimary = (
   const target = currentTargetRevision(lease);
   return primaryDeliveryProof({
     baselineBranch: registered.branch,
-    baselineDigest:
-      matchingOverride(lease, primary)?.changeDigest ??
-      registered.baselineChangeDigest,
+    baselineDigest: baselineDigest ?? registered.baselineChangeDigest,
     baselineHead: registered.baselineHeadSha,
     branch: primary.branch,
     changes: primary.changes,
@@ -3148,6 +3192,7 @@ const finalizeOwnedLoop = (
   writeImmutableRecoveryEvent(receiptPath, { lease, receipt });
   if (blockers.length === 0) {
     rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
+    removeIdentityBaselines(lease);
     forgetLeaseSession(lease);
     removeControllerBinding(lease);
     return {
@@ -3428,6 +3473,7 @@ export const endLoop = (
           throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe);
         }
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
+        removeIdentityBaselines(lease);
         onClosed?.();
         return verification;
       }

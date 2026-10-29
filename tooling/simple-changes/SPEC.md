@@ -119,8 +119,16 @@
   `--authoring-request` could record it, automatic cleanup keeps the author
   checkouts that retry reads. Delivery is never verified while an author
   checkout the run prepared, other than a scoped unit's source, has any
-  change. When anything still blocks, the receipt's `nextStep` names one
-  next step, by blocker kind, with its plain-language summary and command.
+  change, or while the primary is neither proven clean nor proven unchanged.
+  A dirty primary or user-approved preserved source counts as unchanged only
+  against identity evidence (each listed path's type, permissions, file or
+  link-target bytes, and index entries) that loop start, an accepted pause,
+  or an approved override recorded for its baseline, in a per-run file
+  beside the lease, never in it, that ends with the run. Finalization never
+  records it, and a run an older runtime started has none, so such a
+  checkout stays unproven. When anything still blocks, the receipt's
+  `nextStep` names one next step, by blocker kind, with its plain-language
+  summary and command.
 - A controller records the harness session that started, resumed, or last
   commanded it, when the harness exports one. That binding and any paused
   questions live in a file beside the lease, never in it, so runtimes that

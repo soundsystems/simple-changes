@@ -326,12 +326,17 @@ describe("loop record-outcome with a preserved-source override", () => {
     repositories.length = 0;
   });
 
-  const equivalentFixture = () => {
+  // `staged` stages the source's change, with Git ignoring files' own modes.
+  const equivalentFixture = (staged = false) => {
     const fixture = createTestRepository();
     repositories.push(fixture);
     const author = join(fixture.base, "author");
     git(fixture.root, ["worktree", "add", "-b", "author-feature", author]);
     writeFixture(author, "feature.ts", "export const value = 1;\n");
+    if (staged) {
+      git(fixture.root, ["config", "core.fileMode", "false"]);
+      git(author, ["add", "feature.ts"]);
+    }
     claimWorktree(author, "author", author, "codex");
     const lease = startLoop(fixture.root, "controller", "ship");
     const opening = captureInventory(fixture.root);
@@ -497,6 +502,70 @@ describe("loop record-outcome with a preserved-source override", () => {
         (claim) => claim.path === fixture.author && claim.state === "active"
       )
     ).toBe(true);
+  });
+
+  // The source's change digest, its per-path entries and its status cannot
+  // see an index-mode-only change; the identity loop start recorded can.
+  test("a staged source unchanged since loop start closes verified, and one whose index mode changed does not", () => {
+    const record = (fixture: ReturnType<typeof equivalentFixture>) =>
+      recordShipmentOutcome(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        fixture.outcome(true),
+        fixture.approval
+      );
+    const unchanged = equivalentFixture(true);
+    record(unchanged);
+    expect(
+      finalizeLoop(
+        unchanged.root,
+        unchanged.lease.runId,
+        "controller",
+        "Reviewed equivalent form shipped."
+      ).receipt.deliveryStatus
+    ).toBe("verified");
+
+    const changed = equivalentFixture(true);
+    record(changed);
+    git(changed.author, ["update-index", "--chmod=+x", "feature.ts"]);
+    const result = finalizeLoop(
+      changed.root,
+      changed.lease.runId,
+      "controller",
+      "Index mode changed after approval."
+    );
+    expect(result.receipt.deliveryStatus).toBe("unverified");
+  });
+
+  test("a source whose baseline a run started without identity evidence never verifies delivery", () => {
+    const fixture = equivalentFixture();
+    rmSync(
+      join(
+        fixture.lease.commonGitDirectory,
+        "simple-changes",
+        "worktree-identity",
+        `${fixture.lease.runId}.json`
+      ),
+      { force: true }
+    );
+    recordShipmentOutcome(
+      fixture.root,
+      fixture.lease.runId,
+      "controller",
+      fixture.outcome(true),
+      fixture.approval
+    );
+    const result = finalizeLoop(
+      fixture.root,
+      fixture.lease.runId,
+      "controller",
+      "Reviewed equivalent form shipped."
+    );
+    expect(result.receipt.deliveryStatus).toBe("unverified");
+    expect(readFileSync(join(fixture.author, "feature.ts"), "utf8")).toBe(
+      "export const value = 1;\n"
+    );
   });
 
   test("keeps the override beside the lease so older clients can read it", () => {

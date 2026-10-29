@@ -45,6 +45,7 @@ import {
   readCoordinationDocumentFromCommonDirectory,
   withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
+import { recordIdentityBaselines } from "./worktree-identity.ts";
 
 const LOOP_MODES = new Set<RequestMode>([
   "queue",
@@ -332,6 +333,15 @@ export const startLoop = (
             };
           }
           const written = writeLease(lease);
+          // Each registration's baseline, in identity a change digest cannot
+          // tell apart, for proving a dirty checkout unchanged at finalize.
+          recordIdentityBaselines(
+            written,
+            inventory.worktrees.map((worktree) => ({
+              changeDigest: worktree.changeDigest,
+              worktree,
+            }))
+          );
           writeControllerBinding(written, {
             awaitingUser: null,
             inheritedAwaitingUser: null,

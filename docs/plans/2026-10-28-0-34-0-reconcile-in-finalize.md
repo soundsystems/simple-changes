@@ -2,70 +2,105 @@
 
 **Date:** 2026-10-28
 
-**Status:** Design for review. No code yet. It must pass an independent
-review by GPT-6.1 Sol at xhigh before anyone builds 2b, because it touches
-deletion safety.
+**Status:** Design, revised after review round 1. No code yet. The first
+draft (`01104a1`) went through an independent review by GPT-6.1 Sol at
+xhigh, which found two blocking and three should-fix problems. This revision
+resolves all five (see "Changes since review round 1"). It needs a second
+review at xhigh before anyone builds 2b, because it touches deletion safety.
 
 **Scope:** #22 item 2 (finalize builds and records the final remote-branch
-reconciliation) and #25 items 2 to 5: an open merge request whose branch is
-gone, pin pruning in `loop close-equivalent`, per-receipt records that expire
-with their pins, and pin retention from `archiveRetention`. #25 item 1
-(sidecar write ordering) is out of scope; it moves to the #21 state-store
-design in 0.35.0.
+reconciliation) and #25 items 2 to 5: an open merge request that lost a
+branch it needs, pin pruning in `loop close-equivalent`, per-receipt records
+that expire with their pins, and pin retention from `archiveRetention`. #25
+item 1 (sidecar write ordering) is out of scope; it moves to the #21
+state-store design in 0.35.0.
 
-**Upstream baseline inspected:** `main` at `7062734` (0.33.0), the 0.34.0
-release plan at `b829bd4`, and the owner's planning notes on #22 and #25 from
-2026-10-28.
+**Upstream baseline inspected:** `main` at `7062734` (0.33.0); the 0.34.0
+release plan at `b829bd4`; the owner's planning notes on #22 and #25 from
+2026-10-28; wave 2a-i on `feat/0-34-0-finish-outcomes` at `665571e`; and wave
+1A on `fix/0-34-0-remote-prune-holds` at `76c46d3`.
 
-**Lands:** on `feat/0-34-0-reconcile-in-finalize`, after 2a
-(`feat/0-34-0-finish-and-decide`) and before 2c (`feat/0-34-0-target-sync`).
-All three change `scripts/lib/loop-lease-finalize.ts`. The 2a branch had no
-commits when this was written, so 2a is described from the release plan and
-the #22 planning note.
+**Lands:** on `feat/0-34-0-reconcile-in-finalize`, after 2a-i and 1A, and
+before 2c (`feat/0-34-0-target-sync`). 2a-i, 2b, and 2c all change
+`scripts/lib/loop-lease-finalize.ts`; 1A and 2b both depend on
+`scripts/lib/remote-branch-prune.ts`.
 
 **Origin:** Simple Changes Ship run `run-mvsvam55-72acb980`. Written by Claude
 Opus 5.5 at xhigh effort (agent `d2b-reconcile-design`).
 
 Paths are relative to `skills/simple-changes/` unless they start with a
-repository-level folder such as `tooling/` or `docs/`.
+repository-level folder such as `tooling/` or `docs/`. GitLab merge requests
+are written `!12`, as GitLab does.
+
+## Changes since review round 1
+
+| Finding | Resolution | Where |
+|---|---|---|
+| F1, blocking: a branch deleted while an open MR still targets it could record as `deleted-merged` and leave cleanup complete | Before it accepts any merged or audited deletion, the builder checks each missing opening branch against the final snapshot's open MR targets, forks included. Such a branch is recorded as deleted with an open MR (relation `target`), with its last head pinned and its MR evidence kept, and reported as pending. The validator refuses a proven deletion of a branch that a recorded open target names. The report counts unknown targets plus any deletion as pending. A finalize test makes an open MR's target disappear. | "#25 item 2", "Validator", "Report", invariants 6, 9, and 15, test 15 |
+| F2, blocking: the pagination checks still accepted detectably partial MR evidence | Each page is checked against `X-Page`, `X-Prev-Page`, `X-Next-Page`, and `X-Per-Page`, and each listing read against `X-Total` and `X-Total-Pages`. Raw rows are counted before fork filtering. A branch listing without totals refuses. A merge request listing without totals is accepted only when an independent open-MR count matches. Pages carry `rawItemCount` and `listing`, so the builder re-checks supplied pages. Fixtures include a valid-JSON terminal page that is incomplete. | "Fetcher changes", test 8 |
+| F3, should-fix: a branchless receipt read as clean under 0.33.0 | A branchless MR's source branch is now a ledger entry with no head in either inventory. 0.33.0's `assertObserved` refuses that entry; a probe against the pinned 0.33.0 code confirmed it. So 0.33.0's finalize relinquishes with cleanup pending, and its `loop end` refuses. The entry itself says a record is required, so in 0.34.0 a missing or mismatched record refuses at the gate and reports as pending. Mixed-runtime tests run the real 0.33.0 code. | "#25 item 2", "How each runtime reads these receipts", "Compatibility", tests 25 to 27 |
+| F4, should-fix: present-branch decisions are not persisted | Chosen: the decisions file is required again at finalize. Carry-forward only refreshes deletions that a recorded receipt already proves. Test 4 becomes three tests. | "Decisions", tests 4a to 4c |
+| F5, should-fix: recovery commands assumed the run was relinquished | `remoteReconciliation.next` is chosen after the lifecycle decision. A relinquished run is resumed. For a closed run, the next GitLab run or a fresh Reconcile run takes over, never a resume. Tests cover both outcomes of the same provider failure. | "Recovery instructions follow the lifecycle", "Failure modes", tests 5 to 7 |
+
+Other changes in this revision:
+
+- **Aligned with 2a-i.** The order inside `finalizeOwnedLoop`, the receipt's
+  `outcomeRecording` and `nextStep` fields, and new blocker kinds with their
+  `FINALIZATION_BLOCKER_PATTERNS`, `PRIORITY`, and `STEPS` entries in
+  `scripts/lib/finalization-next-step.ts`.
+- **Notes the dependency on 1A's holds.**
+- **Records the ten open questions as decisions,** with the reviewer's
+  conditions (see "Decisions recorded").
+
+Everything else the reviewer accepted is kept.
 
 ## Outcome
 
 - A GitLab Ship, Integrate, Reconcile, or Resume run no longer needs a
   separate agent step to record its final remote-branch reconciliation.
   `loop finalize` reads a fresh final snapshot from GitLab with read-only
-  calls, builds the receipt with the existing builder, checks it with the
-  same validator and Git proofs as `loop reconcile-remote-branches`, and
+  calls. It checks that the listing is complete against GitLab's own counts
+  and builds the receipt with the existing builder. It checks the receipt with
+  the same validator and Git proofs as `loop reconcile-remote-branches`, and
   records it before it decides whether the run closes.
 - Finalize records evidence only. It never deletes, creates, restores, or
   moves a provider branch, never fetches into local refs, and never writes a
   decision for anyone. Deleting a provider branch stays the guarded step:
   `loop guard`, one exact deletion, `loop verify`.
-- When finalize cannot get complete evidence, it records nothing new, keeps
-  the run's existing evidence, and says in plain words what failed and what
-  to run next. Unknown evidence never reads as clean.
-- A branch deleted while its merge request is still open is recorded and
-  reported instead of stopping the build. Every closing path, including
-  `loop close-equivalent`, removes expired pins, and the per-receipt records
-  expire with them, both after the policy's `archiveRetention.days`.
+- When finalize cannot get complete evidence, it records nothing new and keeps
+  the run's existing evidence only if that evidence still validates. It says
+  in plain words what failed, and the next step fits whether the run closed
+  or stayed open. Unknown evidence never reads as clean.
+- An open merge request that lost a branch it needs no longer stops the build.
+  It is recorded, pinned where possible, and reported as pending. This covers
+  a source branch deleted while the merge request is open, a target branch
+  deleted while it is open, and a merge request whose source branch is in
+  neither inventory. Every closing path, including `loop close-equivalent`,
+  removes expired pins, and the per-receipt records expire with them, both
+  after the policy's `archiveRetention.days`.
 
 ## Why
 
 The 2026-10-22 scan (#22) found 177 finalization receipts blocked on a missing
-remote-branch reconciliation receipt, the most common blocker. In 0.33.0 the
-agent has to do four things after its last provider change and before
-finalize: run the GitLab fetcher, run `remote-inventory build` with the
-opening receipt, delete any proposals the guarded way and repeat both, then
-run `loop reconcile-remote-branches`. Every one of those steps is
-deterministic, and every one can be forgotten. When one is, finalize
-relinquishes with "Cannot end a GitLab integration loop before recording a
-complete remote-branch reconciliation receipt." That message names no next
-command, so a resumed controller often finalizes into the same blocker.
+remote-branch reconciliation receipt, the most common blocker. In 0.33.0, after
+its last provider change and before finalize, the agent has to do four
+things:
+
+1. run the GitLab fetcher;
+2. run `remote-inventory build` with the opening receipt;
+3. delete any proposals the guarded way, then repeat steps 1 and 2;
+4. run `loop reconcile-remote-branches`.
+
+Every one of those steps is deterministic, and every one can be forgotten.
+When one is, finalize relinquishes with "Cannot end a GitLab integration loop
+before recording a complete remote-branch reconciliation receipt." That
+message names no next command, so a resumed controller often finalizes into
+the same blocker.
 
 The evidence is a read-only listing, and all the checks already live in the
 deterministic layer. Finalize can gather and check it itself.
 
-## Current flow (0.33.0)
+## Current flow (0.33.0, with 2a-i)
 
 ### Opening inventory at `loop start`
 
@@ -76,15 +111,15 @@ deterministic layer. Finalize can gather and check it itself.
    `scripts/simple-changes.ts`, then `buildRemoteInventory` and `buildOpening`
    in `scripts/lib/remote-inventory.ts`) turns the pages into an opening
    receipt. Every branch is preserved.
-3. `loop start --opening-remote-inventory <file>` checks it with
-   `openingRemoteInventoryForStart` in `scripts/lib/loop-lease-start.ts`
-   (`validateOpeningRemoteInventory`, then the project from
+3. `loop start --opening-remote-inventory <file>` checks the receipt with
+   `openingRemoteInventoryForStart` in `scripts/lib/loop-lease-start.ts`. It
+   runs `validateOpeningRemoteInventory`, then checks the project from
    `gitLabProjectForTargetRef`, the target branch, and the opening target
-   revision) and stores it as `lease.openingRemoteInventory`. It is required
-   whenever `targetUsesGitLab(inventory)`.
+   revision. It stores the receipt as `lease.openingRemoteInventory`, and it
+   is required whenever `targetUsesGitLab(inventory)`.
 
-A run without it is a legacy run and close-only: `automaticFinalizationCleanup`
-skips, `assertCurrentRemoteBranchReconciliation` reports
+A run without opening evidence is a legacy run and is close-only:
+`automaticFinalizationCleanup` skips it, `assertCurrentRemoteBranchReconciliation` reports
 `MISSING_OPENING_REMOTE_INVENTORY_BLOCKER`, and
 `recordRemoteBranchReconciliation` refuses. 2b does not change that.
 
@@ -99,11 +134,12 @@ GitLab for the inventory; nothing in `scripts/lib/` calls a provider.
 - `fetchPages` asks for 100 rows a page, up to `PAGE_LIMIT` (1000) pages. A
   page with fewer than 100 rows is taken as the last.
 - `readSnapshot` lists every branch, then every merge request with
-  `state=all&scope=all`, oldest first. `normalizeBranch` keeps name, head,
-  and protection. `normalizeMergeRequest` maps `locked` to open, and
-  merge requests from forks are left out of `proposals`. `openProposalTargets`
-  lists every open merge request on the raw page, forks included, with its
-  target branch.
+  `state=all&scope=all`, oldest first.
+  - `normalizeBranch` keeps the name, head, and protection.
+  - `normalizeMergeRequest` maps `locked` to open.
+  - Merge requests from forks are left out of `proposals`.
+  - `openProposalTargets` lists every open merge request on the raw page,
+    forks included, with its target branch.
 - `stableSnapshot` reads the whole listing until two consecutive reads
   normalize identically, and refuses after four.
 - Raw pages are saved only with `--raw-dir`. Each page's `responseDigest` is
@@ -113,9 +149,10 @@ GitLab for the inventory; nothing in `scripts/lib/` calls a provider.
 Gaps that matter once nobody watches the fetch:
 
 1. No per-call timeout or overall deadline.
-2. The end of a listing is inferred from page length alone. A server that
-   returns fewer rows than asked on a page that is not the last would end the
-   listing early, and two such reads would agree.
+2. The end of a listing is inferred from page length alone, and nothing
+   compares the rows GitLab returned with the totals it advertises. A valid
+   JSON page that is missing rows reads as complete, and two such reads
+   agree.
 3. A deleted branch and a branch the listing skipped look the same.
 4. glab's stderr reaches messages and receipts unredacted.
 
@@ -126,32 +163,46 @@ Gaps that matter once nobody watches the fetch:
 - checks the opening with `validateOpeningRemoteInventory` and that provider,
   project, and target branch match;
 - for each opening branch that is gone, calls `deletedEntry`:
-  - an MR still open in the final snapshot refuses the whole build;
-  - `mergedProof` records `deleted-merged`, from a final merged MR at the
-    exact opening head, or from the one MR open at that head that later
+  - an MR from the branch still open in the final snapshot refuses the whole
+    build;
+  - `mergedProof` records `deleted-merged`. The proof is either a final merged
+    MR at the exact opening head, or the one MR open at that head that later
     merged at another head (adding `mergedHeadAncestry`);
   - a `--decisions` entry records an audited deletion
     (`target-contains-head`, `provider-diff-empty`, or a `supersession`);
   - anything else is a deletion outside the run (`externalDeletion`);
-- for each opening branch still there: a protection change refuses, a moved
-  head is noted, and a decision for it goes through
+- for each opening branch still there: a protection change refuses, and a
+  moved head is noted. A decision for the branch goes through
   `presentDecisionProposal`, which either proposes the deletion or refuses;
 - preserves every branch that arrived as ambiguous;
 - refuses, in `assertOpenProposalsAccounted`, an open MR whose source branch
   is in neither inventory;
 - validates the result with `splitRemoteBranchReconciliationInput` and
-  `validateRemoteBranchReconciliation`, and checks it begins from the exact
-  opening;
-- lists `deletionProposals` and `heldBranches` (`mergedHeadProposals`,
-  `deletionBlockers`). Holds come from `remoteBranchHolds` in
-  `scripts/lib/remote-branch-prune.ts` (checked out in a worktree, an
-  unreleased claim, a claim's resume target, the upstream of a live branch,
-  the fork point of a live branch) and from open MR targets. A shallow clone,
-  unreadable local state, or pages without open targets hold every merged
-  head.
+  `validateRemoteBranchReconciliation`, and checks that it begins from the
+  exact opening;
+- lists `deletionProposals` and `heldBranches` (from `mergedHeadProposals` and
+  `deletionBlockers`). Holds come from two places:
+  - `remoteBranchHolds` in `scripts/lib/remote-branch-prune.ts`: a branch
+    checked out in a worktree, an unreleased claim, a claim's resume target,
+    the upstream of a live branch, or the fork point of a live branch. 1A
+    builds the live branches from the union of the worktree listing, the
+    branch listing, and claims, holds the upstream Git itself resolves, and
+    throws when the listings disagree;
+  - open MR targets.
+
+  A shallow clone, unreadable local state, or pages without open targets
+  hold every merged head.
 
 The builder also refuses a branch or proposal listed twice, a broken cursor
 chain, and a missing target. It deletes nothing and calls no provider.
+
+**Gap (review finding F1).** `deletedEntry` looks only at MRs *from* the
+missing branch. `openProposalTargets` holds present branches only. So a branch
+deleted while an open MR still targets it records as `deleted-merged` when its
+own MR merged at its head. The cleanup report then skips it as finished, and
+the run can report cleanup complete while an open MR depends on the missing
+branch. A probe against the pinned 0.33.0 builder reproduced this. 2b fixes
+it; see "#25 item 2".
 
 ### Recording: `loop reconcile-remote-branches`
 
@@ -168,9 +219,9 @@ validates the receipt, then, under the state lock:
   `assertRemoteBranchSupersession`, and `assertTargetContainsDeletedHeads`;
 - pins superseded heads and the last heads of external deletions
   (`pinExternallyDeletedHeads`);
-- writes the sidecars: ancestry, supersession, and open targets, each one
-  file per run and replaced; external deletions, one immutable file per
-  receipt digest;
+- writes the sidecars. The ancestry, supersession, and open-targets sidecars
+  are one file per run and are replaced. External deletions get one immutable
+  file per receipt digest;
 - writes the lease with the receipt and `withMutationEvidence`.
 
 ### Finalize and `loop end`
@@ -181,53 +232,89 @@ whole body. Inside:
 1. `finalizeUnmutatedRun` closes an untouched Ship run without any receipt.
    `isUnmutatedScopelessRun` counts a recorded reconciliation as touching the
    run.
-2. Otherwise `finalizeOwnedLoop` runs automatic cleanup, takes a fresh
-   inventory, and calls `finalizationDecision`.
+2. Otherwise `finalizeOwnedLoop` runs, in 2a-i's order:
+   1. `reconcileAbsentRetainedWorktrees`;
+   2. `reconcilePrimarySynchronization`;
+   3. the opening verification;
+   4. `recordProvenShipmentOutcome`;
+   5. `automaticFinalizationCleanup`;
+   6. `captureInventory`, the final inventory;
+   7. `finalizationDecision`, which writes the blockers, the lifecycle,
+      `outcomeRecording`, and `nextStep`.
 3. `loopCompletionBlockers` calls `assertCurrentRemoteBranchReconciliation`.
-   For a GitLab target in `REMOTE_RECONCILIATION_MODES` it requires a receipt
-   whose sidecars re-join and whose project, branch, and target revision are
-   current, and it re-runs the ancestry and supersession checks. A missing or
-   stale receipt becomes a blocker, and the run relinquishes.
-4. `remoteBranchesField` calls `remoteBranchCleanupReport` only when a
-   receipt exists. It lists `pending` (finished by a merged MR at the final
-   head, or contained in the target by ancestry or patch equivalence),
-   `held`, `deletedExternally`, `errors`, and whether open MR targets are
-   `recorded` or `unknown`. Any pending entry, external deletion, or error
-   makes `cleanupStatus` pending without blocking the close.
-5. On a closed run, `pruneExpiredExternalDeletionPins` removes other runs'
+   For a GitLab target in `REMOTE_RECONCILIATION_MODES`, it requires a receipt
+   that re-joins its sidecars and is current: its project, branch, and target
+   revision match. It also re-runs the ancestry and supersession checks. A
+   missing or stale receipt becomes a blocker, and the run relinquishes.
+4. `remoteBranchesField` calls `remoteBranchCleanupReport` whenever a receipt
+   exists, even when the gate failed. The report lists:
+   - `pending`: finished by a merged MR at the final head, or contained in
+     the target by ancestry or patch equivalence;
+   - `held`;
+   - `deletedExternally`;
+   - `errors`;
+   - whether open MR targets are `recorded` or `unknown`.
+
+   Any pending entry, external deletion, or error makes `cleanupStatus`
+   pending without blocking the close. Unknown targets alone do not.
+5. 2a-i's `finalizationNextStep` picks one next step for a relinquished run
+   from the blocker lines, by `PRIORITY`. Remote reconciliation comes last.
+6. On a closed run, `pruneExpiredExternalDeletionPins` removes other runs'
    external-deletion pins older than a fixed 14 days, by exact old value.
 
-`endLoop` applies the same blockers, does no pruning, and also accepts the
-untouched Ship run without a receipt.
+`endLoop` applies the same blockers, does no pruning, reports no cleanup
+status, and also accepts the untouched Ship run without a receipt.
 
 ### Deletion, held branches, and decisions
 
-Only the agent deletes a provider branch: `loop guard`, one exact provider
-deletion of that branch, `loop verify`, then fresh pages, a new build, and
-`loop reconcile-remote-branches`. A `--decisions` file
-(`remote-inventory-decisions.schema.json`) names, per branch, an
-`obsoleteProof` or a user-approved `supersession` plus evidence. The builder
-never makes that judgment, and the recording step checks every proof with Git.
-A decision for a branch still present approves deleting it. It is refused
-when the branch is the target, protected, moved during the run, has an open MR
-from or into it, or is held by a live worktree or claim.
+Only the agent deletes a provider branch:
+
+1. `loop guard`;
+2. one exact provider deletion of that branch;
+3. `loop verify`;
+4. fresh pages, a new build, and `loop reconcile-remote-branches`.
+
+A `--decisions` file (`remote-inventory-decisions.schema.json`) names, per
+branch, an `obsoleteProof` or a user-approved `supersession`, plus evidence.
+The builder never makes that judgment, and the recording step checks every
+proof with Git.
+
+A decision for a branch still present approves deleting it. It is refused when
+the branch is any of these:
+
+- the target or protected;
+- moved during the run;
+- the source or target of an open MR;
+- held by a live worktree or claim.
+
+That approval is not persisted. `presentDecisionProposal` returns the proof
+only in `summary.deletionProposals`. The recorded entry stays preserved, with
+a null `obsoleteProof` and no sidecar. So the build after the deletion needs
+the same decisions file again.
 
 ### `loop close-equivalent`
 
-`closeLoopTargetEquivalent` in `scripts/lib/loop-lease-recovery.ts` requires a
-complete final receipt bound to the current target
-(`assertTargetEquivalentRemoteReconciliation`), runs automatic cleanup, writes
-`close-equivalent.json`, and removes the lease. It never prunes pins. Recording
-a receipt needs an active controller, so a relinquished GitLab run without a
-current receipt must be resumed before it can be closed this way.
+`closeLoopTargetEquivalent` in `scripts/lib/loop-lease-recovery.ts` needs
+explicit user approval. It then:
+
+1. calls `assertTargetEquivalentRemoteReconciliation`. That check confirms
+   only that a complete final receipt exists for the current target revision.
+   It runs no validator and re-joins no sidecar;
+2. runs automatic cleanup;
+3. writes `close-equivalent.json`, which carries no cleanup status;
+4. removes the lease.
+
+It never prunes pins. Recording a receipt needs an active controller, so a
+relinquished GitLab run without a current receipt must be resumed before it
+can be closed this way.
 
 ### Where runs get stuck
 
 - No receipt at all: the agent never ran the steps.
 - A stale receipt: recorded before the target moved, for example before one
   more merge and fetch.
-- A build that cannot succeed: a branch deleted while its MR is still open
-  (GitLab can leave such an MR open), or an open MR whose branch is in
+- A build that cannot succeed. Either a branch was deleted while its MR was
+  still open (GitLab can leave such an MR open), or an open MR's branch is in
   neither inventory. Only a manual workaround remains.
 - A legacy run without opening evidence. That stays close-only.
 
@@ -235,32 +322,56 @@ current receipt must be resumed before it can be closed this way.
 
 ### What finalize does automatically, and what it never does
 
-| Finalize does, for an eligible run | Finalize never does |
-|---|---|
-| Reads one stable final snapshot of every branch and every open, merged, and closed MR with read-only `glab api` GET calls, with a time limit | Delete, create, restore, or move a provider branch, MR, or ref |
-| Confirms with a direct read that each opening branch missing from the listing is really gone | Treat absence, an MR setting, a branch name, or a deletion proposal as proof |
-| Builds the final receipt over the lease's exact opening inventory | Run `git fetch` or move `lease.targetRef` or any remote-tracking ref |
-| Validates it with the runtime's own validator and runs the same Git proofs as `loop reconcile-remote-branches` | Write a decision or supersession for anyone, or carry one onto a branch that is present again |
-| Pins the last heads of branches deleted outside the run and records the receipt, its sidecars, and the lease | Replace recorded evidence with weaker evidence (a failed, partial, or older snapshot) |
-| Reports deletion proposals, held branches, and what is pending, and names the guarded deletion as the next step | Hold the loop locks during a network call |
-| Says why it could not record, and what to run next | Ask the user anything, or infer permission to write to the provider |
+Finalize does, for an eligible run:
 
-A run is eligible when its target remote is GitLab, its mode is in
-`REMOTE_RECONCILIATION_MODES`, it has opening evidence, its controller is
-active and owned by the caller, it is not an untouched Ship run
-(`isUnmutatedScopelessRun`), and finalize was not given `--awaiting-user` or
-`--no-remote-fetch`.
+- reads one stable final snapshot of every branch and every open, merged,
+  and closed MR with read-only `glab api` GET calls, within a time limit;
+- checks every page and listing against GitLab's pagination headers and
+  totals, and checks the open MR set against an independent count;
+- confirms with a direct read that each needed branch missing from the
+  listing is really gone;
+- builds the final receipt over the lease's exact opening inventory;
+- validates it with the runtime's own validator and runs the same Git proofs
+  as `loop reconcile-remote-branches`;
+- pins the last heads of branches deleted outside the run or deleted with an
+  open MR, and records the receipt, its sidecars, and the lease;
+- reports deletion proposals, held branches, and what is pending, and names
+  the guarded deletion as the next step;
+- says why it could not record, with a next step that fits whether the run
+  closed or stayed open.
+
+Finalize never:
+
+- deletes, creates, restores, or moves a provider branch, MR, or ref;
+- treats absence, an MR setting, a branch name, or a deletion proposal as
+  proof;
+- runs `git fetch` or moves `lease.targetRef` or any remote-tracking ref;
+- writes a decision or supersession for anyone, or carries one onto a branch
+  that is present again or that an open MR now needs;
+- replaces evidence with weaker evidence (a failed, partial, or older
+  snapshot), or keeps evidence that no longer validates;
+- holds the loop locks during a network call;
+- asks the user anything, or infers permission to write to the provider.
+
+A run is eligible when all of these hold:
+
+- its target remote is GitLab;
+- its mode is in `REMOTE_RECONCILIATION_MODES`;
+- it has opening evidence;
+- its controller is active and owned by the caller;
+- it is not an untouched Ship run (`isUnmutatedScopelessRun`);
+- finalize was not given `--awaiting-user` or `--no-remote-fetch`.
 
 ### Step by step
 
 **Phase A: the CLI layer, before any lock.** A new helper in
-`scripts/simple-changes.ts`, called by the `finalize` handler before
-`finalizeLoop`:
+`scripts/simple-changes.ts`, `finalRemoteInventoryForFinalize`, runs in the
+`finalize` handler before `finalizeLoop`:
 
 1. Read the lease without a lock and decide eligibility. When the run is not
    eligible, skip and remember why.
-2. Get pages. With `--final-remote-pages <file>`, read that file; no
-   provider call is made. Otherwise call the adapter in-process with:
+2. Get pages. With `--final-remote-pages <file>`, read that file; no provider
+   call is made. Otherwise call the adapter in-process with:
    - the project from `gitLabProjectForTargetRef(primaryCheckout,
      lease.targetRef)`, the same function that binds the receipt;
    - the host from the target remote URL, passed as `--hostname` when it is
@@ -268,99 +379,183 @@ active and owned by the caller, it is not an untouched Ship run
    - the target branch from `targetBranchForRef`;
    - `confirmAbsent`: every branch name in the opening inventory.
 3. Compare the snapshot's target head with `currentTargetRevision(lease)`.
-   When they differ, the pages are not used: finalize does not move local
-   refs, so the receipt could never bind. The failure is recorded as
+   When they differ, the pages are not used, because finalize does not move
+   local refs and the receipt could never bind. The failure is recorded as
    `target-mismatch`.
-4. Pass the pages, or the failure, with their source (`fetched` or
-   `supplied`) and any `--decisions` file to `finalizeLoop` as a new option,
-   `remoteInventory`.
+4. Pass `finalizeLoop` a new `remoteInventory` option: the pages or the
+   failure, their source (`fetched` or `supplied`), and any `--decisions`
+   file.
 
 The core library still never calls a provider. The adapter runs in the CLI
-layer, and only its result enters `scripts/lib/`.
+layer, and only its result enters `scripts/lib/`. The adapter throws a typed
+`RemoteInventoryFetchError` (a `SimpleChangesError`) whose `kind` is
+`provider-unavailable` or `incomplete-listing` and whose message is already
+redacted.
 
 **Phase B: the core, under the state and coordination locks.** A new
-function, `reconcileRemoteBranchesAtFinalize`, in
-`scripts/lib/loop-lease-remote.ts`, called from `finalizeOwnedLoop`:
+function, `reconcileRemoteBranchesAtFinalize(repositoryPath, lease,
+finalInventory, remoteInventory, awaitingUser)`, lives in
+`scripts/lib/loop-lease-remote.ts`. As 2a-i's builder asked, it is called in
+`finalizeOwnedLoop` after automatic cleanup and after `captureInventory`
+takes the final inventory, and before `finalizationDecision`:
 
 1. Check eligibility again on the locked lease.
-2. Run after automatic cleanup and after 2a's outcome step, on a fresh
-   inventory. Compute the verification finalize uses to decide closure (the
-   `shipmentFinalizationVerification` result `finalizationDecision`
-   computes). If it is not ok, skip: the run cannot close anyway, and nothing
-   is recorded over a broken manifest.
-3. Build with `buildRemoteInventory(pages, { opening:
+2. Compute the closure verification. To keep one computation,
+   `closureVerification(lease, finalInventory)` is extracted from
+   `finalizationDecision`. It covers the strict verification, verified
+   delivery, held-only completion, `scopedCompletion`, and
+   `shipmentFinalizationVerification`, and `finalizationDecision` calls it
+   too. If it is not ok, skip (`manifest`): the run cannot close anyway, and
+   nothing is recorded over a broken manifest. Recording changes neither
+   worktrees nor the manifest, so the decision's own call returns the same
+   answer.
+3. If Phase A failed, stop here with that failure.
+4. Build with `buildRemoteInventory(pages, { opening:
    lease.openingRemoteInventory, decisions, resolveHolds,
-   requireAbsenceChecks: source === "fetched" })`. `resolveHolds` reads
-   worktrees and claims from the inventory taken under the coordination lock.
-4. Apply the refresh rule below: a newer recorded receipt is kept without
-   building, and a built receipt equal to the recorded one is not written.
-5. Otherwise record through the under-lock body of
-   `recordRemoteBranchReconciliation`, moved into a shared
-   `recordReconciliationUnderLock(lease, inventory, receiptInput,
-   verification)`. The binding, opening digest, ancestry,
-   supersession, target-contains-head, pin, and sidecar steps are the same
-   code. The one difference: it takes finalize's closure verification
-   instead of the strict manifest check (see open question 8).
-6. Return the updated lease and a `remoteReconciliation` report. Evidence
-   problems never throw; they become the report's `failure`. When no current
-   receipt remains, `assertCurrentRemoteBranchReconciliation` still produces
-   the blocker, now with the specific reason and next command.
-7. `finalizationDecision` then runs on the updated lease.
+   requireAbsenceChecks: true, requireListingChecks: true,
+   requireOpenProposalTargets: true })`.
+   - The three `require` options apply to fetched and supplied pages alike.
+     Supplied pages must come from this runtime's fetcher, run with
+     `--opening-remote-inventory`. When pages fail one of these requirements
+     or the builder's listing re-checks, the failure is `incomplete-listing`.
+     Every other builder refusal is `build-refused`.
+   - `resolveHolds` calls 1A's `remoteBranchHolds` with the claims read from
+     the coordination document and the final inventory, both under the
+     coordination lock. When 1A's holds throw, the build withholds every
+     proposal, as today.
+   - `decisions` is the `--decisions` file, or the carry-forward set
+     described in "Decisions".
+5. Apply the refresh rule below.
+6. Otherwise record through `recordReconciliationUnderLock(lease, inventory,
+   receiptInput, verification)`, the under-lock body extracted from
+   `recordRemoteBranchReconciliation`. Every check stays the same code except
+   one: `verification` is finalize's closure verification instead of the
+   strict manifest check (decision 8). The shared checks:
+   - an active controller;
+   - opening evidence;
+   - provider `gitlab`;
+   - the project, branch, and target revision binding;
+   - the opening digest;
+   - ancestry, supersession, and target-contains-head;
+   - pins, sidecars, and the lease write with mutation evidence.
+
+   Ownership stays with each caller: `requireOwnedLease` for the command, and
+   `finalizeLoop`'s owner check for finalize.
+7. Return the updated lease and an `attempt`. Evidence problems never throw;
+   they become the attempt's `failure`. An error that is not a
+   `SimpleChangesError` is a bug: it propagates to
+   `relinquishAfterFinalizationError`.
+
+`finalizationDecision` then runs on the updated lease with the attempt as a
+new parameter. It resolves the attempt into the receipt's
+`remoteReconciliation` field after the lifecycle is known (see "Recovery
+instructions follow the lifecycle").
 
 Phase A's network calls finish before the locks are taken. The time between
-the snapshot and the locked record is covered by the target binding, the
-newer-snapshot rule below, and the threat model, which puts a deliberate race
-between check and action out of scope.
+the snapshot and the locked record is covered by three things: the target
+binding, the newer-snapshot rule below, and the threat model, which puts a
+deliberate race between check and action out of scope.
 
 ### Refresh rule
 
-- **No receipt:** build and record.
-- **A receipt already recorded:** still build. A receipt recorded earlier can
-  predate later deletions while the target stays put, and the only staleness
-  check in `assertCurrentRemoteBranchReconciliation` is the target revision.
-  Then:
-  - if the new ledger equals the recorded one, keep it and write nothing
-    (`unchanged`). Equal means the same branches, heads, protection,
-    proposals, classifications, dispositions, proofs, open MR targets, and
-    target revision, ignoring evidence text, `observedAt`, and page digests,
-    which change whenever a comment lands;
-  - if the recorded receipt's `observedAt` is later than the snapshot's,
-    keep it (`kept-newer`): a newer observation is never replaced by an
-    older one;
-  - otherwise record the new receipt.
-- **Fetch, build, or record failed:**
-  - with a current receipt, keep it (`kept-after-failure`). Closing is not
-    blocked, but `cleanupStatus` is pending and the report says why;
-  - without one, the existing blocker stands, with the reason and the next
-    command.
+Let R be the receipt the lease holds. R is *current* when the gate accepts
+it: `remoteReconciliationCurrent(lease, inventory)` returns no reason. That
+function is `assertCurrentRemoteBranchReconciliation` without the throw. It
+covers the full sidecar re-join and validation, the binding, and the
+ancestry and supersession checks.
 
-Re-recording identical content would add a new immutable external-deletion
-record each time; the `unchanged` rule prevents that.
+- **No R:** build and record.
+- **R present:** still build. A receipt can be target-current and still
+  predate later deletions, because the gate's only staleness check is the
+  target revision. Then:
+  - if R is current and `sameReconciliation(R, built)` holds, keep R and
+    write nothing (`unchanged`);
+  - if R's `observedAt` is later than the snapshot's, never write. The result
+    is `kept-newer` when R is current, and failure `stale-snapshot`
+    otherwise. A newer observation is never replaced by an older one;
+  - otherwise record the new receipt. A stale or no-longer-valid R is
+    replaced, which is also how a missing sidecar heals.
+- **Fetch, build, or record failed:** write nothing more. In
+  `finalizationDecision`, the gate judges R again, after any partial record
+  attempt. R counts only if the gate accepts it: then the result is
+  `kept-after-failure` and cleanup is pending. Otherwise the result is
+  `failed`, the gate's blocker stands, and the attempt's reason is appended
+  to it.
+
+`sameReconciliation` compares a projection of both receipts and their
+evidence:
+
+- provider, project, target branch, and target revision;
+- per branch, in order: name, both heads, protection, classification,
+  disposition, `obsoleteProof`, and each proposal's `objectId`, state, head,
+  `observedInitially`, and `observedFinally`;
+- the split evidence: ancestry proofs, supersessions, external deletions,
+  orphaned-proposal entries (branch, kind, last head, each MR and relation,
+  absence status), and the open targets, sorted.
+
+It ignores evidence text, `observedAt`, coverage pages and digests, and the
+absence checks' response digests and times, all of which change whenever a
+comment lands. Re-recording identical content would add a new immutable
+external-deletion record each time; the `unchanged` rule prevents that.
 
 ### Decisions
 
 - `loop finalize --decisions <file>` takes the same file and rules as
   `remote-inventory build`. A file replaces carry-forward, so it must name
   every decision.
-- Without a file, decisions carry forward from the receipt the lease already
-  holds, current or stale:
+- **A decision for a branch that is still present is not remembered.** The
+  receipt keeps that branch preserved with a null `obsoleteProof`, and no
+  sidecar records the approval. After the guarded deletion, the same
+  decisions file must be passed again: to `loop finalize --decisions`, or to
+  `loop reconcile-remote-branches --fetch --decisions`.
+  - Why the file again, rather than persisted approvals (review finding F4),
+    weighed against `SECURITY.md`:
+    - *Fail toward keeping*: without the file, the deletion is recorded as
+      unexplained. It is pinned and pending, and never counts as delivered or
+      obsolete.
+    - *Binds approval to an exact revision* and *refuses to infer
+      remote-write permission*: a stored approval would be new standing
+      authority over a provider branch. It would need its own binding
+      (branch, head, target, run, approver), expiry, and write ordering,
+      which is #25 item 1, deferred to #21.
+    - The file is already the user-approved artifact the guarded step used.
+  - The cost is one flag. To keep it from being forgotten:
+    - `--fetch` prints "Pass the same `--decisions` file to `loop finalize`
+      after deleting these branches; the receipt does not keep a decision
+      for a branch that is still present." beside every `decision`-basis
+      proposal;
+    - the unexplained-deletion note names the flag (below).
+- **Carry-forward refreshes proven deletions only.** Without a file,
+  decisions carry forward from the receipt the lease already holds, current
+  or stale, and only from entries it already records as proven deletions:
   - an entry recorded as `deleted-proven-obsolete` with `obsoleteProof`
     `target-contains-head` or `provider-diff-empty` carries its proof and
     evidence;
   - an entry with a supersession carries it from the supersession sidecar,
-    re-joined with `validateRemoteBranchSupersessionRecord`;
-  - only for branches still absent from the fresh snapshot. A branch present
-    again is never carried, so a carried decision never becomes approval to
-    delete;
-  - not when the fresh provider records already prove the deletion through a
-    merged MR (the builder refuses that as redundant);
-  - if a needed sidecar cannot be re-joined, no automatic receipt is
-    recorded, and the report asks for the decisions file.
-- Recording re-checks every carried proof with Git against the current
-  target, as the command does.
+    re-joined with `validateRemoteBranchSupersessionRecord`. If that sidecar
+    cannot be re-joined, nothing is recorded, and the failure is
+    `carry-forward-incomplete`, which asks for the decisions file.
+
+  A carried decision applies only to a branch still absent from the fresh
+  snapshot. It is dropped in three cases:
+  - the branch is present again, so a carried decision never becomes
+    approval to delete;
+  - fresh provider records already prove the deletion through a merged MR;
+  - an open MR in the fresh snapshot now comes from or goes into the branch.
+    The branch is then recorded as deleted with an open MR (below), and the
+    entry's evidence says the recorded decision was not carried.
+
+  A carried decision never refuses the build.
+- An explicit decision for a deleted branch that an open MR still comes from
+  or goes into refuses the build (`build-refused`): "the decision for X cannot
+  record its deletion: merge request !N is open from or into it; remove the
+  decision, and the branch is recorded as deleted with an open merge request
+  and kept pending, or restore the branch."
+- Recording re-checks every proof with Git against the current target, as the
+  command does.
 - A branch this run deleted under a decision it never recorded, with no file
-  given, is treated as deleted outside the run. That fails toward keeping:
-  the head is pinned, cleanup stays pending, and the branch never counts as
+  given, is treated as deleted outside the run. That fails toward keeping: the
+  head is pinned, cleanup stays pending, and the branch never counts as
   delivered or obsolete. The note says so: "No merged merge request, recorded
   decision, or approval in this run proves this deletion, so it is treated as
   deleted outside this run. If this run deleted it under a decisions file,
@@ -373,17 +568,17 @@ itself as safely as the guarded step. It cannot yet:
 
 1. **Finalize must always be able to finish.** It runs before every reply,
    including pauses. Provider writes need push authorization
-   (`gitPushAuthorization`) and may meet harness permission prompts, so a
-   write could stall or fail the one command that must always release or
+   (`gitPushAuthorization`) and may meet harness permission prompts. A write
+   could stall or fail the one command that must always release or
    relinquish. The deterministic layer also refuses to infer remote-write
    permission.
 2. **No compare-and-swap.** GitLab's branch deletion API takes no expected
-   head. A cooperating agent's late push between the snapshot and the
+   head, so a cooperating agent's late push between the snapshot and the
    deletion would be removed from GitLab. The guarded step has the same gap,
    but as one explicit act right after `loop guard`. A compare-and-swap
-   deletion, such as `git push --force-with-lease=<branch>:<head> <remote>
-   :<branch>` (to be verified against GitLab), would close it, but that is a
-   separate command design.
+   deletion would close it, for example `git push
+   --force-with-lease=<branch>:<head> <remote> :<branch>` (to be verified
+   against GitLab), but that is a separate command design.
 3. **Squash and rebase merges.** `merged-proposal-head` proves GitLab merged
    that head, not that the target contains it. Deleting the branch leaves
    only `refs/merge-requests/<iid>/head`. That is recoverable, but removing
@@ -392,24 +587,33 @@ itself as safely as the guarded step. It cannot yet:
    exercise an automatic deletion on its own branches.
 
 So finalize reports the proposals and names the guarded steps. An agent that
-wants them deleted in the same run uses the new `loop reconcile-remote-branches
---fetch` (below) before finalize, deletes each proposal the guarded way, and
-then finalizes, which refreshes and records the final receipt. Otherwise the
-branches stay pending, and the next run's final build proposes them again.
+wants them deleted in the same run does three things:
+
+1. runs the new `loop reconcile-remote-branches --fetch` before finalize,
+   passing the decisions file if it has one;
+2. deletes each proposal the guarded way;
+3. finalizes with the same decisions file, which refreshes and records the
+   final receipt.
+
+Otherwise the branches stay pending, and the next run's final build proposes
+them again.
 
 ### Flags and output
 
-- `loop finalize` gains:
+- `loop finalize` gains three flags:
   - `--decisions <file>`;
   - `--final-remote-pages <file>`: use these pages and make no provider call;
   - `--no-remote-fetch`: 0.33.0 behavior, no automatic reconciliation.
+
   Passing both of the last two is a usage error. On a run that is not
   eligible, supplied pages are ignored with a note.
-- `loop reconcile-remote-branches --fetch [--decisions <file>]`
-  (recommended, open question 5): runs Phase A and Phase B without
-  finalizing and prints the build summary, including `deletionProposals` and
-  `heldBranches`. `--fetch` and `--receipt` are mutually exclusive.
-- The finalization receipt gains `remoteReconciliation`:
+- `loop reconcile-remote-branches --fetch [--decisions <file>]` (decision 5)
+  runs Phase A and Phase B without finalizing. It keeps the command's strict
+  manifest check and prints the build summary, including
+  `deletionProposals`, `heldBranches`, and the decisions-file reminder.
+  `--fetch` and `--receipt` are mutually exclusive.
+- The finalization receipt gains `remoteReconciliation`, next to 2a-i's
+  `outcomeRecording` and `nextStep`:
 
   ```json
   {
@@ -417,166 +621,547 @@ branches stay pending, and the next run's final build proposes them again.
     "result": "recorded | unchanged | kept-newer | kept-after-failure | skipped | failed",
     "skippedBecause": "not-gitlab | mode | legacy | untouched | paused | opted-out | manifest",
     "observedAt": "<snapshot time>",
-    "receiptDigest": "<digest of the receipt the lease now holds>",
-    "failure": { "kind": "<kind>", "detail": "<redacted>", "next": "<command>" },
+    "receiptDigest": "<digest of the receipt the lease holds after this step>",
+    "failure": { "kind": "<kind>", "detail": "<redacted, at most 500 characters>" },
+    "next": { "summary": "<plain words>", "command": "<command or null>" },
     "summary": {
       "deletionProposals": [],
       "heldBranches": [],
       "movedBranches": [],
       "arrivedBranches": [],
       "externallyDeletedBranches": [],
+      "deletedWithOpenProposal": [],
       "branchlessProposals": []
     }
   }
   ```
 
-  Fields appear only when they apply. Failure kinds:
-  `provider-unavailable`, `incomplete-listing`, `target-mismatch`,
-  `build-refused`, `record-refused`, and `carry-forward-incomplete`.
-- `remoteBranches` gains `deletedWithOpenProposal` and
-  `branchlessProposals` (#25 item 2, below).
+  Fields appear only when they apply; `next` appears only with `failure`.
+  The failure kinds are:
+  - `provider-unavailable`;
+  - `incomplete-listing`;
+  - `target-mismatch`;
+  - `build-refused`;
+  - `record-refused`;
+  - `stale-snapshot`;
+  - `carry-forward-incomplete`.
+- `remoteBranches` gains `deletedWithOpenProposal` and `branchlessProposals`
+  (#25 item 2, below).
 - The finalize result, not the receipt, gains `expiredExternalDeletionRecords`
   next to `expiredExternalDeletionPins`.
 
+### Recovery instructions follow the lifecycle
+
+A failed refresh can end in either lifecycle: a run with a current receipt
+and no other blocker closes, and any other run relinquishes. So the next step
+is chosen only after `finalizationDecision` has decided the lifecycle (review
+finding F5). `remoteReconciliationField(attempt, lifecycle, blockers, lease,
+context)` runs inside `finalizationDecision`, after the lifecycle and before
+the receipt is assembled. It resolves `result`: `kept-after-failure` when no
+blocker is of a `remote-reconciliation-*` kind, and `failed` otherwise. It
+then picks `next`:
+
+- **Relinquished**, by failure kind. The run stays open, so the step leads
+  back to finalize:
+  - `provider-unavailable`, `incomplete-listing`: "Finalize could not read a
+    complete listing from GitLab: DETAIL. Resume the run and finalize again
+    once GitLab answers; finalize reads it itself." Command: `simple-changes
+    loop start --mode resume --agent-id A --repo R`.
+  - `target-mismatch`: "GitLab's BRANCH is at X, but the run's target ref is
+    at Y. Fetch the target, then resume the run and finalize again; finalize
+    checks the shipment outcome against the new target." Command: `git -C
+    PRIMARY fetch REMOTE`.
+  - `build-refused`, `record-refused`, `stale-snapshot`: "MESSAGE Fix what it
+    names, then resume the run and finalize again." Command: resume.
+  - `carry-forward-incomplete`: "A recorded decision could not be carried
+    forward. Resume the run and finalize again with `--decisions <file>`."
+    Command: resume.
+- **Closed** (only `kept-after-failure`). There is nothing to resume, so the
+  step says what will refresh it: "The run closed. Finalize could not
+  refresh the remote-branch reconciliation (DETAIL), so cleanup stays pending
+  on the receipt recorded at TIME. Nothing needs resuming: the next Ship,
+  Integrate, or Reconcile run on this repository records a fresh
+  reconciliation when it finalizes. To check sooner, fetch an opening
+  inventory and start a Reconcile run: `remote-inventory build`, then `loop
+  start --mode reconcile --opening-remote-inventory <file>`." Command: `bun
+  SKILL_DIR/scripts/adapters/gitlab-remote-inventory.ts --project P
+  --target-branch B --output <opening-pages.json>` (with `--hostname` when
+  needed).
+
+On a relinquished run, 2a-i's `nextStep` comes from the blocker lines. When
+finalize tried and failed, 2b appends one sentence to the gate's blocker
+line, whether that line is `MISSING_REMOTE_RECONCILIATION_BLOCKER` or the
+stale line. It also wraps a validation failure of the recorded receipt in a
+stable prefix. Each gets a new kind in `finalization-next-step.ts`:
+
+| Kind | Line it matches | Step |
+|---|---|---|
+| `remote-reconciliation-unreadable` | either gate line followed by "Finalize could not read a complete listing from GitLab" | resume, as above |
+| `remote-reconciliation-target-moved` | either gate line followed by "Finalize did not use GitLab's listing because its" | fetch, as above |
+| `remote-reconciliation-refused` | either gate line followed by "Finalize could not record the reconciliation" | resume, as above |
+| `remote-reconciliation-decisions` | either gate line followed by "Finalize could not carry a recorded decision forward" | resume, as above |
+| `remote-reconciliation-invalid` | "Cannot end the loop with a remote-branch reconciliation receipt that no longer validates:" | "The recorded receipt or one of its records no longer matches (DETAIL). Resume the run and finalize again; finalize reads GitLab and records the receipt and its records again." Command: resume |
+
+- **Order.** The new patterns go in `FINALIZATION_BLOCKER_PATTERNS` before
+  the two generic remote entries, because the first match wins, and the new
+  kinds go in `PRIORITY` just before `remote-reconciliation-missing`.
+- **Generic steps.** The generic `remote-reconciliation-missing` and `-stale`
+  steps change to "Resume the run and finalize again; finalize reads GitLab
+  and records the reconciliation itself (unless `--no-remote-fetch`)", with
+  the resume command.
+- **Older receipts.** Lines written by older runtimes still classify as
+  before.
+
 ## Fetcher changes
 
-`scripts/adapters/gitlab-remote-inventory.ts`:
+All in `scripts/adapters/gitlab-remote-inventory.ts`.
 
-1. **Bounded and non-interactive.** Each `glab api` call gets a 30-second
-   timeout (the `REMOTE_GIT_TIMEOUT_MS` precedent) and the whole fetch a
-   180-second deadline, checked between calls. stdin is ignored, so nothing
-   can wait for a person. A timeout is a failure, never a short page.
-2. **The end of a listing comes from GitLab.** Call `glab api --include` and
-   read the status line and pagination headers. A probe on 2026-10-28 showed
-   `X-Page`, `X-Next-Page`, `X-Per-Page`, and `X-Total` on listings. Rules:
-   - `X-Page` must equal the page asked for;
-   - only the last page has an empty `X-Next-Page`;
-   - a short page with a next page, a missing header, or an unparsable
-     response refuses.
+### Bounded and non-interactive calls
 
-   `responseDigest` stays the SHA-256 of the body bytes only, and `--raw-dir`
-   saves the body, so the digest still matches the saved file.
-3. **Absence checks.** After the stable read, the fetcher confirms each name
-   it must confirm with `GET projects/<project>/repository/branches/<name>`,
-   the name passed through `encodeURIComponent` in an argument array. The
-   names are the open-MR source branches missing from the listing, always,
-   plus the names in `confirmAbsent` missing from the listing. The probe
-   showed `HTTP/2.0 404 Not Found` and exit 1 for a missing branch.
-   - Exactly 404 adds `{ name, status: 404, responseDigest }` to a new
-     optional `absenceChecks` list in the pages.
-   - 200 refuses: "the listing skipped branch X; fetch again".
-   - Anything else refuses.
+- Each `glab api` call has a 30-second timeout (the `REMOTE_GIT_TIMEOUT_MS`
+  precedent).
+- The whole fetch, absence checks included, has a 180-second deadline,
+  checked before every call.
+- stdin is ignored, so nothing can wait for a person.
+- A timeout or a passed deadline is `provider-unavailable`, never a short
+  page.
 
-   `absenceChecks` appears only when it is not empty, so ordinary pages stay
-   readable by a 0.33.0 builder.
-4. **Redaction.** glab's stderr passes through `redactSecrets` before any
-   message, receipt, or report.
-5. **GET only.** The argument array is fixed to `glab api [--hostname H]
-   --include <endpoint>`. Tests assert that no `-X`, `--method`, `-f`, `-F`,
-   or `--input` ever appears.
-6. The standalone command gains `--opening-remote-inventory <file>` to
-   confirm the opening branches the same way.
+### Reading one response
 
-`remote-inventory-pages.schema.json` gains the optional `absenceChecks`. The
-builder checks that every named branch is absent from the branch pages and
-named once.
+- **The call.** The argument array is fixed: `glab api [--hostname H]
+  --include <endpoint>`.
+- **Parsing.** The output is a status line `HTTP/<version> <code> <reason>`,
+  header lines, a blank line (CRLF or LF), then the body. Header names are
+  compared without regard to case. A header that appears twice, or that
+  cannot be parsed, fails the check.
+- **Status.**
+  - A listing or count call needs exactly 200.
+  - An absence call needs exactly 404, with a JSON body whose `message` is
+    `404 Branch Not Found`. A probe on 2026-10-28 showed `HTTP/2.0 404 Not
+    Found`, that body, and exit 1. `404 Project Not Found` or any other
+    status fails.
+  - glab exits non-zero for a 4xx or 5xx response. Exit 1 is accepted only
+    for an absence call whose output parses as that 404.
+- **Digest and saved bytes.** `responseDigest` stays the SHA-256 of the body
+  bytes only, and `--raw-dir` saves the body, so the digest still matches the
+  saved file.
 
-## #25 item 2: open merge requests whose branch is gone
+### Checks for one page
 
-Two shapes stop a 0.33.0 build:
+For page p of a listing, with N = 100 asked for:
 
-- **Deleted with an open MR:** an opening branch deleted during the run
-  while an MR on it is still open in the final snapshot (`deletedEntry`
-  refuses);
-- **Branchless MR:** an open MR whose source branch is in neither inventory:
-  it arrived and went during the run, or was deleted before the opening
-  (`assertOpenProposalsAccounted` refuses, at the final build or already at
-  the opening build, so a stale MR like that also prevents `loop start`).
+- `X-Page` equals p, `X-Per-Page` equals N, and `X-Prev-Page` is empty on
+  page 1 and p − 1 otherwise.
+- `X-Next-Page` is empty or p + 1. Empty marks the last page, and only the
+  last page.
+- The body is a JSON array with r raw rows, counted as GitLab returned them,
+  before normalization and before merge requests from forks are set aside.
+  r ≤ N.
+- A page with a next page has exactly N rows.
+- A last page after page 1 has at least one row; an empty one means the
+  listing shrank while it was read.
 
-A branch deleted with no open MR is 0.33.0's external deletion and is
-unchanged.
+### Checks for one listing read
 
-**Builder.**
+GitLab documents `x-total` and `x-total-pages` and leaves them out "if a query
+returns more than 10,000 records"
+(<https://docs.gitlab.com/api/rest/#other-pagination-headers>).
 
-- In `deletedEntry`, an open final MR with a decision still refuses: a
-  decision can never approve deleting a branch with an open MR. An open
-  final MR without a decision now gives the external-deletion shape
-  (classification `ambiguous`, disposition `deleted-proven-obsolete`, a null
-  `obsoleteProof`, `externalDeletion.lastHeadRevision` set to the opening
-  head), keeping the MR records in `proposals`. It is accepted only when the
-  pages carry an absence check for that branch; without one it refuses as
-  today. A merged MR at the opening head alongside an MR still open gives the
-  same shape: never `deleted-merged` while any MR is open.
-- `assertOpenProposalsAccounted` accepts an open MR whose source branch is in
-  neither inventory only with an absence check for that branch, and lists it
-  in `summary.branchlessProposals` as `{ objectId, sourceBranch,
-  headRevision }`. It is not a ledger entry, since there is no branch;
-  coverage counts are unchanged. The opening build follows the same rule.
-- With `requireAbsenceChecks` (finalize's own fetch), every opening branch
+- Within one read of one listing, `X-Total` and `X-Total-Pages` are either on
+  every page or on none, and where present they have the same values on every
+  page.
+- When present, with T = `X-Total` and P = `X-Total-Pages`:
+  - P = ⌈T / N⌉. An empty listing may report P as 0 or 1.
+  - A page with a next page has p < P.
+  - The last page has p = max(P, 1) and T = N × (p − 1) + r, so the raw rows
+    of the whole read add up to T.
+
+  The review's example now refuses: a last page that advertises `X-Total: 2`
+  but returns one row.
+- **Branches without totals refuse.** Without totals, a branch listing has
+  nothing independent to check a short last page against, so it fails with
+  `incomplete-listing`: "GitLab does not report a total for listings over
+  10,000 items, so the branch listing cannot be checked for completeness."
+- **Merge requests without totals.** A merge request listing without totals
+  is accepted only when every other check passes and the open count below
+  matches. Completeness matters for open MRs: they preserve branches, hold
+  targets, and block deletions, and the count checks exactly those. A merged
+  or closed MR left out can only remove evidence:
+  - a missing merged record makes a deleted branch an external deletion,
+    which is pending, and keeps a present branch from being proposed;
+  - a missing closed record can only switch an audited deletion between
+    `closed-unmerged` and `no-proposal`, and both still need a decision plus
+    Git or provider proof.
+
+  Either way the result fails toward keeping.
+
+### Open merge request count
+
+After each pass over the merge request listing, the fetcher makes two count
+calls:
+
+- `GET projects/<project>/merge_requests?state=opened&scope=all&per_page=1&page=1`;
+- the same with `state=locked`.
+
+Both need status 200 and `X-Total`. Their sum must equal the raw rows in
+states `opened` and `locked` across the pass, forks included. Without
+`X-Total` (more than 10,000 open MRs), the count refuses as
+`incomplete-listing`.
+
+The builder of 2b must check against GitLab's documentation or source
+whether `state=opened` already includes `locked`. If it does, the second
+call is dropped. Either way, a mismatch only refuses, which fails toward
+keeping.
+
+### Stable reads
+
+- One read is the branch listing, the merge request listing, and the count.
+- A read that fails any check above is unsettled. It counts as an attempt,
+  but never as one of the two matching reads, because a listing changing
+  mid-read can cause any of those failures.
+- The fetcher makes at most `STABLE_READ_ATTEMPTS` (4) reads and needs two
+  consecutive reads that pass every check and normalize identically.
+  Otherwise it refuses with the last failure (`incomplete-listing`).
+- Transport and status failures refuse at once (`provider-unavailable`): glab
+  missing, a non-zero exit, a status other than the one required, a timeout,
+  or the deadline.
+
+### Absence checks
+
+After the two matching reads, the fetcher confirms each name it must confirm
+with `GET projects/<project>/repository/branches/<name>`. The names are:
+
+- same-project open MR source branches missing from the branch listing;
+- open MR target branches, from any project, missing from the listing;
+- the names in `confirmAbsent` missing from the listing.
+
+Each name must pass `git check-ref-format refs/heads/<name>`, run with an
+argument array, before any call. Otherwise the fetch refuses. The name is
+encoded with `encodeURIComponent`, and every `.` also becomes `%2E`, so no
+path segment can be `.` or `..`. It is passed as one argument.
+
+- The required 404 adds `{ name, status: 404, responseDigest, observedAt }` to
+  a new optional `absenceChecks` list in the pages.
+- 200 refuses: "the listing skipped branch X, or it was just created; fetch
+  again".
+- Anything else refuses.
+
+### Pages file additions and the builder's re-checks
+
+`remote-inventory-pages.schema.json` gains three optional fields:
+
+- `rawItemCount` on every page;
+- a top-level `listing`: `{ perPage: 100, branches: { advertisedTotal },
+  proposals: { advertisedTotal | null, openCount } }`;
+- a top-level `absenceChecks`.
+
+The 0.34.0 fetcher always writes `rawItemCount` and `listing`, and writes
+`absenceChecks` when it is not empty. Pages without them stay readable by
+0.34.0's `remote-inventory build`.
+
+When `listing` is present, `readSnapshot` in the builder re-checks:
+
+- cursors are page numbers: page i has `cursorIn` null for i = 1 and
+  `String(i)` otherwise, and `cursorOut` is `String(i + 1)`, or null on the
+  last page;
+- every page has `rawItemCount`. A branch page's equals its branch count. A
+  proposal page's is at least its proposal count and at least its
+  `openProposalTargets` count, and every proposal page lists targets;
+- a page with a next page has exactly `perPage` raw rows. The last page has
+  between 1 and `perPage`, except a single empty page;
+- the branch raw rows add up to `branches.advertisedTotal`, which must not
+  be null;
+- the proposal raw rows add up to `proposals.advertisedTotal` when it is not
+  null;
+- the `openProposalTargets` add up to `proposals.openCount`;
+- each `absenceChecks` name appears once and is absent from the branch
+  pages.
+
+Finalize sets `requireListingChecks`, so supplied pages without `listing`
+fail with `incomplete-listing`: "these pages do not carry the fetcher's
+listing checks; fetch them with this runtime's fetcher". The manual build
+accepts them, as 0.33.0 did.
+
+### Redaction, GET only, and the standalone command
+
+- glab's stderr, a failing status line, and any echoed body pass through
+  `redactSecrets` (`scripts/lib/redact.ts`) before any message, receipt, or
+  report.
+- Tests assert that `-X`, `--method`, `-f`, `-F`, `--input`, and
+  `--paginate` never appear in the argument array.
+- The standalone command gains `--opening-remote-inventory <file>` to confirm
+  the opening branches the same way.
+
+## #25 item 2: open merge requests that lost a branch
+
+### Three shapes
+
+A branch an open MR needs can go missing in three ways:
+
+- **Deleted, MR from it (`source`).** An opening branch was deleted during
+  the run while an MR from it is still open in the final snapshot. 0.33.0's
+  `deletedEntry` refuses.
+- **Deleted, MR into it (`target`).** An opening branch was deleted during
+  the run while an MR into it, from any project, is still open in the final
+  snapshot. 0.33.0 records this as `deleted-merged` when the branch's own MR
+  merged at its head, or as an external deletion otherwise (review finding
+  F1).
+- **Branchless MR.** A same-project open MR whose source branch is in neither
+  inventory: it arrived and went during the run, or was deleted before the
+  opening. 0.33.0's `assertOpenProposalsAccounted` refuses, at the final
+  build or already at the opening build, so a stale MR like that also
+  prevents `loop start`.
+
+A branch deleted with no open MR from or into it is 0.33.0's external
+deletion or merged deletion and is unchanged.
+
+### Builder
+
+- **`deletedEntry` first collects the open dependents** from the final
+  snapshot, before it looks at any proof:
+  - open final MRs from the branch (relation `source`);
+  - `snapshot.openTargets` entries whose `targetBranch` is the branch
+    (relation `target`).
+
+  `requireOpenProposalTargets` (finalize and `--fetch`) refuses pages whose
+  targets are unknown. The manual build with unknown targets keeps 0.33.0's
+  result, and the report then counts it as pending (below).
+- **With any dependent:**
+  - an explicit decision refuses, as written in "Decisions". A carried
+    decision is dropped;
+  - a `source` relation needs an absence check for the branch. Without one
+    the build refuses, as today. With `requireAbsenceChecks`, every missing
+    opening branch needs one anyway;
+  - `mergedProof` is never consulted: the branch is never `deleted-merged`
+    while any MR from or into it is open;
+  - the entry gets the external-deletion shape: classification `ambiguous`,
+    disposition `deleted-proven-obsolete`, a null `obsoleteProof`, no final
+    head, and `externalDeletion.lastHeadRevision` set to the opening head.
+    It keeps every MR record of the branch in `proposals`, including a
+    merged one at the exact head;
+  - when an absence check exists, the entry also gets a new split key,
+    `orphanedProposals: { kind: "deleted-branch", openProposals: [{
+    objectId, relation, headRevision? }], absence }`;
+  - its evidence says, for example: "Deleted while merge request !15 into it
+    was still open. Merge request !12 merged its head, but the deletion is
+    not recorded as proven while another open merge request depends on the
+    branch."
+- **Branchless MRs become a ledger entry.**
+  `assertOpenProposalsAccounted` becomes `branchlessEntries`.
+  - **At the opening build:** a same-project open MR whose source branch is
+    not listed is accepted only with an absence check. It is left out of the
+    opening ledger, as merged and closed MRs of long-gone branches already
+    are, and is listed in `summary.branchlessProposals`. The opening
+    receipt's shape is unchanged, so `loop start` and 0.33.0 read it as
+    before.
+  - **At the final build,** each such source branch, with an absence check,
+    becomes one ledger entry appended after the arrived branches, sorted by
+    name:
+    - both heads null and `protected: false`;
+    - classification `open-proposal`, disposition `preserved-open-proposal`,
+      and a null `obsoleteProof`;
+    - `proposals`: every final same-project MR from that branch name, each
+      marked `observedInitially: false`, at least one of them open;
+    - `orphanedProposals: { kind: "branchless", openProposals, absence }`;
+    - evidence such as: "Open merge request !21 names source branch
+      feature/x, which neither inventory lists; GitLab answered 404 for it
+      at TIME. No branch exists to preserve or delete."
+
+    The entries are appended before `ledgerNames` is computed, so their
+    proposals count in the final proposal coverage: `coveragePages` counts
+    every proposal whose source branch is in the ledger. They are excluded
+    from the initial phase, because they are not observed initially.
+    Neither branch count includes the entry. So the opening digest and the
+    validator's counts hold.
+
+    Without an absence check, the build still refuses, as today.
+- **`requireAbsenceChecks`** (finalize's own build): every opening branch
   missing from the final listing needs an absence check, including
   `deleted-merged` ones. A skipped listing item then cannot pose as a
   deletion and make a remaining branch read as clean.
-- `presentDecisionProposal` is unchanged; it already refuses whatever a later
-  build would refuse.
+- **`presentDecisionProposal` is unchanged.** It already refuses whatever a
+  later build would refuse, and holds keep a present branch that an open MR
+  targets from being proposed.
 
-**Validator.** `validateExternalDeletion` accepts open final proposals only
-when the new per-receipt record names each of them with a confirmed absence.
-Without the record, it refuses as today.
+### The orphaned-proposals record
 
-**New sidecar.** `remote-branch-branchless-proposals/<run-id>/<receipt
-digest>.json`, immutable per receipt like the external-deletion record and
-written before the lease in the same order, with a new schema
-`remote-branch-branchless-proposals.schema.json`:
+The `orphanedProposals` keys are split out before validation, like
+`externalDeletion`, so the embedded receipt keeps the 0.33.0 schema. The
+recorder writes them to a new immutable file per receipt,
+`remote-branch-orphaned-proposals/<run-id>/<receipt digest>.json`. It follows
+the external-deletion record's rules: written before the lease, never
+rewritten, and never read for another receipt. Its schema is the new
+`remote-branch-orphaned-proposals.schema.json`:
 
 ```json
 {
   "schemaVersion": 1,
   "runId": "<run>",
   "receiptDigest": "<64 hex>",
-  "proposals": [
+  "entries": [
     {
-      "objectId": "12",
-      "sourceBranch": "feature/x",
-      "headRevision": "<sha or null>",
-      "inLedger": true,
+      "branch": "topic",
+      "kind": "deleted-branch",
+      "lastHeadRevision": "<opening head>",
+      "openProposals": [
+        { "objectId": "15", "relation": "target" },
+        { "objectId": "12", "relation": "source", "headRevision": "<sha or null>" }
+      ],
+      "absence": { "status": 404, "responseDigest": "<64 hex>", "observedAt": "<time>" }
+    },
+    {
+      "branch": "feature/x",
+      "kind": "branchless",
+      "lastHeadRevision": null,
+      "openProposals": [
+        { "objectId": "21", "relation": "source", "headRevision": "<sha or null>" }
+      ],
       "absence": { "status": 404, "responseDigest": "<64 hex>", "observedAt": "<time>" }
     }
   ]
 }
 ```
 
-`validateRecordedRemoteBranchReconciliation` re-joins it by receipt digest,
-and the cleanup report reads it.
+The entries are sorted by branch, and each branch is named once. A
+`branchless` entry has only `source` relations and a null `lastHeadRevision`.
+`orphanedProposalsForReceipt(value, runId, receipt)` re-joins the record
+strictly, as `externalDeletionsForReceipt` does: another run or digest fails
+closed.
 
-**Report.**
+### Validator
 
-- `remoteBranches.deletedWithOpenProposal[]`: `{ name, lastHeadRevision,
-  openProposals, pinRef, pinExpiresAt?, note }`. These entries move out of
-  `deletedExternally`, so nothing is listed twice. Note: "This branch was
-  deleted outside this run while merge request !12 was still open, so the
-  merge request cannot merge. Its last head is pinned at ... until ...;
-  restore the branch from that ref, or close the merge request."
-- `remoteBranches.branchlessProposals[]`: `{ objectId, sourceBranch,
-  headRevision, note }`. Note: "Merge request !12 is open, but its source
-  branch feature/x no longer exists. GitLab keeps its head at
-  refs/merge-requests/12/head. Restore the branch or close the merge
+`validateRemoteBranchReconciliation` gains an optional context argument:
+`{ orphanedProposals, openProposalTargets }`. When recording, both come from
+the split input. At the gate, the orphaned-proposals record is read by digest
+(strict), and the open targets come from their sidecar (lenient, as today).
+The new rules:
+
+1. **An entry with both heads null** (`isBranchlessShape`) is valid only with
+   a `branchless` record entry. It must not be the target or protected. It
+   must be classified `open-proposal`, `preserved-open-proposal`, with a null
+   `obsoleteProof`. Every proposal must be marked `observedInitially: false`
+   and observed finally. The record's `source` relations must equal exactly
+   its open proposals, by `objectId` and head. Without the record it refuses:
+   "a branch in neither inventory needs its orphaned-proposal record". 0.33.0
+   refuses this entry too, at `assertObserved`.
+2. **An external-deletion entry with an open final proposal from it** is
+   valid only with a `deleted-branch` record entry whose `source` relations
+   equal exactly those open proposals. It still needs its external-deletion
+   record. This replaces the unconditional "an open proposal branch cannot be
+   deleted" in `validateExternalDeletion`, which 0.33.0 keeps.
+3. **A `target` relation** in a record entry must appear in the open targets
+   when they are known. An external-deletion entry with only `target`
+   relations is valid with or without a record entry, because its shape is
+   already a plain external deletion and claims nothing.
+4. **A proven deletion that a known open target names** refuses: a
+   `deleted-merged` entry, or a `deleted-proven-obsolete` entry with a proof
+   or a supersession. The message: "an open merge request targets this
+   deleted branch, so its deletion cannot be recorded as proven". This is the
+   F1 rule. It also catches a hand-built receipt, and a receipt 0.33.0
+   recorded with that gap.
+5. **A record entry** for a branch outside the ledger, or for an entry of
+   another shape, refuses.
+
+`validateRecordedRemoteBranchReconciliation` reads the record and passes the
+context. Its `needs` list, which explains a missing sidecar, gains "orphaned
+proposal record" for shapes 1 and 2. `remoteReconciliationCurrent` wraps any
+validation failure of the recorded receipt in "Cannot end the loop with a
+remote-branch reconciliation receipt that no longer validates:".
+
+### Report
+
+`remoteBranchCleanupReport` gains an `orphaned` input, the re-joined record
+or null, and two lists:
+
+- **`deletedWithOpenProposal[]`**: `{ name, lastHeadRevision, openProposals:
+  [{ objectId, relation }], pinRef, pinExpiresAt?, note }`.
+  - An external-deletion entry goes here, instead of `deletedExternally`, when
+    the record names it, when the receipt shows an open MR from it, or when
+    recorded open targets name it. Nothing is listed twice.
+  - A proven deletion named by recorded open targets also goes here, with an
+    error: that can only be a receipt recorded before 2b.
+  - The note depends on the relation:
+    - for `source`: "This branch was deleted while merge request !12 from it
+      was still open, so that merge request cannot merge. Its last head is
+      pinned at REF until TIME; restore the branch from that ref, or close
+      the merge request."
+    - for `target`: "This branch was deleted while merge request !15 into it
+      was still open, so that merge request has no target. Its last head is
+      pinned at REF until TIME; restore the branch from that ref, or retarget
+      or close the merge request."
+- **`branchlessProposals[]`**: `{ objectId, sourceBranch, headRevision, note
+  }`, one per open MR of each branchless entry. The note: "Merge request !21
+  is open, but its source branch feature/x no longer exists. GitLab keeps its
+  head at refs/merge-requests/21/head. Restore the branch or close the merge
   request."
-- Both make `cleanupStatus` pending, and neither blocks closing, as with
-  external deletions. A stale MR that predates the run counts too, the same
-  way a merged branch left over from before the run counts as pending today.
+- **Missing evidence is an error, never clean.** When a shape that needs the
+  record has none, or a mismatched one, the item is still listed from the
+  receipt's own proposals, and `errors` names the missing record.
+- **Unknown targets plus a deletion is an error.** When the open targets are
+  `unknown` and the receipt records any deletion, `errors` gains "Open merge
+  request targets were not recorded, so no deleted branch can be confirmed
+  free of an open merge request into it."
+- Both new lists, like external deletions, make `cleanupStatus` pending, and
+  neither blocks closing. `finalizationDecision`'s `cleanupPending` checks
+  them. A stale MR that predates the run counts too, the same way a merged
+  branch left over from before the run counts as pending today.
 
-**Pins.** A branch deleted with an open MR is pinned by
-`pinExternallyDeletedHeads`, which already handles the external-deletion
-shape. A branchless MR has nothing local to pin; its note points at the MR
-head ref.
+**Pins.** A deleted entry with dependents carries `externalDeletion`, so
+`pinExternallyDeletedHeads` pins it unchanged. A branchless MR has nothing
+local to pin; its note points at the MR head ref.
 
-**Why this is safe.** Absence never drives a deletion. The record claims no
-delivery, merge, or obsolescence. A decision still cannot approve deleting a
-branch with an open MR. A direct read confirms the absence, so a listing that
-skipped an item cannot pose as a deletion. An agent that deletes a branch with
-an open MR by mistake no longer blocks its run, but the mistake is pinned,
-reported loudly, and keeps cleanup pending. That trade is the owner's
-decision on #25.
+### How each runtime reads these receipts
+
+This is the refusal mechanism for review finding F3.
+
+- **0.33.0 can still read the lease.** The 0.33.0 lease loader checks only
+  `loop-lease.schema.json`, which takes the receipt schema by reference. That
+  schema allows both heads null and these classifications, so 0.33.0 can
+  still read, show, resume, and relinquish the run.
+- **0.33.0's validator refuses the new shapes.** The semantic validator runs
+  in every gate that can close a run as complete: finalize, through
+  `loopCompletionBlockers`, then `assertCurrentRemoteBranchReconciliation`,
+  then `validateRecordedRemoteBranchReconciliation`; `loop end`, through the
+  same path; and recording. For an entry in neither inventory,
+  `validateBranch` calls `assertObserved` ("the branch must appear in the
+  initial or final inventory"). For an external deletion with an open MR
+  from it, `validateExternalDeletion` refuses ("an open proposal branch
+  cannot be deleted"). Both checks exist in 0.30.1 and 0.32.0 too.
+- **A probe confirmed it.** On 2026-10-28, against `git archive 7062734`, the
+  0.33.0 schema accepted a branchless entry, and the 0.33.0 validator refused
+  it with exactly that message. The validator only got there after the
+  pagination counts and coverage digests checked out.
+- **A refused gate means a blocker, never clean.** When the gate refuses,
+  finalize adds a blocker and relinquishes. `cleanupStatus` is pending,
+  because the strict blockers that `finalizationDecision` recomputes are not
+  empty.
+
+| Receipt content | 0.33.0 `loop finalize` | 0.33.0 `loop end` | 0.33.0 `close-equivalent` | 0.34.0, record present | 0.34.0, record missing or mismatched |
+|---|---|---|---|---|---|
+| Plain (no new shape) | As before | As before | As before | As before | n/a |
+| Branchless entry | Gate refuses; relinquishes; cleanup pending | Refuses | Closes: it checks only presence and the target, for every receipt, and records no cleanup status | `branchlessProposals`, pending | Gate refuses (`remote-reconciliation-invalid`). A finalize that can read GitLab records the receipt and its records again; otherwise it relinquishes. The report has an error, so pending |
+| Deleted, open MR from it | Gate refuses; relinquishes; cleanup pending | Refuses | Closes, as above | `deletedWithOpenProposal`, pending | Same as the row above |
+| Deleted, open MR into it | Valid external deletion; may close with cleanup pending under `deletedExternally` | Ends, reporting no cleanup, as for every 0.33.0 external deletion | Closes, as above | `deletedWithOpenProposal`, pending | Still a valid external deletion, listed from recorded targets when known, plus an error; pending |
+| Proven deletion named by an open target (0.33.0's gap) | Accepted; cleanup can read complete (the gap) | Accepted | Closes | Gate refuses (rule 4); the report lists it, pending; a refresh replaces it | Targets unknown: the report error makes it pending |
+
+0.33.0 can no longer close a 0.34.0 run whose receipt holds a branchless or
+`source` entry as complete. It needs `close-equivalent` with the user's
+approval, or a 0.34.0 finalize. That is stricter, never looser.
+`close-equivalent` in both runtimes stays a user-approved recovery that
+checks only presence and the target, and reports nothing as clean.
+
+### Why this is safe
+
+- Absence never drives a deletion.
+- The record claims no delivery, merge, or obsolescence.
+- A decision still cannot approve or record the deletion of a branch with an
+  open MR from or into it.
+- A direct read confirms the absence, and GitLab's own counts confirm the
+  listing, so a skipped item cannot pose as a deletion.
+- An agent that deletes a branch an open MR needs, by mistake, no longer
+  blocks its run, but the mistake is pinned, reported loudly, and keeps
+  cleanup pending. That trade is the owner's decision on #25.
+- Older runtimes refuse the shapes they cannot understand.
 
 ## #25 items 3 to 5: pins and records expire together
 
@@ -584,47 +1169,51 @@ A shared `pruneExpiredRemoteBranchEvidence(repositoryPath, commonGitDirectory,
 currentRunId, retention, now)` in `scripts/lib/loop-lease-remote.ts` replaces
 the direct calls to `pruneExpiredExternalDeletionPins`.
 
-**Retention (item 5).** `archiveRetentionPolicy(policy).days`: default 14,
-range 1 to 3650, with fallbacks reported as notes exactly as archive pruning
-reports them. `maxTotalBytes` does not apply; pins and records are tiny.
-`pinExpiresAt` in the report uses the same value, so the date shown matches
-the date pruning will use under the current policy.
-`EXTERNAL_DELETION_PIN_RETENTION_DAYS` stays as the default.
+**Retention (item 5).**
 
-**Pins.** The rule is unchanged except for the retention: another run's pin of
-exactly the shape this module makes, older than the retention by the time in
-its name, removed by exact old value.
+- The retention is `archiveRetentionPolicy(policy).days`: default 14, range 1
+  to 3650. Fallbacks are reported as notes, exactly as archive pruning reports
+  them.
+- `maxTotalBytes` does not apply; pins and records are tiny.
+- `pinExpiresAt` in the report uses the same value, so the date shown matches
+  the date pruning will use under the current policy.
+- `EXTERNAL_DELETION_PIN_RETENTION_DAYS` stays as the default.
+
+**Pins.** The rule is unchanged except for the retention. A pin is removed
+when it is another run's pin, of exactly the shape this module makes, older
+than the retention by the time in its name. It is removed by exact old value.
 
 **Records (item 4).** For each run folder under
-`remote-branch-external-deletions/` and `remote-branch-branchless-proposals/`,
+`remote-branch-external-deletions/` and `remote-branch-orphaned-proposals/`,
 remove a file only when all of these hold:
 
 - the run ID matches `RUN_ID_PATTERN`, is not the run being closed, and is
-  not the run of the lease file present now (read under the state lock, which
-  every caller holds). A relinquished run keeps its lease, so its records
-  stay;
+  not the run of the lease file present now. The lease is read under the
+  state lock, which every caller holds. A relinquished run keeps its lease, so
+  its records stay;
 - no pin of that run remains under `refs/simple-changes/external/<run-id>/`.
   A listing that fails keeps everything;
 - the file is a regular file named `<64 hex>.json` (checked with `lstat`; no
-  symbolic link) and its modification time is older than the retention.
+  symbolic link), and its modification time is older than the retention.
 
 Then remove the run folder only if it is now empty, with a plain `rmdir`.
 Anything unexpected (another name, a link, a subfolder, an unreadable time)
 is kept and reported in `errors`.
 
-The modification time is a fair age: Simple Changes' state files are trusted
-under `SECURITY.md`, and it only decides when a redundant audit copy expires.
-For a run that finalize closed, the history event `finalization-<digest>.json`
-embeds the lease and so the receipt. Runs closed by `close-equivalent` or
-`loop end` keep no lease copy, so their record goes with their pins, which is
-the expiry the owner asked for.
+The modification time is a fair age. Simple Changes' state files are trusted
+under `SECURITY.md`, and the age only decides when a redundant audit copy
+expires. For a run that finalize closed, the history event
+`finalization-<digest>.json` embeds the lease and so the receipt. Runs closed
+by `close-equivalent` or `loop end` keep no lease copy, so their records go
+with their pins, which is the expiry the owner asked for.
 
-**Callers (item 3).**
+**Callers (item 3, decision 6).**
 
 - Finalize's closed paths, completed and closed-without-mutation, as today.
-- `closeLoopTargetEquivalent`, after a fresh close and not on the idempotent
-  replay of an earlier one.
-- Recommended, open question 6: `endLoop` and `recoverPostCleanupLoop`.
+- `closeLoopTargetEquivalent`, after a fresh close only. The idempotent
+  replay of an earlier close (`priorTargetEquivalentClose`) returns the earlier
+  result and prunes nothing again.
+- `endLoop` and `recoverPostCleanupLoop`, after they close.
 
 Results go into the command's result only, never into an already persisted
 receipt. A failure is a note and never undoes a close.
@@ -636,118 +1225,149 @@ From "Remote-branch reconciliation gate" in
 
 | # | Invariant | How 2b keeps it |
 |---|---|---|
-| 1 | Provider cleanup is the run's job; an MR's remove-source-branch setting is never proof | Unchanged. Finalize reads the branch listing; a setting is never read as proof. |
+| 1 | Provider cleanup is the run's job; an MR's remove-source-branch setting is never proof | Unchanged. Finalize reads the branch listing and never reads a setting as proof. |
 | 2 | Required only when the selected target remote is GitLab | Eligibility uses `targetUsesGitLab`, the same predicate. |
 | 3 | A complete opening inventory is stored before any provider mutation; a run without it is close-only | Unchanged. No automatic reconciliation for a legacy run. |
-| 4 | One ledger over both inventories, each branch exactly once | Same builder; the validator checks uniqueness and counts. A branchless MR is not a branch, so it is no ledger entry. |
-| 5 | Preserve the target, protected branches, open-MR branches, moved and arrived branches, and anything ambiguous | Same builder and validator. A branch deleted with an open MR is recorded as deleted by someone else and claims nothing. |
-| 6 | Delete a merged-MR branch only at the exact recorded head, with no open MR from or into it, unprotected, with provider proof | Finalize deletes nothing. Proposals use the same `mergedHeadDeletionCandidate` and holds. |
-| 7 | Closed or no-MR branches stay unless Git proves the target contains the head or the provider diff is empty; supersession only with the user's approval for that branch | Finalize writes no decision. A carried decision applies only to a branch still absent, and recording re-checks it with Git. |
+| 4 | One ledger over both inventories, each branch exactly once | Same builder; the validator checks uniqueness and counts. A branchless MR's source branch is one entry with no head in either inventory, counted in proposal coverage and in neither branch count. |
+| 5 | Preserve the target, protected branches, open-MR branches, moved and arrived branches, and anything ambiguous | Same builder and validator. A branch deleted while an open MR comes from or goes into it is recorded as deleted with an open MR and claims nothing. |
+| 6 | Delete a merged-MR branch only at the exact recorded head, with no open MR from or into it, unprotected, with provider proof | Finalize deletes nothing. Proposals use the same `mergedHeadDeletionCandidate` and holds. New: a deletion is never recorded as proven while an open MR in the final snapshot comes from or goes into the branch (builder), and the validator refuses one a recorded open target names. This closes the base path's gap (F1). |
+| 7 | Closed or no-MR branches stay unless Git proves the target contains the head or the provider diff is empty; supersession only with the user's approval for that branch | Finalize writes no decision. A present-branch decision needs its file again. A carried decision applies only to a branch still absent and still free of open MRs, and recording re-checks it with Git. |
 | 8 | `loop guard` before and `loop verify` after each deletion; never batch | Unchanged; finalize makes no deletion. |
-| 9 | A fresh final inventory after the last provider mutation; new or moved branches stay preserved; remaining branches preserved and deleted ones absent | Finalize is the last step, and it refreshes on every eligible run. Absence is confirmed by a direct read. |
+| 9 | A fresh final inventory after the last provider mutation; new or moved branches stay preserved; remaining branches preserved and deleted ones absent | Finalize is the last step, and it refreshes on every eligible run. Absence is confirmed by a direct read for every missing opening branch and every missing open-MR source or target. |
 | 10 | Bind the complete receipt to the final target, starting from the exact opening | Same binding code, re-run under the lock. A target mismatch records nothing. |
-| 11 | Complete cursor chains and response digests for every page and proposal state | Same builder and validator. The end of each listing now also comes from GitLab's headers. |
+| 11 | Complete cursor chains and response digests for every page and proposal state | Same builder and validator. Each listing's end and size now come from GitLab's headers and totals, checked against raw rows, plus an independent open-MR count, and the builder re-checks them. |
 | 12 | The builder calls no provider and refuses duplicates, broken chains, a missing target, and protection changes | Unchanged. The open-MR refusal now yields a recorded disposition, only with a confirmed absence. |
-| 13 | Holds keep a branch from being proposed; a shallow clone or unreadable state holds all | Unchanged. `resolveHolds` reads under the coordination lock. |
+| 13 | Holds keep a branch from being proposed; a shallow clone or unreadable state holds all | Unchanged, with 1A's holds. `resolveHolds` reads under the coordination lock. |
 | 14 | External deletions never count as delivered, merged, or obsolete, are pinned, stay pending, and never block closing | Unchanged. The same holds for deletions with an open MR. Pin retention follows policy. |
-| 15 | The report keeps pending and held apart, never deletes contained branches automatically, and never reads unknown evidence as clean | Unchanged. A failed refresh also keeps cleanup pending. |
+| 15 | The report keeps pending and held apart, never deletes contained branches automatically, and never reads unknown evidence as clean | Unchanged. A failed refresh keeps cleanup pending. A missing required record, or unknown open targets with any deletion, is an error, so pending. |
 | 16 | `loop end` refuses a missing, unsafe, or stale receipt, except an untouched Ship run | Unchanged. Finalize never records for an untouched run, so it stays untouched. |
 | 17 | Never recreate a deleted branch to make the ledger fit | Finalize creates no provider object. |
-| new | Automatic evidence is never weaker than manual evidence | Same builder, validator, Git proofs, pins, and sidecars; the one relaxation is the manifest gate (open question 8). |
+| new | Automatic evidence is never weaker than manual evidence | Same builder, validator, Git proofs, pins, and sidecars. Finalize additionally requires listing checks, absence checks, and open targets. The one relaxation is the manifest gate (decision 8). |
+| new | Evidence kept after a failure still validates | A receipt kept after a failed attempt counts only if the gate accepts it. |
 | new | No lock is held during network calls | Phase A runs before `finalizeLoop` takes its locks. |
 
 ## Failure modes
 
-| Failure | What finalize does | Outcome |
-|---|---|---|
-| GitLab unreachable, network timeout, or the 180-second deadline passes | No pages. Failure `provider-unavailable`, redacted. | With a current receipt: kept; the run can still close, with cleanup pending. Without: relinquishes with the reason and next command. |
-| `glab` missing or not signed in for the host | Same, with "install or sign in to `glab` for HOST yourself; Simple Changes never handles credentials". | Same. |
-| A page that is short with a next page, a missing header, a truncated body, or bad JSON | The fetcher refuses: `incomplete-listing`. | Same. |
-| The listing shifts while paging | Up to four reads; a duplicate branch, MR, or open target refuses the build. | Same. |
-| An absence check returns 200 or an unexpected status | Refuses: `incomplete-listing`. | Same. |
-| GitLab's target head differs from the local `lease.targetRef` | Pages unused: `target-mismatch`. Next: fetch the target, check the shipment outcome still matches, finalize again. | Same. |
-| A branch moved or arrived during the run | Preserved as ambiguous; reported with `movedDuringRun` when finished. | Normal. |
-| An open MR on a branch | `preserved-open-proposal`; never reportable. | Normal. |
-| A branch deleted with its MR still open, or a branchless open MR | Recorded with a confirmed absence; reported as pending. | Never blocks closing; cleanup pending. |
-| A shallow clone | A plain receipt records. Holds and patch audits fail closed into `errors`. A carried `target-contains-head` that Git cannot prove is refused. | Closes with cleanup pending, or relinquishes when no current receipt can be recorded. |
-| A decision refused (for example, a present branch held by a claim) | `build-refused`, with the builder's own message. | Kept, or relinquishes. |
-| A Git proof fails while recording (missing head, target lacks it) | `record-refused`, with the recorder's own message. Pins already made stay and expire. | Kept, or relinquishes. |
-| The supersession sidecar cannot be re-joined for carry-forward | `carry-forward-incomplete`: "record the reconciliation with your decisions file". | Kept, or relinquishes. |
-| Unexpected error inside Phase B | Caught by `relinquishAfterFinalizationError`, as any finalize error is. | Relinquishes. |
+The outcome is "closes" only when nothing else blocks the run. The next step
+follows "Recovery instructions follow the lifecycle".
 
-The next command in each failure tells the controller to resume with
-`loop start --mode resume` before finalizing again, because a relinquished run
-needs an active controller. 2a decides the wording and the order among
-blockers; 2b supplies the pairs of reason and next command.
+| Failure | What finalize does | With a current receipt | Without one |
+|---|---|---|---|
+| GitLab unreachable, a call timeout, or the 180-second deadline | No pages. `provider-unavailable`, redacted. | Kept (`kept-after-failure`); closes with cleanup pending; next: the next GitLab run, or a Reconcile run now | `failed`; relinquishes; next: resume and finalize |
+| `glab` missing or not signed in for the host | Same, with "install or sign in to `glab` for HOST yourself; Simple Changes never handles credentials". | Same | Same |
+| A page or listing check fails on every read: a short page with a next page, totals that disagree with the rows, a missing or repeated header, a truncated body, or bad JSON | `incomplete-listing` after four reads. | Same | Same |
+| GitLab omits the branch total (over 10,000 branches) | `incomplete-listing`; nothing to check a short last page against. | Same | Same |
+| The open MR count does not match the listing | `incomplete-listing` after four reads. | Same | Same |
+| The listing shifts while paging | Up to four reads; a duplicate branch, MR, or open target refuses the build. | Same | Same |
+| An absence check returns 200, an unexpected status, or another 404 body | `incomplete-listing`. | Same | Same |
+| GitLab's target head differs from the local `lease.targetRef` | Pages unused: `target-mismatch`. | Kept; closes with cleanup pending; next: the next GitLab run | Relinquishes; next: fetch the target, then resume and finalize |
+| A branch moved or arrived during the run | Preserved as ambiguous; reported with `movedDuringRun` when finished. | Normal | Normal |
+| An open MR on a present branch | `preserved-open-proposal`; never reportable. | Normal | Normal |
+| A branch deleted while an MR from or into it is open, or a branchless open MR | Recorded with a confirmed absence; reported as pending. | Never blocks closing | Never blocks closing |
+| A shallow clone | A plain receipt records. Holds and patch audits fail closed into `errors`. A carried `target-contains-head` that Git cannot prove is refused. | Closes with cleanup pending | Relinquishes when no current receipt can be recorded |
+| A decision refused (a present branch held by a claim, or a deleted branch an open MR needs) | `build-refused`, with the builder's own message. | Kept | Relinquishes |
+| A Git proof fails while recording (missing head, target lacks it) | `record-refused`, with the recorder's own message. Pins already made stay and expire. | Kept, if it still validates | Relinquishes |
+| The supersession sidecar cannot be re-joined for carry-forward | `carry-forward-incomplete`: "finalize again with your decisions file". | Kept | Relinquishes |
+| The recorded receipt is newer than the snapshot | Nothing written. | `kept-newer` | `stale-snapshot`; relinquishes |
+| The recorded receipt no longer validates (a missing or mismatched record) and the refresh fails | Not kept. | n/a: not current | `remote-reconciliation-invalid`; relinquishes |
+| Unexpected error inside Phase B | Caught by `relinquishAfterFinalizationError`, as any finalize error is. | Relinquishes | Relinquishes |
 
 ## Compatibility
 
-- **0.33.0 state read by 0.34.0.** No lease, receipt, or existing sidecar
-  schema changes. 0.33.0 receipts never contain the new shapes, so the
-  0.34.0 validator reads them exactly as before. A run started by 0.33.0 with
-  opening evidence gets automatic reconciliation when 0.34.0 finalizes it.
-- **New state in new places only.** The branchless-proposals sidecar is a new
-  folder that older runtimes never open. `absenceChecks` is a new optional
-  pages key and appears only when needed. The finalization receipt's new
-  fields go into immutable history, which no runtime reads back strictly.
-  There are no policy keys and nothing new in the lease.
-- **0.33.0 resuming or ending a run that 0.34.0 relinquished.** It reads the
-  lease (same schema). A plain receipt validates as before. A receipt with a
-  deletion that had an open MR fails 0.33.0's `validateExternalDeletion`
-  ("an open proposal branch cannot be deleted"), so 0.33.0's `loop end` and
-  finalize refuse it: stricter, never looser. Branchless MRs are not in the
-  receipt, so 0.33.0 accepts the receipt without knowing about them. No
-  deletion and no claim depends on them, and the 0.33.0 builder could never
-  have produced that receipt, so nothing gets looser. Runtimes before 0.33.0
-  already refuse any receipt with an external deletion.
+- **0.33.0 state read by 0.34.0.**
+  - No lease or embedded receipt schema changes, and no existing sidecar
+    schema changes.
+  - 0.33.0 receipts never contain the new shapes, and 0.34.0 validates them
+    as before, with one exception: rule 4 refuses a proven deletion that a
+    recorded open target names (0.33.0's F1 gap). That is stricter, and a
+    0.34.0 finalize that can read GitLab replaces such a receipt.
+  - A run started by 0.33.0 with opening evidence gets automatic
+    reconciliation when 0.34.0 finalizes it.
+- **New state goes in new places only.**
+  - The orphaned-proposals record is a new folder that older runtimes never
+    open.
+  - `absenceChecks`, `listing`, and `rawItemCount` are new optional pages
+    fields.
+  - The finalization receipt's new fields go into immutable history, which no
+    runtime reads back strictly.
+  - There are no policy keys and nothing new in the lease schema.
+- **0.33.0 resuming or ending a run that 0.34.0 relinquished.** See the table
+  in "How each runtime reads these receipts":
+  - a branchless entry or an MR from a deleted branch: 0.33.0's finalize
+    relinquishes with cleanup pending, and its `loop end` refuses;
+  - an MR into a deleted branch: 0.33.0 reads a plain external deletion and
+    reports it pending;
+  - runtimes before 0.33.0 already refuse every external deletion, and they
+    refuse the branchless entry at the same `assertObserved` check.
 - **A run 0.34.0 closed** has no lease left to resume.
-- **Pages across versions.** A 0.33.0 builder refuses pages carrying
-  `absenceChecks` (closed schema), and a 0.34.0 builder accepts 0.33.0 pages.
-  Use the fetcher from the same runtime as the builder. The 0.34.0 release
-  run uses the installed 0.33.0 for both.
+- **Pages across versions.** A 0.33.0 builder refuses pages carrying the new
+  fields (closed schema), and a 0.34.0 builder accepts 0.33.0 pages for
+  manual builds. Finalize refuses them for lack of listing checks. Use the
+  fetcher from the same runtime as the builder. The 0.34.0 release run uses
+  the installed 0.33.0 for both.
 - **Retention across versions.** 0.33.0 prunes pins after a fixed 14 days and
   never prunes records. With mixed runtimes, the shorter of 14 days and the
-  policy wins for pins. Records of a run that is still live are never pruned
-  by any version.
+  policy wins for pins. No version prunes the records of a run that is still
+  live.
 - **Flags.** A 0.33.0 CLI refuses the new finalize flags as unknown options,
   which fails before anything runs.
 
 ## Interplay
 
-### 2a: auto-recorded outcome and the next command
+### 2a-i: auto-recorded outcome and the next step
 
-- **Order inside `finalizeOwnedLoop`:** absent-retained and primary
-  reconciliation, then automatic cleanup, then 2a's outcome step, then 2b's
-  reconciliation, then the decision, then 2a's next-command choice. The
-  outcome comes first because it decides `scopedCompletion`, and with it the
-  closure verification 2b uses. Neither step moves the target ref.
-- **One options object.** `finalizeLoop` gains `remoteInventory` from 2b and
-  whatever 2a adds. They stay separate keys.
-- **Held units.** 2a never auto-records for held units, and 2b does not
-  change hold protection: a held unit's claim and checkout hold its pushed
+- **Order inside `finalizeOwnedLoop`:**
+  1. absent-retained and primary reconciliation;
+  2. the opening verification;
+  3. the outcome step;
+  4. automatic cleanup;
+  5. the final inventory;
+  6. 2b's reconciliation;
+  7. `finalizationDecision`, which resolves `remoteReconciliation` after the
+     lifecycle, then `nextStep`.
+
+  The outcome comes first because it decides `scopedCompletion`, and with it
+  the closure verification 2b uses. Neither step moves the target ref.
+- **One options object.** `finalizeLoop` gains `remoteInventory`; it stays a
+  separate key from 2a-i's.
+- **Held units.** 2a-i never auto-records for held units, and 2b does not
+  change hold protection. A held unit's claim and checkout hold its pushed
   branch by name, so it is reported `held`, never pending.
-- **Next command.** 2b's blockers come as reason and next command pairs
-  keyed by failure kind. They should rank after delivery and outcome
-  blockers, because the receipt binds the final target.
-- **Scan.** 2a's rebuilt #22 scan should count `remoteReconciliation.result`
-  and split the 177 by whether the run had opening evidence. Legacy runs are
-  not expected to improve.
+- **Next step.** 2b adds five blocker kinds, with patterns, a `PRIORITY` place
+  after every delivery and outcome kind, and `STEPS` (see "Recovery
+  instructions follow the lifecycle"). The receipt binds the final target, so
+  it comes last.
+- **Scan.** 2a-i's `tooling/simple-changes/run-scan.ts` should count
+  `remoteReconciliation.result` and the new kinds, and split the 177 by
+  whether the run had opening evidence. Legacy runs are not expected to
+  improve.
+
+### 1A: remote branch holds
+
+2b calls 1A's `remoteBranchHolds` unchanged and adds no hold logic of its own.
+When 1A's holds throw on disagreeing listings, the build withholds every
+proposal, and the report applies only the holds by name, so it reports more
+as pending. 2b lands after 1A.
 
 ### 2c: fast-forward the local target
 
 2c fast-forwards the local target branch, for example `main`, to
 `lease.targetRef`, for example `origin/main`. That does not change
-`currentTargetRevision`, so it cannot invalidate a receipt. The constraint
-for 2c: finalize must not fetch or otherwise move `lease.targetRef`. If 2c
-ever does, it has to happen before Phase A's target comparison, which it
-cannot from inside the lock, so the recommendation is that 2c never fetches
-in finalize. 2b re-checks the binding under the lock either way.
+`currentTargetRevision`, so it cannot invalidate a receipt.
+
+The constraint for 2c: finalize must not fetch or otherwise move
+`lease.targetRef`. If 2c ever does, the fetch has to happen before Phase A's
+target comparison, which it cannot from inside the lock. So the
+recommendation is that 2c never fetches in finalize. 2b re-checks the binding
+under the lock either way.
 
 ### The opening inventory at `loop start`
 
-Unchanged. 2b depends on it: without opening evidence nothing is recorded
-automatically. `loop start` could fetch its own opening inventory with the
-same helper; open question 7 recommends a follow-up instead of growing 2b.
+Unchanged, except that a branchless open MR with a confirmed absence no
+longer stops the opening build. 2b depends on the opening inventory: without
+it, nothing is recorded automatically. `loop start` could fetch its own
+opening inventory with the same helper; decision 7 makes that a follow-up
+instead of growing 2b.
 
 ### `loop close-equivalent`
 
@@ -757,41 +1377,58 @@ has not moved since. That removes one resume cycle from that recovery path.
 
 ## Implementation map
 
-- `scripts/adapters/gitlab-remote-inventory.ts`: timeouts and deadline,
-  `--include` parsing, absence checks with a `confirmAbsent` option,
-  redaction, the fixed GET argument array, and the standalone
-  `--opening-remote-inventory` flag.
-- `scripts/lib/remote-inventory.ts`: the `absenceChecks` type and checks in
-  `readSnapshot`; the open-MR path in `deletedEntry`; branchless MRs in
-  `assertOpenProposalsAccounted` and in the summary; the
-  `requireAbsenceChecks` option; `branchlessProposals` in the build output,
-  split off before validation like `openProposalTargets`.
+- `scripts/adapters/gitlab-remote-inventory.ts`:
+  - calls: the response parser for `--include`, timeouts and the deadline,
+    page and listing checks, the open count, and the stable-read attempt
+    rules;
+  - absence checks: name validation and encoding;
+  - output: `rawItemCount`, `listing`, and `absenceChecks`;
+  - errors: `RemoteInventoryFetchError` kinds and redaction;
+  - the fixed GET argument array and the standalone
+    `--opening-remote-inventory` flag.
+- `scripts/lib/remote-inventory.ts`:
+  - the new pages types and `readSnapshot` re-checks;
+  - the `requireListingChecks`, `requireAbsenceChecks`, and
+    `requireOpenProposalTargets` options;
+  - open dependents in `deletedEntry`;
+  - `branchlessEntries`, replacing `assertOpenProposalsAccounted`;
+  - the `orphanedProposals` split key and the summary lists;
+  - the carry-forward set builder.
 - `scripts/lib/remote-branch-reconciliation.ts`:
-  `splitRemoteBranchReconciliationInput` splits `branchlessProposals`;
-  `validateExternalDeletion` takes the new record; a new
-  `branchlessProposalsForReceipt`.
-- `scripts/lib/loop-lease-remote.ts`: `recordReconciliationUnderLock`,
-  extracted from `recordRemoteBranchReconciliation`; the new sidecar write and
-  re-join; `reconcileRemoteBranchesAtFinalize` with the refresh rule,
-  carry-forward, and ledger equality; `pruneExpiredRemoteBranchEvidence`.
-- `scripts/lib/loop-lease-core.ts`: the new sidecar folder constant in
-  `ReceiptSidecarDirectory`, and a clearer
-  `MISSING_REMOTE_RECONCILIATION_BLOCKER` that names a next command.
-- `scripts/lib/loop-lease-finalize.ts`: the `remoteInventory` option, the
-  call in `finalizeOwnedLoop` (keep using the lease it returns), the
-  `remoteReconciliation` receipt field, the new pending inputs in
-  `finalizationDecision`, and pruning through the shared helper with policy
-  retention.
-- `scripts/lib/remote-branch-prune.ts`: the `deletedWithOpenProposal` and
-  `branchlessProposals` lists, and retention as a parameter for
+  - the `orphanedProposals` split in `splitRemoteBranchReconciliationInput`;
+  - the validator's context argument, `isBranchlessShape`, and rules 1 to 5;
+  - `orphanedProposalsForReceipt`.
+- `scripts/lib/loop-lease-remote.ts`:
+  - `recordReconciliationUnderLock` and `writeRemoteBranchOrphanedProposals`;
+  - the record and open targets in
+    `validateRecordedRemoteBranchReconciliation`;
+  - `remoteReconciliationCurrent` and its wrapped message;
+  - `reconcileRemoteBranchesAtFinalize`, `sameReconciliation`, and
+    carry-forward;
+  - `pruneExpiredRemoteBranchEvidence`.
+- `scripts/lib/loop-lease-core.ts`: `REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY`
+  in `ReceiptSidecarDirectory`.
+- `scripts/lib/loop-lease-finalize.ts`:
+  - the `remoteInventory` option and the call in `finalizeOwnedLoop` (keep
+    using the lease it returns);
+  - `closureVerification`, extracted from `finalizationDecision`;
+  - `remoteReconciliationField` after the lifecycle, and the appended blocker
+    sentence;
+  - the new lists in `cleanupPending`;
+  - pruning through the shared helper with policy retention in finalize and
+    `endLoop`.
+- `scripts/lib/finalization-next-step.ts`: five kinds, their patterns,
+  `PRIORITY` places, and `STEPS`, plus the reworded generic remote steps.
+- `scripts/lib/remote-branch-prune.ts`: the `orphaned` input, the two report
+  lists, the unknown-targets error, and retention as a parameter for
   `pinExpiresAt`.
-- `scripts/lib/loop-lease-recovery.ts`: pruning in
-  `closeLoopTargetEquivalent`, and in `recoverPostCleanupLoop` if open
-  question 6 is accepted.
-- `scripts/simple-changes.ts`: Phase A, the new finalize flags,
-  `reconcile-remote-branches --fetch`, usage text, and rendering.
-- `evals/schemas/`: `absenceChecks` in `remote-inventory-pages.schema.json`;
-  the new `remote-branch-branchless-proposals.schema.json`, registered in
+- `scripts/lib/loop-lease-recovery.ts`: pruning in `closeLoopTargetEquivalent`
+  on a fresh close and in `recoverPostCleanupLoop`.
+- `scripts/simple-changes.ts`: Phase A (`finalRemoteInventoryForFinalize`),
+  the new finalize flags, `reconcile-remote-branches --fetch`, usage text, and
+  rendering.
+- `evals/schemas/`: the pages additions, and the new
+  `remote-branch-orphaned-proposals.schema.json`, registered in
   `scripts/lib/schema.ts`.
 
 ## Test plan
@@ -800,17 +1437,29 @@ has not moved since. That removes one resume cycle from that recovery path.
 `tooling/simple-changes/tests/remote-inventory.test.ts`. It already serves
 pages by endpoint and logs calls. Add:
 
-- a status line and `X-Page` and `X-Next-Page` headers under `--include`;
-- 404 for a branch read;
-- failure modes chosen per test: exit 1 with "401 Unauthorized" and a
-  token-shaped string, sleeping past the timeout, truncated JSON, a short
-  page with a next page, a full last page, missing headers, 200 for an
-  absence check, and a listing that changes between reads.
+- under `--include`, a status line and every pagination header (`X-Page`,
+  `X-Per-Page`, `X-Prev-Page`, `X-Next-Page`, `X-Total`, `X-Total-Pages`),
+  each overridable per test, and the two count endpoints;
+- a 404 with `{"message":"404 Branch Not Found"}` for a branch read, and a
+  404 with another message;
+- failure modes chosen per test:
+  - exit 1 with "401 Unauthorized" and a token-shaped string;
+  - sleeping past the timeout;
+  - truncated JSON;
+  - a short page with a next page;
+  - **a valid-JSON last page that is incomplete:** `X-Total: 2`, one row
+    holding a merged MR, with the open MR on the same branch left out;
+  - totals left out on branch pages, then on MR pages;
+  - an open MR left out with totals left out;
+  - a header repeated or missing;
+  - `X-Page` mismatched;
+  - 200 for an absence check;
+  - a listing that changes between reads.
 
 Keep the in-process `get` injection for unit tests. Finalize tests use
-`createTestRepository` with a GitLab target remote, opening evidence recorded
-at `loop start`, then either `--final-remote-pages` or the fake `glab` on
-`PATH`.
+`createTestRepository` with a GitLab target remote and opening evidence
+recorded at `loop start`, then either `--final-remote-pages` or the fake
+`glab` on `PATH`.
 
 **Cases.**
 
@@ -818,67 +1467,141 @@ at `loop start`, then either `--final-remote-pages` or the fake `glab` on
    and closes with cleanup complete. The call log has GETs only.
 2. A merged MR whose branch survived: recorded, reported pending with
    `merged-proposal-head`, closes. No deletion is attempted.
-3. A current manual receipt with decisions, nothing changed: `unchanged`, and
-   no new sidecar file appears.
-4. A manual receipt, then a guarded deletion (simulated pages), target
-   unchanged: a new receipt with the carried decision, re-checked with Git.
-5. A fetch failure without a receipt: relinquishes with the specific blocker
-   and next command. No pin, no sidecar, and no receipt change.
-6. A fetch failure with a current receipt: closes, keeps the receipt,
-   cleanup pending, `kept-after-failure`.
-7. A target mismatch: nothing recorded, and the blocker names the fetch.
-8. A listing that never settles, and an incomplete page: nothing recorded.
+3. A current manual receipt, nothing changed: `unchanged`, and no new sidecar
+   file appears.
+4. Decisions:
+   - 4a. A present branch is approved through `reconcile-remote-branches
+     --fetch --decisions F`, deleted the guarded way (simulated pages), then
+     `loop finalize --decisions F`. The receipt records
+     `deleted-proven-obsolete` with the decision, re-checked with Git, and
+     the run closes.
+   - 4b. The same, but finalize without the file: the branch is recorded as
+     deleted outside the run, pinned, and pending. The note names
+     `--decisions`, and no decision is carried.
+   - 4c. The deletion is already recorded with the file. Finalize without the
+     file carries the proof: `unchanged`. With the target moved, the receipt
+     is re-recorded with the carried proof re-checked by Git. Separately, a
+     carried decision for a branch that an open MR now targets is dropped,
+     and the branch is recorded as deleted with an open MR.
+5. A fetch failure without a receipt: relinquishes; blocker kind
+   `remote-reconciliation-unreadable`; `nextStep` and
+   `remoteReconciliation.next` both resume. No pin, no sidecar, and no
+   receipt change.
+6. The same fetch failure (same fake `glab`) with a current receipt: closes;
+   `kept-after-failure`; cleanup pending. `remoteReconciliation.next` names
+   no resume (the next GitLab run, or a Reconcile run with the fetcher
+   command), and there is no `nextStep`. With a second blocker (a dirty
+   primary), the same failure relinquishes and `next` resumes.
+7. A retained receipt that no longer validates (its external-deletion record
+   removed) plus the same fetch failure: `failed`, `remote-reconciliation-invalid`,
+   relinquishes. With GitLab reachable, finalize re-records and closes.
+8. Listing checks: each fixture failure above records nothing and gives
+   `incomplete-listing` after the stated reads. The incomplete last page and
+   the omitted open MR never propose deleting their branch. MR totals left
+   out with a matching open count are accepted. A fork's open MR counts in
+   the raw rows and the open count. At the builder level: supplied pages
+   whose `rawItemCount` or `listing` disagree refuse; supplied pages without
+   `listing` are refused by finalize and accepted by `remote-inventory
+   build`.
 9. An untouched Ship run: closes without mutation, the call log is empty, and
    `firstMutationAt` stays null.
 10. A legacy run without opening evidence: no call, the existing close-only
     blocker.
 11. `--awaiting-user` and `--no-remote-fetch`: no call.
-12. A newer receipt recorded between Phase A and the lock: `kept-newer`.
+12. A newer receipt recorded between Phase A and the lock: `kept-newer`. A
+    newer receipt that no longer validates gives `stale-snapshot`.
 13. A shallow clone: a plain receipt records with report errors; a carried
     `target-contains-head` proof is refused.
-14. #25 item 2: a deletion with an open MR is recorded, pinned, and reported
-    under `deletedWithOpenProposal`; the same with a decision refuses; an
-    absence read of 200 refuses; pages without an absence check refuse as in
-    0.33.0.
-15. A branchless open MR at opening: the opening build succeeds, `loop start`
-    accepts it, and the final build lists it, writes the sidecar, and reports
-    it pending.
-16. Pruning: with `archiveRetention.days: 3`, finalize and `close-equivalent`
-    remove other runs' pins older than 3 days and keep younger ones. Records
-    go only when the run is not live, no pin remains, and the file is old
-    enough. A link, an unexpected name, and a live relinquished run's records
-    are kept and reported.
-17. An invalid `archiveRetention.days`: 14 days and a note.
-18. Redaction: a token-shaped string in glab's stderr never reaches the
-    blocker, receipt, or output.
-19. Branch names with `/`, `%`, `..`, spaces, and non-ASCII characters: the
-    absence-check endpoint is encoded and passed as one argument.
-20. Locks during the fetch: the fake `glab` checks that the state lock folder
+14. #25 item 2, `source`: a deletion with an open MR from it is recorded,
+    pinned, and reported under `deletedWithOpenProposal`. The same with an
+    explicit decision refuses. An absence read of 200 refuses. Pages without
+    an absence check refuse, as in 0.33.0.
+15. **F1, an open MR's target disappears.** The opening has `main`, `topic`,
+    and `sub`. `topic`'s MR merged at its exact head, and an open MR from
+    `sub` targets `topic`; a fork variant opens it from a fork. `topic` is
+    deleted during the run. Finalize records `topic` as deleted with an open
+    MR (relation `target`), never `deleted-merged`. It pins the head,
+    reports `deletedWithOpenProposal`, and the run closes with
+    `cleanupStatus` pending. More checks:
+    - the validator refuses a hand-made receipt with `topic` as
+      `deleted-merged` when the open targets name it;
+    - the report on such a receipt recorded by 0.33.0 is pending, with an
+      error;
+    - unknown targets plus any deletion is pending.
+16. A branchless open MR at opening: the opening build succeeds and
+    `loop start` accepts it. The final build adds the branchless entry,
+    writes the record, and reports it pending.
+17. Pruning: with `archiveRetention.days: 3`, finalize, `close-equivalent`,
+    `loop end`, and `recover-post-cleanup` each remove other runs' pins older
+    than 3 days and keep younger ones.
+    - Records go only when the run is not live, no pin remains, and the file
+      is old enough.
+    - A link, an unexpected name, and a live relinquished run's records are
+      kept and reported.
+    - A `close-equivalent` replay returns the first result and prunes nothing
+      again.
+18. An invalid `archiveRetention.days`: 14 days and a note.
+19. Redaction: a token-shaped string in glab's stderr or a failing body never
+    reaches the blocker, receipt, or output.
+20. Branch names: names with `/`, `%`, and non-ASCII characters are encoded
+    as one argument with `.` as `%2E`. A name Git rejects, such as one with
+    a component starting with `.`, refuses before any call.
+21. Locks during the fetch: the fake `glab` checks that the state lock folder
     does not exist while it runs.
-21. The time limit: a fake `glab` that sleeps makes finalize relinquish
-    within the deadline plus a margin.
-22. A self-managed host: `--hostname` comes from the target remote.
-23. `loop reconcile-remote-branches --fetch`, if accepted: it records and
-    prints proposals, and a later finalize reports `unchanged`.
-24. Compatibility: a test fixture copy of the 0.33.0 lease schema validates
-    every lease 0.34.0 writes in these tests. The reviewer also runs the
-    pinned 0.33.0 runtime once against a relinquished 0.34.0 run, both with
-    and without a deletion that had an open MR.
+22. The time limit: a fake `glab` that sleeps makes finalize relinquish (no
+    receipt) or close with `kept-after-failure` (current receipt) within the
+    deadline plus a margin.
+23. A self-managed host: `--hostname` comes from the target remote.
+24. `loop reconcile-remote-branches --fetch`: it records, prints proposals
+    with the decisions reminder, and a later finalize reports `unchanged`.
+25. **Mixed runtimes, under 0.33.0.**
+    `tooling/simple-changes/tests/mixed-runtime.test.ts` extracts the 0.33.0
+    skill with `git archive 7062734bd586fcf2e9396db357526be8918a49b4
+    skills/simple-changes` into a temporary folder. That commit is in the
+    history of every 0.34.0 branch, and the skill needs only Bun and Node
+    built-ins. In a shallow clone without that commit, the test fails and
+    names `git fetch --unshallow`; it never skips. The test runs the 0.33.0
+    CLI against fixture repositories whose state 0.34.0 wrote, and asserts
+    the actual outcome and `cleanupStatus`:
+    - branchless and `source` receipts: 0.33.0 `loop finalize` relinquishes
+      with the validator's refusal among the blockers and `cleanupStatus`
+      pending, and `loop end` exits unsafe;
+    - a `target` receipt: 0.33.0 closes with cleanup pending and the branch
+      under `deletedExternally`;
+    - a plain receipt behaves as before;
+    - `close-equivalent` closes and writes no cleanup status.
+26. **Mixed runtimes, under 0.34.0.** The same receipts read as pending, with
+    the new lists. With the orphaned-proposals record removed, or replaced by
+    another receipt's record:
+    - finalize with `--no-remote-fetch` relinquishes with
+      `remote-reconciliation-invalid`;
+    - `loop end` refuses;
+    - the report lists an error, and `cleanupStatus` is pending;
+    - finalize with a fetch records the record again and closes.
+27. Schema compatibility: a fixture copy of the 0.33.0 lease schema validates
+    every lease 0.34.0 writes in these tests.
+28. `sameReconciliation`: a change only in a page digest, an absence digest,
+    or `observedAt` gives `unchanged`. A changed relation, open target, or
+    disposition records a new receipt.
 
 ## Risk grading against `SECURITY.md`
 
 | Risk | Threat-model class | Mitigation | Residual |
 |---|---|---|---|
-| A partial listing reads as complete, so a remaining branch reads as deleted and clean | In scope: unreliable tools | GitLab's next-page header, two matching reads, a direct read per absent branch, the branchless-MR cross-check | Low |
-| A deletion the run approved but never recorded is reported as external | In scope: truthful reporting | Carry-forward, `--decisions`, honest wording; fails toward keeping | Low; issue-level |
+| A partial listing reads as complete, so a remaining branch reads as deleted and clean, or a branch with an omitted open MR is proposed | In scope: unreliable tools | Page headers, totals checked against raw rows, an independent open count, two matching reads, a direct read per absent branch, and the builder's re-checks | Low |
+| A deleted branch that an open MR still targets reads as finished | In scope: truthful reporting, agents' mistakes | The dependents check before any proof, validator rule 4, and the report's pending rules | Low |
+| A deletion the run approved but never recorded is reported as external | In scope: truthful reporting | The decisions file is required again, with reminders, carry-forward for proven deletions, and honest wording; fails toward keeping | Low; issue-level |
 | Finalize hangs on the network and the run never relinquishes | In scope: unreliable tools | Per-call timeout, overall deadline, no lock held, no stdin | Low |
+| A recovery instruction names a command that cannot work | In scope: hide Git, not its safety | `next` is chosen after the lifecycle decision | Low |
 | Credentials leak into receipts | In scope: redaction | `redactSecrets` on all glab output | Low |
-| A provider-supplied branch name changes the request | In scope: untrusted text | `encodeURIComponent`, argument arrays, fixed GET shape | Low |
+| A provider-supplied branch name changes the request | In scope: untrusted text | Git's name rules, encoding with `.` as `%2E`, argument arrays, fixed GET shape | Low |
 | An untouched run starts to look touched | In scope: truthful closing | Untouched runs never fetch or record | None |
 | A target-current receipt predates later deletions | In scope: leaving a mess | Refresh on every eligible finalize | Low. `loop end` still accepts such a receipt, as in 0.33.0. |
+| Kept evidence no longer matches its records | In scope: misread state | The gate judges any kept receipt again | Low |
 | Pins or records expire too early | In scope: losing work | Policy retention, live runs kept, pins first, the history copy | Low. A hostile policy is out of scope. |
-| A deletion with an open MR no longer stops the run | In scope: agents' mistakes | Pinned, loud note, pending; the owner's decision | Accepted |
-| Older runtimes read new state less strictly | In scope: older runtimes | New state only in new files; older runtimes refuse the new receipt shape | Low |
+| A deletion with an open MR no longer stops the run | In scope: agents' mistakes | Pinned, a loud note, pending; the owner's decision | Accepted |
+| Older runtimes read new state less strictly | In scope: older runtimes | New state only in new files; shapes older validators refuse; mixed-runtime tests | Low. 0.33.0 `close-equivalent` checks only presence, for every receipt, and reports no cleanup status. |
+| Projects with over 10,000 branches lose automatic and manual reconciliation | In scope: leaving a mess | The refusal says why; remaining owner question A | Medium for such projects |
 | The provider forges pages | Out of scope: the provider is trusted | n/a | Nit |
 | A process races between the snapshot and the record | Out of scope: deliberate race | Binding re-checked under the lock; newer snapshot wins | Nit |
 | Automatic deletion | Not proposed | Deletion stays guarded | n/a |
@@ -887,67 +1610,94 @@ at `loop start`, then either `--final-remote-pages` or the fake `glab` on
 
 - `references/cleanup-and-completion.md`:
   - the gate's steps 7 and 8 and "Build the receipts from provider pages":
-    finalize does this; pass `--decisions` when you deleted under one; use
-    `reconcile-remote-branches --fetch` to delete proposals in the same run;
-  - "Branches deleted outside the run": the open-MR shape, branchless MRs,
-    and retention from policy;
-  - "Complete and finalize": the new report lists.
-- `references/providers/gitlab.md`: the fetcher's header rule, absence
-  checks, time limits, and in-process use.
-- `references/recovery.md`: `close-equivalent` prunes expired pins and
-  records.
-- `README.md` Security model, "Git and `glab` with the user's existing
-  credentials": `loop finalize` and `reconcile-remote-branches --fetch` make
-  read-only `glab api` GET calls. Opt out with `--no-remote-fetch` or
-  `--final-remote-pages`. Enforced by the adapter's fixed argument array and
-  its tests.
+    - finalize does this;
+    - pass `--decisions` again after deleting a present branch under one;
+    - use `reconcile-remote-branches --fetch` to delete proposals in the same
+      run;
+    - the pages file's `listing`, `rawItemCount`, and `absenceChecks`;
+  - "Branches deleted outside the run": deletions with an open MR from or
+    into the branch, branchless MRs, and retention from policy;
+  - "Complete and finalize": the new report lists, `remoteReconciliation`,
+    and how the next step differs for closed and relinquished runs.
+- `references/providers/gitlab.md`: the fetcher's header and totals rules,
+  the open count, absence checks, time limits, the 10,000-item limit, and
+  in-process use.
+- `references/recovery.md`: `close-equivalent`, `loop end`, and
+  `recover-post-cleanup` prune expired pins and records.
+- `README.md`, Security model, "Git and `glab` with the user's existing
+  credentials":
+  - `loop finalize` and `reconcile-remote-branches --fetch` make read-only
+    `glab api` GET calls;
+  - opt out with `--no-remote-fetch` or `--final-remote-pages`;
+  - this is enforced by the adapter's fixed argument array and its tests.
 - `SKILL.md`: no change; it has 102 bytes left, and step 10 stays true.
 - The changelogs and a guidance-34 entry in `scripts/lib/guidance-updates.ts`,
   coordinated with the other 0.34.0 waves.
 
 ## Deferred
 
-- #25 item 1, sidecar write ordering: #21 in 0.35.0.
+- #25 item 1, sidecar write ordering: #21 in 0.35.0. Until then, the gate
+  judging any kept receipt again is the backstop.
 - Expiry for superseded pins and for the per-run ancestry, supersession, and
   open-target sidecars: #21.
-- A guarded compare-and-swap deletion command (open question 1).
-- `loop start` fetching its own opening inventory (open question 7).
+- A guarded compare-and-swap deletion command (decision 1).
+- `loop start` fetching its own opening inventory (decision 7).
 - A `loop guard` timestamp that would let `loop end` refuse a receipt older
   than the last provider mutation.
+- A complete listing for projects over 10,000 branches (owner question A).
+- Reporting open MRs whose target is in neither inventory. They predate the
+  run and make no deletion claim.
+- Semantic validation in `close-equivalent`, which checks only presence and
+  the target in every version.
 - The 0.34.0 release run itself uses the installed 0.33.0, so its final
   reconciliation is still recorded by hand, as wave 0's was.
 
-## Open questions for the owner
+## Decisions recorded
 
-1. **Keep provider deletion out of finalize in 0.34.0?** Recommended: yes.
-   Track a guarded compare-and-swap deletion command for 0.35.0 or later.
-2. **Refresh on every eligible finalize, or only when the receipt is missing
-   or stale?** Recommended: every time, writing nothing when the ledger is
-   unchanged. A receipt can be target-current and still predate deletions.
-3. **Skip the fetch when finalize pauses with `--awaiting-user`?**
-   Recommended: skip. A paused run relinquishes anyway, and the question
-   usually precedes provider changes.
-4. **Treat open MRs whose branch is in neither inventory, including ones that
-   predate the run, under item 2, accepted only with a confirmed absence and
-   reported as pending?** Recommended: yes. Otherwise one stale MR keeps
-   `loop start` and the final build failing.
-5. **Add `loop reconcile-remote-branches --fetch` in 2b?** Recommended: yes.
-   It is the same helper, and it keeps "delete merged branches in the same
-   run" to one extra command.
+The reviewer agreed with all ten recommendations from the first draft. They
+are recorded as decisions, with the reviewer's conditions; the owner may
+still override any of them.
+
+1. **Provider deletion stays out of finalize in 0.34.0.** Track a guarded
+   compare-and-swap deletion command for 0.35.0 or later.
+2. **Refresh on every eligible finalize, writing nothing when the ledger is
+   unchanged.** Conditions:
+   - semantic equality includes the orphaned-proposal records and open
+     targets (`sameReconciliation`);
+   - a receipt kept after a failed attempt counts only if the gate accepts it
+     ("Refresh rule").
+3. **Skip the fetch when finalize pauses with `--awaiting-user`.**
+4. **Treat open MRs whose branch is gone under item 2, including ones that
+   predate the run,** accepted only with a confirmed absence and reported as
+   pending. Conditions: F3 is resolved (a ledger entry 0.33.0 refuses, and
+   a missing record means refused or pending), and missing-branch handling
+   covers open MR targets as F1 asks.
+5. **Add `loop reconcile-remote-branches --fetch` in 2b.** Conditions: F2 is
+   resolved, and the decisions file is required again at finalize (F4).
 6. **Prune pins and records in `loop end` and `loop recover-post-cleanup`
-   too?** Recommended: yes, for one rule on every closing path.
-7. **Let `loop start` fetch its own opening inventory?** Recommended: not in
-   2b. File a follow-up that uses the same helper.
-8. **Record under finalize's closure verification instead of the strict
-   manifest check `loop reconcile-remote-branches` uses?** Recommended:
-   closure verification. The receipt is provider evidence. The violations
-   closure tolerates (unregistered late arrivals off the target and primary
-   branches, an unchanged preserved primary) do not touch it, and holds are
-   read fresh either way. With the strict check, every scoped completion
-   with a late arrival would relinquish for want of a receipt.
-9. **Time limits of 30 seconds per call and 180 seconds overall, as fixed
-   constants?** Recommended: yes. A policy key would make older CLIs refuse
-   the policy.
-10. **Age records by file modification time?** Recommended: yes. State files
-    are trusted, the copy is redundant once its run has ended, and parsing
-    history would miss runs closed by `loop end`.
+   too.** Conditions: tests for both callers named in the review, finalize
+   and `close-equivalent`, and an idempotent replay (test 17).
+7. **`loop start` does not fetch its own opening inventory in 2b.** File a
+   follow-up that uses the same helper.
+8. **Record under finalize's closure verification.** Condition: every other
+   check stays the same code: ownership in each caller, an active
+   controller, opening evidence, provider, project, branch, and revision
+   binding, the opening digest, ancestry, supersession, target-contains-head,
+   pins, and sidecars.
+9. **Time limits of 30 seconds per call and 180 seconds overall,** as fixed
+   constants, because a policy key would make older CLIs refuse the policy.
+10. **Age records by file modification time.**
+
+## Remaining questions for the owner
+
+A. **Refuse automatic and manual reconciliation when GitLab omits the branch
+   total (projects over 10,000 branches)?** Recommended: yes for 0.34.0, with
+   a follow-up for a listing GitLab reports completely at that size. Without
+   totals, a short last branch page cannot be told from a complete one.
+   0.33.0 accepted such listings unchecked. Keeping that for the standalone
+   fetcher only would leave the manual path weaker than the automatic one.
+
+B. **The decisions file again, rather than persisted approvals, for a
+   present-branch decision (F4)?** Chosen above for the reasons given in
+   "Decisions". Persisted approvals would belong in the #21 store. No action
+   is needed unless the owner prefers otherwise.

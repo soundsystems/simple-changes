@@ -11,6 +11,14 @@ import {
   deriveEmergencyShippingStatus,
 } from "./emergency-shipping.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  type FinalizationNextStep,
+  finalizationNextStep,
+} from "./finalization-next-step.ts";
+import {
+  type FinalizationOutcomeRecording,
+  recordProvenShipmentOutcome,
+} from "./finalize-outcome.ts";
 import { sha256, sha256Json } from "./hash.ts";
 import { heldUnitIds, readHeldUnits } from "./held-units.ts";
 import {
@@ -2306,6 +2314,17 @@ export interface LoopFinalizationReceipt {
   heldUnits?: LoopFinalizationHeldUnit[];
   kind: "loop-finalization";
   leaseDigest: string;
+  /**
+   * The one step that comes next when something still blocks, in plain
+   * words with its command; absent when the run closed.
+   */
+  nextStep?: FinalizationNextStep;
+  /**
+   * What finalization did about a missing shipment outcome: recorded the
+   * one Git proves, or left it for the agent and why. Absent when no
+   * outcome was owed or one was already recorded.
+   */
+  outcomeRecording?: FinalizationOutcomeRecording;
   preservedWorktrees: string[];
   reason: string;
   /**
@@ -2647,12 +2666,51 @@ const shipmentFinalizationVerification = (
   return { ...verification, ok: violations.length === 0, violations };
 };
 
+// What finalization did about a missing outcome, and the one step that comes
+// next for a run that stays open, as receipt fields. The target branch and
+// revision fill the step's command as far as they resolve.
+const followUpFields = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  verification: LoopVerification,
+  blockers: readonly string[],
+  cleanup: FinalizationCleanupResult,
+  outcomeRecording: FinalizationOutcomeRecording | null
+): Pick<LoopFinalizationReceipt, "nextStep" | "outcomeRecording"> => {
+  let targets: { targetBranch: string | null; targetRevision: string | null };
+  try {
+    targets = {
+      targetBranch: targetBranchForRef(lease.primaryCheckout, lease.targetRef),
+      targetRevision: currentTargetRevision(lease),
+    };
+  } catch {
+    targets = { targetBranch: null, targetRevision: null };
+  }
+  const nextStep = finalizationNextStep(lease, blockers, {
+    cleanupErrors: cleanup.errors,
+    outcomeReasons:
+      outcomeRecording?.status === "not-recorded"
+        ? outcomeRecording.reasons
+        : [],
+    primaryBranch:
+      inventory.worktrees.find((worktree) => worktree.isPrimary)?.branch ??
+      null,
+    ...targets,
+    verification,
+  });
+  return {
+    ...(nextStep ? { nextStep } : {}),
+    ...(outcomeRecording ? { outcomeRecording } : {}),
+  };
+};
+
 const finalizationDecision = (
   lease: LoopLease,
   finalInventory: RepositoryInventory,
   cleanup: FinalizationCleanupResult,
   reason: string,
-  awaitingUser: string[] | null = null
+  awaitingUser: string[] | null = null,
+  outcomeRecording: FinalizationOutcomeRecording | null = null
 ): {
   blockers: string[];
   verification: LoopVerification;
@@ -2749,6 +2807,14 @@ const finalizationDecision = (
     ...heldUnitsField(lease, finalInventory),
     kind: "loop-finalization",
     leaseDigest: loopManifestDigest(lease),
+    ...followUpFields(
+      lease,
+      finalInventory,
+      verification,
+      blockers,
+      cleanup,
+      outcomeRecording
+    ),
     preservedWorktrees: finalInventory.worktrees
       .map((worktree) => worktree.path)
       .sort((left, right) => left.localeCompare(right)),
@@ -2919,6 +2985,20 @@ const finalizeOwnedLoop = (
   let lease = reconcileAbsentRetainedWorktrees(openingLease, inventory);
   lease = reconcilePrimarySynchronization(lease, inventory);
   const openingVerification = verificationAgainst(lease, inventory);
+  // Record the outcome Git proves before cleanup, as the agent would have,
+  // so cleanup and the decision below judge the run with it.
+  const proven = recordProvenShipmentOutcome(repositoryPath, lease, {
+    awaitingUser: awaitingUser !== null,
+    deliveryVerified: (candidate) => hasVerifiedDelivery(candidate, inventory),
+    verificationOk: (candidate) =>
+      shipmentFinalizationVerification(
+        candidate,
+        inventory,
+        openingVerification,
+        true
+      ).ok,
+  });
+  ({ lease } = proven);
   const automaticCleanup =
     lease.shipmentScopeRequired && !lease.shipmentScope
       ? { cleanup: emptyFinalizationCleanup(), lease }
@@ -2930,7 +3010,8 @@ const finalizeOwnedLoop = (
     finalInventory,
     automaticCleanup.cleanup,
     reason,
-    awaitingUser
+    awaitingUser,
+    proven.recording
   );
   const now = receipt.finalizedAt;
   if (blockers.length === 0 && receipt.deliveryStatus === "verified") {

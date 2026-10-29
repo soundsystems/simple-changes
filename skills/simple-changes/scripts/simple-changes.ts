@@ -4160,6 +4160,27 @@ export const renderRemoteBranchCleanup = (
   return lines.join("");
 };
 
+// What finalization did about a missing shipment outcome, as one sentence
+// followed by a space, or nothing when no outcome was owed.
+export const renderOutcomeRecording = (
+  recording: LoopFinalizationResult["receipt"]["outcomeRecording"]
+): string => {
+  if (!recording) {
+    return "";
+  }
+  return recording.status === "recorded"
+    ? `Recorded the shipment outcome Git proves for ${recording.units.length} unit(s) (${recording.units.join(", ")}). `
+    : `Left the shipment outcome for you: ${recording.reasons.join("; ")}. `;
+};
+
+// The one step that comes next, after the remaining blockers.
+export const renderNextStep = (
+  step: LoopFinalizationResult["receipt"]["nextStep"]
+): string =>
+  step
+    ? ` Next: ${step.summary}${step.command ? ` Run: ${step.command}` : ""}`
+    : "";
+
 // Pins of branches deleted outside earlier runs that this close removed.
 export const renderExpiredExternalDeletionPins = (
   expired: LoopFinalizationResult["expiredExternalDeletionPins"]
@@ -4267,7 +4288,7 @@ const runLoopFinalizationAction = (
     }
     if (result.outcome === "relinquished") {
       throw new SimpleChangesError(
-        `Relinquished ${runId} with durable state; the shipment is incomplete. Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}`,
+        `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}`,
         EXIT_CODES.unsafe
       );
     }
@@ -4286,7 +4307,7 @@ const runLoopFinalizationAction = (
         removedWorkDirectories,
       },
       options.json,
-      `Completed and released ${runId}. Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
+      `Completed and released ${runId}. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
     );
     return true;
   }

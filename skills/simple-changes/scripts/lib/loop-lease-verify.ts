@@ -1364,6 +1364,7 @@ const unmutatedCloseReady = (
 export type { ReleaseContext };
 export {
   assertPinnedHeads,
+  commandWord,
   completedReleaseMatches,
   controllerRepo,
   emptyVerification,

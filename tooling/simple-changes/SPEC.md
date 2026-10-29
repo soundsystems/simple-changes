@@ -96,6 +96,17 @@
   relinquishes even when nothing else blocks closure, records the questions
   beside the lease and in the receipt, exits zero, and hands them to the
   resuming controller. An untouched Ship run still closes instead.
+- Finalization records a missing shipment outcome itself only when Git proves
+  it: every scoped unit's final target entries are exactly the opening source
+  result its frozen scope recorded, no other path changed on the target, and
+  with that outcome each source shows its shipped head in the target and
+  verification passes as finalization judges it. It uses the evidence of
+  `loop draft-outcome` and the checks of `loop record-outcome`, writes facts
+  rather than placeholders, never replaces a recorded outcome, never records
+  while the run pauses for the user, and never records for a run that holds
+  a unit. Otherwise it records nothing and the receipt's `outcomeRecording`
+  says why. When anything still blocks, the receipt's `nextStep` names one
+  next step, by blocker kind, with its plain-language summary and command.
 - A controller records the harness session that started, resumed, or last
   commanded it, when the harness exports one. That binding and any paused
   questions live in a file beside the lease, never in it, so runtimes that

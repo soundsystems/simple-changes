@@ -70,6 +70,8 @@ reconciliation or added by external target movement as a short
 the exact entries and refuses an omitted unit, wrong blob/mode/gitlink, moved
 target, or unreported final-target delta. The controller records this receipt;
 it adds no user approval step, and existing cleanup safety remains unchanged.
+When Git alone proves the outcome, `loop finalize` records it for you; see
+[record a proven outcome](cleanup-and-completion.md#record-a-proven-outcome).
 
 Start from a draft instead of writing the receipt by hand:
 
@@ -294,8 +296,10 @@ its approval. The held source head is pinned at
 branch deletion, by this runtime or an older one, can leave the held commit
 unreachable.
 
-`loop record-outcome` then refuses the held unit in `units` and no longer
-requires it; account for any of its paths the target changed as
+`loop finalize` never
+[records the outcome](cleanup-and-completion.md#record-a-proven-outcome) of a
+run that holds a unit; you draft and record it. `loop record-outcome` then refuses the held unit in
+`units` and no longer requires it; account for any of its paths the target changed as
 `additionalPaths`. Finalization never removes, demotes, or releases a held
 unit's source checkout or claim, keeps that claim, and any claim that later
 replaced it on the same checkout, even when someone else removed the

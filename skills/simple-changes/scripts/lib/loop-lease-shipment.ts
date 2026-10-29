@@ -1425,16 +1425,22 @@ const assertNoOutcomeDraftPlaceholders = (receipt: unknown): void => {
   }
 };
 
-export const recordShipmentOutcome = (
-  repositoryPath: string,
-  runIdInput: string,
-  agentIdInput: string,
+/**
+ * A `loop record-outcome` receipt that passed every check that reads only
+ * the receipt and the approval flags: no draft field or placeholder, a valid
+ * shape, and approval flags that restate every override and handoff.
+ */
+export interface CheckedShipmentOutcomeInput {
+  handoffs: PreservedSourceHandoffReceipt[];
+  overrides: PreservedSourceOverrideReceipt[];
+  receipt: ShipmentOutcomeReceipt;
+  receiptDigest: string;
+}
+
+export const checkShipmentOutcomeInput = (
   receiptInput: unknown,
-  approval?: PreservedSourceApproval,
-  lockWait?: LoopLockWait
-): ShipmentOutcomeRecord => {
-  const runId = requiredRunId(runIdInput);
-  const agentId = requiredText(agentIdInput, "agent ID");
+  approval?: PreservedSourceApproval
+): CheckedShipmentOutcomeInput => {
   if (
     typeof receiptInput === "object" &&
     receiptInput !== null &&
@@ -1453,6 +1459,138 @@ export const recordShipmentOutcome = (
   const { handoffs, overrides, receipt, receiptDigest } =
     splitShipmentOutcomeInput(receiptInput);
   assertPreservedSourceApproval([...overrides, ...handoffs], approval);
+  return { handoffs, overrides, receipt, receiptDigest };
+};
+
+/**
+ * Validates a checked outcome against the active loop, its frozen scope, and
+ * the exact current target, then writes it into the lease. The caller holds
+ * the loop and worktree-coordination locks; `loop record-outcome` and
+ * `loop finalize` both record through here, so both apply the same checks.
+ */
+export const recordCheckedShipmentOutcomeUnderLocks = (
+  repositoryPath: string,
+  runId: string,
+  agentId: string,
+  { handoffs, overrides, receipt, receiptDigest }: CheckedShipmentOutcomeInput
+): ShipmentOutcomeRecord & { lease: LoopLease } => {
+  const inventory = captureInventory(repositoryPath);
+  const lease = requireLease(inventory);
+  assertControllerActive(lease);
+  if (
+    lease.runId !== runId ||
+    receipt.runId !== runId ||
+    lease.ownerAgentId !== agentId
+  ) {
+    throw new SimpleChangesError(
+      `Only ${lease.ownerAgentId} may reconcile the exact outcome for ${lease.runId}.`,
+      EXIT_CODES.unsafe
+    );
+  }
+  const finalTargetRevision = currentTargetRevision(lease);
+  if (receipt.targetRevision !== finalTargetRevision) {
+    throw new SimpleChangesError(
+      `Shipment outcome must bind current target ${finalTargetRevision}.`,
+      EXIT_CODES.unsafe
+    );
+  }
+  const targetDeltaPaths = new Set(
+    targetDiffPaths(
+      lease.primaryCheckout,
+      lease.targetRevision,
+      receipt.targetRevision
+    )
+  );
+  const renameOriginals = targetRenameOriginals(
+    lease.primaryCheckout,
+    lease.targetRevision,
+    receipt.targetRevision
+  );
+  const recordedAt = new Date().toISOString();
+  const holds = readHeldUnits(lease);
+  const { accountedPaths, scopedPaths } = validateShipmentOutcomeUnits(
+    lease,
+    inventory,
+    receipt,
+    targetDeltaPaths,
+    renameOriginals,
+    { handoffs, overrides },
+    recordedAt,
+    holds
+  );
+  validateAdditionalShipmentPaths(
+    lease,
+    receipt,
+    accountedPaths,
+    scopedPaths,
+    targetDeltaPaths
+  );
+  assertCompleteTargetDelta(lease, receipt, accountedPaths);
+  // The recorded digest also binds every held unit, so a runtime that does
+  // not know held units refuses this outcome, and a hold added, removed, or
+  // changed later no longer matches it.
+  const outcomeDigest = boundOutcomeDigest(
+    receiptDigest,
+    holds.map((hold) => hold.holdDigest)
+  );
+  // A null record removes a sidecar left by an earlier outcome.
+  writeReceiptSidecar(
+    lease,
+    PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
+    overrides.length === 0
+      ? null
+      : {
+          overrides,
+          receiptDigest: outcomeDigest,
+          runId: lease.runId,
+          schemaVersion: 1,
+        }
+  );
+  writeReceiptSidecar(
+    lease,
+    PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+    handoffs.length === 0
+      ? null
+      : {
+          handoffs,
+          receiptDigest: outcomeDigest,
+          runId: lease.runId,
+          schemaVersion: 1,
+        }
+  );
+  const written = writeLease({
+    ...withMutationEvidence(lease, recordedAt),
+    ownerProcess: ownerProcessEvidence(recordedAt),
+    shipmentOutcome: {
+      receipt,
+      receiptDigest: outcomeDigest,
+      recordedAt,
+    },
+    updatedAt: recordedAt,
+  });
+  return {
+    lease: written,
+    receiptDigest: outcomeDigest,
+    recordedAt,
+    summary: `Reviewed shipment outcome: ${receipt.units.length} scoped work item(s) and ${receipt.additionalPaths.length} additional final-target path(s) accounted at ${receipt.targetRevision}.${
+      holds.length > 0
+        ? ` ${holds.length} held unit(s) stay preserved and are not reported as delivered: ${holds.map((hold) => hold.unit.id).join(", ")}.`
+        : ""
+    }`,
+  };
+};
+
+export const recordShipmentOutcome = (
+  repositoryPath: string,
+  runIdInput: string,
+  agentIdInput: string,
+  receiptInput: unknown,
+  approval?: PreservedSourceApproval,
+  lockWait?: LoopLockWait
+): ShipmentOutcomeRecord => {
+  const runId = requiredRunId(runIdInput);
+  const agentId = requiredText(agentIdInput, "agent ID");
+  const checked = checkShipmentOutcomeInput(receiptInput, approval);
   const opening = locateRepository(repositoryPath);
   // The coordination lock keeps the claim a preserved-source override binds
   // from changing between validation and the lease write.
@@ -1464,109 +1602,14 @@ export const recordShipmentOutcome = (
         opening.repository.commonGitDirectory,
         "record shipment outcome",
         () => {
-          const inventory = captureInventory(repositoryPath);
-          const lease = requireLease(inventory);
-          assertControllerActive(lease);
-          if (
-            lease.runId !== runId ||
-            receipt.runId !== runId ||
-            lease.ownerAgentId !== agentId
-          ) {
-            throw new SimpleChangesError(
-              `Only ${lease.ownerAgentId} may reconcile the exact outcome for ${lease.runId}.`,
-              EXIT_CODES.unsafe
+          const { lease: _lease, ...record } =
+            recordCheckedShipmentOutcomeUnderLocks(
+              repositoryPath,
+              runId,
+              agentId,
+              checked
             );
-          }
-          const finalTargetRevision = currentTargetRevision(lease);
-          if (receipt.targetRevision !== finalTargetRevision) {
-            throw new SimpleChangesError(
-              `Shipment outcome must bind current target ${finalTargetRevision}.`,
-              EXIT_CODES.unsafe
-            );
-          }
-          const targetDeltaPaths = new Set(
-            targetDiffPaths(
-              lease.primaryCheckout,
-              lease.targetRevision,
-              receipt.targetRevision
-            )
-          );
-          const renameOriginals = targetRenameOriginals(
-            lease.primaryCheckout,
-            lease.targetRevision,
-            receipt.targetRevision
-          );
-          const recordedAt = new Date().toISOString();
-          const holds = readHeldUnits(lease);
-          const { accountedPaths, scopedPaths } = validateShipmentOutcomeUnits(
-            lease,
-            inventory,
-            receipt,
-            targetDeltaPaths,
-            renameOriginals,
-            { handoffs, overrides },
-            recordedAt,
-            holds
-          );
-          validateAdditionalShipmentPaths(
-            lease,
-            receipt,
-            accountedPaths,
-            scopedPaths,
-            targetDeltaPaths
-          );
-          assertCompleteTargetDelta(lease, receipt, accountedPaths);
-          // The recorded digest also binds every held unit, so a runtime
-          // that does not know held units refuses this outcome, and a hold
-          // added, removed, or changed later no longer matches it.
-          const outcomeDigest = boundOutcomeDigest(
-            receiptDigest,
-            holds.map((hold) => hold.holdDigest)
-          );
-          // A null record removes a sidecar left by an earlier outcome.
-          writeReceiptSidecar(
-            lease,
-            PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
-            overrides.length === 0
-              ? null
-              : {
-                  overrides,
-                  receiptDigest: outcomeDigest,
-                  runId: lease.runId,
-                  schemaVersion: 1,
-                }
-          );
-          writeReceiptSidecar(
-            lease,
-            PRESERVED_SOURCE_HANDOFF_DIRECTORY,
-            handoffs.length === 0
-              ? null
-              : {
-                  handoffs,
-                  receiptDigest: outcomeDigest,
-                  runId: lease.runId,
-                  schemaVersion: 1,
-                }
-          );
-          writeLease({
-            ...withMutationEvidence(lease, recordedAt),
-            ownerProcess: ownerProcessEvidence(recordedAt),
-            shipmentOutcome: {
-              receipt,
-              receiptDigest: outcomeDigest,
-              recordedAt,
-            },
-            updatedAt: recordedAt,
-          });
-          return {
-            receiptDigest: outcomeDigest,
-            recordedAt,
-            summary: `Reviewed shipment outcome: ${receipt.units.length} scoped work item(s) and ${receipt.additionalPaths.length} additional final-target path(s) accounted at ${receipt.targetRevision}.${
-              holds.length > 0
-                ? ` ${holds.length} held unit(s) stay preserved and are not reported as delivered: ${holds.map((hold) => hold.unit.id).join(", ")}.`
-                : ""
-            }`,
-          };
+          return record;
         }
       ),
     lockWait

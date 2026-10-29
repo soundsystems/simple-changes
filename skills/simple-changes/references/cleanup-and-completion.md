@@ -5,6 +5,8 @@ Contents:
 - Turn-end guard
 - Remote-branch reconciliation gate
 - Complete and finalize
+  - Record a proven outcome
+  - The next step
 
 An unmatched old branch may already be shipped through a replacement proposal.
 Run `branch audit --head <source-ref> --target <ref> --json` before classifying it
@@ -493,8 +495,12 @@ the controller. It reports `shipmentStatus`, `controllerStatus`,
 `deliveryStatus`, `cleanupStatus`, `blocksNextShipment`, blockers, preserved
 worktrees, and, when `review-ledger.json` exists, the review attempts recorded
 during the run per proposal (`reviewAttempts`), and any units held with `loop
-hold-unit` (`heldUnits`), which stay preserved and never count as delivered. A closed shipment with pending cleanup does not block the next
-shipment; run guarded `prune` separately when safe.
+hold-unit` (`heldUnits`), which stay preserved and never count as delivered.
+When the run owed an outcome it had not recorded, `outcomeRecording` says
+whether finalization [recorded the proven one](#record-a-proven-outcome) or
+left it for you and why. When something still blocks, `nextStep` names
+[the next step](#the-next-step). A closed shipment with pending cleanup does
+not block the next shipment; run guarded `prune` separately when safe.
 
 When the run recorded a remote-branch reconciliation receipt, the
 finalization receipt also carries `remoteBranches`. It lists every preserved
@@ -609,3 +615,51 @@ when the conserved plan has no dirty units. Finalization still checks the curren
 target and every entry, every scoped source's cleanliness and containment, and
 unchanged excluded primary state; it does not release unrelated authors' claims.
 An empty outcome supplies no verified delivery evidence.
+
+### Record a proven outcome
+
+When a run has a frozen shipment scope and no recorded outcome, `loop
+finalize` records the outcome itself if Git proves it, before any cleanup.
+It reads the same evidence as `loop draft-outcome` and records through the
+same checks as `loop record-outcome`, with no placeholder and no
+`draftReview`. Git proves the outcome only when all of these hold:
+
+- every scoped unit's final target entries, including deletions and rename
+  originals, are exactly the opening source result its frozen scope
+  recorded;
+- no other path changed on the target since loop start;
+- with that outcome, each unit's source shows its shipped head in the
+  target, as [verified delivery](#complete-and-finalize) requires, and the
+  run's worktrees match its records as finalization judges them.
+
+Each unit is recorded as `delivered` when one of its paths changed on the
+target during the run, and as `target-equivalent` when none did. Its summary
+and evidence say what Git showed and that this proves the bytes, not review;
+review evidence stays in the review ledger and the proposals.
+
+Finalization leaves the outcome for you, and says why in `outcomeRecording`,
+when the run holds any [held unit](focused-units.md#held-unit), when it is
+pausing for the user's answer, when a scope has no unit to deliver, when a
+unit's target bytes differ from its scope (such as a review-driven change),
+when any other path changed on the target (release preparation, another
+person's merge, or work outside the scope look the same to Git), or when a
+source has work the target lacks. Draft it with `loop draft-outcome`, review
+it, and record it with `loop record-outcome`. An outcome you recorded is
+never replaced. Like any recorded outcome, the one finalization records ends
+`loop replan` and `loop hold-unit` for the run, and it stays in the lease when
+another blocker keeps the run open, so the next finalization does not record
+it again. If the target moves afterward, draft and record the outcome again.
+
+### The next step
+
+When something still blocks, the finalization receipt's `nextStep` names the
+one step that comes next: `kind`, the blocker it addresses; `summary`, what
+to do in plain words; and `command`, the command that does it, filled in
+except for the files you write and the approvals you name. `loop finalize`
+prints it after the remaining blockers. The step addresses one blocker, in
+this order: a pause for the user's answer, a missing scope, the shipment
+outcome, manifest violations, a cleanup error, the rest of delivery, local
+cleanup (worktrees, the primary checkout, the local target branch, contained
+branches), and last the provider's branches, whose inventory is taken after
+every other change. Most fixes need the run resumed first with `loop start
+--mode resume`; the summary says so.

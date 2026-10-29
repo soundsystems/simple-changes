@@ -63,8 +63,9 @@ target's own checkout.
 
 ### Remotes finalize reads
 
-Finalize reads GitLab only for a target remote with one endpoint. That
-remote is the one the target ref tracks, else the only GitLab remote. It
+Finalize and `--fetch` read GitLab only for a target remote with one
+endpoint. That remote is the one the target ref tracks, else the only GitLab
+remote. It
 must have exactly one `url`, and the URL Git fetches from (`git remote
 get-url`, after any `insteadOf` rewrite) must have one of these shapes, with
 or without `.git`:
@@ -81,7 +82,7 @@ there rather than as a second `url`.
 
 Any other remote gets no automatic call. That includes a second `url` in
 either order, another port, credentials or another user in the URL, and
-another scheme. Finalize records `provider-unavailable` naming the shape,
+another scheme. They record `provider-unavailable` naming the shape,
 and a receipt still binds the project of the URL Git fetches from. Either
 give the remote one supported URL (an `insteadOf` rewrite counts), or record
 each run's reconciliation by hand: build the receipt from pages read from

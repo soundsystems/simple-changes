@@ -47,7 +47,6 @@ import {
 import {
   locateRefusalLog,
   REFUSAL_LOG_GENERATIONS,
-  REFUSAL_LOG_MAX_BYTES,
   REFUSAL_LOG_ROTATE_BYTES,
   type RefusalEntry,
   type RefusalLogSteps,
@@ -843,17 +842,129 @@ describe("generations", () => {
     ).toEqual(["run-d", "run-a"]);
   });
 
-  test("a next generation another writer already filled to the hard cap takes no more entries", () => {
+  test("a next generation another writer already filled takes no more entries: the writer goes on to the one after, or records nothing", () => {
     const repository = usedRepository();
     const { state } = repository;
     writeFileSync(generationPath(state, 1), filler(REFUSAL_LOG_ROTATE_BYTES));
-    const huge = filler(REFUSAL_LOG_MAX_BYTES);
+    const huge = filler(2 * REFUSAL_LOG_ROTATE_BYTES);
+    // Before this writer creates the next number, another fills it, once.
+    let filledNext = false;
     expect(
       record(repository, "run-a", {
-        beforeCreate: () => writeFileSync(generationPath(state, 2), huge),
+        beforeCreate: () => {
+          if (!filledNext) {
+            filledNext = true;
+            writeFileSync(generationPath(state, 2), huge);
+          }
+        },
+      })
+    ).toBe("recorded");
+    expect(refusalLogGenerations(state)).toEqual([2, 3]);
+    expect(readFileSync(generationPath(state, 2), "utf8")).toBe(huge);
+    expect(logLines(state).at(-1)).toContain('"run-a"');
+    // Filled before each create, it has no room after its one restart.
+    fillNewest(state);
+    expect(
+      record(repository, "run-b", {
+        beforeCreate: () => {
+          const next = (refusalLogGenerations(state).at(-1) ?? 0) + 1;
+          writeFileSync(generationPath(state, next), huge);
+        },
       })
     ).toBe("full");
-    expect(readFileSync(generationPath(state, 2), "utf8")).toBe(huge);
+    expect(refusalLogGenerations(state)).toEqual([4, 5]);
+    expect(readFileSync(generationPath(state, 4), "utf8")).toBe(huge);
+    expect(readFileSync(generationPath(state, 5), "utf8")).toBe(huge);
+    expect(logText(state)).not.toContain('"run-b"');
+  });
+
+  test("writers held after they opened a generation while others filled it and the next never take one past its size", () => {
+    // About 3.7 KiB of blocker kinds per entry: a few more held writers than
+    // one generation holds took the generation they opened past 1 MiB.
+    const blockers = Array.from(
+      { length: 55 },
+      (_, index) => `kind-${index}-${"x".repeat(52)}`
+    );
+    const recordLarge = (
+      repository: TestRepository,
+      runId: string,
+      steps: RefusalLogSteps
+    ) =>
+      recordRefusal(
+        {
+          command: "loop end",
+          paths: [],
+          refusal: new SimpleChangesError("blocked", EXIT_CODES.unsafe, {
+            blockers,
+            guard: "outcome-missing",
+          }),
+          repository: repository.root,
+          runId,
+          version: "0.0.0",
+        },
+        steps
+      );
+    for (const at of ["afterOpen", "beforeWrite"] as const) {
+      const repository = usedRepository();
+      const { state } = repository;
+      expect(recordLarge(repository, "run-first", {})).toBe("recorded");
+      const lineBytes = statSync(generationPath(state, 1)).size;
+      const held = Math.ceil(REFUSAL_LOG_ROTATE_BYTES / lineBytes) + 2;
+      const filled = new Map<number, number>();
+      const outcomes: string[] = [];
+      // Writer `index` holds at `at` and starts the next writer there; the
+      // last fills generation 1, records the refusal that creates 2, and
+      // fills 2. Each then resumes, the last held first.
+      const hold = (index: number): void => {
+        let started = false;
+        const start = (): void => {
+          if (started) {
+            return;
+          }
+          started = true;
+          if (index + 1 < held) {
+            hold(index + 1);
+            return;
+          }
+          fillNewest(state);
+          expect(record(repository, "run-rotator")).toBe("recorded");
+          fillNewest(state);
+          for (const generation of refusalLogGenerations(state)) {
+            filled.set(
+              generation,
+              statSync(generationPath(state, generation)).size
+            );
+          }
+        };
+        outcomes.push(
+          recordLarge(
+            repository,
+            `run-held-${index}`,
+            at === "afterOpen" ? { afterOpen: start } : { beforeWrite: start }
+          )
+        );
+      };
+      hold(0);
+      expect([...filled.keys()]).toEqual([1, 2]);
+      const generations = refusalLogGenerations(state);
+      const grown = generations.flatMap((generation) => {
+        const { size } = statSync(generationPath(state, generation));
+        return size > REFUSAL_LOG_ROTATE_BYTES &&
+          size !== filled.get(generation)
+          ? [`${at}: generation ${generation} grew to ${size} bytes`]
+          : [];
+      });
+      expect(grown).toEqual([]);
+      expect(outcomes).toEqual(Array.from({ length: held }, () => "recorded"));
+      // They went on to new generations, which hold every line they wrote.
+      expect(generations).toEqual([3, 4]);
+      const lines = logLines(state);
+      for (let index = 0; index < held; index += 1) {
+        expect(
+          lines.filter((line) => line.includes(`"run-held-${index}"`))
+        ).toHaveLength(1);
+      }
+    }
   });
 
   // Every point a writer can be held at, to run other writers there.
@@ -959,7 +1070,8 @@ describe("generations", () => {
 
   // Each generation's inode, size, and last bytes, checked at every step: a
   // generation is never replaced or cut, is removed only once two newer ones
-  // exist, and one made again after its removal is empty.
+  // exist, one made again after its removal is empty, and only the test's
+  // fill takes one past the rotation size.
   const watch = (state: string) => {
     const known = new Map<
       number,
@@ -1009,6 +1121,14 @@ describe("generations", () => {
             tailOf(path, before.size) !== before.tail)
         ) {
           problems.push(`${where}: ${generation} replaced or cut`);
+        }
+        if (
+          where !== "start" &&
+          where !== "filled" &&
+          size > (before?.size ?? 0) &&
+          size > REFUSAL_LOG_ROTATE_BYTES
+        ) {
+          problems.push(`${where}: ${generation} grew to ${size} bytes`);
         }
         known.set(generation, { ino, size, tail: tailOf(path, size) });
       }

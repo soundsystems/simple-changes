@@ -432,17 +432,22 @@ says nothing was written means no state changed.
   subcommand words; a subcommand that is not registered is recorded as
   `<command> unknown`, and a command that is not registered as `unknown`,
   never as typed.
-- **Size:** generations are numbered from 1 and never renamed. Once the
-  newest reaches 512 KiB, the next refusal creates the next number, and a
-  writer removes every generation two or more below the newest it has seen,
-  so the two newest stay near 1 MiB, about 2,000 to 4,000 entries; removing
-  the oldest is the cap. Concurrent agents each append one line in one write
-  to the newest generation, so lines never interleave, and nothing is
-  locked. A generation is created only with an exclusive create, so exactly
-  one writer creates each number, and an append never creates one, so a
-  removed generation is never brought back with entries in it. A line in
-  either of the two newest generations stays until two newer ones exist.
-  `report refusals` skips any line that is not a valid entry.
+- **Size:** generations are numbered from 1 and never renamed, and none
+  takes a line past 512 KiB, whatever else filled it: a line that would not
+  fit in the newest goes to the next number, which that refusal creates, and
+  a writer removes every generation two or more below the newest it has
+  seen, so the two newest hold at most 1 MiB of entries, about 2,000 to
+  4,000; removing the oldest is the cap. A writer checks the size of the
+  generation it opened again just before its one write, so one that waited
+  while others filled it moves on to a newer generation, and only writers
+  whose checks and writes overlap can pass 512 KiB, by one line each.
+  Concurrent agents each append one line in one write to the newest
+  generation, so lines never interleave, and nothing is locked. A generation
+  is created only with an exclusive create, so exactly one writer creates
+  each number, and an append never creates one, so a removed generation is
+  never brought back with entries in it. A line in either of the two newest
+  generations stays until two newer ones exist. `report refusals` skips any
+  line that is not a valid entry.
 - **Opt-out:** `"refusalLog": "off"` in the repository's
   `.simple-changes.json` stops the log; absent or `"on"` keeps it. Only the
   primary checkout's own file decides: personal preferences never do, and a

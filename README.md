@@ -783,15 +783,15 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   section lists.
 - Can touch: when `.git/simple-changes/` already exists, it appends one line
   to the newest `refusals.<n>.jsonl` there, never creating the directory.
-  Once that file reaches 512 KiB, the next refusal creates
-  `refusals.<n+1>.jsonl` and removes `refusals.<n-1>.jsonl`, so the two
-  newest stay near 1 MiB; it never renames a file. A line holds the command
-  and subcommand words, the guard ID, the time, the exit code, the run ID
-  when `loop start` minted it or it is plainly safe, the runtime version, and the paths
-  the command named that lie inside its checkout, made repository-relative.
-  It never records message text, file contents, environment values, or
-  absolute paths. It reads the primary checkout's `.simple-changes.json` and
-  the active loop's run ID, and never starts Git.
+  When a line would take that file past 512 KiB, the refusal creates
+  `refusals.<n+1>.jsonl` for it and removes `refusals.<n-1>.jsonl`, so the
+  two newest stay within about 1 MiB; it never renames a file. A line holds
+  the command and subcommand words, the guard ID, the time, the exit code,
+  the run ID when `loop start` minted it or it is plainly safe, the runtime
+  version, and the paths the command named that lie inside its checkout,
+  made repository-relative. It never records message text, file contents,
+  environment values, or absolute paths. It reads the primary checkout's
+  `.simple-changes.json` and the active loop's run ID, and never starts Git.
 - Opt out: set `"refusalLog": "off"` in the repository's
   `.simple-changes.json`, or delete the file at any time. Where the primary
   checkout that holds that file cannot be located from `.git` entries, as

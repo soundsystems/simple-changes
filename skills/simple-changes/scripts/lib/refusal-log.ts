@@ -48,25 +48,25 @@ import { MINTED_RUN_ID_PATTERN, RUN_ID_PATTERN } from "./run-id.ts";
 // Concurrency: the log is a run of generations, `refusals.<n>.jsonl`,
 // numbered from 1, that are never renamed. Each entry is one `write` of one
 // line under 4 KiB to the newest generation, opened with O_APPEND, so lines
-// from concurrent writers never interleave. A generation is created only
-// with O_EXCL, as the first or as the one after a full newest one, so exactly
-// one writer creates each, and an append never creates one, so no writer
-// brings back a generation another removed. Generations two or more below
-// the newest a writer has seen are removed, so two remain. Nothing is
-// locked, and no writer ever waits (see Generations below).
+// from concurrent writers never interleave, and only when the line fits in
+// it by its size at that moment. A generation is created only with O_EXCL,
+// as the first or as the one after a newest one with no room, so exactly one
+// writer creates each, and an append never creates one, so no writer brings
+// back a generation another removed. Generations two or more below the
+// newest a writer has seen are removed, so two remain. Nothing is locked,
+// and no writer ever waits (see Generations below).
 
 const STATE_DIRECTORY = "simple-changes";
 /** How the documentation and `report refusals` name the generations. */
 export const REFUSAL_LOG_GENERATIONS = "refusals.<n>.jsonl";
 const GENERATION_NAME = /^refusals\.([1-9]\d{0,14})\.jsonl$/u;
 
-/** Once the newest generation reaches this size, the next one is created. */
-export const REFUSAL_LOG_ROTATE_BYTES = 512 * 1024;
 /**
- * A generation this large takes no more entries, whatever left it so, so
- * the two stay near 1 MiB.
+ * No generation takes a line past this size, whatever else filled it: a
+ * line that would not fit in the newest goes to the next one, created then,
+ * so the two kept hold at most 1 MiB of entries (see Generations below).
  */
-export const REFUSAL_LOG_MAX_BYTES = 1024 * 1024;
+export const REFUSAL_LOG_ROTATE_BYTES = 512 * 1024;
 // Linux keeps one write of this size to an O_APPEND file in one piece.
 const MAX_LINE_BYTES = 4096;
 // `report refusals` reads at most this much of each generation.
@@ -425,6 +425,7 @@ export interface RefusalInput {
 
 export type RefusalRecordOutcome =
   | "disabled"
+  // The line did not fit in the generation it reached last.
   | "full"
   | "no-repository"
   | "no-state-directory"
@@ -451,18 +452,26 @@ const serialized = (entry: RefusalEntry): Buffer | null => {
 // Generations
 //
 // A writer lists the generations and opens the newest to append, without
-// O_CREAT. Once that one has reached ROTATE_BYTES, it creates the next number
-// with O_EXCL instead, or appends to it when another writer created it first;
-// with none, it creates the first. Before it writes, it lists the
-// generations again and removes, oldest first, every one two or more below
-// the newest it has seen; when that is the one it opened, it starts again,
-// once. So a generation is removed only once two newer ones exist, which no
-// later removal undoes, and no file is ever replaced or renamed: a line
-// written to either of the two newest generations stays until two newer ones
-// exist. O_EXCL cannot also check that no newer number exists, so a writer
-// that paused while the next two generations filled may create a number that
-// was already removed; its second listing shows two newer ones, so it removes
-// that empty file before anything is written to it.
+// O_CREAT. When the line would take that one past ROTATE_BYTES, it creates
+// the next number with O_EXCL instead, or appends to it when another writer
+// created it first; with none, it creates the first. Before it writes, it
+// lists the generations again and removes, oldest first, every one two or
+// more below the newest it has seen; when that is the one it opened, it
+// starts again, once. So a generation is removed only once two newer ones
+// exist, which no later removal undoes, and no file is ever replaced or
+// renamed: a line written to either of the two newest generations stays
+// until two newer ones exist. O_EXCL cannot also check that no newer number
+// exists, so a writer that paused while the next two generations filled may
+// create a number that was already removed; its second listing shows two
+// newer ones, so it removes that empty file before anything is written to it.
+//
+// Other writers may fill or remove the generation a writer opened while it
+// pauses, so right before its one write it reads that generation's size and
+// links again through its descriptor. When the line no longer fits, or the
+// generation was removed, it writes nothing and starts again, within the
+// same one restart. Nothing runs between that check and the write, so only
+// writers whose checks and writes overlap can take a generation past
+// ROTATE_BYTES, each by one line.
 
 /** Pauses a test can hold a writer at, to run other writers there. */
 export interface RefusalLogSteps {
@@ -473,9 +482,15 @@ export interface RefusalLogSteps {
   afterOpen?: (generation: number, created: boolean) => void;
   /** After it listed the generations to find the newest. */
   afterScan?: () => void;
-  /** After it found the newest generation full, before it creates the next. */
+  /**
+   * After it found no room for the line in the newest generation, before it
+   * creates the next.
+   */
   beforeCreate?: () => void;
-  /** After it found `generation` among the two newest, before it writes. */
+  /**
+   * After it found `generation` among the two newest, before it checks the
+   * room left in it and writes.
+   */
   beforeWrite?: (generation: number) => void;
 }
 
@@ -493,7 +508,6 @@ interface OpenedGeneration {
   created: boolean;
   descriptor: number;
   generation: number;
-  size: number;
 }
 
 // "again" when another writer removed what this one was about to open.
@@ -535,24 +549,27 @@ const openGeneration = (
     closeSync(descriptor);
     return "unsafe-destination";
   }
-  return {
-    created: create && existing === null,
-    descriptor,
-    generation,
-    size: opened.size,
-  };
+  return { created: create && existing === null, descriptor, generation };
 };
 
-// The generation to append to: the newest, the next one once the newest is
-// full, or the first when there is none.
-const openNewest = (stateDirectory: string, steps: RefusalLogSteps): Target => {
+// Whether `line` fits in a generation of `size` bytes.
+const fits = ({ size }: Stats, line: Buffer): boolean =>
+  size + line.length <= REFUSAL_LOG_ROTATE_BYTES;
+
+// The generation to append `line` to: the newest, the next one when the line
+// does not fit in the newest, or the first when there is none.
+const openNewest = (
+  stateDirectory: string,
+  line: Buffer,
+  steps: RefusalLogSteps
+): Target => {
   const newest = refusalLogGenerations(stateDirectory).at(-1);
   steps.afterScan?.();
   if (newest === undefined) {
     return openGeneration(stateDirectory, 1, true);
   }
   const target = openGeneration(stateDirectory, newest, false);
-  if (typeof target === "string" || target.size < REFUSAL_LOG_ROTATE_BYTES) {
+  if (typeof target === "string" || fits(fstatSync(target.descriptor), line)) {
     return target;
   }
   closeSync(target.descriptor);
@@ -584,12 +601,14 @@ const appendToNewest = (
   line: Buffer,
   steps: RefusalLogSteps
 ): RefusalRecordOutcome => {
+  let outcome: RefusalRecordOutcome = "overtaken";
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const target = openNewest(stateDirectory, steps);
+    const target = openNewest(stateDirectory, line, steps);
     if (target === "unsafe-destination") {
       return target;
     }
     if (target === "again") {
+      outcome = "overtaken";
       continue;
     }
     try {
@@ -598,19 +617,28 @@ const appendToNewest = (
       const newest = Math.max(target.generation, seen.at(-1) ?? 0);
       removeOldGenerations(stateDirectory, seen, newest);
       if (target.generation < newest - 1) {
+        outcome = "overtaken";
         continue;
       }
-      if (target.size >= REFUSAL_LOG_MAX_BYTES) {
-        return "full";
-      }
       steps.beforeWrite?.(target.generation);
+      // Its size and links now, not when it was opened: writers may have
+      // filled or removed it since. Nothing runs between this and the write.
+      const current = fstatSync(target.descriptor);
+      if (current.nlink === 0) {
+        outcome = "overtaken";
+        continue;
+      }
+      if (!fits(current, line)) {
+        outcome = "full";
+        continue;
+      }
       writeSync(target.descriptor, line);
       return "recorded";
     } finally {
       closeSync(target.descriptor);
     }
   }
-  return "overtaken";
+  return outcome;
 };
 
 /**

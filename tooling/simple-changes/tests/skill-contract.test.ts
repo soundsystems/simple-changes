@@ -875,7 +875,7 @@ describe("Simple Changes skill contract", () => {
     for (const rule of [
       "`capDecision`: `ask`, the default, asks the user at the round cap as before; `decide` has a fresh agent instance decide",
       '`capDecider`: `{ "harness": "<agent id>", "model": "<model ID or sentinel>", "effort": "medium" }`',
-      "The model may be `fast-capable`, which the agent resolves at run time to its fastest model that is still strong at reasoning, recording the model ID that actually ran",
+      "The model is a model ID, never a display name or an effort label, or `fast-capable`, which the agent resolves at run time to its fastest model that is still strong at reasoning, recording the model ID that actually ran",
       "`ask` beats `decide`, so a request can turn `decide` into `ask` and never the reverse",
       "They sit in `extensions`, not in `reviewLoop` or a new role, because a reader that ignores them asks the user, which is stricter: 0.32.0 and 0.33.0 keep reading a sidecar that holds them",
       "Setup writes exactly two members itself, the review role's `capDecision` and `capDecider`, spelled as `JSON.stringify` spells them, and no other.",

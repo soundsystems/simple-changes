@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://simple-changes.dev/schemas/release-install-receipt.schema.json",
+  "title": "Simple Changes release install receipt",
+  "description": "One approved install of a tagged skill release, recorded by the run's controller: the installed copy matched the tagged skill tree file for file and byte for byte, and the named smoke command exited 0 against it. Forks still pinned to another commit are listed as follow-ups and never count against delivery.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "runId",
+    "agentId",
+    "approvedBy",
+    "recordedAt",
+    "repositoryKind",
+    "tag",
+    "skill",
+    "install",
+    "smoke",
+    "forkSyncs"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "release-install" },
+    "runId": { "type": "string", "pattern": "^run-[a-z0-9-]+$" },
+    "agentId": { "type": "string", "minLength": 1 },
+    "approvedBy": { "type": "string", "minLength": 1 },
+    "recordedAt": { "type": "string", "minLength": 1 },
+    "repositoryKind": {
+      "anyOf": [
+        { "enum": ["application", "skill", "library"] },
+        { "type": "null" }
+      ]
+    },
+    "tag": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "commit"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" }
+      }
+    },
+    "skill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "path", "tree"],
+      "properties": {
+        "name": {
+          "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+        },
+        "path": { "type": "string", "minLength": 1 },
+        "tree": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" }
+      }
+    },
+    "install": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "digest", "files"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "files": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "smoke": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "exitCode"],
+      "properties": {
+        "command": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "exitCode": { "const": 0 }
+      }
+    },
+    "forkSyncs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "reason",
+        "current",
+        "pending",
+        "skippedLinkedWorktrees"
+      ],
+      "properties": {
+        "status": { "enum": ["listed", "not-checked", "not-applicable"] },
+        "reason": { "type": "string", "minLength": 1 },
+        "current": { "type": "integer", "minimum": 0 },
+        "skippedLinkedWorktrees": { "type": "integer", "minimum": 0 },
+        "pending": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "path", "pin", "repository"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "minLength": 1 },
+              "pin": { "type": "string", "pattern": "^[0-9a-f]{7,64}$" },
+              "repository": {
+                "anyOf": [
+                  { "type": "string", "minLength": 1 },
+                  { "type": "null" }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

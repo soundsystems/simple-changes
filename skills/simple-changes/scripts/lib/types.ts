@@ -121,6 +121,13 @@ export interface ArchiveRetentionSetting {
   maxTotalBytes?: number;
 }
 
+/**
+ * What delivery means for a repository: `application` is today's behavior,
+ * `skill` verifies a release only through its install receipt, and `library`
+ * is reserved and behaves like `application`.
+ */
+export type RepositoryKind = "application" | "skill" | "library";
+
 export interface RepoPolicy {
   archiveRetention?: ArchiveRetentionSetting;
   changelogHandling: ChangelogHandling;
@@ -143,6 +150,8 @@ export interface RepoPolicy {
   proposalScheduling: "balanced" | "consecutive" | "parallel";
   proposalSignatures: "agent-and-version" | "none";
   questions: "blocking-only" | "always" | "never";
+  /** Repository-only; absent keeps today's inferred behavior. */
+  repositoryKind?: RepositoryKind;
   review: "repository-policy" | "independent" | "provider-policy";
   schemaVersion: 1;
   shippingMode: EmergencyShippingMode;
@@ -182,6 +191,12 @@ export interface BranchInventory {
   ahead: number;
   behind: number;
   current: boolean;
+  /**
+   * The branch's name in `refs/heads/<name>`, as the worktree listing and
+   * claims give it. `name` is Git's display name, which differs when a tag
+   * or another ref shares the name (`heads/<name>`); leases record `name`.
+   */
+  exactName: string;
   name: string;
   sha: string;
   upstream: string | null;
@@ -424,9 +439,26 @@ export type ShipmentOutcomeInput = Omit<ShipmentOutcomeReceipt, "units"> & {
     ShipmentOutcomeReceipt["units"][number] & {
       preservedSourceHandoff?: PreservedSourceHandoffReceipt;
       preservedSourceOverride?: PreservedSourceOverrideReceipt;
+      /**
+       * The reviewer's identity as it reported it, beside an override or
+       * handoff. It is never stored with the outcome and is not part of its
+       * digest; the instance record keeps it.
+       */
+      reviewerInstance?: ReportedIdentity;
     }
   >;
 };
+
+/**
+ * A runtime identity in the review ledger's shape, as an agent reported it:
+ * `null` where it reported nothing.
+ */
+export interface ReportedIdentity {
+  agent: string | null;
+  harness: string | null;
+  instance: string | null;
+  session: string | null;
+}
 
 /** The sidecar beside the lease that holds one outcome's overrides. */
 export interface PreservedSourceOverrideRecord {

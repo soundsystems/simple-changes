@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "bun";
 import {
+  ASK_CAP_DECISION,
   REVIEW_LOOP_DEFAULTS,
   type RepositoryAuthoring,
 } from "../../../skills/simple-changes/scripts/lib/authoring.ts";
@@ -401,6 +402,7 @@ describe("a changelog-only author after the shipment scope froze", () => {
     const review = recordReviewAttempt({
       attemptId: randomUUID(),
       authoring: {
+        capDecision: ASK_CAP_DECISION,
         effective: {
           proposals: {
             effort: "xhigh",

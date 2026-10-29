@@ -5,6 +5,8 @@ Contents:
 - Turn-end guard
 - Remote-branch reconciliation gate
 - Complete and finalize
+  - Record a proven outcome
+  - The next step
 
 An unmatched old branch may already be shipped through a replacement proposal.
 Run `branch audit --head <source-ref> --target <ref> --json` before classifying it
@@ -288,13 +290,33 @@ when all of these hold:
   branch from the target (a fresh integration branch that still equals the
   target).
 
-The build reads the worktrees and claims from `--repo`. A merged-MR head that
-fails only the last two checks is listed in `heldBranches` with every reason
-and is not proposed. When the pages lack open MR targets, the local state
-cannot be read, a fork point cannot be computed (a merge base Git returned
-empty is asked again, and a second empty answer counts as unreadable), or
-`--repo` is a shallow clone (fork points need full history; run `git fetch
---unshallow`), every merged-MR head is held.
+The build reads the worktrees and claims from `--repo`. A live branch is one
+checked out by the worktree listing or by the branch listing's own checkout
+path, or held by an unreleased claim. Every source names the branch as in
+`refs/heads/<name>`, so a tag that shares its name changes nothing. Its
+upstream is the one Git uses (`%(upstream:remotename)` and
+`%(upstream:remoteref)`, which follow the first `branch.<name>.merge`
+value), read only from Git's line for exactly `refs/heads/<name>`, never
+from a branch below it such as `<name>/child`. When Git names none, such as
+for a branch with no commit yet, a Git older than 2.16 refusing those
+fields or a fetch refspec that leaves the branch out, every
+`branch.<name>.merge` value counts while any `branch.<name>.remote` value is
+the target remote or not a configured remote. Any other failed upstream read
+counts as local state that cannot be read.
+
+A merged-MR head that fails only the last two checks is listed in
+`heldBranches` with every reason and is not proposed. Every merged-MR head is
+held when:
+
+- the pages lack open MR targets;
+- the local state cannot be read;
+- the worktree listing, the branch listing and the claims disagree about what
+  is checked out (a listing cut between two whole records, or a checkout
+  changed between the reads; retry);
+- a fork point cannot be computed (a merge base Git returned empty is asked
+  again, and a second empty answer counts as unreadable);
+- `--repo` is a shallow clone (fork points need full history; run `git
+  fetch --unshallow`).
 
 Delete each proposal the guarded way: `loop guard`, a provider deletion of
 exactly that branch at that head, then `loop verify`. Then fetch fresh final
@@ -477,12 +499,84 @@ coordination locks. Without an exact verified shipment outcome, a missing or
 stale target, dirty or off-target primary, or remaining cleanup candidate keeps
 the run open. With that outcome, clean source worktrees proven contained in the
 current target may finish while an unchanged primary explicitly preserved by
-the scope or unrelated late arrivals remain untouched. The same holds for an
+the scope or unrelated late arrivals remain untouched. Delivery is never
+verified while an author checkout the run prepared, other than a scoped
+unit's source, has any staged, unstaged, or untracked change: that is the
+run's own unfinished work, which the target lacks. Wherever finalization
+counts a checkout as clean (an author's or source's head as delivered, a
+clean primary, a removal, a claim released as shipped), it must be proven
+clean: its status lists nothing, and because an empty status cannot be told
+from one lost on its way, `git diff --cached --quiet`, `git diff --quiet`,
+and `git ls-files --others --exclude-standard --error-unmatch` must confirm
+by exit code that nothing is staged, unstaged, or untracked. Status and diff
+look away from an index entry marked assume-unchanged or skip-worktree, so
+the checkout's whole index must also be proven to hide nothing. It is read
+once and checked entry by entry: `git ls-files --stage -v -z`, with
+`--sparse` for a sparse index, must list exactly the entries the index file
+Git keeps for that checkout (`git rev-parse --git-path index`) stores, as
+many as its header counts, each with the same name, mode, object ID, stage,
+and tag (in a sparse checkout Git clears skip-worktree from a file back on
+disk, so that entry may list as cached); a listing that differs is asked
+once more and then refused. Every marked entry must then be at stage 0,
+not intent-to-add (`git add --intent-to-add`), whose object only stands in
+for a file never added, and either a skip-worktree path absent from disk,
+as a sparse checkout leaves it, or a present path of the entry's type and
+executable bit holding its object: a file whose bytes, filtered as `git add`
+would filter them (`git hash-object --stdin-paths`), are that object, or a
+symbolic link whose target bytes are, read between two matching lstat
+calls. A split
+index, an index version other than 2, 3, or 4, a required index extension
+Simple Changes does not read, and a sparse directory entry present on disk
+are never proven to hide nothing; turn the split index off (set
+`core.splitIndex` to false and run `git update-index --no-split-index`), or
+run `git sparse-checkout reapply`. An author
+checkout the worktree listing leaves out counts as gone only when its
+directory is. The same holds for an
 unchanged primary whose scoped dirty paths were packaged elsewhere and shipped
 as reviewed results recorded in the target: delivery is proven when its branch
 and content digest match the baseline, its HEAD is contained in the target, and
 every remaining dirty path is delivered, preserved, or excluded; its bytes and
-index stay in place rather than being normalized. Missing registrations,
+index stay in place rather than being normalized. A dirty primary, or a
+user-approved preserved source, counts as unchanged only when proven so by
+identity evidence the run recorded when it set the baseline. The content
+digest names each file by its bytes alone and a dangling symbolic link as
+missing, so it cannot tell a retargeted link, a link target differing only
+in bytes that are not UTF-8, a mode change, or a change to an index entry's
+mode or stages apart, and it never changes, because claims, receipts,
+manifests, and overrides compare it across versions. When `loop start`
+registers checkouts, `loop accept-paused-change` accepts one, or `loop allow`
+approves an override, the run reads each dirty checkout's listed paths and
+any rename original again: each path's type, permission bits, and file bytes
+or symbolic-link target bytes, read between two matching lstat calls, and
+every stage of its index entries, with their tags, modes, and object IDs,
+taken from the whole index read and checked as for a proven-clean
+checkout, so a listing cut between two stages never leaves one out. It
+records them in `<common-git-dir>/simple-changes/worktree-identity/<run-id>.json`,
+beside the lease and never in it, bound to the content digest those same
+reads give, and only when that is the baseline's digest; otherwise it
+records nothing for that checkout. A later baseline with the same digest but
+other evidence drops the record. Finalization and resume never record
+evidence. A checkout counts as unchanged only when its digest is still its
+baseline's (or its matching override's), its paths read again give that
+digest and exactly the recorded evidence, a rename's original is gone from
+both, the same three exit codes, with each listed path excluded by a
+literal pathspec, find nothing else, since a status cut at an entry's end
+still reads as whole, and that same whole index hides nothing, whatever
+paths it names. Only lstat's "no such file" counts as absence. A
+directory, such as a nested repository or submodule, a special or unreadable
+file, a path under a symbolic link or a file, a name that is not exact, and
+a skip-worktree or assume-unchanged entry at a listed path cannot be
+compared, so a checkout holding one never counts as unchanged. A run an older runtime started has no
+identity evidence, so its dirty primary or approved preserved source is
+never proven unchanged, and finalization never builds evidence from present
+contents: such a run closes once its primary's changes are shipped or moved
+out, and a clean primary still proves as before. An evidence file that is
+missing, malformed, or another run's is no evidence, never an error.
+Delivery is never verified, and an outcome never recorded automatically,
+while the primary is neither proven clean nor proven unchanged; the receipt
+names the primary and the reason, and says when the baseline has no identity
+evidence, a path cannot be compared, or its index may hide a change. The file is removed when the run
+ends, and a run's first capture removes any file another run left. Missing registrations,
 changed claims, changed preserved bytes, remote destination changes, incomplete
 preparations, and stale outcome evidence still block closure; late arrivals
 are exempt only from the finalization registration check, never from shared
@@ -493,8 +587,31 @@ the controller. It reports `shipmentStatus`, `controllerStatus`,
 `deliveryStatus`, `cleanupStatus`, `blocksNextShipment`, blockers, preserved
 worktrees, and, when `review-ledger.json` exists, the review attempts recorded
 during the run per proposal (`reviewAttempts`), and any units held with `loop
-hold-unit` (`heldUnits`), which stay preserved and never count as delivered. A closed shipment with pending cleanup does not block the next
-shipment; run guarded `prune` separately when safe.
+hold-unit` (`heldUnits`), which stay preserved and never count as delivered.
+When the run owed an outcome it had not recorded, `outcomeRecording` says
+whether finalization [recorded the proven one](#record-a-proven-outcome) or
+left it for you and why. When something still blocks, `nextStep` names
+[the next step](#the-next-step). A closed shipment with pending cleanup does
+not block the next shipment; run guarded `prune` separately when safe.
+
+When the repository's policy names `repositoryKind: "skill"`, now or when
+the run opened (see [repository kind](setup-and-policy.md#repository-kind)),
+or the run recorded a [release install receipt](deployments.md#skill-releases),
+the finalization receipt also carries `releaseInstall`. It reports the
+install's `status` (`verified`, `missing`, or `not-matching`), whether
+delivery `required` it, the current `repositoryKind` and the
+`openingRepositoryKind` (`unknown` when unreadable), `targetDelivery`
+(delivery to the target alone), the tag, the install and receipt paths, a
+`reason`, and the receipt's `forkSyncs`. In a skill repository, `deliveryStatus` is `verified` only when
+`releaseInstall.status` is `verified`: the tag still names the recorded
+commit, whose `--skill-path` directory is still the recorded tree, that
+commit contains the run's shipment outcome and is on the target, and the
+installed copy still matches the receipt byte for byte. A missing or
+stale install never blocks closing and never keeps a delivered source's
+claim; report it so the user can finish it. Record the install before
+finalizing, because a closed run cannot record one. Each fork in
+`forkSyncs.pending` is reported by path and pin as a follow-up and never
+counts against delivery.
 
 When the run recorded a remote-branch reconciliation receipt, the
 finalization receipt also carries `remoteBranches`. It lists every preserved
@@ -534,7 +651,8 @@ failure while settling containment (such as a missing ancestor object, or a
 merge base, commit listing, diff or patch ID Git lost or cut short twice
 under load), any
 answer short of a positive proof in a shallow clone, or holds that cannot be
-read (a shallow clone always loses its fork-point holds). Holds apply first,
+read (a shallow clone always loses its fork-point holds, and sources of
+checkouts that disagree lose every hold). Holds apply first,
 so a held branch's unsettled audit is neither pending nor an error. Unknown
 evidence never reads as clean.
 
@@ -604,8 +722,105 @@ A ready clean branch is represented by its existing committed revision and
 independent review, not invented dirty paths in the conserved opening plan.
 After its authorized merge, record its exact target delta in `additionalPaths`
 as `external-target-change`, with the reviewed source/MR evidence in each reason.
-A nonempty, fully reconciled target delta can satisfy delivery completion even
-when the conserved plan has no dirty units. Finalization still checks the current
+Finalization records this itself when the review ledger proves it (see
+[Record a proven outcome](#record-a-proven-outcome)). A nonempty, fully
+reconciled target delta can satisfy delivery completion even when the
+conserved plan has no dirty units. Finalization still checks the current
 target and every entry, every scoped source's cleanliness and containment, and
 unchanged excluded primary state; it does not release unrelated authors' claims.
 An empty outcome supplies no verified delivery evidence.
+
+### Record a proven outcome
+
+When a run has a frozen shipment scope and no recorded outcome, `loop
+finalize` records the outcome itself if Git proves it, before any cleanup.
+It reads the same evidence as `loop draft-outcome` and records through the
+same checks as `loop record-outcome`, with no placeholder and no
+`draftReview`. Every Git answer it rests on is read whole or confirmed by
+an exit code, and one lost or cut short leaves the outcome for you. The outcome is proven only when all of
+these hold:
+
+- every scoped unit's final target entries, including deletions, are
+  exactly the opening source result its frozen scope recorded, and each
+  rename original Git pairs with a scoped path is gone from the target and
+  is itself one of the unit's scoped paths that the frozen scope recorded
+  its source deleting, as a change of its own. A rename or copy pairing in
+  the frozen scope is never evidence on its own;
+- every other path that changed on the target since loop start has exactly
+  its entry at the head of an author this run prepared, whose reviewed range
+  changed that path. The target contains that head and the opening target
+  did not, and the review ledger holds an accepted clean review of it, as
+  its proposal's latest recorded head, that still passes the gate `loop
+  start --mode resume` applies: the saved settings combined with the run's
+  `--authoring-request`, which you pass to `loop finalize` too and which is
+  never saved. Without it, finalize cannot tell whether the run's request
+  made the gate adversarial, so it counts only a review that passes the
+  adversarial gate. That author's checkout must be
+  [proven clean](#complete-and-finalize), since any change there is work
+  the target lacks. One such head explains the path,
+  not two;
+- something was delivered: a scoped unit or such a path;
+- with that outcome, each unit's source shows its shipped head in the
+  target, as [verified delivery](#complete-and-finalize) requires, and the
+  run's worktrees match its records as finalization judges them.
+
+Each unit is recorded as `delivered` when one of its paths changed on the
+target during the run, and as `target-equivalent` when none did. Its summary
+and evidence say what Git showed and that this proves the bytes, not review;
+review evidence stays in the review ledger and the proposals. Each other path
+is an ordinary `additionalPaths` entry, `external-target-change`, whose reason
+names the author, its head, and the review attempt.
+
+Finalization leaves the outcome for you, and says why in `outcomeRecording`,
+when the run holds any [held unit](focused-units.md#held-unit), when it is
+pausing for the user's answer, when nothing was delivered, when a unit's
+target bytes differ from its scope (such as a review-driven change), when Git
+pairs a scoped path with an original the frozen scope does not record the
+source deleting (a copy, or a rename staged with `git mv`, which the scope
+records only as a pairing), when another path changed on the target that no
+reviewed head of the run's own authors brought in exactly under the run's
+gate (release preparation, another person's merge, work outside the run, or
+a review that passes only the saved gate when finalize was given no
+`--authoring-request`), when an author checkout of the run whose head
+reached the target has any change (the reason names the checkout), or when a
+source has work the target lacks. A reason naming a step you can take now
+comes first. Draft it with `loop draft-outcome`, review it, and record it
+with `loop record-outcome`. When a review counts only with the run's
+`--authoring-request`, the first reason says to pass it, and automatic
+cleanup keeps every author checkout the outcome reads, those whose review
+needs the request and those already attributed a path, listed in
+`outcomeRecording.keptForRetry`, so a retry can still read their heads:
+resume the run with the request and finalize with it again. Once an outcome
+is recorded, a later finalization cleans them up as usual. An outcome you
+recorded is never replaced. Like any recorded outcome, the one finalization
+records ends `loop replan` and `loop hold-unit` for the run, and it stays in
+the lease when another blocker keeps the run open, so the next finalization
+does not record it again. If the target moves afterward, draft and record
+the outcome again.
+
+### The next step
+
+When something still blocks, the finalization receipt's `nextStep` names the
+one step that comes next: `kind`, the blocker it addresses; `summary`, what
+to do in plain words; and `command`, the command that does it, filled in
+except for the files you write and the approvals you name. `loop finalize`
+prints it after the remaining blockers. The step addresses one blocker, in
+this order: a pause for the user's answer, a missing scope, the shipment
+outcome, manifest violations, a cleanup error, the rest of delivery, local
+cleanup (worktrees, the primary checkout, the local target branch, contained
+branches), and last the provider's branches, whose inventory is taken after
+every other change. Finalization releases the controller whenever a step
+remains, so a step whose fix is a controller command, such as a manifest
+repair, names `loop start --mode resume` as its command and the repair in its
+summary; other summaries say when to resume. A run that never recorded its
+scope cannot record one once finalization froze it, so its step names `loop
+replan-status` for a replan with the user's approval, or `loop
+close-equivalent` when the target already contains the work. A missing
+outcome's step leads with the first reason finalization gave. Its command
+resumes the run with `--authoring-request` while finalization kept author
+checkouts for that retry, and otherwise drafts the outcome. A recorded
+override or handoff whose reviewer is not shown to be another agent instance
+than the controller and the source's authors is its own kind,
+`independence-unproven`, never a changed source: resume the run, then record
+the outcome again after a new review and approval, or have the author the
+reason names attest its commit from its own session.

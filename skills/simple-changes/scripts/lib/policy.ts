@@ -18,7 +18,7 @@ import { CURRENT_GUIDANCE_VERSION } from "./guidance-updates.ts";
 import { sha256 } from "./hash.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { validateSchema } from "./schema.ts";
-import type { PolicySource, RepoPolicy } from "./types.ts";
+import type { PolicySource, RepoPolicy, RepositoryKind } from "./types.ts";
 
 export const DEFAULT_POLICY: RepoPolicy = {
   changelogHandling: "preserve-and-report",
@@ -352,19 +352,34 @@ export const writePolicyFile = (
 };
 
 /**
- * Setup rebuilds a policy from its answers and never asks about `execGuard`,
- * so a rewrite keeps the guard already saved in that same file, unchanged.
+ * Setup rebuilds a policy from its answers and never asks about `execGuard`
+ * or `repositoryKind`, so a rewrite keeps the values already saved in that
+ * same file, unchanged.
  */
-export const withSavedExecGuard = (
+export const withSavedUnaskedSettings = (
   path: string,
   policy: RepoPolicy
 ): RepoPolicy => {
   if (!existsSync(path)) {
     return policy;
   }
-  const { execGuard } = parsePolicyFile(path);
-  return execGuard ? { ...policy, execGuard } : policy;
+  const { execGuard, repositoryKind } = parsePolicyFile(path);
+  return {
+    ...policy,
+    ...(execGuard ? { execGuard } : {}),
+    ...(repositoryKind ? { repositoryKind } : {}),
+  };
 };
+
+/**
+ * The repository kind the repository's own `.simple-changes.json` names, or
+ * null when it names none or the policy came from anywhere else. Null keeps
+ * today's inferred behavior.
+ */
+export const repositoryKindOf = (
+  policy: Pick<LoadedPolicy, "source" | "value">
+): RepositoryKind | null =>
+  policy.source === "repository" ? (policy.value.repositoryKind ?? null) : null;
 
 const JSON_WHITESPACE = new Set([" ", "\t", "\n", "\r"]);
 const JSON_SCALAR_DELIMITERS = new Set([",", "}", "]", ...JSON_WHITESPACE]);
@@ -904,7 +919,8 @@ export const parsePolicyRequest = (text: string): RepoPolicy => {
       error
     );
   }
-  let validated: StoredRepoPolicy & Pick<RepoPolicy, "execGuard">;
+  let validated: StoredRepoPolicy &
+    Pick<RepoPolicy, "execGuard" | "repositoryKind">;
   try {
     validated = validateSchema<StoredRepoPolicy>("repo-policy", parsed);
   } catch (error) {
@@ -921,6 +937,11 @@ export const parsePolicyRequest = (text: string): RepoPolicy => {
   // The command guard belongs to a saved repository policy only.
   if (validated.execGuard !== undefined) {
     throw policyRequestError("execGuard can only be saved repository policy");
+  }
+  if (validated.repositoryKind !== undefined) {
+    throw policyRequestError(
+      "repositoryKind can only be saved repository policy"
+    );
   }
   if (validated.guidance.version !== CURRENT_GUIDANCE_VERSION) {
     throw policyRequestError(

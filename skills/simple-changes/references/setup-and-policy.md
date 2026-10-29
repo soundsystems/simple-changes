@@ -5,6 +5,7 @@ Contents:
 - Discovery order
 - Security model
 - Automatic initialization checkpoint
+- Repository kind
 - Completed-work handoff checkpoint
 - Capability status
 - Authoring preferences
@@ -296,14 +297,17 @@ Then offer the optional review-loop rule for the same file, in its own
 only to reviews in Simple Changes runs and names no agent or model: review in
 rounds at the exact head with the reviewer, efforts, and limits from the
 authoring preferences; have the reviewer grade findings blocking, should-fix,
-or nit, escalating as the preferences set; review the fixes and what they touched, then one full review at the
-final head before merge; pass on findings the user deferred or accepted; and
-question the approach or ask the user when `initialize` says the convergence
-check is due or the round cap is reached (see
-[review rounds](review-and-merge.md#review-rounds)). Declining it changes
-nothing, and Simple Changes still applies the review settings in its own runs.
-Offer **Add the rule** first and **Leave it out** second; non-interactive
-setup adds it only with `--review-loop-rule add`, and
+or nit, escalating as the preferences set; fix findings inside the change's
+goal without asking; review the fixes and what they touched, then one full
+review at the final head before merge; pass on findings the user deferred or
+accepted; question the approach when `initialize` says the convergence check
+is due; and at the round cap follow its message, asking the user under the
+default setting and having the fresh decider decide under `capDecision:
+"decide"` (see [review rounds](review-and-merge.md#review-rounds)). A block
+written before 0.34.0 always asks the user at the cap and reads as `stale`.
+Declining it changes nothing, and Simple Changes still applies the review
+settings in its own runs. Offer **Add the rule** first and **Leave it out**
+second; non-interactive setup adds it only with `--review-loop-rule add`, and
 `review-loop-rule refresh` rewrites a `stale` copy in place.
 
 The confirmation summary must
@@ -338,6 +342,40 @@ When a run will author multiple independent proposals, supply
 scheduling preference.
 `SIMPLE_CHANGES_CONFIG_DIR` may override the personal configuration root for
 isolated automation and tests.
+
+## Repository kind
+
+`repositoryKind` is optional. It says what delivery means for the repository:
+
+- `application`: today's behavior. A verified deployment, or for a
+  repository with no deployment its release tag, is the final delivery check.
+- `skill`: the repository ships an agent skill. A run reports delivery
+  `verified` only once the release is installed byte for byte and a named
+  smoke command passed against the install, as
+  [skill releases](deployments.md#skill-releases) describes.
+- `library`: reserved. It is accepted and reported, and behaves like
+  `application` for now.
+
+Without `repositoryKind`, the repository keeps today's inferred behavior
+exactly; no existing policy needs an edit. Like `execGuard`, it is read only
+from the repository's `.simple-changes.json`: personal preferences and
+`--policy-request` never supply one, and setup and `acknowledge-update` keep a
+saved value unchanged. `initialize --json` reports it as `repositoryKind`, or
+`null` when the repository names none. A run keeps the kind it opened under:
+`loop start` records it beside the run's state, and finalization applies the
+stricter of that kind and the current one, so a policy edit during the run,
+even one the run ships, never removes the `skill` rule. A run without that
+record, such as one opened before 0.34.0, uses the policy committed at its
+opening target. Only a policy Git shows is absent there, or one without the
+key, names no kind; a policy or kind that cannot be read, including one whose
+lookup fails, counts as `skill`. A kind
+decides what counts as delivered. It never grants push, merge, tag, install, publish, or deploy
+authority, and it never skips review.
+
+Runtimes older than 0.34.0 reject a policy that names `repositoryKind` as an
+unknown field, because the policy schema is closed. Commit the key only after
+every Simple Changes copy that reads the repository, including repository
+forks, runs 0.34.0 or later.
 
 ## Completed-work handoff checkpoint
 
@@ -411,11 +449,12 @@ Precedence, highest first: the current request, the repository sidecar, the
 personal sidecar, then the running agent's most capable model at `xhigh`.
 The current request reaches the CLI as `--authoring-request <json-or-@path>`
 (a complete sidecar object) on `initialize`, `proposal record-review`,
-`reviewer room`, and `loop start --mode resume`: validated like a file, applied to that invocation,
+`proposal record-decision`, `reviewer room`, `loop start --mode resume`, and `loop finalize`: validated like a file, applied to that invocation,
 never written, never an answer. It replaces roles and agent entries like any
-layer, except that `review.adversarial`, `review.escalateOnFindings`, and
-`review.reviewLoop` combine with the saved result by the stricter value, so a
-request tightens the review gate and never loosens it; pass the same request
+layer, except that `review.adversarial`, `review.escalateOnFindings`,
+`review.reviewLoop`, and the round-cap decision below combine with the saved
+result by the stricter value, so a request tightens the review gate and
+never loosens it; pass the same request
 to every one of those commands in a run. Roles and agent entries replace whole; an empty
 sidecar answers the models question and defines nothing; a role-level
 `model` needs an agent id, never `running`; `null` means "do not guide this
@@ -438,6 +477,38 @@ Runtimes before 0.31.0 reject a sidecar holding `reviewLoop`, so it is written
 only for answers other than the recommended ones. See
 [review rounds](review-and-merge.md#review-rounds).
 
+Who decides at the round cap lives in the review role's `extensions`, the
+two members this runtime reads:
+
+- `capDecision`: `ask`, the default, asks the user at the round cap as
+  before; `decide` has a fresh agent instance decide by the rubric in
+  [review rounds](review-and-merge.md#review-rounds), and the run continues.
+- `capDecider`: `{ "harness": "<agent id>", "model": "<model ID or
+  sentinel>", "effort": "medium" }`, the agent, model, and effort that
+  decide; `effort` defaults to `medium`. The model is a model ID, never a
+  display name or an effort label, or `fast-capable`, which the agent
+  resolves at run time to its fastest model that is still strong at
+  reasoning, recording the model ID that actually ran, or `most-capable`. With `decide` and no `capDecider`, the onboarding
+  recommendation applies to the recorded agents and the running one
+  ([onboarding](onboarding.md#agents-models-and-reviews)).
+
+They combine with a request like the other review fields, by the stricter
+value: `ask` beats `decide`, so a request can turn `decide` into `ask` and
+never the reverse, and a run-only `decide` takes effect only once saved. A
+request's `capDecider` replaces the saved one. They sit in `extensions`, not
+in `reviewLoop` or a new role, because a reader that ignores them asks the
+user, which is stricter: 0.32.0 and 0.33.0 keep reading a sidecar that holds
+them, so a repository sidecar may commit them while forks pin an older
+version. A value this runtime cannot read leaves `ask`, or an unresolved
+decider that sends the question to the user, and `initialize` says so;
+setup and `--authoring-request` refuse one. `initialize` reports the setting
+as `reviewer.capDecision` and `reviewer.capDecider`, next to `reviewer.loop`.
+While a valid sidecar's review role keeps a round cap and records no
+`capDecision`, `initialize` prints the question as
+`authoringCapDecisionQuestion`; until it is answered the setting is `ask`.
+Like every authoring setting, this is a preference about who makes a call,
+never push, merge, deployment, migration, or install authority.
+
 Each role may also carry an `extensions` object for fields a newer Simple
 Changes adds, under the
 [review ledger's rule](review-and-merge.md#review-identity-and-the-review-ledger):
@@ -449,8 +520,9 @@ member keeps its exact value; a number, escape, key order, or repeated key
 spelled otherwise, or a byte that is not valid UTF-8, makes the sidecar
 malformed and the answer refused. A write keeps every value but may change the
 file's spacing, as it does for a sidecar without extensions. An answer replaces the whole file, so it keeps only the
-extensions it holds; setup never writes one itself. Runtimes before 0.32.0
-reject it.
+extensions it holds. Setup writes exactly two members itself, the review
+role's `capDecision` and `capDecider`, spelled as `JSON.stringify` spells
+them, and no other. Runtimes before 0.32.0 reject it.
 
 Before writing, resolve the role; `most-capable` is the most capable model the
 target agent itself reports, never ranked from memory. Use the nearest effort

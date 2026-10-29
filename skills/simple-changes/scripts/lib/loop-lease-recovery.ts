@@ -127,6 +127,10 @@ import {
   withWorktreeCoordinationLock,
   worktreeClaimDocumentDigest,
 } from "./worktree-coordination.ts";
+import {
+  recordIdentityBaselines,
+  removeIdentityBaselines,
+} from "./worktree-identity.ts";
 
 const STALE_LOCK_MINIMUM_AGE_MS = 5000;
 
@@ -937,7 +941,17 @@ export const acceptPausedWorktreeChange = (
         evidence.pauseReceiptId,
         ownerAgentId
       );
-      return writeLease(withMutationEvidence(candidate, candidate.updatedAt));
+      const written = writeLease(
+        withMutationEvidence(candidate, candidate.updatedAt)
+      );
+      // The accepted state is the checkout's new baseline.
+      recordIdentityBaselines(written, [
+        {
+          changeDigest: accepted.baselineChangeDigest,
+          worktree: evidence.current,
+        },
+      ]);
+      return written;
     }
   );
 };
@@ -1307,6 +1321,7 @@ export const recoverPostCleanupLoop = (
           );
         }
         rmSync(loopLeasePath(commonGitDirectory), { force: true });
+        removeIdentityBaselines(lease);
         return {
           active: false,
           archivedAt: completed.archivedAt,
@@ -1864,6 +1879,7 @@ export const closeLoopTargetEquivalent = (
         );
         writeImmutableRecoveryEvent(archivePath, record);
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
+        removeIdentityBaselines(lease);
         return {
           archivedAt: recordedAt,
           cleanup: automaticCleanup.cleanup,
@@ -2005,6 +2021,7 @@ export const recoverStaleLoopLease = (
       }
     );
     rmSync(loopLeasePath(commonGitDirectory), { force: true });
+    removeIdentityBaselines(lease);
     forgetLeaseSession(lease);
     removeControllerBinding(lease);
     return archived;
@@ -2793,6 +2810,7 @@ const archivePendingReplan = (
   syncReplanPath(archivePath);
   syncReplanPath(dirname(archivePath));
   syncReplanPath(dirname(activePath));
+  removeIdentityBaselines(record.lease);
   return approvalDelta;
 };
 

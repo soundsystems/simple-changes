@@ -73,7 +73,8 @@ const runInChild = (
   failFlag = "",
   mode: FakeGitLoss = "empty",
   skip = 0,
-  version?: string
+  version?: string,
+  failure?: { exitCode: number; stderr: string }
 ): { remaining: number; reply: unknown } =>
   runWithFakeGit(
     {
@@ -84,6 +85,7 @@ const runInChild = (
       mode,
       skip,
       ...(version === undefined ? {} : { version }),
+      ...(failure === undefined ? {} : { failure }),
     },
     (cleanup) => cleanups.push(cleanup)
   );
@@ -338,6 +340,371 @@ try {
     const { remaining, reply } = entry("missing.txt", 1);
     expect(remaining).toBe(0);
     expect(reply).toEqual({ entry: null });
+  });
+});
+
+describe("target rename originals with a listing lost or cut short", () => {
+  // The target renames old.txt to new.txt and adds a.txt. A listing lost,
+  // or cut inside or after an entry, drops the original, which would let
+  // a deletion pass as an ordinary target change, so it is asked again and
+  // then refused.
+  const originals = (lost: number, mode: FakeGitLoss = "empty") => {
+    const { root } = repository();
+    writeFixture(root, "old.txt", "moved bytes\n");
+    git(root, ["add", "old.txt"]);
+    git(root, ["commit", "--quiet", "-m", "Track old"]);
+    const opening = git(root, ["rev-parse", "HEAD"]);
+    git(root, ["mv", "old.txt", "new.txt"]);
+    writeFixture(root, "a.txt", "added\n");
+    git(root, ["add", "a.txt"]);
+    git(root, ["commit", "--quiet", "-m", "Rename old"]);
+    const final = git(root, ["rev-parse", "HEAD"]);
+    return runInChild(
+      `import { targetRenameOriginals } from ${JSON.stringify(libraryPath("loop-lease-shipment.ts"))};
+try {
+  console.log(JSON.stringify({ originals: [...targetRenameOriginals(${JSON.stringify(root)}, ${JSON.stringify(opening)}, ${JSON.stringify(final)})] }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.message }));
+}
+`,
+      "--name-status",
+      lost,
+      "",
+      mode
+    );
+  };
+  const whole = { originals: [["new.txt", "old.txt"]] };
+
+  test("with every answer kept, the rename names its original (control)", () => {
+    const { remaining, reply } = originals(0);
+    expect(remaining).toBe(0);
+    expect(reply).toEqual(whole);
+  });
+
+  test("a listing lost or cut short once is asked again", () => {
+    for (const mode of ["empty", "nul:1", "nul:2"] as const) {
+      const { remaining, reply } = originals(1, mode);
+      expect(remaining).toBe(0);
+      expect(reply).toEqual(whole);
+    }
+  });
+
+  test("a listing lost or cut short twice refuses instead of dropping the original", () => {
+    for (const mode of ["empty", "nul:1", "nul:2"] as const) {
+      const { remaining, reply } = originals(2, mode);
+      expect(remaining).toBe(0);
+      expect((reply as { error?: string }).error).toContain(
+        "retry the command"
+      );
+    }
+  });
+});
+
+describe("a checkout's cleanliness with its status answer lost", () => {
+  // An empty status cannot be told from a lost one, so the checkout counts
+  // as clean only when exit codes confirm nothing is staged, unstaged or
+  // untracked.
+  const clean = (change: (root: string) => void, lost: number) => {
+    const { root } = repository();
+    change(root);
+    return runInChild(
+      `import { checkoutIsClean } from ${JSON.stringify(libraryPath("git-complete.ts"))};
+console.log(JSON.stringify({ clean: checkoutIsClean(${JSON.stringify(root)}) }));
+`,
+      "--porcelain=v1",
+      lost
+    );
+  };
+  const changes: [string, (root: string) => void][] = [
+    [
+      "staged",
+      (root) => {
+        writeFixture(root, "README.md", "staged\n");
+        git(root, ["add", "README.md"]);
+      },
+    ],
+    ["unstaged", (root) => writeFixture(root, "README.md", "unstaged\n")],
+    ["untracked", (root) => writeFixture(root, "deep/new.txt", "untracked\n")],
+  ];
+
+  test("with every answer kept, a clean checkout is clean and a changed one is not (control)", () => {
+    expect(clean(() => undefined, 0).reply).toEqual({ clean: true });
+    for (const [, change] of changes) {
+      expect(clean(change, 0).reply).toEqual({ clean: false });
+    }
+  });
+
+  test("a status lost every time never reads a staged, unstaged or untracked change as clean", () => {
+    for (const [, change] of changes) {
+      expect(clean(change, 40).reply).toEqual({ clean: false });
+    }
+  });
+
+  test("an ignored file alone leaves the checkout clean, as its status does", () => {
+    const { reply } = clean((root) => {
+      writeFixture(root, ".gitignore", "ignored.txt\n");
+      git(root, ["add", ".gitignore"]);
+      git(root, ["commit", "--quiet", "-m", "Ignore"]);
+      writeFixture(root, "ignored.txt", "ignored\n");
+    }, 40);
+    expect(reply).toEqual({ clean: true });
+  });
+});
+
+describe("a checkout's cleanliness with its index listing cut short", () => {
+  // z.txt is marked assume-unchanged and then edited, which status, diff and
+  // their exit codes never see. A listing of the index cut after README.md
+  // still ends with a NUL and parses, and without z.txt's entry nothing
+  // would say the edit is there, so only the index file's own count and
+  // entries can refuse it.
+  const clean = (lost: number, mode: FakeGitLoss) => {
+    const { root } = repository();
+    writeFixture(root, "z.txt", "z\n");
+    git(root, ["add", "z.txt"]);
+    git(root, ["commit", "--quiet", "-m", "Track z"]);
+    git(root, ["update-index", "--assume-unchanged", "z.txt"]);
+    writeFixture(root, "z.txt", "hidden edit\n");
+    return runInChild(
+      `import { checkoutIsClean } from ${JSON.stringify(libraryPath("git-complete.ts"))};
+try {
+  console.log(JSON.stringify({ clean: checkoutIsClean(${JSON.stringify(root)}) }));
+} catch (error) {
+  console.log(JSON.stringify({ refused: error.constructor.name }));
+}
+`,
+      "--stage -v -z",
+      lost,
+      "",
+      mode
+    ).reply;
+  };
+
+  test("with every answer kept, the hidden edit keeps the checkout unclean (control)", () => {
+    expect(clean(0, "empty")).toEqual({ clean: false });
+  });
+
+  test("a listing cut at an entry's end or inside one every time is refused, never clean", () => {
+    for (const mode of ["nul:1", "bytes:20", "empty"] as const) {
+      expect([mode, clean(40, mode)]).toEqual([
+        mode,
+        { refused: "LostGitAnswerError" },
+      ]);
+    }
+  });
+});
+
+describe("a dirty checkout's listed changes with its status cut at an entry's end", () => {
+  // A status cut at an entry's end still ends with a NUL and reads as whole,
+  // so a checkout holds exactly its listed changes only when Git confirms it
+  // apart from the listing. Each child records the checkout's identity
+  // evidence as its baseline, as loop start does, and proves the same
+  // capture unchanged from it. `editLater` edits the listed file once the
+  // inventory is captured.
+  const proofChild = (root: string, editLater: boolean, before = "") =>
+    `import { writeFileSync } from "node:fs";
+import { captureInventory } from ${JSON.stringify(libraryPath("inventory.ts"))};
+import { provenUnchangedFrom, recordIdentityBaselines } from ${JSON.stringify(libraryPath("worktree-identity.ts"))};
+const inventory = captureInventory(${JSON.stringify(root)});
+const worktree = inventory.worktrees.find((item) => item.isPrimary);
+const run = { commonGitDirectory: inventory.repository.commonGitDirectory, runId: "run-lost-status" };
+recordIdentityBaselines(run, [{ changeDigest: worktree.changeDigest, worktree }]);
+${editLater ? `writeFileSync(${JSON.stringify(join(root, "personal.txt"))}, "edited\\n");` : ""}
+${before}
+console.log(JSON.stringify({
+  listed: worktree.changes.map((item) => item.path),
+  proof: provenUnchangedFrom(run, worktree, worktree.changeDigest),
+}));
+`;
+  const unchanged = (
+    change: (root: string) => void,
+    lost: number,
+    editLater = false
+  ) => {
+    const { root } = repository();
+    writeFixture(root, "personal.txt", "kept\n");
+    change(root);
+    return runInChild(
+      proofChild(root, editLater),
+      "--porcelain=v1",
+      lost,
+      "",
+      "nul:1"
+    ).reply as {
+      listed: string[];
+      proof: { proven: boolean; reason?: string };
+    };
+  };
+  const unlisted: [string, (root: string) => void][] = [
+    [
+      "staged",
+      (root) => {
+        writeFixture(root, "README.md", "staged\n");
+        git(root, ["add", "README.md"]);
+      },
+    ],
+    ["unstaged", (root) => writeFixture(root, "README.md", "unstaged\n")],
+    ["untracked", (root) => writeFixture(root, "zz/new.txt", "untracked\n")],
+  ];
+
+  test("with every answer kept, a checkout holds exactly what it lists (control)", () => {
+    expect(unchanged(() => undefined, 0)).toEqual({
+      listed: ["personal.txt"],
+      proof: { proven: true },
+    });
+    for (const [, change] of unlisted) {
+      expect(unchanged(change, 0).proof).toEqual({ proven: true });
+    }
+  });
+
+  test("a status cut after its first entry never proves the checkout unchanged", () => {
+    for (const [, change] of unlisted) {
+      const reply = unchanged(change, 40);
+      expect(reply.listed).toHaveLength(1);
+      expect(reply.proof).toEqual({ proven: false, reason: "listing" });
+    }
+  });
+
+  test("a listed path that changed after the status was read is not unchanged", () => {
+    const reply = unchanged(() => undefined, 0, true);
+    expect(reply).toEqual({
+      listed: ["personal.txt"],
+      proof: { proven: false, reason: "listing" },
+    });
+  });
+
+  test("a listed name is excluded literally, never as a glob or ignoring case", () => {
+    const { root } = repository();
+    writeFixture(root, "*", "kept\n");
+    writeFixture(root, "zz.txt", "unlisted\n");
+    const { reply } = runInChild(
+      proofChild(
+        root,
+        false,
+        `process.env.GIT_ICASE_PATHSPECS = "1";
+process.env.GIT_GLOB_PATHSPECS = "1";`
+      ),
+      "--porcelain=v1",
+      40,
+      "",
+      "nul:1"
+    );
+    expect(reply).toEqual({
+      listed: ["*"],
+      proof: { proven: false, reason: "listing" },
+    });
+  });
+
+  test("a nested repository's content cannot be compared, so it is never unchanged", () => {
+    const reply = unchanged((root) => {
+      git(root, ["init", "--quiet", "nested"]);
+      writeFixture(root, "nested/inner.txt", "inner\n");
+    }, 0);
+    expect(reply.listed).toContain("nested/");
+    expect(reply.proof).toEqual({ proven: false, reason: "incomparable" });
+  });
+});
+
+describe("a handoff copy's changed paths with a listing lost or cut short", () => {
+  // The copy changes a.txt and z.txt. A listing cut after a.txt would read
+  // as a copy that changed only a scoped a.txt, so it is asked again and
+  // then refused.
+  const changed = (lost: number, mode: FakeGitLoss = "empty") => {
+    const { root } = repository();
+    writeFixture(root, "a.txt", "scoped\n");
+    writeFixture(root, "z.txt", "unscoped\n");
+    git(root, ["add", "a.txt", "z.txt"]);
+    git(root, ["commit", "--quiet", "-m", "Copy"]);
+    const copy = git(root, ["rev-parse", "HEAD"]);
+    return runInChild(
+      `import { singleParentCommitPaths } from ${JSON.stringify(libraryPath("loop-lease-shipment.ts"))};
+try {
+  console.log(JSON.stringify({ paths: singleParentCommitPaths(${JSON.stringify(root)}, ${JSON.stringify(copy)}) }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.message }));
+}
+`,
+      "--name-only",
+      lost,
+      "",
+      mode
+    );
+  };
+
+  test("with every answer kept, the copy names both paths (control)", () => {
+    expect(changed(0).reply).toEqual({ paths: ["a.txt", "z.txt"] });
+  });
+
+  test("a listing lost or cut short once is asked again", () => {
+    for (const mode of ["empty", "nul:1"] as const) {
+      const { remaining, reply } = changed(1, mode);
+      expect(remaining).toBe(0);
+      expect(reply).toEqual({ paths: ["a.txt", "z.txt"] });
+    }
+  });
+
+  test("a listing cut short twice refuses instead of dropping a path", () => {
+    for (const mode of ["empty", "nul:1"] as const) {
+      const { remaining, reply } = changed(2, mode);
+      expect(remaining).toBe(0);
+      expect((reply as { error?: string }).error).toContain(
+        "retry the command"
+      );
+    }
+  });
+});
+
+describe("the target branch with a lost or cut answer", () => {
+  const branch = (
+    flag: string,
+    lost: number,
+    mode: FakeGitLoss,
+    fetched = true
+  ) => {
+    const { root } = repository();
+    git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    if (fetched) {
+      git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+    return runInChild(
+      `import { targetBranchForRef } from ${JSON.stringify(libraryPath("loop-lease-core.ts"))};
+try {
+  console.log(JSON.stringify({ branch: targetBranchForRef(${JSON.stringify(root)}, "origin/main") }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.message }));
+}
+`,
+      flag,
+      lost,
+      "",
+      mode
+    );
+  };
+
+  test("with every answer kept, origin/main names main (control)", () => {
+    expect(branch("--symbolic-full-name", 0, "empty").reply).toEqual({
+      branch: "main",
+    });
+    expect(branch("remote", 0, "empty", false).reply).toEqual({
+      branch: "main",
+    });
+  });
+
+  test("a full ref name cut short is asked again, and refused when cut twice", () => {
+    const once = branch("--symbolic-full-name", 1, "bytes:22");
+    expect(once.remaining).toBe(0);
+    expect(once.reply).toEqual({ branch: "main" });
+    expect(
+      (
+        branch("--symbolic-full-name", 2, "bytes:22").reply as {
+          error?: string;
+        }
+      ).error
+    ).toContain("retry the command");
+  });
+
+  test("a lost remote listing never reads origin as a branch name", () => {
+    const { reply } = branch("remote", 1, "empty", false);
+    expect(reply).toEqual({ branch: "main" });
   });
 });
 
@@ -1121,10 +1488,15 @@ console.log(JSON.stringify({ errors: result.errors, pending: result.pending }));
   });
 });
 
+// Git's own upstream of a live branch, fix/live: its remote and the
+// remote's ref.
+const UPSTREAM_FORMAT =
+  "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)";
+const LIVE_UPSTREAM = `${UPSTREAM_FORMAT} refs/heads/fix/live`;
+
 describe("an upstream hold read from a lost upstream line", () => {
-  // fix/live tracks origin/kept, which it holds by name. The branch's remote
-  // cannot be read from its configuration, so the hold comes from the
-  // branch's upstream line instead.
+  // fix/live tracks origin/kept, which it holds by name, read from Git's
+  // own upstream line.
   const holds = (lost: number) => {
     const fixture = repository();
     const { root } = fixture;
@@ -1151,9 +1523,8 @@ try {
   console.log(JSON.stringify({ error: error.message }));
 }
 `,
-      "--format=%(upstream)",
-      lost,
-      "branch.fix/live.remote"
+      LIVE_UPSTREAM,
+      lost
     );
   };
 
@@ -1395,16 +1766,24 @@ try {
   }
 });
 
+// How Git 2.13 to 2.15 refuse the upstream atoms.
+const OLDER_GIT_REFUSAL = {
+  exitCode: 128,
+  stderr: "fatal: unrecognized %(upstream) argument: remotename",
+};
+
 describe("an upstream hold read from a remote name or merge ref cut short", () => {
   // fix/live tracks kept on the target remote, which holds kept by name. A
   // remote name cut from `origin` to `ori`, a merge ref cut from
   // `refs/heads/kept` to `refs/heads/ke`, or an upstream line cut the same
   // way once read as another remote or another branch and dropped the
-  // hold, which made the merged branch a deletion proposal.
+  // hold, which made the merged branch a deletion proposal. So would a
+  // configuration listing cut at an entry's end before the merge value,
+  // which an older Git without the upstream atoms reads instead.
   const holds = (
     flag: string,
     lost: number,
-    mode: FakeGitLoss = "empty",
+    cut: FakeGitLoss | "before-merge" = "empty",
     options: { failFlag?: string; remote?: string } = {}
   ) => {
     const fixture = repository();
@@ -1424,6 +1803,9 @@ describe("an upstream hold read from a remote name or merge ref cut short", () =
       repository: { targetRemote: string | null };
     };
     inventory.repository.targetRemote = "origin";
+    // The merge value is the last file entry, so a listing of one entry
+    // fewer ends whole right before it, with the command-line entry gone.
+    const entries = git(root, ["config", "--list"]).split("\n").length;
     return runInChild(
       `import { remoteBranchNameHolds } from ${JSON.stringify(libraryPath("remote-branch-prune.ts"))};
 try {
@@ -1441,7 +1823,11 @@ try {
       flag,
       lost,
       options.failFlag ?? "",
-      mode
+      cut === "before-merge" ? `nul:${entries - 1}` : cut,
+      0,
+      // A failing upstream read is Git 2.15 refusing the atoms.
+      options.failFlag ? "git version 2.15.4" : undefined,
+      options.failFlag ? OLDER_GIT_REFUSAL : undefined
     );
   };
 
@@ -1450,18 +1836,14 @@ try {
       .join(" ")
       .includes("upstream of fix/live");
 
-  // The read, the Git call that answers it, and the cut that once read as
-  // another remote or branch. The upstream line is read only when the
-  // branch's remote cannot be read from its configuration.
-  const reads: [string, string, FakeGitLoss, string][] = [
-    ["the remote name", "branch.fix/live.remote", "bytes:3", ""],
-    ["the merge ref", "branch.fix/live.merge", "bytes:13", ""],
-    [
-      "the upstream line",
-      "--format=%(upstream)",
-      "bytes:22",
-      "branch.fix/live.remote",
-    ],
+  // The read, the Git call that answers it, and the cut that would read as
+  // another remote or branch, or as no upstream. The configuration is read
+  // when Git gives no upstream line, as a Git older than 2.16 does by
+  // refusing the atoms.
+  const reads: [string, string, FakeGitLoss | "before-merge", string][] = [
+    ["the upstream line", LIVE_UPSTREAM, "bytes:3", ""],
+    ["the upstream line without its line break", LIVE_UPSTREAM, "bytes:42", ""],
+    ["the configuration", "--list", "before-merge", UPSTREAM_FORMAT],
   ];
 
   test.each(reads)(
@@ -1790,6 +2172,8 @@ try {
     approvedBy: "the-user",
     dryRun: false,
     lineageReceipt: ${JSON.stringify(setup.receipt)},
+    controllerIdentity: { instance: "controller-instance" },
+    reviewerInstance: { agent: null, harness: "codex", instance: "reviewer-instance", session: null },
     reason: "Remove the reviewed obsolete source.",
     repositoryPath: ${JSON.stringify(setup.root)},
   });
@@ -1960,8 +2344,77 @@ try {
     }
   });
 
+  // Issue #27: a listing cut right after the primary's whole record still
+  // ends whole, so it once left the unclaimed checkout out, and its merged
+  // branch became a deletion proposal. The branch listing still names the
+  // checkout, so the two disagree and every proposal is withheld.
+  test("worktree records cut between two whole records withhold every proposal, never drop the hold", () => {
+    const fixture = repository();
+    const { root } = fixture;
+    const path = join(fixture.base, "live");
+    git(root, ["worktree", "add", "--quiet", "-b", "fix/live", path]);
+    writeFixture(path, "work.txt", "work\n");
+    git(path, ["add", "work.txt"]);
+    git(path, ["commit", "--quiet", "-m", "Work"]);
+    const head = git(root, ["rev-parse", "HEAD"]);
+    const liveHead = git(path, ["rev-parse", "HEAD"]);
+    const branches = [
+      { headRevision: head, name: "main", protected: true },
+      { headRevision: liveHead, name: "fix/live", protected: false },
+    ];
+    const proposal = (state: RemoteProposal["state"]): RemoteProposal => ({
+      headRevision: liveHead,
+      objectId: "51",
+      sourceBranch: "fix/live",
+      state,
+    });
+    const opening = buildRemoteInventory(
+      remotePages("2026-10-21T10:00:00.000Z", branches, [proposal("open")])
+    ).receipt;
+    const final = remotePages("2026-10-21T11:00:00.000Z", branches, [
+      proposal("merged"),
+    ]);
+    const build = (lost: number) =>
+      runInChild(
+        `import { captureInventory } from ${JSON.stringify(libraryPath("inventory.ts"))};
+import { remoteBranchHolds } from ${JSON.stringify(libraryPath("remote-branch-prune.ts"))};
+import { buildRemoteInventory } from ${JSON.stringify(libraryPath("remote-inventory.ts"))};
+const built = buildRemoteInventory(${JSON.stringify(final)}, {
+  opening: ${JSON.stringify(opening)},
+  resolveHolds: (targetBranch, targetRevision) =>
+    remoteBranchHolds({
+      claims: [],
+      inventory: captureInventory(${JSON.stringify(root)}, { skipWorktreeStatus: true }),
+      targetBranch,
+      targetRevision,
+    }),
+});
+console.log(JSON.stringify({
+  held: built.summary.heldBranches.map((branch) => branch.reasons.join(" ")),
+  proposed: built.summary.deletionProposals.map((branch) => branch.name),
+}));
+`,
+        "list --porcelain",
+        lost,
+        "",
+        "lines:4"
+      );
+    expect(build(0).reply).toEqual({
+      held: [`checked out in ${path}`],
+      proposed: [],
+    });
+    const { remaining, reply } = build(1);
+    expect(remaining).toBe(0);
+    const { held, proposed } = reply as { held: string[]; proposed: string[] };
+    expect(proposed).toEqual([]);
+    expect(held.join(" ")).toContain(
+      `the branch listing has fix/live checked out in ${path}, but the worktree listing does not`
+    );
+    expect(held.join(" ")).toContain("retry the command");
+  });
+
   const BRANCH_FORMAT =
-    "--format=%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(worktreepath)%00%(HEAD)";
+    "--format=%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(worktreepath)%00%(HEAD)%00%(refname)";
 
   // zz-busy is checked out in a dirty checkout, so prune keeps both; its
   // line sorts last, and the cut stops it right after its commit ID.

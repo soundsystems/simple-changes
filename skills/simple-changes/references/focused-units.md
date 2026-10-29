@@ -70,6 +70,9 @@ reconciliation or added by external target movement as a short
 the exact entries and refuses an omitted unit, wrong blob/mode/gitlink, moved
 target, or unreported final-target delta. The controller records this receipt;
 it adds no user approval step, and existing cleanup safety remains unchanged.
+When Git and the review ledger prove the outcome, `loop finalize` records it
+for you; see
+[record a proven outcome](cleanup-and-completion.md#record-a-proven-outcome).
 
 Start from a draft instead of writing the receipt by hand:
 
@@ -139,8 +142,9 @@ Recording requires a dirty, actively claimed, non-primary author checkout still
 at its frozen branch, head, and status digest, with no rename originals, whose
 claim and owner are unchanged; every scoped path covered exactly once, with
 unchanged source bytes and the exact target entries; a reviewer who is neither
-the controller nor the author; and an approval given after the review, by
-someone other than either, no more than one hour before recording.
+the controller nor the author, by agent ID and by agent instance (below); and
+an approval given after the review, by someone other than either or the
+reviewer, no more than one hour before recording.
 The runtime keeps the overrides out of the lease, in
 `<common-git-dir>/simple-changes/preserved-source-override/<run-id>.json`, so
 older clients can still read the lease; that file is left in place afterward
@@ -156,6 +160,38 @@ evidence; it never substitutes for them. Finish, end, or archive a run that
 recorded an override only with Simple Changes 0.25.0 or later: an older runtime
 still reads its lease but ignores the override file, so it cannot enforce these
 checks.
+
+Each unit with an override or a handoff also carries `reviewerInstance`, the
+identity the reviewer reported, in the review ledger's shape `{"agent",
+"harness", "instance", "session"}`, `null` where it reported nothing; it is
+refused on any other unit and is not part of the recorded digest.
+`loop record-outcome` judges the reviewer as the review ledger does
+([review identity](review-and-merge.md#review-identity-and-the-review-ledger)),
+comparing it with its own executing identity (its harness session or
+`--instance`; `--harness` or `--identity-receipt` names the harness when the
+environment names two), with the run's bound controller session when that
+is another one, and with every session that held the source's claim (and,
+for a handoff, the copy commit's attested authors). The same instance under
+another agent ID refuses (`reviewer-not-independent`); a missing identity,
+one that shows neither instance nor session, or a pair that cannot be
+compared refuses (`independence-unproven`). A claim made with no session
+carries no identity record and stays under the agent-ID rules. The runtime
+writes what it compared, its own executing identity included, with the
+outcome and create-only, to
+`<common-git-dir>/simple-changes/preserved-source-instances/<run-id>/<outcome digest>.json`
+(`evals/schemas/preserved-source-instances.schema.json`): a retry that says
+the same writes nothing, and any other content at that path, another identity
+or an invalid record, refuses and is never replaced.
+`loop finalize` and `loop end` require that record for the exact outcome and
+recheck the reviewer against the recording controller and the authors as they
+are then; archiving does not. An outcome recorded with an override or handoff
+before 0.34.0 has no record and blocks completion with
+`independence-unproven`. Nothing shows which controller session recorded it,
+since a restarted session keeps its agent ID and rebinds without a handoff, so
+the record is never attached afterwards and the identical receipt refuses:
+get a new review and approval, then record the outcome again.
+Simple Changes 0.33.0 refuses a receipt carrying `reviewerInstance`, and
+finishes an outcome 0.34.0 recorded without rechecking instances.
 
 ## Preserved-source handoff
 
@@ -211,9 +247,10 @@ Recording requires:
   commit holding exactly those bytes, and the exact final target entries;
 - a copy commit with one parent that changes only this unit's scoped paths,
   is in the final target, and was not in the run's opening target;
-- a reviewer who is neither the controller nor the owner, and an approval given
-  after the review, by someone other than either, no more than one hour before
-  recording.
+- a reviewer who is neither the controller, the owner, nor an attested author
+  of the copy commit, by agent ID and by agent instance (as for an override,
+  above), and an approval given after the review, by someone other than any of
+  them or the reviewer, no more than one hour before recording.
 
 The runtime keeps handoffs out of the lease, in
 `<common-git-dir>/simple-changes/preserved-source-handoff/<run-id>.json`, a
@@ -294,8 +331,10 @@ its approval. The held source head is pinned at
 branch deletion, by this runtime or an older one, can leave the held commit
 unreachable.
 
-`loop record-outcome` then refuses the held unit in `units` and no longer
-requires it; account for any of its paths the target changed as
+`loop finalize` never
+[records the outcome](cleanup-and-completion.md#record-a-proven-outcome) of a
+run that holds a unit; you draft and record it. `loop record-outcome` then refuses the held unit in
+`units` and no longer requires it; account for any of its paths the target changed as
 `additionalPaths`. Finalization never removes, demotes, or releases a held
 unit's source checkout or claim, keeps that claim, and any claim that later
 replaced it on the same checkout, even when someone else removed the

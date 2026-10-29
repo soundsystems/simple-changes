@@ -29,6 +29,7 @@ import {
 } from "./loop-lease-core.ts";
 import { buildPreviewPlan } from "./planner.ts";
 import { runGit } from "./process.ts";
+import { recordOpeningRepositoryKind } from "./release-install.ts";
 import { validateOpeningRemoteInventory } from "./remote-branch-reconciliation.ts";
 import {
   heldLoopLock,
@@ -45,6 +46,7 @@ import {
   readCoordinationDocumentFromCommonDirectory,
   withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
+import { recordIdentityBaselines } from "./worktree-identity.ts";
 
 const LOOP_MODES = new Set<RequestMode>([
   "queue",
@@ -331,7 +333,18 @@ export const startLoop = (
               recordedAt: now,
             };
           }
+          // Before the lease, so no run exists without its opening kind.
+          recordOpeningRepositoryKind(lease, inventory.policy);
           const written = writeLease(lease);
+          // Each registration's baseline, in identity a change digest cannot
+          // tell apart, for proving a dirty checkout unchanged at finalize.
+          recordIdentityBaselines(
+            written,
+            inventory.worktrees.map((worktree) => ({
+              changeDigest: worktree.changeDigest,
+              worktree,
+            }))
+          );
           writeControllerBinding(written, {
             awaitingUser: null,
             inheritedAwaitingUser: null,

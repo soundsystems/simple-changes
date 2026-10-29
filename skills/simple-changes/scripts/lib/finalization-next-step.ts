@@ -1,0 +1,410 @@
+import { commandWord, controllerRepo } from "./loop-lease-verify.ts";
+import type { LoopLease, LoopVerification } from "./types.ts";
+import { violationGuidanceCommands } from "./violation-guidance.ts";
+
+/**
+ * What blocks a finalization, by kind, and the one step that comes next.
+ * The kinds come from the blocker lines finalization writes, so the same
+ * table also classifies receipts older runtimes wrote; the read-only usage
+ * scan (`tooling/simple-changes/run-scan.ts`) counts them with it.
+ */
+
+export type FinalizationBlockerKind =
+  | "awaiting-user"
+  | "cleanup-error"
+  | "contained-branches"
+  | "contained-worktrees"
+  | "delivery-unverified"
+  | "emergency-shipping"
+  | "held-target-moved"
+  | "independence-unproven"
+  | "legacy-remote-inventory"
+  | "manifest-violations"
+  | "other"
+  | "outcome-missing"
+  | "outcome-stale"
+  | "preserved-source-changed"
+  | "primary-dirty"
+  | "primary-off-target"
+  | "remote-reconciliation-missing"
+  | "remote-reconciliation-stale"
+  | "run-created-worktrees"
+  | "scope-missing"
+  | "target-behind"
+  | "target-missing"
+  | "target-unresolved";
+
+/**
+ * Each kind with the start of the blocker line finalization writes for it.
+ * Order matters only where two could match; the first match wins.
+ */
+export const FINALIZATION_BLOCKER_PATTERNS: ReadonlyArray<
+  readonly [FinalizationBlockerKind, RegExp]
+> = [
+  ["awaiting-user", /^Paused for the user's answer/u],
+  ["scope-missing", /^Record the comprehensive shipment scope/u],
+  ["manifest-violations", /^manifest violations:/u],
+  ["outcome-missing", /^Record the exact reviewed shipment outcome/u],
+  [
+    "outcome-stale",
+    /^Shipment outcome (?:targets|entry changed after review|reports held unit|omits scoped unit)/u,
+  ],
+  ["held-target-moved", /^Every scoped unit of \S+ is held/u],
+  // Before a changed preserved source, whose line starts the same way.
+  [
+    "independence-unproven",
+    /^(?:independence-unproven: |Manually approved preserved source .+ is not shown to be independently reviewed: )/u,
+  ],
+  ["preserved-source-changed", /^Manually approved preserved source/u],
+  ["delivery-unverified", /^Reconcile delivered source worktrees/u],
+  ["emergency-shipping", /^Emergency Shipping remains incomplete/u],
+  ["target-unresolved", /^Refresh unresolved target ref/u],
+  ["legacy-remote-inventory", /^Cannot end a legacy GitLab loop/u],
+  ["run-created-worktrees", /^Remove run-created worktrees/u],
+  ["primary-off-target", /^Restore primary checkout/u],
+  ["primary-dirty", /^Clean primary checkout/u],
+  ["target-missing", /^Create local target branch/u],
+  ["target-behind", /^Update local target branch/u],
+  [
+    "contained-worktrees",
+    /^Remove clean worktrees whose branches are contained/u,
+  ],
+  ["contained-branches", /^Delete local branches contained in/u],
+  [
+    "remote-reconciliation-missing",
+    /^Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt/u,
+  ],
+  [
+    "remote-reconciliation-stale",
+    /^Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt/u,
+  ],
+];
+
+/**
+ * The blocker line for a delivered outcome finalization cannot verify; a
+ * reason may follow it.
+ */
+export const DELIVERY_UNVERIFIED_BLOCKER =
+  "Reconcile delivered source worktrees and the exact current target before finalization; unaccounted source changes must remain open.";
+
+/** The kind of one blocker line; `other` when no pattern matches. */
+export const finalizationBlockerKind = (
+  blocker: string
+): FinalizationBlockerKind =>
+  FINALIZATION_BLOCKER_PATTERNS.find(([, pattern]) =>
+    pattern.test(blocker)
+  )?.[0] ?? "other";
+
+/**
+ * Which blocker the next step addresses when several remain: a person's
+ * answer first, then what makes the run's own records whole, then local
+ * cleanup, then the provider's branches, which are reconciled last because
+ * that inventory is taken after every other change. The outcome comes before
+ * manifest violations: recording it needs no clean verification, and a
+ * verified delivery is what lets finalization accept a primary checkout the
+ * shipment moved.
+ */
+const PRIORITY: readonly FinalizationBlockerKind[] = [
+  "awaiting-user",
+  "scope-missing",
+  "outcome-missing",
+  "outcome-stale",
+  "manifest-violations",
+  "cleanup-error",
+  "held-target-moved",
+  "independence-unproven",
+  "preserved-source-changed",
+  "delivery-unverified",
+  "emergency-shipping",
+  "target-unresolved",
+  "legacy-remote-inventory",
+  "run-created-worktrees",
+  "primary-off-target",
+  "primary-dirty",
+  "target-missing",
+  "target-behind",
+  "contained-worktrees",
+  "contained-branches",
+  "remote-reconciliation-missing",
+  "remote-reconciliation-stale",
+  "other",
+];
+
+/**
+ * The one step that comes next for a run finalization left open: the
+ * blocker it addresses, what to do in plain words, and the command that does
+ * it, filled in except for the files you write and the approvals you name.
+ */
+export interface FinalizationNextStep {
+  /** Filled in except for `<...>` files and approvals; null when only a person can act. */
+  command: string | null;
+  kind: FinalizationBlockerKind;
+  summary: string;
+}
+
+export interface NextStepContext {
+  /** Lines from automatic cleanup that stopped it, apart from the blockers. */
+  cleanupErrors: readonly string[];
+  /**
+   * Run author checkouts finalization kept for a retry with the run's
+   * `--authoring-request`, when that retry can record the outcome.
+   */
+  outcomeKeptForRetry: readonly string[];
+  /**
+   * Why finalization did not record the outcome itself, when it tried, a
+   * reason naming a step the agent can take now first.
+   */
+  outcomeReasons: readonly string[];
+  /** The primary checkout's branch, when known. */
+  primaryBranch: string | null;
+  targetBranch: string | null;
+  targetRevision: string | null;
+  verification: LoopVerification;
+}
+
+const SHOWN_LIMIT = 300;
+
+// How an instance-evidence blocker starts when the record itself is missing,
+// unreadable or another outcome's.
+const INDEPENDENCE_PREFIX = "independence-unproven: ";
+
+const shortened = (text: string): string =>
+  text.length > SHOWN_LIMIT ? `${text.slice(0, SHOWN_LIMIT - 3)}...` : text;
+
+/** What every step's text may use: the run's words, quoted for a shell. */
+interface StepInput {
+  agent: string;
+  blocker: string;
+  context: NextStepContext;
+  draft: string;
+  inventory: string;
+  lease: LoopLease;
+  primary: string;
+  reconcile: string;
+  repo: string;
+  resume: string;
+  run: string;
+}
+
+/** A step's summary and its command. */
+type Step = readonly [summary: string, command: string | null];
+
+// The step leads with the first reason, which names an action when one can
+// be taken now. When finalize kept author checkouts for a retry with the
+// run's request, that retry is the command; drafting by hand stays the
+// fallback, and the only path once those checkouts are gone.
+const outcomeMissingStep = ({
+  agent,
+  context,
+  draft,
+  repo,
+}: StepInput): Step => {
+  const [reason] = context.outcomeReasons;
+  const why = `Finalize could not prove the shipment outcome itself${reason ? `: ${shortened(reason)}.` : "."}`;
+  const manual = (verb: string) =>
+    `${verb} it, review and complete every entry, then resume the run and record it with \`loop record-outcome\`.`;
+  if (context.outcomeKeptForRetry.length > 0) {
+    return [
+      `${why} It kept ${context.outcomeKeptForRetry.join(", ")} so a retry can read their heads: resume the run with its --authoring-request, then run \`loop finalize\` with it again. If the outcome stays open, ${manual("draft")}`,
+      `simple-changes loop start --mode resume --agent-id ${agent} --authoring-request @<request.json> --repo ${repo}`,
+    ];
+  }
+  return [`${why} ${manual("Draft")}`, draft];
+};
+
+// Finalization relinquishes the controller whenever a step remains, and a
+// manifest repair is a controller command, so the step resumes the run first
+// and its summary names the repair that follows.
+const manifestStep = ({
+  context,
+  lease,
+  repo,
+  resume,
+  run,
+}: StepInput): Step => {
+  const [fix] = violationGuidanceCommands(
+    lease,
+    context.verification.violations
+  );
+  const codes =
+    [...new Set(context.verification.violations.map((item) => item.code))].join(
+      ", "
+    ) || "manifest violations";
+  return fix?.startsWith("simple-changes ")
+    ? [
+        `The run's worktrees no longer match its records (${codes}). Finalize has released the controller, so resume the run first, then run the first fix \`loop status\` suggests, \`${fix}\`, and check the others there.`,
+        resume,
+      ]
+    : [
+        `The run's worktrees no longer match its records (${codes}).${fix ? ` ${fix}` : ""} Verify again to see each violation.`,
+        `simple-changes loop verify --run-id ${run} --json --repo ${repo}`,
+      ];
+};
+
+const targetBehindStep = ({ context, inventory, primary }: StepInput): Step => {
+  const { primaryBranch, targetBranch, targetRevision } = context;
+  if (!(targetBranch && targetRevision)) {
+    return [
+      "The local target branch is behind the target. Fast-forward it.",
+      inventory,
+    ];
+  }
+  return [
+    `The local target branch ${targetBranch} is behind the target. Fast-forward it to ${targetRevision}; Git refuses if it is not a fast-forward.`,
+    primaryBranch === targetBranch
+      ? `git -C ${primary} merge --ff-only ${targetRevision}`
+      : `git -C ${primary} fetch . ${targetRevision}:refs/heads/${commandWord(targetBranch)}`,
+  ];
+};
+
+const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
+  "awaiting-user": ({ resume }) => [
+    "The run is paused for the user's answer. Once they answer, resume it; its scope and safety checks stay in force.",
+    resume,
+  ],
+  "cleanup-error": ({ blocker, resume }) => [
+    `Automatic cleanup stopped: ${shortened(blocker)} Fix what it names if it happens again, then resume the run and finalize again.`,
+    resume,
+  ],
+  "contained-branches": ({ inventory }) => [
+    "Local branches whose work the target already contains are still there, because finalize could not prove each one safe to delete. The inventory shows them.",
+    inventory,
+  ],
+  "contained-worktrees": ({ inventory }) => [
+    "Clean worktrees whose work the target already contains are still there, because finalize could not prove them unchanged and unclaimed. The inventory shows each one's branch, head, and claim.",
+    inventory,
+  ],
+  // A reason after the blocker line names the checkout that keeps it open.
+  "delivery-unverified": ({ blocker, inventory }) => {
+    const reason = blocker.startsWith(DELIVERY_UNVERIFIED_BLOCKER)
+      ? blocker.slice(DELIVERY_UNVERIFIED_BLOCKER.length).trim()
+      : "";
+    return [
+      reason
+        ? `Delivery is not verified. ${shortened(reason)} The inventory shows each change: ship, preserve, or exclude it.`
+        : "A delivered unit's source checkout is not proven shipped: it has changes the outcome does not cover, or the target does not contain its head. Ship, preserve, or exclude the rest of its work.",
+      inventory,
+    ];
+  },
+  "emergency-shipping": ({ repo, run }) => [
+    "Emergency Shipping is not complete. Its status names the remaining step.",
+    `simple-changes loop emergency status --run-id ${run} --repo ${repo}`,
+  ],
+  "held-target-moved": ({ repo }) => [
+    "Every scoped unit is held, but the target moved, so this run can no longer close. Replan it with the user's approval.",
+    `simple-changes loop replan-status --json --repo ${repo}`,
+  ],
+  // The remedy leads, since a long reason is shortened. Instance evidence is
+  // never attached to a recorded outcome afterwards, so a review that is not
+  // shown independent is replaced, and an author's identity is attested by
+  // that author.
+  "independence-unproven": ({ blocker, resume }) => [
+    `The recorded outcome's preserved-source review is not shown to come from another agent instance than the controller and the source's authors. Resume the run, since finalize released the controller; then get a new review from another agent instance and the user's approval and record the outcome again with \`loop record-outcome\`, or, when an author's identity is what is missing, have that author attest its commit from its own session. Why: ${shortened(blocker.startsWith(INDEPENDENCE_PREFIX) ? blocker.slice(INDEPENDENCE_PREFIX.length) : blocker)}`,
+    resume,
+  ],
+  "legacy-remote-inventory": ({ agent, repo, run }) => [
+    "This GitLab run started without an opening remote inventory, so only approved recovery can close it. Use post-cleanup recovery when cleanup is already complete, or `loop close-equivalent` when the target already contains the work.",
+    `simple-changes loop recover-post-cleanup --run-id ${run} --agent-id ${agent} --receipt <file> --repo ${repo}`,
+  ],
+  "manifest-violations": manifestStep,
+  other: ({ blocker, repo }) => [
+    `${shortened(blocker)} Status shows the run's state and next commands.`,
+    `simple-changes loop status --json --repo ${repo}`,
+  ],
+  "outcome-missing": outcomeMissingStep,
+  "outcome-stale": ({ draft }) => [
+    "The recorded shipment outcome no longer matches the target. Draft it again at the current target, review it, then resume the run and record it with `loop record-outcome`.",
+    draft,
+  ],
+  "preserved-source-changed": ({ inventory }) => [
+    "A user-approved preserved source changed after the outcome was recorded. Look at what changed, then record the outcome again with a fresh approval or ship the new work.",
+    inventory,
+  ],
+  "primary-dirty": ({ inventory }) => [
+    "The primary checkout has changes no proof covers. Classify each one against the target: ship newer work, preserve or exclude what is unrelated, and prune what is proven obsolete.",
+    inventory,
+  ],
+  "primary-off-target": ({ context, inventory, primary }) => [
+    `The primary checkout is not on ${context.targetBranch ?? "the target branch"}. Once its work is shipped, preserved, or excluded, switch it back.`,
+    context.targetBranch
+      ? `git -C ${primary} switch ${commandWord(context.targetBranch)}`
+      : inventory,
+  ],
+  "remote-reconciliation-missing": ({ reconcile }) => [
+    "This GitLab run has no remote-branch reconciliation receipt. After the last provider change, read every branch page again, build the final inventory with `simple-changes remote-inventory build`, then resume the run and record it.",
+    reconcile,
+  ],
+  "remote-reconciliation-stale": ({ reconcile }) => [
+    "The recorded remote-branch reconciliation no longer matches the target or the provider. Read every branch page again, build the final inventory with `simple-changes remote-inventory build`, then resume the run and record it again.",
+    reconcile,
+  ],
+  "run-created-worktrees": ({ inventory }) => [
+    "Worktrees this run created are still there. Finalize removes each one once it is clean, the target contains its head, and no one else still claims it; the inventory shows which of those is missing.",
+    inventory,
+  ],
+  // Finalization froze the scope, so no resumed controller can record a
+  // first one; only approved recovery closes the run.
+  "scope-missing": ({ agent, repo, run }) => [
+    `This Ship run never recorded its shipment scope, and finalize froze it, so no resumed run can record one. If the target already contains the work, close the run with \`simple-changes loop close-equivalent --run-id ${run} --agent-id ${agent} --approved-by <user> --reason <why> --repo ${repo}\`; otherwise replan it with the user's approval: replan status gives the digests \`loop replan\` needs.`,
+    `simple-changes loop replan-status --json --repo ${repo}`,
+  ],
+  "target-behind": targetBehindStep,
+  "target-missing": ({ context, inventory, primary }) => [
+    `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist. Create it at the target.`,
+    context.targetBranch && context.targetRevision
+      ? `git -C ${primary} branch ${commandWord(context.targetBranch)} ${context.targetRevision}`
+      : inventory,
+  ],
+  "target-unresolved": ({ lease, primary }) => [
+    `The target ${lease.targetRef} cannot be resolved. Fetch it, then resume and finalize again.`,
+    `git -C ${primary} fetch`,
+  ],
+};
+
+const stepFor = (
+  kind: FinalizationBlockerKind,
+  blocker: string,
+  lease: LoopLease,
+  context: NextStepContext
+): FinalizationNextStep => {
+  const run = lease.runId;
+  const agent = commandWord(lease.ownerAgentId);
+  const repo = controllerRepo(lease);
+  const primary = commandWord(lease.primaryCheckout);
+  const [summary, command] = STEPS[kind]({
+    agent,
+    blocker,
+    context,
+    draft: `simple-changes loop draft-outcome --run-id ${run} --output <outcome.json> --repo ${repo}`,
+    inventory: `simple-changes inventory --json --repo ${primary}`,
+    lease,
+    primary,
+    reconcile: `simple-changes loop reconcile-remote-branches --run-id ${run} --agent-id ${agent} --receipt <final-inventory.json> --repo ${repo}`,
+    repo,
+    resume: `simple-changes loop start --mode resume --agent-id ${agent} --repo ${repo}`,
+    run,
+  });
+  return { command, kind, summary };
+};
+
+/**
+ * The one step that comes next, or null when nothing blocks. Cleanup errors
+ * are passed apart from the blocker lines, since their text names no kind.
+ */
+export const finalizationNextStep = (
+  lease: LoopLease,
+  blockers: readonly string[],
+  context: NextStepContext
+): FinalizationNextStep | null => {
+  const cleanupErrors = new Set(context.cleanupErrors);
+  const classified = blockers.map((blocker) => ({
+    blocker,
+    kind: cleanupErrors.has(blocker)
+      ? ("cleanup-error" as const)
+      : finalizationBlockerKind(blocker),
+  }));
+  const [first] = PRIORITY.flatMap((kind) =>
+    classified.filter((item) => item.kind === kind)
+  );
+  return first ? stepFor(first.kind, first.blocker, lease, context) : null;
+};

@@ -49,6 +49,7 @@ import type {
   WorktreeInventory,
 } from "./types.ts";
 import { markCoordinationResumeReady } from "./worktree-coordination.ts";
+import { recordIdentityBaselines } from "./worktree-identity.ts";
 
 const assertLegacyRunAllowsMutation = (
   lease: LoopLease,
@@ -959,7 +960,12 @@ export const grantLoopOverride = (
           EXIT_CODES.unsafe
         );
       }
-      return writeLease(withMutationEvidence(candidate, candidate.updatedAt));
+      const written = writeLease(
+        withMutationEvidence(candidate, candidate.updatedAt)
+      );
+      // The approved state is the baseline `matchingOverride` names.
+      recordIdentityBaselines(written, [{ changeDigest, worktree: current }]);
+      return written;
     }
   );
 };

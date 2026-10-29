@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "bun";
@@ -12,10 +12,17 @@ import {
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import {
+  controllerParties,
+  type InstanceParties,
+  identityShown,
+  instanceIndependence,
+} from "../../../skills/simple-changes/scripts/lib/receipt-instances.ts";
+import {
   type Attestation,
   attestCommits,
   emptyReviewLedger,
   evaluateReviewAcceptance,
+  executorIndependence,
   headCoverage,
   type ReviewLedger,
   type RuntimeIdentity,
@@ -23,7 +30,10 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { turnCheck } from "../../../skills/simple-changes/scripts/lib/turn-guard.ts";
 import type { LoopLease } from "../../../skills/simple-changes/scripts/lib/types.ts";
-import { readWorktreeCoordination } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import {
+  claimSessionMarks,
+  readWorktreeCoordination,
+} from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import {
   createTestRepository,
   git,
@@ -874,5 +884,168 @@ describe("the controller binding and the turn-end guard", () => {
       decision: "block",
       sessionId: parent,
     });
+  });
+});
+
+// The reviewed receipts (replacement lineage, preserved-source override and
+// handoff) judge their reviewer with the ledger's own rule. One table drives
+// the shared receipt check against `executorIndependence` for every party a
+// receipt compares: the executing controller, an attested author, and the
+// session mark of an author's claim.
+describe("receipt instance checks match the ledger", () => {
+  const VALUES = {
+    instance: [null, "instance-1", "instance-2"],
+    session: [null, "session-1", "session-2"],
+  } as const;
+  const identities: RuntimeIdentity[] = VALUES.instance.flatMap((instance) =>
+    VALUES.session.map((session) => ({
+      agent: null,
+      harness: null,
+      instance,
+      session,
+    }))
+  );
+  const expected = (
+    verdict: "independent" | "same" | "unknown"
+  ): string | null => {
+    if (verdict === "same") {
+      return "reviewer-not-independent";
+    }
+    return verdict === "unknown" ? "independence-unproven" : null;
+  };
+  // A controller the reviewer is always independent of, unless the reviewer
+  // shows nothing at all.
+  const OTHER: RuntimeIdentity = {
+    agent: null,
+    harness: null,
+    instance: "controller-instance",
+    session: "controller-session",
+  };
+  const parties = (
+    reviewer: RuntimeIdentity,
+    overrides: Partial<InstanceParties>
+  ): InstanceParties => ({
+    attestations: { effective: [], recorded: [] },
+    claimMarks: [],
+    controllers: [
+      { agentId: "controller", identity: OTHER, source: "executing" },
+    ],
+    reviewer: { agentId: "reviewer", identity: reviewer },
+    reviewerInput: "--reviewer-instance",
+    unshownAuthorStep: "",
+    ...overrides,
+  });
+  const code = (input: InstanceParties): string | null =>
+    instanceIndependence(input)?.code ?? null;
+
+  test("for the controller, an attested author, and a claim session", () => {
+    for (const reviewer of identities) {
+      for (const other of identities) {
+        const ledger = executorIndependence(reviewer, other);
+        // A reviewer that shows nothing is refused before any pair.
+        const want = identityShown(reviewer)
+          ? expected(ledger)
+          : "independence-unproven";
+        const author: Attestation = {
+          ...other,
+          logicalId: "author",
+          recordedAt: "2026-10-28T00:00:00.000Z",
+        };
+        expect({
+          other,
+          reviewer,
+          verdict: code(
+            parties(reviewer, {
+              attestations: {
+                effective: [{ attestation: author, commit: "a".repeat(40) }],
+                recorded: [{ attestation: author, commit: "a".repeat(40) }],
+              },
+            })
+          ),
+        }).toEqual({ other, reviewer, verdict: want });
+        // The executing controller: one that shows nothing is refused too.
+        expect({
+          other,
+          reviewer,
+          verdict: code(
+            parties(reviewer, {
+              controllers: [
+                { agentId: "controller", identity: other, source: "executing" },
+              ],
+            })
+          ),
+        }).toEqual({
+          other,
+          reviewer,
+          verdict: identityShown(other) ? want : "independence-unproven",
+        });
+        // A claim mark records a session only.
+        if (other.instance === null && other.session !== null) {
+          for (const harness of ["claude-code", "codex"]) {
+            const marks = claimSessionMarks(
+              {
+                events: [
+                  {
+                    actorAgentId: "author",
+                    claimId: "claim-1",
+                    createdAt: "2026-10-28T00:00:00.000Z",
+                    eventId: `event-session-${createHash("sha256")
+                      .update(`claim-session:${harness}:${other.session}`)
+                      .digest("hex")
+                      .slice(0, 32)}-${randomUUID()}`,
+                    state: "active",
+                  },
+                ],
+              },
+              new Set(["claim-1"])
+            );
+            expect(marks).toHaveLength(1);
+            expect({
+              other,
+              reviewer,
+              verdict: code(parties(reviewer, { claimMarks: marks })),
+            }).toEqual({ other, reviewer, verdict: want });
+          }
+        }
+      }
+    }
+  });
+
+  test("the run's bound controller session counts as a session-only controller", () => {
+    const executing: RuntimeIdentity = {
+      agent: null,
+      harness: "claude-code",
+      instance: null,
+      session: "restarted-session",
+    };
+    const controllers = controllerParties("controller", executing, {
+      harness: "claude-code",
+      sessionId: "bound-session",
+    });
+    expect(controllers.map((item) => item.source)).toEqual([
+      "executing",
+      "bound-session",
+    ]);
+    expect(
+      instanceIndependence(
+        parties(
+          {
+            agent: null,
+            harness: null,
+            instance: null,
+            session: "bound-session",
+          },
+          { controllers }
+        )
+      )?.message
+    ).toContain(
+      "controller controller's bound session (equal session bound-session)"
+    );
+    expect(
+      controllerParties("controller", executing, {
+        harness: "claude-code",
+        sessionId: "restarted-session",
+      })
+    ).toHaveLength(1);
   });
 });

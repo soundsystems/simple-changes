@@ -23,6 +23,24 @@ Use real Markdown newlines in proposal descriptions and re-read the stored body
 after creation. Never include credentials, environment values, or customer data
 in fixtures, logs, or receipts.
 
+## A release ships under the previous version
+
+This repository ships the tool that ships it. The run that releases a
+version uses the installed previous version, so:
+
+- A change to the loop cannot be used by the run that releases it. Plan the
+  release with what the previous version does: finalize work in a release
+  cannot finish that release's own run.
+- A release that changes a state format must stay readable by the previous
+  CLI, which runs the release and every fork still pinned to it. New state
+  goes in new files, or in role `extensions` when ignoring it can only make a
+  reader stricter. Never add a key to a closed schema, such as the policy,
+  `reviewLoop`, or `roles`, that the previous version would refuse.
+- A new policy key ships first and is committed later. Add it to this
+  repository's `.simple-changes.json` only after every copy that reads the
+  repository, including downstream forks, runs a release that accepts it.
+  `repositoryKind` waits for that reason.
+
 ## Merge gate
 
 This repository has no CI and no Git hooks, so a passing `bun run check` on the

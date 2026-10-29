@@ -13,7 +13,7 @@ import {
 import { resolve } from "node:path";
 import { inspectChangelogCoordination } from "./changelog-coordination.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { completeListing } from "./git-complete.ts";
+import { checkoutIsClean, completeListing } from "./git-complete.ts";
 import { gitReportedPath, verifiedGitDirectories } from "./git-location.ts";
 import { sha256 } from "./hash.ts";
 import { assertSafeRelativePath } from "./path-safety.ts";
@@ -318,6 +318,31 @@ export const indexObjectIds = (
   return objectIds;
 };
 
+/**
+ * A worktree's change digest: its listed changes with each path's index
+ * object and file identity. `identities` holds identities already read.
+ * Claims, receipts, manifests, overrides and status observations compare
+ * this digest across runtime versions, so it never changes for any shape;
+ * stronger evidence lives apart from it (`worktree-identity.ts`).
+ */
+export const changeDigestOf = (
+  worktreePath: string,
+  changes: readonly GitChange[],
+  objectIds: ReadonlyMap<string, string | null>,
+  identities: ReadonlyMap<string, string>
+): string => {
+  const contentIdentities = changes.map((change) => ({
+    indexObjectId: objectIds.get(change.path) ?? null,
+    path: change.path,
+    worktreeIdentity:
+      identities.get(change.path) ??
+      filesystemIdentity(
+        assertSafeRelativePath(worktreePath, change.path).absolutePath
+      ),
+  }));
+  return sha256(JSON.stringify({ changes, contentIdentities }));
+};
+
 const WORKTREE_STATUS_ARGS = [
   "status",
   "--porcelain=v1",
@@ -339,15 +364,7 @@ const inventoryWorktree = (
       worktree.path,
       changes.map((change) => change.path)
     );
-    const contentIdentities = changes.map((change) => {
-      const safePath = assertSafeRelativePath(worktree.path, change.path);
-      return {
-        indexObjectId: objectIds.get(change.path) ?? null,
-        path: change.path,
-        worktreeIdentity: filesystemIdentity(safePath.absolutePath),
-      };
-    });
-    changeDigest = sha256(JSON.stringify({ changes, contentIdentities }));
+    changeDigest = changeDigestOf(worktree.path, changes, objectIds, new Map());
   }
   return {
     ...worktree,
@@ -356,6 +373,40 @@ const inventoryWorktree = (
     isCurrent: worktree.path === currentPath,
     isPrimary: worktree.path === primaryPath,
   };
+};
+
+// What `provenCleanWorktree` found for each captured worktree, so one
+// decision asks Git once per capture.
+const provenClean = new WeakMap<WorktreeInventory, boolean>();
+
+/**
+ * Whether a captured worktree is proven clean: Git read its status, which
+ * lists nothing staged, unstaged or untracked, and its exit codes confirm it
+ * now (see `checkoutIsClean`). An inventory's empty status cannot be told
+ * from one lost on its way, so a decision that a checkout holds no work, such
+ * as counting its head as delivered, removing it, or releasing its claim,
+ * asks this, never `changes.length` alone. A checkout that cannot be read,
+ * or whose Git fails, is not proven clean.
+ */
+export const provenCleanWorktree = (worktree: WorktreeInventory): boolean => {
+  const known = provenClean.get(worktree);
+  if (known !== undefined) {
+    return known;
+  }
+  let clean = false;
+  if (
+    !(worktree.bare || worktree.prunable) &&
+    worktree.changes.length === 0 &&
+    existsSync(worktree.path)
+  ) {
+    try {
+      clean = checkoutIsClean(worktree.path);
+    } catch {
+      clean = false;
+    }
+  }
+  provenClean.set(worktree, clean);
+  return clean;
 };
 
 // Each worktree's status reads only its own index and files, so the statuses
@@ -404,6 +455,13 @@ const parseTracking = (tracking: string): { ahead: number; behind: number } => {
   };
 };
 
+// `name` stays Git's display name (`%(refname:short)`), which Git
+// disambiguates (`heads/main` when a tag is also named `main`), because
+// leases record it and their readers compare it as written. `exactName` is
+// `%(refname)` without this prefix, the name the worktree listing, claims
+// and `refs/heads/<name>` use.
+const HEADS_PREFIX = "refs/heads/";
+
 const inventoryBranches = (root: string): BranchInventory[] => {
   const format = [
     "%(refname:short)",
@@ -412,6 +470,7 @@ const inventoryBranches = (root: string): BranchInventory[] => {
     "%(upstream:track)",
     "%(worktreepath)",
     "%(HEAD)",
+    "%(refname)",
   ].join("%00");
   // A line cut short could drop a branch's worktree path and read a
   // checked-out branch as free to delete, so the listing must end whole.
@@ -425,13 +484,16 @@ const inventoryBranches = (root: string): BranchInventory[] => {
     .split("\n")
     .filter(Boolean)
     .map((line) => {
-      const [name, sha, upstream, tracking, worktreePath, head] =
+      const [name, sha, upstream, tracking, worktreePath, head, ref = ""] =
         line.split("\0");
       const counts = parseTracking(tracking ?? "");
       return {
         ahead: counts.ahead,
         behind: counts.behind,
         current: head === "*",
+        exactName: ref.startsWith(HEADS_PREFIX)
+          ? ref.slice(HEADS_PREFIX.length)
+          : "",
         name: name ?? "",
         sha: sha ?? "",
         upstream: upstream || null,
@@ -880,7 +942,19 @@ type InventoryDigestFields = Pick<
  */
 export const inventoryDigestInput = (fields: InventoryDigestFields): string =>
   JSON.stringify({
-    branches: fields.branches,
+    // Without `exactName`, so a digest, and a stored copy of this text, stay
+    // what 0.33.0 wrote for the same repository.
+    branches: fields.branches.map(
+      ({ ahead, behind, current, name, sha, upstream, worktreePath }) => ({
+        ahead,
+        behind,
+        current,
+        name,
+        sha,
+        upstream,
+        worktreePath,
+      })
+    ),
     capabilities: fields.capabilities,
     localChanges: fields.localChanges,
     policy: fields.policy,

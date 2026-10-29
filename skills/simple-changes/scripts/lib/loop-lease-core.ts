@@ -4,6 +4,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -17,6 +18,11 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  completeObjectId,
+  LostGitAnswerError,
+  remoteIsConfigured,
+} from "./git-complete.ts";
 import {
   ensureStateDirectory,
   ensureStateDirectoryOf,
@@ -79,6 +85,11 @@ const PRESERVED_SOURCE_OVERRIDE_DIRECTORY = "preserved-source-override";
 // Its own sidecar, so an older runtime's strict override reader never sees a
 // handoff and an outcome carrying one fails closed there.
 const PRESERVED_SOURCE_HANDOFF_DIRECTORY = "preserved-source-handoff";
+
+// One immutable record per recorded outcome digest, outside that digest, so
+// older runtimes, which never open it, still read the lease and the override
+// and handoff sidecars exactly.
+const PRESERVED_SOURCE_INSTANCES_DIRECTORY = "preserved-source-instances";
 
 const CHANGELOG_AUTHOR_DIRECTORY = "changelog-author";
 
@@ -1312,17 +1323,19 @@ const targetFullRefs = (
     : [`refs/heads/${targetRef}`];
 };
 
+/**
+ * The commit the run's target names now, or null when no candidate ref
+ * resolves. Each candidate is read whole (`completeObjectId`): only Git's
+ * exit code, which a lost answer cannot fake, moves on to the next one, so
+ * an answer lost or cut short is asked again and then refused, never read
+ * as another ref's commit or a shortened ID.
+ */
 export const resolvedCurrentTargetRevision = (
   lease: LoopLease
 ): string | null => {
   for (const ref of targetFullRefs(lease)) {
-    const result = runGit(
-      lease.primaryCheckout,
-      ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-      true
-    );
-    const revision = result.stdout.trim();
-    if (result.exitCode === 0 && revision) {
+    const revision = completeObjectId(lease.primaryCheckout, `${ref}^{commit}`);
+    if (revision) {
       return revision;
     }
   }
@@ -1355,6 +1368,8 @@ const retirementForRegistration = (
       retirement.baselineHeadSha === registered.baselineHeadSha
   );
 
+const ONE_LINE_ANSWER = /^[^\n]*\n$/u;
+
 // Nothing at all may sit at the path: a dangling symlink is not absence.
 const nothingAtPath = (path: string): boolean => {
   try {
@@ -1368,33 +1383,71 @@ const nothingAtPath = (path: string): boolean => {
   }
 };
 
+// The full ref name `targetRef` stands for, "" when Git twice names none,
+// or null when Git fails. A whole name is one line; one cut short, or an
+// empty answer, which may be a name lost on its way, is asked once more,
+// and a name cut short twice is refused.
+const symbolicFullName = (
+  repositoryPath: string,
+  targetRef: string
+): string | null => {
+  let cut = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const resolved = runGit(
+      repositoryPath,
+      ["rev-parse", "--symbolic-full-name", targetRef],
+      true
+    );
+    if (resolved.exitCode !== 0) {
+      return null;
+    }
+    if (ONE_LINE_ANSWER.test(resolved.stdout)) {
+      return resolved.stdout.slice(0, -1);
+    }
+    cut = resolved.stdout !== "";
+  }
+  if (cut) {
+    throw new LostGitAnswerError(
+      `git rev-parse --symbolic-full-name ${targetRef} twice gave a name that is not one whole line, so it was cut short on its way to this process.`
+    );
+  }
+  return "";
+};
+
+// The branch part of a full `refs/heads/` or `refs/remotes/` name, or
+// undefined for any other name.
+const branchOfFullRef = (ref: string): string | null | undefined => {
+  if (ref.startsWith("refs/heads/")) {
+    return ref.slice("refs/heads/".length);
+  }
+  if (ref.startsWith("refs/remotes/")) {
+    const remoteAndBranch = ref.slice("refs/remotes/".length);
+    const separator = remoteAndBranch.indexOf("/");
+    return separator === -1 ? null : remoteAndBranch.slice(separator + 1);
+  }
+};
+
+// An empty name may be one lost twice, so a full `targetRef` is then read
+// as itself. Whether the part before a slash is a remote is answered by
+// Git's exit code, never a listing of remotes that a cut answer could leave
+// it out of.
 const targetBranchForRef = (
   repositoryPath: string,
   targetRef: string
 ): string | null => {
-  const resolved = runGit(
-    repositoryPath,
-    ["rev-parse", "--symbolic-full-name", targetRef],
-    true
-  );
-  const symbolicRef = resolved.exitCode === 0 ? resolved.stdout.trim() : "";
-  if (symbolicRef.startsWith("refs/heads/")) {
-    return symbolicRef.slice("refs/heads/".length);
-  }
-  if (symbolicRef.startsWith("refs/remotes/")) {
-    const remoteAndBranch = symbolicRef.slice("refs/remotes/".length);
-    const separator = remoteAndBranch.indexOf("/");
-    return separator === -1 ? null : remoteAndBranch.slice(separator + 1);
+  const symbolic = symbolicFullName(repositoryPath, targetRef);
+  const named =
+    branchOfFullRef(symbolic ?? "") ??
+    (symbolic === "" ? branchOfFullRef(targetRef) : undefined);
+  if (named !== undefined) {
+    return named;
   }
   const separator = targetRef.indexOf("/");
-  if (separator !== -1) {
-    const remote = targetRef.slice(0, separator);
-    const remotes = runGit(repositoryPath, ["remote"], true)
-      .stdout.split("\n")
-      .filter(Boolean);
-    if (remotes.includes(remote)) {
-      return targetRef.slice(separator + 1) || null;
-    }
+  if (
+    separator > 0 &&
+    remoteIsConfigured(repositoryPath, targetRef.slice(0, separator))
+  ) {
+    return targetRef.slice(separator + 1) || null;
   }
   return targetRef || null;
 };
@@ -1487,6 +1540,7 @@ type ReceiptSidecarDirectory =
   | typeof CHANGELOG_AUTHOR_DIRECTORY
   | typeof HELD_UNITS_DIRECTORY
   | typeof PRESERVED_SOURCE_HANDOFF_DIRECTORY
+  | typeof PRESERVED_SOURCE_INSTANCES_DIRECTORY
   | typeof PRESERVED_SOURCE_OVERRIDE_DIRECTORY
   | typeof REMOTE_BRANCH_ANCESTRY_DIRECTORY
   | typeof REMOTE_BRANCH_SUPERSESSION_DIRECTORY
@@ -1538,6 +1592,83 @@ const readReceiptSidecar = (
     return null;
   }
   return readImmutableRecoveryEvent<object>(path);
+};
+
+/** A create-only sidecar as stored: absent, or whatever its file holds. */
+export type StoredReceiptSidecar =
+  | { present: false }
+  | { present: true; value: unknown };
+
+/**
+ * Reads a create-only receipt sidecar, telling a missing file apart from
+ * any content, JSON `null` included: only a missing file is absent. Content
+ * that is not JSON refuses.
+ */
+const readStoredReceiptSidecar = (
+  commonGitDirectory: string,
+  directory: ReceiptSidecarDirectory,
+  runId: string,
+  receiptDigest: string
+): StoredReceiptSidecar => {
+  const path = receiptSidecarPath(
+    commonGitDirectory,
+    directory,
+    runId,
+    receiptDigest
+  );
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
+    return { present: false };
+  }
+  try {
+    return { present: true, value: readImmutableRecoveryEvent<object>(path) };
+  } catch (error) {
+    if (error instanceof SimpleChangesError) {
+      throw error;
+    }
+    throw SimpleChangesError.withCause(
+      `The ${directory} sidecar ${path} is not JSON: ${error instanceof Error ? error.message : String(error)}`,
+      EXIT_CODES.unsafe,
+      error
+    );
+  }
+};
+
+/**
+ * Publishes a receipt sidecar create-only: it is linked into place, so it
+ * never replaces a file, a link, or anything else already at its path.
+ * Returns false, writing nothing, when something is there. Callers hold the
+ * state lock.
+ */
+const createReceiptSidecar = (
+  lease: LoopLease,
+  directory: ReceiptSidecarDirectory,
+  record: object,
+  receiptDigest: string
+): boolean => {
+  const path = receiptSidecarPath(
+    lease.commonGitDirectory,
+    directory,
+    lease.runId,
+    receiptDigest
+  );
+  ensureStateDirectory(lease.commonGitDirectory, dirname(path));
+  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporaryPath, `${JSON.stringify(record, null, 2)}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  try {
+    linkSync(temporaryPath, path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      return false;
+    }
+    throw error;
+  } finally {
+    rmSync(temporaryPath, { force: true });
+  }
 };
 
 /**
@@ -1761,6 +1892,7 @@ export {
   CHANGELOG_AUTHOR_DIRECTORY,
   concurrentClaimFor,
   controllerLifecycle,
+  createReceiptSidecar,
   currentTargetRevision,
   DIGEST_PATTERN,
   effectiveShipmentScopeFrozenAt,
@@ -1775,6 +1907,7 @@ export {
   nothingAtPath,
   ownerProcessEvidence,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+  PRESERVED_SOURCE_INSTANCES_DIRECTORY,
   PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
   processGroupIsAlive,
   processIsAlive,
@@ -1787,6 +1920,7 @@ export {
   readImmutableRecoveryEvent,
   readLockOwner,
   readReceiptSidecar,
+  readStoredReceiptSidecar,
   recoveryHistoryDirectory,
   recoveryHistoryPath,
   refreshControllerSession,
@@ -1801,6 +1935,7 @@ export {
   scopeInvariantDigest,
   staleLeaseRecoveryCommand,
   targetBranchForRef,
+  targetFullRefs,
   targetUsesGitLab,
   transferController,
   withAsyncStateLock,

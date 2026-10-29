@@ -1,5 +1,6 @@
 import { existsSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
+import type { AuthoringSidecar } from "./authoring.ts";
 import {
   deleteTargetContainedBranches,
   type TargetContainmentMethod,
@@ -11,6 +12,15 @@ import {
   deriveEmergencyShippingStatus,
 } from "./emergency-shipping.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  DELIVERY_UNVERIFIED_BLOCKER,
+  type FinalizationNextStep,
+  finalizationNextStep,
+} from "./finalization-next-step.ts";
+import {
+  type FinalizationOutcomeRecording,
+  recordProvenShipmentOutcome,
+} from "./finalize-outcome.ts";
 import { sha256, sha256Json } from "./hash.ts";
 import { heldUnitIds, readHeldUnits } from "./held-units.ts";
 import {
@@ -19,6 +29,7 @@ import {
   exactBranchRefusal,
   isLossyName,
   locateRepository,
+  provenCleanWorktree,
 } from "./inventory.ts";
 import {
   assertControllerActive,
@@ -32,16 +43,19 @@ import {
   matchingOverride,
   matchingRemovalDisposition,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+  PRESERVED_SOURCE_INSTANCES_DIRECTORY,
   PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
   REMOTE_RECONCILIATION_MODES,
   readImmutableRecoveryEvent,
   readLeaseFromCommonDirectory,
   readReceiptSidecar,
+  readStoredReceiptSidecar,
   recoveryHistoryDirectory,
   removeControllerBinding,
   requiredText,
   requireLease,
   requireOwnedLease,
+  type StoredReceiptSidecar,
   targetBranchForRef,
   targetUsesGitLab,
   withMutationEvidence,
@@ -59,6 +73,7 @@ import {
 } from "./loop-lease-remote.ts";
 import {
   preservedSourceHandoffIssue,
+  preservedSourceInstanceIssue,
   preservedSourceOverrideIssue,
   targetTreeEntry,
   worktreeSourceEntry,
@@ -79,6 +94,16 @@ import {
 } from "./preserved-source-override.ts";
 import { primaryDeliveryProof } from "./primary-delivery-proof.ts";
 import { runGit } from "./process.ts";
+import {
+  boundInstancesRecord,
+  controllerParties,
+  preservedSourceEntries,
+} from "./receipt-instances.ts";
+import {
+  type ReleaseInstallDelivery,
+  releaseInstallDelivery,
+  targetDeliveryVerified,
+} from "./release-install.ts";
 import {
   type RemoteBranchCleanupReport,
   remoteBranchCleanupReport,
@@ -110,6 +135,12 @@ import {
   releaseRecordedState,
   withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
+import {
+  indexHidesChange,
+  provenUnchangedFrom,
+  removeIdentityBaselines,
+  type UnchangedProofFailure,
+} from "./worktree-identity.ts";
 
 const AUTOMATIC_CLEANUP_MODES = REMOTE_RECONCILIATION_MODES;
 
@@ -212,6 +243,12 @@ const emptyFinalizationCleanup = (): FinalizationCleanupResult => ({
   removedWorktrees: [],
 });
 
+// A worktree holds no work when Git lists it as prunable and its directory
+// is gone, so there is nothing in it to lose, or when it is proven clean.
+const holdsNoWork = (worktree: WorktreeInventory): boolean =>
+  (worktree.prunable && !existsSync(worktree.path)) ||
+  provenCleanWorktree(worktree);
+
 const completedHandoffContainment = (
   registered: LoopWorktreeLease,
   claim: WorktreeClaim,
@@ -221,8 +258,10 @@ const completedHandoffContainment = (
   targetRevision: string
 ): TargetContainmentMethod | null => {
   if (
-    !completedReleaseMatches(registered, claim, worktree, release) ||
-    worktree.changes.length > 0
+    !(
+      completedReleaseMatches(registered, claim, worktree, release) &&
+      holdsNoWork(worktree)
+    )
   ) {
     return null;
   }
@@ -251,9 +290,9 @@ const obsoleteClaimReleaseReason = (
   return claim.owner.agentId === lease.ownerAgentId &&
     claim.headSha === worktree.headSha &&
     claim.changeDigest === worktree.changeDigest &&
-    worktree.changes.length === 0 &&
     worktree.headSha &&
-    targetContainsRevision(repositoryPath, targetRevision, worktree.headSha)
+    targetContainsRevision(repositoryPath, targetRevision, worktree.headSha) &&
+    provenCleanWorktree(worktree)
     ? "shipped"
     : null;
 };
@@ -499,7 +538,8 @@ const automaticCleanupCandidates = (
         registered.role !== "retained" &&
         worktree.changes.length === 0 &&
         worktree.headSha &&
-        (targetContained || dispositionContained)
+        (targetContained || dispositionContained) &&
+        holdsNoWork(worktree)
     );
     if (!(basicCandidate && registered)) {
       return false;
@@ -916,8 +956,8 @@ const switchCleanPrimaryToTarget = (
   );
   if (
     !primary ||
-    primary.changes.length > 0 ||
-    primary.branch === targetBranch
+    primary.branch === targetBranch ||
+    !provenCleanWorktree(primary)
   ) {
     return;
   }
@@ -1525,7 +1565,7 @@ const reconcilePrimarySynchronization = (
     primary.branch !== expected.branch ||
     primary.headSha !== expected.baselineHeadSha ||
     primary.changeDigest !== expected.baselineChangeDigest ||
-    primary.changes.length > 0
+    !provenCleanWorktree(primary)
   ) {
     return lease;
   }
@@ -1560,10 +1600,10 @@ const preparePrimarySynchronization = (
   );
   if (
     !(intent && primary) ||
-    primary.changes.length > 0 ||
     primary.branch !== registered.branch ||
     primary.headSha !== registered.baselineHeadSha ||
-    primary.changeDigest !== registered.baselineChangeDigest
+    primary.changeDigest !== registered.baselineChangeDigest ||
+    !provenCleanWorktree(primary)
   ) {
     return false;
   }
@@ -1622,7 +1662,10 @@ const bindAutomaticPrimaryBranchChange = (
 const automaticFinalizationCleanup = (
   leaseInput: LoopLease,
   inventoryInput: RepositoryInventory,
-  verification: LoopVerification
+  verification: LoopVerification,
+  // Checkouts that stay for a retry, such as the run author heads a missing
+  // outcome's retry with the run's request reads.
+  kept: ReadonlySet<string> = new Set()
 ): { cleanup: FinalizationCleanupResult; lease: LoopLease } => {
   const cleanup = emptyFinalizationCleanup();
   if (!(AUTOMATIC_CLEANUP_MODES.has(leaseInput.mode) && verification.ok)) {
@@ -1714,6 +1757,12 @@ const automaticFinalizationCleanup = (
     inventoryInput,
     targetRevision
   ).filter((candidate) => {
+    if (kept.has(candidate.path)) {
+      cleanup.notes.push(
+        `Kept ${candidate.path}: finalize reads its head to record the shipment outcome when given the run's --authoring-request.`
+      );
+      return false;
+    }
     const refusal = exactBranchRefusal(
       candidate.branch,
       `the removal disposition of ${candidate.path}`
@@ -1898,6 +1947,7 @@ const closeUnmutatedRun = (
     }
   );
   rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
+  removeIdentityBaselines(lease);
   return { receipt, receiptPath };
 };
 
@@ -1996,6 +2046,86 @@ const preservedSourceIssue = (
     : null;
 };
 
+// Why the instance record is missing or unreadable, and the only remedy:
+// evidence is never attached to an outcome recorded without it.
+const instanceEvidenceMissing = (detail: string): string =>
+  `independence-unproven: ${detail}, so the reviewers of its preserved-source overrides and handoffs cannot be shown to be other agent instances than the controller that recorded it and the authors. Nothing shows which controller session or instance recorded it, so the evidence cannot be attached afterwards: get a new review and approval, then record the outcome again.`;
+
+/**
+ * Why the agent-instance evidence of the recorded outcome's overrides and
+ * handoffs does not hold: the instance record for the exact outcome digest
+ * must exist and bind every override and handoff, and each reviewer must
+ * still be another agent instance than the recording controller and every
+ * author the run can see now. Instance evidence proves independence, not
+ * that preserved work is protected, so archival never requires it.
+ */
+const preservedSourceInstanceBlockers = (
+  lease: LoopLease,
+  evidence: PreservedSourceEvidence
+): string[] => {
+  const outcome = lease.shipmentOutcome;
+  const entries = preservedSourceEntries(evidence);
+  if (!outcome || entries.length === 0) {
+    return [];
+  }
+  let stored: StoredReceiptSidecar;
+  try {
+    stored = readStoredReceiptSidecar(
+      lease.commonGitDirectory,
+      PRESERVED_SOURCE_INSTANCES_DIRECTORY,
+      lease.runId,
+      outcome.receiptDigest
+    );
+  } catch (error) {
+    return [
+      instanceEvidenceMissing(
+        `the agent-instance record of ${lease.runId}'s outcome cannot be read (${error instanceof Error ? error.message : String(error)})`
+      ),
+    ];
+  }
+  if (!stored.present) {
+    return [
+      instanceEvidenceMissing(
+        `the shipment outcome of ${lease.runId} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it`
+      ),
+    ];
+  }
+  const bound = boundInstancesRecord(
+    stored.value,
+    lease.runId,
+    outcome.receiptDigest,
+    entries
+  );
+  if ("mismatch" in bound) {
+    return [
+      `independence-unproven: the agent-instance record of ${lease.runId} does not match the recorded outcome (${bound.mismatch}), and a recorded one never changes. Restore it, or record the outcome again after a new review and approval.`,
+    ];
+  }
+  const { controller } = bound.record;
+  const controllers = controllerParties(
+    controller.agentId,
+    controller.identity,
+    controller.boundSession
+  );
+  return entries.flatMap((source) => {
+    const unit = bound.record.units.find(
+      (item) => item.unitId === source.entry.unitId
+    );
+    const issue = preservedSourceInstanceIssue(
+      lease,
+      source,
+      unit?.reviewer.identity ?? null,
+      controllers,
+      "reviewerInstance on the unit"
+    );
+    return issue
+      ? [
+          `Manually approved preserved source ${source.entry.sourceWorktree} is not shown to be independently reviewed: ${issue}`,
+        ]
+      : [];
+  });
+};
+
 const shipmentOutcomeCompletionBlockers = (
   lease: LoopLease,
   inventory: RepositoryInventory,
@@ -2079,7 +2209,12 @@ const shipmentOutcomeCompletionBlockers = (
         ]
       : [];
   });
-  return [...targetBlockers, ...unitBlockers, ...sourceBlockers];
+  return [
+    ...targetBlockers,
+    ...unitBlockers,
+    ...sourceBlockers,
+    ...preservedSourceInstanceBlockers(lease, evidence),
+  ];
 };
 
 const repositoryCleanupBlockers = (
@@ -2113,7 +2248,7 @@ const repositoryCleanupBlockers = (
       `Restore primary checkout ${lease.primaryCheckout} to local target branch ${targetBranch} before ending the loop.`
     );
   }
-  if (primaryWorktree && primaryWorktree.changes.length > 0) {
+  if (primaryWorktree && !provenCleanWorktree(primaryWorktree)) {
     blockers.push(
       `Clean primary checkout ${lease.primaryCheckout} before ending the loop; preserve uncertain changes instead of discarding them.`
     );
@@ -2191,10 +2326,13 @@ const loopCompletionBlockers = (
         .join(", ")}`
     );
   }
+  // A worktree the listing leaves out is gone only when its directory is:
+  // a listing cut at an entry's end still reads as whole.
   const liveRunWorktrees = lease.worktrees.filter(
     (worktree) =>
       worktree.createdByRun &&
-      inventory.worktrees.some((current) => current.path === worktree.path)
+      (inventory.worktrees.some((current) => current.path === worktree.path) ||
+        existsSync(worktree.path))
   );
   if (!scopedCompletion && liveRunWorktrees.length > 0) {
     blockers.push(
@@ -2306,8 +2444,25 @@ export interface LoopFinalizationReceipt {
   heldUnits?: LoopFinalizationHeldUnit[];
   kind: "loop-finalization";
   leaseDigest: string;
+  /**
+   * The one step that comes next when something still blocks, in plain
+   * words with its command; absent when the run closed.
+   */
+  nextStep?: FinalizationNextStep;
+  /**
+   * What finalization did about a missing shipment outcome: recorded the
+   * one Git proves, or left it for the agent and why. Absent when no
+   * outcome was owed or one was already recorded.
+   */
+  outcomeRecording?: FinalizationOutcomeRecording;
   preservedWorktrees: string[];
   reason: string;
+  /**
+   * The release install, when the repository's policy names `skill` or the
+   * run recorded one (see release-install.ts). In a `skill` repository,
+   * `deliveryStatus` is `verified` only when its status is `verified`.
+   */
+  releaseInstall?: ReleaseInstallDelivery;
   /**
    * Preserved provider branches the evidence says are finished, when a
    * remote-branch reconciliation receipt was recorded, and branches deleted
@@ -2453,6 +2608,37 @@ const hasVerifiedDelivery = (
   if (allUnitsHeld(lease, holds)) {
     return false;
   }
+  // A checkout this run prepared for an author that still has any change
+  // holds work the target lacks, so the run has not finished delivering,
+  // whatever the outcome shows. Each must be proven clean, or gone: its
+  // directory removed, since a listing cut at an entry's end leaves a live
+  // checkout out. A scoped unit's source is judged as that unit's below,
+  // where a held or user-preserved source may stay dirty.
+  const sources = new Set(scope.plan.units.map((unit) => unit.sourceWorktree));
+  if (
+    lease.worktrees.some((registered) => {
+      if (
+        !(
+          registered.role === "author" &&
+          registered.createdByRun &&
+          !sources.has(registered.path)
+        )
+      ) {
+        return false;
+      }
+      const worktree = inventory.worktrees.find(
+        (item) => item.path === registered.path
+      );
+      return worktree ? !holdsNoWork(worktree) : existsSync(registered.path);
+    })
+  ) {
+    return false;
+  }
+  // Unrelated work may stay in the primary only while it is proven clean
+  // or unchanged from its baseline, apart from any status listing.
+  if (unprovenPrimaryReason(lease, inventory)) {
+    return false;
+  }
   const held = heldUnitIds(holds);
   return scope.plan.units.every((unit) => {
     if (held.has(unit.id)) {
@@ -2476,18 +2662,26 @@ const hasVerifiedDelivery = (
       source.changes.length === 0 &&
       source.headSha &&
       targetContainmentAudit(lease.primaryCheckout, target, source.headSha)
-        .method
+        .method &&
+      holdsNoWork(source)
     ) {
       return true;
     }
     // A user-approved preserved source stays dirty in its owner's claimed
     // checkout; it counts only while its override or handoff still holds
-    // exactly. The completion blockers above already proved the sidecars
+    // exactly, which its digest shows only once it is proven unchanged from
+    // its baseline, which those require to be its opening state, apart from
+    // its status. The completion blockers above already proved the sidecars
     // readable.
     const evidence = storedPreservedSources(lease);
     const recorded = outcome.units.find((item) => item.unitId === unit.id);
+    const registered = lease.worktrees.find(
+      (worktree) => worktree.path === source.path
+    );
     return Boolean(
       recorded &&
+        provenUnchangedFrom(lease, source, registered?.baselineChangeDigest)
+          .proven &&
         [...evidence.overrides, ...evidence.handoffs].some(
           (item) => item.unitId === unit.id
         ) &&
@@ -2495,6 +2689,83 @@ const hasVerifiedDelivery = (
           null
     );
   });
+};
+
+/**
+ * Why the primary checkout keeps a delivery from counting as verified, as a
+ * clause that ends with the next step, or null when it is absent, proven
+ * clean, or proven unchanged from its baseline with every dirty path
+ * delivered, preserved or excluded.
+ */
+const unprovenPrimaryReason = (
+  lease: LoopLease,
+  inventory: RepositoryInventory
+): string | null => {
+  const primary = inventory.worktrees.find((worktree) => worktree.isPrimary);
+  if (
+    !primary ||
+    provenCleanWorktree(primary) ||
+    preservesUnchangedPrimary(lease, inventory)
+  ) {
+    return null;
+  }
+  let reason: UnchangedProofFailure = "baseline";
+  if (primary.changes.length > 0) {
+    const proof = provenUnchangedFrom(
+      lease,
+      primary,
+      primaryBaselineDigest(lease, primary)
+    );
+    reason = proof.proven ? reason : proof.reason;
+  } else if (indexHidesChange(primary.path)) {
+    reason = "index";
+  }
+  return UNPROVEN_PRIMARY[reason](primary.path);
+};
+
+// Why the primary checkout is not proven clean or unchanged, by proof
+// failure, each ending with the next step.
+const UNPROVEN_PRIMARY: Record<
+  UnchangedProofFailure,
+  (path: string) => string
+> = {
+  baseline: (path) =>
+    `the primary checkout ${path} has changes not proven unchanged from the run's baseline and delivered, preserved or excluded; classify every change in it, then finalize again`,
+  incomparable: (path) =>
+    `the primary checkout ${path} holds a change whose identity cannot be compared, such as a directory, special or unreadable file, or skip-worktree or assume-unchanged entry; ship or move it out, then finalize again`,
+  index: (path) =>
+    `the primary checkout ${path} is not proven to hide no change from Git's status: a file marked assume-unchanged or skip-worktree, which status looks away from, is not proven to match its index entry (\`git ls-files -v\` tags such files in lowercase or S), or the index cannot be read whole, such as a split index; clear each mark, one per command, with \`git update-index --no-assume-unchanged <path>\` and \`git update-index --no-skip-worktree <path>\`, and classify any change that shows, or turn the split index off, then finalize again`,
+  listing: (path) =>
+    `the primary checkout ${path} is not proven to hold only what its status listed: Git found another change, or a listed path changed, so the listing may have been cut short; classify every change in it, then finalize again`,
+  unrecorded: (path) =>
+    `the primary checkout ${path} has changes whose baseline this run recorded without identity evidence, as runs an older Simple Changes started do, so they are never proven unchanged; ship or move them out, then finalize again`,
+};
+
+// The change digest the primary's baseline records: an approved override of
+// its exact current state, or its registration's.
+const primaryBaselineDigest = (
+  lease: LoopLease,
+  primary: WorktreeInventory
+): string | undefined =>
+  matchingOverride(lease, primary)?.changeDigest ??
+  lease.worktrees.find((worktree) => worktree.path === lease.primaryCheckout)
+    ?.baselineChangeDigest;
+
+// The blocker for a delivered outcome that is not verified, with the
+// primary checkout's reason when it is what keeps delivery open.
+const deliveryUnverifiedBlocker = (
+  lease: LoopLease,
+  inventory: RepositoryInventory
+): string => {
+  let reason: string | null = null;
+  try {
+    reason = unprovenPrimaryReason(lease, inventory);
+  } catch {
+    // The ordinary blockers report unresolved target evidence.
+  }
+  return reason
+    ? `${DELIVERY_UNVERIFIED_BLOCKER} ${reason[0]?.toUpperCase()}${reason.slice(1)}.`
+    : DELIVERY_UNVERIFIED_BLOCKER;
 };
 
 /**
@@ -2515,6 +2786,19 @@ const preservesUnchangedPrimary = (
   // The proof compares branches by name, which a branch that is not exact
   // cannot prove.
   if (!(primary && registered && scope) || isLossyName(primary.branch)) {
+    return false;
+  }
+  // A status lost on its way, or cut at an entry's end, can still match the
+  // baseline's digest, and the digest cannot tell some changes apart, such
+  // as a retargeted dangling link or a mode change, so it counts only once
+  // the checkout is proven clean, or proven unchanged from its baseline by
+  // the identity evidence the run recorded when it set that baseline.
+  const baselineDigest = primaryBaselineDigest(lease, primary);
+  if (
+    !(primary.changes.length === 0
+      ? provenCleanWorktree(primary)
+      : provenUnchangedFrom(lease, primary, baselineDigest).proven)
+  ) {
     return false;
   }
   // A held unit's primary paths are excluded, never delivered.
@@ -2540,9 +2824,7 @@ const preservesUnchangedPrimary = (
   const target = currentTargetRevision(lease);
   return primaryDeliveryProof({
     baselineBranch: registered.branch,
-    baselineDigest:
-      matchingOverride(lease, primary)?.changeDigest ??
-      registered.baselineChangeDigest,
+    baselineDigest: baselineDigest ?? registered.baselineChangeDigest,
     baselineHead: registered.baselineHeadSha,
     branch: primary.branch,
     changes: primary.changes,
@@ -2604,7 +2886,9 @@ const allHeldCompletion = (
   }
   const primary = inventory.worktrees.find((worktree) => worktree.isPrimary);
   return (
-    !primary?.changes.length || preservesUnchangedPrimary(lease, inventory)
+    !primary ||
+    provenCleanWorktree(primary) ||
+    preservesUnchangedPrimary(lease, inventory)
   );
 };
 
@@ -2647,12 +2931,55 @@ const shipmentFinalizationVerification = (
   return { ...verification, ok: violations.length === 0, violations };
 };
 
+// What finalization did about a missing outcome, and the one step that comes
+// next for a run that stays open, as receipt fields. The target branch and
+// revision fill the step's command as far as they resolve.
+const followUpFields = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  verification: LoopVerification,
+  blockers: readonly string[],
+  cleanup: FinalizationCleanupResult,
+  outcomeRecording: FinalizationOutcomeRecording | null
+): Pick<LoopFinalizationReceipt, "nextStep" | "outcomeRecording"> => {
+  let targets: { targetBranch: string | null; targetRevision: string | null };
+  try {
+    targets = {
+      targetBranch: targetBranchForRef(lease.primaryCheckout, lease.targetRef),
+      targetRevision: currentTargetRevision(lease),
+    };
+  } catch {
+    targets = { targetBranch: null, targetRevision: null };
+  }
+  const nextStep = finalizationNextStep(lease, blockers, {
+    cleanupErrors: cleanup.errors,
+    outcomeKeptForRetry:
+      outcomeRecording?.status === "not-recorded"
+        ? (outcomeRecording.keptForRetry ?? [])
+        : [],
+    outcomeReasons:
+      outcomeRecording?.status === "not-recorded"
+        ? outcomeRecording.reasons
+        : [],
+    primaryBranch:
+      inventory.worktrees.find((worktree) => worktree.isPrimary)?.branch ??
+      null,
+    ...targets,
+    verification,
+  });
+  return {
+    ...(nextStep ? { nextStep } : {}),
+    ...(outcomeRecording ? { outcomeRecording } : {}),
+  };
+};
+
 const finalizationDecision = (
   lease: LoopLease,
   finalInventory: RepositoryInventory,
   cleanup: FinalizationCleanupResult,
   reason: string,
-  awaitingUser: string[] | null = null
+  awaitingUser: string[] | null = null,
+  outcomeRecording: FinalizationOutcomeRecording | null = null
 ): {
   blockers: string[];
   verification: LoopVerification;
@@ -2665,9 +2992,6 @@ const finalizationDecision = (
   } catch {
     // The ordinary blockers below report unresolved target evidence.
   }
-  const primary = finalInventory.worktrees.find(
-    (worktree) => worktree.isPrimary
-  );
   let heldOnly = false;
   if (!verifiedDelivery) {
     try {
@@ -2677,12 +3001,9 @@ const finalizationDecision = (
     }
   }
   // A run that held every unit closes like a scoped delivery, with its held
-  // work preserved in place, but never reports verified delivery.
-  const scopedCompletion =
-    heldOnly ||
-    (verifiedDelivery &&
-      (!primary?.changes.length ||
-        preservesUnchangedPrimary(lease, finalInventory)));
+  // work preserved in place, but never reports verified delivery. Verified
+  // delivery already proves any primary clean or unchanged.
+  const scopedCompletion = heldOnly || verifiedDelivery;
   const verification = shipmentFinalizationVerification(
     lease,
     finalInventory,
@@ -2702,9 +3023,7 @@ const finalizationDecision = (
     ) &&
     !verifiedDelivery
   ) {
-    blockers.push(
-      "Reconcile delivered source worktrees and the exact current target before finalization; unaccounted source changes must remain open."
-    );
+    blockers.push(deliveryUnverifiedBlocker(lease, finalInventory));
   }
   if (awaitingUser) {
     blockers.push(
@@ -2738,21 +3057,36 @@ const finalizationDecision = (
     (remoteBranches.remoteBranches?.deletedExternally?.length ?? 0) > 0 ||
     (remoteBranches.remoteBranches?.errors.length ?? 0) > 0;
   const now = new Date().toISOString();
+  // Skill repositories: delivery is verified only with the release install.
+  const releaseInstall = releaseInstallDelivery(
+    lease,
+    finalInventory.policy,
+    verifiedDelivery
+  );
   const receipt: LoopFinalizationReceipt = {
     ...lifecycle,
     ...(awaitingUser ? { awaitingUser } : {}),
     blockers,
     cleanup,
     cleanupStatus: cleanupPending ? "pending" : "complete",
-    deliveryStatus: verifiedDelivery ? "verified" : "unverified",
+    deliveryStatus: releaseInstall.deliveryStatus,
     finalizedAt: now,
     ...heldUnitsField(lease, finalInventory),
     kind: "loop-finalization",
     leaseDigest: loopManifestDigest(lease),
+    ...followUpFields(
+      lease,
+      finalInventory,
+      verification,
+      blockers,
+      cleanup,
+      outcomeRecording
+    ),
     preservedWorktrees: finalInventory.worktrees
       .map((worktree) => worktree.path)
       .sort((left, right) => left.localeCompare(right)),
     reason,
+    ...releaseInstall.field,
     ...remoteBranches,
     ...reviewAttemptsField(lease),
     runId: lease.runId,
@@ -2794,7 +3128,7 @@ const releaseDeliveredSourceClaims = (
       source &&
       source.branch === claim.branch &&
       !isLossyName(source.branch) &&
-      source.changes.length === 0
+      holdsNoWork(source)
     ) {
       releaseClaimUnderLock(
         lease.commonGitDirectory,
@@ -2914,15 +3248,41 @@ const finalizeOwnedLoop = (
   openingLease: LoopLease,
   inventory: RepositoryInventory,
   reason: string,
-  awaitingUser: string[] | null
+  awaitingUser: string[] | null,
+  authoringRequest: AuthoringSidecar | undefined
 ): LoopFinalizationResult => {
   let lease = reconcileAbsentRetainedWorktrees(openingLease, inventory);
   lease = reconcilePrimarySynchronization(lease, inventory);
   const openingVerification = verificationAgainst(lease, inventory);
+  // Record the outcome Git proves before cleanup, as the agent would have,
+  // so cleanup and the decision below judge the run with it.
+  const proven = recordProvenShipmentOutcome(repositoryPath, lease, inventory, {
+    authoringRequest,
+    awaitingUser: awaitingUser !== null,
+    deliveryVerified: (candidate) => hasVerifiedDelivery(candidate, inventory),
+    primaryIssue: (candidate) => unprovenPrimaryReason(candidate, inventory),
+    verificationOk: (candidate) =>
+      shipmentFinalizationVerification(
+        candidate,
+        inventory,
+        openingVerification,
+        true
+      ).ok,
+  });
+  ({ lease } = proven);
   const automaticCleanup =
     lease.shipmentScopeRequired && !lease.shipmentScope
       ? { cleanup: emptyFinalizationCleanup(), lease }
-      : automaticFinalizationCleanup(lease, inventory, openingVerification);
+      : automaticFinalizationCleanup(
+          lease,
+          inventory,
+          openingVerification,
+          new Set(
+            proven.recording?.status === "not-recorded"
+              ? proven.recording.keptForRetry
+              : []
+          )
+        );
   ({ lease } = automaticCleanup);
   const finalInventory = captureInventory(repositoryPath);
   const { blockers, verification, receipt } = finalizationDecision(
@@ -2930,10 +3290,11 @@ const finalizeOwnedLoop = (
     finalInventory,
     automaticCleanup.cleanup,
     reason,
-    awaitingUser
+    awaitingUser,
+    proven.recording
   );
   const now = receipt.finalizedAt;
-  if (blockers.length === 0 && receipt.deliveryStatus === "verified") {
+  if (blockers.length === 0 && targetDeliveryVerified(receipt)) {
     releaseDeliveredSourceClaims(
       lease,
       finalInventory,
@@ -2947,6 +3308,7 @@ const finalizeOwnedLoop = (
   writeImmutableRecoveryEvent(receiptPath, { lease, receipt });
   if (blockers.length === 0) {
     rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
+    removeIdentityBaselines(lease);
     forgetLeaseSession(lease);
     removeControllerBinding(lease);
     return {
@@ -3008,6 +3370,12 @@ const relinquishAfterFinalizationError = (
 
 export interface LoopFinalizationOptions {
   /**
+   * The run's `--authoring-request`: a missing outcome's review evidence is
+   * revalidated under it exactly as `loop start --mode resume` revalidates
+   * it. It is never persisted.
+   */
+  authoringRequest?: AuthoringSidecar;
+  /**
    * Decisions the controller is about to ask the user for. The run pauses:
    * it relinquishes even when nothing else blocks closure, records the
    * questions, and resumes with `loop start --mode resume` after the answer.
@@ -3052,7 +3420,8 @@ const finalizeRun = (
   lease: LoopLease,
   inventory: RepositoryInventory,
   reason: string,
-  awaitingUser: string[] | null
+  awaitingUser: string[] | null,
+  authoringRequest: AuthoringSidecar | undefined
 ): LoopFinalizationResult => {
   const untouched = finalizeUnmutatedRun(
     lease,
@@ -3069,7 +3438,8 @@ const finalizeRun = (
       lease,
       inventory,
       reason,
-      awaitingUser
+      awaitingUser,
+      authoringRequest
     );
   } catch (error) {
     return relinquishAfterFinalizationError(lease, error, awaitingUser);
@@ -3143,7 +3513,8 @@ export const finalizeLoop = (
             lease,
             inventory,
             reason,
-            awaitingUser
+            awaitingUser,
+            options.authoringRequest
           );
           if (result.outcome !== "relinquished") {
             options.onClosed?.();
@@ -3218,6 +3589,7 @@ export const endLoop = (
           throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe);
         }
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
+        removeIdentityBaselines(lease);
         onClosed?.();
         return verification;
       }

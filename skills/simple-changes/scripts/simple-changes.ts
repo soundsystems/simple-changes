@@ -25,6 +25,7 @@ import {
   authoringPaths,
   changelogsHarnessPrefill,
   detectHarnesses,
+  type HarnessDefinition,
   loadHarnessDefinitions,
   parseAuthoringAnswer,
   parseAuthoringRequest,
@@ -35,6 +36,7 @@ import {
 } from "./lib/authoring.ts";
 import {
   type AuthoringOnboardingContext,
+  authoringCapDecisionNoticeQuestion,
   authoringReviewNoticeQuestion,
 } from "./lib/authoring-onboarding.ts";
 import { auditBranchReplacements } from "./lib/branch-audit.ts";
@@ -153,7 +155,7 @@ import {
   type PolicyRequestReport,
   parsePolicyRequest,
   resolvePersonalPolicyPath,
-  withSavedExecGuard,
+  withSavedUnaskedSettings,
   writeGuidanceAcknowledgement,
   writePolicyFile,
   writeRepositoryPolicyTrustReceipt,
@@ -173,6 +175,7 @@ import {
   readyWorkStatus,
   recordReadyWork,
 } from "./lib/ready-work.ts";
+import { parseReviewerInstanceOption } from "./lib/receipt-instances.ts";
 import { redactSecrets } from "./lib/redact.ts";
 import {
   checkReleaseConsistency,
@@ -191,6 +194,11 @@ import {
   releaseNotesPointer,
   renderReleaseNotesPointer,
 } from "./lib/release-history.ts";
+import {
+  type ReleaseInstallDelivery,
+  type ReleaseInstallResult,
+  recordReleaseInstall,
+} from "./lib/release-install.ts";
 import type { ReleaseNotes } from "./lib/release-notes.ts";
 import { extractReleaseNotes } from "./lib/release-notes.ts";
 import { runReleaseTag } from "./lib/release-tag.ts";
@@ -223,8 +231,11 @@ import {
   identityReasonHint,
   primaryCheckoutOf,
   type RecordAuthorsResult,
+  type RecordCapDecisionResult,
   type RecordReviewResult,
   type ReviewLedgerResumeState,
+  type RuntimeIdentity,
+  recordCapDecision,
   recordProposalAuthors,
   recordReviewAttempt,
   resolveReviewer,
@@ -432,7 +443,9 @@ Usage:
     [--output FILE] [--json] [--repo PATH]
   simple-changes loop record-outcome --run-id ID --agent-id ID
     --receipt SHIPMENT_OUTCOME_FILE
-    [--approved-by USER --approval-reference REFERENCE]
+    [--approved-by USER --approval-reference REFERENCE
+     [--instance ID] [--agent MODEL_ID]
+     [--harness ID | --identity-receipt JSON|@FILE]]
     [--wait-lock [--timeout-ms N]] [--json] [--repo PATH]
   simple-changes loop hold-unit --run-id ID --agent-id ID --unit UNIT_ID
     --reason TEXT --readiness-evidence "UNIT_ID: TEXT" [...]
@@ -471,7 +484,8 @@ Usage:
   simple-changes loop end --run-id ID --agent-id ID [--reason TEXT]
     [--json] [--repo PATH]
   simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT
-    [--awaiting-user TEXT ...] [--json] [--repo PATH]
+    [--awaiting-user TEXT ...] [--authoring-request JSON|@FILE] [--json]
+    [--repo PATH]
   simple-changes loop turn-check [--hook] [--harness ID] [--json]
   simple-changes harness stop-hook [--harness claude-code|codex] [--write]
     [--json]
@@ -502,7 +516,9 @@ Usage:
     [--json] [--repo PATH]
   simple-changes worktree refresh-index [--json] [--repo PATH]
   simple-changes worktree cleanup --agent-id ID --approved-by ID --reason TEXT
-    [--target REF] [--lineage-receipt FILE [--max-archive-bytes N]]
+    [--target REF] [--lineage-receipt FILE --reviewer-instance JSON|@FILE
+     [--max-archive-bytes N] [--instance ID] [--agent MODEL_ID]
+     [--harness ID | --identity-receipt JSON|@FILE]]
     [--json] [--repo PATH]
   simple-changes worktree archives [--json] [--repo PATH]
   simple-changes worktree restore-archive --archive ID [--extract-to DIR]
@@ -524,7 +540,9 @@ Usage:
   simple-changes hold publish --agent-id ID --hold-id ID [--remote NAME]
     [--json] [--repo PATH]
   simple-changes prune --approved-by ID --reason TEXT [--target REF]
-    [--agent-id ID --lineage-receipt FILE [--max-archive-bytes N]]
+    [--agent-id ID --lineage-receipt FILE --reviewer-instance JSON|@FILE
+     [--max-archive-bytes N] [--instance ID] [--agent MODEL_ID]
+     [--harness ID | --identity-receipt JSON|@FILE]]
     [--dry-run] [--json] [--repo PATH]
   simple-changes prepare-agent --run-id ID --agent-id ID --purpose SLUG
     [--unit ID] [--json] [--repo PATH]
@@ -547,6 +565,9 @@ Usage:
     --receipt FILE [--prior-receipt FILE] --production ask|allow|deny
     [--production-authorized] [--already-live] [--tag-automation-authorized]
     [--dry-run] [--json] [--repo PATH]
+  simple-changes release-install --run-id ID --agent-id ID --tag NAME
+    --skill-path PATH --install DIR --approved-by WHO --smoke JSON_ARGV
+    [--fork-discovery FILE] [--json] [--repo PATH]
   simple-changes proposal-signatures --agent NAME --role authored|reviewed|merged
     [--base REF --head REF] [--changelog-receipt FILE] [--json] [--repo PATH]
   simple-changes proposal audit --file FILE [--template FILE] [--json]
@@ -557,6 +578,11 @@ Usage:
   simple-changes proposal record-review --proposal ID --head SHA
     --attempt-id UUID --receipt ATTEMPT_FILE [--authoring-request JSON|@FILE]
     [--wait-lock [--timeout-ms N]] [--json] [--repo PATH]
+  simple-changes proposal record-decision --proposal ID --head SHA
+    --decision-id UUID --receipt DECISION_FILE [--instance ID] [--agent MODEL_ID]
+    [--harness ID | --identity-receipt JSON|@FILE]
+    [--authoring-request JSON|@FILE] [--wait-lock [--timeout-ms N]]
+    [--json] [--repo PATH]
   simple-changes proposal waive-coverage --proposal ID --head SHA
     --authors-digest SHA256 --receipt WAIVER_FILE
     [--wait-lock [--timeout-ms N]] [--json] [--repo PATH]
@@ -590,8 +616,16 @@ runs in. When the environment names sessions of two harnesses, as when one
 harness starts another, a command that records or checks the executing
 session (author attest, proposal record-authors, worktree claim commands,
 every loop start, resume and takeover, workdir inside a run, a direct loop
-turn-check) refuses without one. A receipt must agree with the session the
-environment reports and with --harness, --session, --agent and --instance.
+turn-check, prune and worktree cleanup with --lineage-receipt, loop
+record-outcome with a preserved-source override or handoff) refuses without
+one. A receipt must agree with the session the environment reports and with
+--harness, --session, --agent and --instance.
+
+--reviewer-instance JSON|@FILE relays the identity a lineage receipt's
+reviewer reported, in the review ledger's shape ({"agent", "harness",
+"instance", "session"}, null where not reported); an override or handoff unit
+carries it as reviewerInstance. The reviewer must be another agent instance
+than the controller and every author, or the command refuses.
 `;
 
 const WHOLE_NUMBER_PATTERN = /^[0-9]+$/u;
@@ -671,6 +705,8 @@ interface CliOptions {
   completeIdentity: boolean;
   concurrentWork?: RepoPolicy["concurrentWork"];
   contribution?: "implementation";
+  // proposal record-decision --decision-id: the round-cap decision's UUID.
+  decisionId?: string;
   decisionsPath?: string;
   defaultFinish?: "open-change-request" | "integrate" | "ship";
   detached: boolean;
@@ -739,6 +775,13 @@ interface CliOptions {
   reason?: string;
   receiptPath?: string;
   releaseClaim: boolean;
+  // release-install: the tag, packaged skill path, install, smoke argv, and
+  // the `update-local-forks discover --json` output.
+  releaseForkDiscoveryPath?: string;
+  releaseInstallPath?: string;
+  releaseSkillPath?: string;
+  releaseSmoke?: string;
+  releaseTag?: string;
   releaseVersion?: string;
   remoteName?: string;
   replays?: string[];
@@ -746,6 +789,8 @@ interface CliOptions {
   repoProvided: boolean;
   requestAction?: "request-pause" | "request-detach" | "notify-resume";
   requestPath?: string;
+  // --reviewer-instance: the identity a lineage reviewer reported.
+  reviewerInstance?: RuntimeIdentity;
   reviewLoopRule?: "add" | "leave";
   roots: string[];
   runId?: string;
@@ -810,12 +855,14 @@ const VALUED_OPTIONS = new Set([
   "--file",
   "--finish",
   "--for",
+  "--fork-discovery",
   "--handoff",
   "--harness",
   "--guidance-decision",
   "--git-push-authorization",
   "--hold-id",
   "--hold-scope",
+  "--install",
   "--instruction-file",
   "--instruction-pointer",
   "--scratch-file-rule",
@@ -854,8 +901,11 @@ const VALUED_OPTIONS = new Set([
   "--settle-ms",
   "--severity",
   "--skill-dir",
+  "--skill-path",
+  "--smoke",
   "--status-digest",
   "--state",
+  "--tag",
   "--target",
   "--template",
   "--ui-versioning",
@@ -865,6 +915,7 @@ const VALUED_OPTIONS = new Set([
   "--worktree",
   // Review ledger: author attest and the proposal ledger subcommands.
   "--attempt-id",
+  "--decision-id",
   "--authors-digest",
   "--commit",
   "--contribution",
@@ -872,6 +923,7 @@ const VALUED_OPTIONS = new Set([
   "--instance",
   "--leave-uncovered",
   "--lineage-receipt",
+  "--reviewer-instance",
   "--max-archive-bytes",
   "--older-than",
   "--archive",
@@ -1285,8 +1337,10 @@ const applyLoopValuedOption = (
     "--deltas": "forkDeltas",
     "--destination": "forkDestination",
     "--file": "filePath",
+    "--fork-discovery": "releaseForkDiscoveryPath",
     "--head": "headRef",
     "--hold-id": "holdId",
+    "--install": "releaseInstallPath",
     "--manifest-digest": "manifestDigest",
     "--name": "forkName",
     "--observation-digest": "observationDigest",
@@ -1306,8 +1360,11 @@ const applyLoopValuedOption = (
     "--request": "requestPath",
     "--run-id": "runId",
     "--skill-dir": "skillDirectory",
+    "--skill-path": "releaseSkillPath",
+    "--smoke": "releaseSmoke",
     "--state": "statePath",
     "--status-digest": "statusDigest",
+    "--tag": "releaseTag",
     "--template": "templatePath",
     "--unit": "unitId",
     "--until-merged": "untilMerged",
@@ -1425,6 +1482,7 @@ const applyHoldValuedOption = (
 const LEDGER_TEXT_OPTIONS: Record<string, keyof CliOptions> = {
   "--attempt-id": "attemptId",
   "--authors-digest": "authorsDigest",
+  "--decision-id": "decisionId",
   "--instance": "instanceId",
   "--proposal": "proposalId",
   "--session": "sessionId",
@@ -1454,6 +1512,10 @@ const applyLedgerValuedOption = (
   }
   if (option === "--identity-receipt") {
     options.identityReceipt = parseIdentityReceipt(value);
+    return true;
+  }
+  if (option === "--reviewer-instance") {
+    options.reviewerInstance = parseReviewerInstanceOption(value);
     return true;
   }
   if (option === "--replays") {
@@ -2277,7 +2339,7 @@ const shellQuoted = (value: string): string =>
 
 const renderRunOnlyRequest = (request: RunOnlyRequest | null): string =>
   request
-    ? `\nNothing was saved. Pass this to every later initialize and loop start in this run:\n--policy-request ${shellQuoted(request.policyRequest)}\n${request.authoringRequest ? `Pass this to every later initialize, proposal record-review, and loop start --mode resume in this run:\n--authoring-request ${shellQuoted(request.authoringRequest)}\n` : ""}`
+    ? `\nNothing was saved. Pass this to every later initialize and loop start in this run:\n--policy-request ${shellQuoted(request.policyRequest)}\n${request.authoringRequest ? `Pass this to every later initialize, proposal record-review, loop start --mode resume, and loop finalize in this run:\n--authoring-request ${shellQuoted(request.authoringRequest)}\n` : ""}`
     : "";
 
 interface SetupRun {
@@ -2351,10 +2413,11 @@ const performSetup = async (options: CliOptions): Promise<SetupRun> => {
     );
     const path = setupPolicyPath(selection.scope, context.primaryCheckout);
     const written = selection.confirmed && path !== null;
-    // Setup never asks about `execGuard`; rewriting a policy keeps its guard.
+    // Setup never asks about `execGuard` or `repositoryKind`; rewriting a
+    // policy keeps them.
     const policy =
       written && path
-        ? withSavedExecGuard(path, selection.policy)
+        ? withSavedUnaskedSettings(path, selection.policy)
         : selection.policy;
     // The authoring answer is saved beside the policy for the same scope;
     // run-only setup asked but writes nothing.
@@ -2696,6 +2759,30 @@ const describeReviewer = (
   return `Reviewer (${reviewer.mode}${reviewer.adversarial ? ", different author model or agent required" : ""}): ${reviewer.status}, ${target}${reason}${hint ? `\n${hint}` : ""}`;
 };
 
+// Who decides at the round cap, and the decisions recorded for the proposal.
+const describeCapDecision = (status: InitializationStatus): string => {
+  const reviewer = status.reviewer as NonNullable<
+    InitializationStatus["reviewer"]
+  >;
+  const decider = reviewer.capDecider;
+  const setting = decider
+    ? `decide, by ${decider.model} in ${decider.harness} at ${decider.effort} (${decider.origin}${decider.status === "unresolved" ? ", unresolved" : ""})`
+    : "ask the user";
+  // Only the latest round's decision, while the gate passes it, applies;
+  // every other recorded one is history.
+  const current = reviewer.currentCapDecision;
+  const decisions = reviewer.capDecisions.map((decision) => {
+    let verdict = "";
+    if (current?.decisionId === decision.decisionId) {
+      verdict = current.valid
+        ? " (applies now)"
+        : ` (history, not carried out: ${current.reason})`;
+    }
+    return `\nRound-cap decision ${decision.decisionId}: ${decision.outcome} (${decision.clause}) by ${decision.decider.agent} in ${decision.decider.harness}, at ${decision.headRevision}: ${decision.reason}${verdict}`;
+  });
+  return `Round cap: ${setting}.${decisions.join("")}`;
+};
+
 // The authoring preference state: pending questions, a sidecar to repair, and
 // the resolved reviewer the pre-ship brief names.
 const appendAuthoring = (
@@ -2718,20 +2805,24 @@ const appendAuthoring = (
       );
     }
   }
-  const review = status.authoringReviewQuestion;
-  if (review) {
-    lines.push(
-      "",
-      review.question,
-      ...review.choices.map(
-        (choice) =>
-          `- ${choice.label}${choice.recommended && !choice.label.includes("Recommended") ? " (Recommended)" : ""}: ${choice.description}`
-      ),
-      "Record the answer with `simple-changes setup --authoring` (references/onboarding.md)."
-    );
+  for (const review of [
+    status.authoringReviewQuestion,
+    status.authoringCapDecisionQuestion,
+  ]) {
+    if (review) {
+      lines.push(
+        "",
+        review.question,
+        ...review.choices.map(
+          (choice) =>
+            `- ${choice.label}${choice.recommended && !choice.label.includes("Recommended") ? " (Recommended)" : ""}: ${choice.description}`
+        ),
+        "Record the answer with `simple-changes setup --authoring` (references/onboarding.md)."
+      );
+    }
   }
   if (status.reviewer) {
-    lines.push(describeReviewer(status.reviewer));
+    lines.push(describeReviewer(status.reviewer), describeCapDecision(status));
     if (status.reviewer.loop?.message) {
       lines.push(`Review loop: ${status.reviewer.loop.message}`);
     }
@@ -2798,6 +2889,7 @@ const renderInitialization = (status: InitializationStatus): string => {
     `Policy: ${status.policySource}`,
     `Policy trust: ${status.policyTrust}`,
     `Production deploy: ${status.productionDeploy}`,
+    `Repository kind: ${status.repositoryKind ?? "not set (inferred)"}`,
     `Changelog coordination: ${
       status.changelogCoordination.relevant ? "relevant" : "not detected"
     }`,
@@ -2955,6 +3047,7 @@ const initializationAuthoring = (
   fields: Pick<
     InitializationStatus,
     | "authoring"
+    | "authoringCapDecisionQuestion"
     | "authoringErrors"
     | "authoringFiles"
     | "authoringQuestion"
@@ -2988,9 +3081,31 @@ const initializationAuthoring = (
       // A broken harness data file leaves the notice without the question.
     }
   }
+  if (resolution.capDecisionQuestionPending) {
+    let definitions: HarnessDefinition[] = [];
+    try {
+      definitions = loadHarnessDefinitions();
+    } catch {
+      // A broken harness data file shows ids instead of display names.
+    }
+    questions["authoring-cap-decision"] = authoringCapDecisionNoticeQuestion({
+      authorHarness: resolution.runningHarness,
+      definitions,
+      recordedHarnesses: [
+        ...[
+          resolution.authoringFiles.repository,
+          resolution.authoringFiles.personal,
+        ].flatMap((file) => Object.keys(file.value?.harnesses ?? {})),
+        ...(resolution.runningHarness ? [resolution.runningHarness] : []),
+      ],
+    });
+  }
   return {
     fields: {
       authoring: { effective: resolution.effective, source: resolution.source },
+      // Asked once in each write-capable run while a sidecar keeps a round
+      // cap and records no capDecision; until then the setting is `ask`.
+      authoringCapDecisionQuestion: questions["authoring-cap-decision"] ?? null,
       authoringErrors: resolution.harnessDataError
         ? [resolution.harnessDataError]
         : [],
@@ -3517,6 +3632,61 @@ const runReleaseTagCommand = async (options: CliOptions): Promise<number> => {
   return receipt.status === "blocked" ? EXIT_CODES.unsafe : EXIT_CODES.success;
 };
 
+const parseSmokeArgv = (text: string): string[] => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    parsed = null;
+  }
+  if (
+    !(Array.isArray(parsed) && parsed.every((part) => typeof part === "string"))
+  ) {
+    throw new SimpleChangesError(
+      '--smoke must be a JSON array of strings, never a shell string, such as \'["bun","scripts/simple-changes.ts","skill","check"]\'.',
+      EXIT_CODES.usage
+    );
+  }
+  return parsed;
+};
+
+const renderReleaseInstall = (result: ReleaseInstallResult): string => {
+  const { receipt } = result;
+  const forks = receipt.forkSyncs;
+  return [
+    `Release install recorded: ${receipt.tag.name} (${receipt.tag.commit})`,
+    `Installed copy: ${receipt.install.path} (${receipt.install.files} files, byte for byte ${receipt.skill.path})`,
+    `Smoke command passed: ${JSON.stringify(receipt.smoke.command)}`,
+    `Approved by: ${receipt.approvedBy}`,
+    `Fork syncs: ${forks.status}${forks.pending.length > 0 ? `, ${forks.pending.length} pending` : ""}`,
+    ...forks.pending.map((fork) => `  ${fork.path} pinned ${fork.pin}`),
+    `Receipt: ${result.receiptPath}`,
+    "",
+  ].join("\n");
+};
+
+const runReleaseInstallCommand = async (
+  options: CliOptions
+): Promise<number> => {
+  const result = await recordReleaseInstall({
+    agentId: requireCliOption(options.agentId, "--agent-id"),
+    approvedBy: requireCliOption(options.approvedBy, "--approved-by"),
+    ...(options.releaseForkDiscoveryPath === undefined
+      ? {}
+      : { forkDiscovery: readJsonFile(options.releaseForkDiscoveryPath) }),
+    installPath: resolve(
+      requireCliOption(options.releaseInstallPath, "--install")
+    ),
+    repositoryPath: options.repo,
+    runId: requireCliOption(options.runId, "--run-id"),
+    skillPath: requireCliOption(options.releaseSkillPath, "--skill-path"),
+    smoke: parseSmokeArgv(requireCliOption(options.releaseSmoke, "--smoke")),
+    tag: requireCliOption(options.releaseTag, "--tag"),
+  });
+  writeOutput(result, options.json, renderReleaseInstall(result));
+  return EXIT_CODES.success;
+};
+
 const runProposalSignatures = (options: CliOptions): void => {
   const agent = requireCliOption(options.agentName, "--agent");
   const role = requireCliOption(
@@ -3700,6 +3870,11 @@ const renderRecordedReview = (result: RecordReviewResult): string => {
   return `${recorded}\n${now}\n${hint ? `${hint}\n` : ""}${result.disclosure.message ? `Disclosure: ${result.disclosure.message}\n` : ""}`;
 };
 
+const renderCapDecision = (result: RecordCapDecisionResult): string => {
+  const { decision } = result;
+  return `${result.status === "unchanged" ? "Already recorded" : "Recorded"} round-cap decision ${decision.decisionId} for round ${decision.roundAttemptId} at ${decision.headRevision}: ${decision.outcome} (${decision.clause}), by ${decision.decider.agent} in ${decision.decider.harness} at ${decision.effort}.\nReason: ${decision.reason}\nNext: ${result.next}\n${result.disclosure ? `Disclosure: ${result.disclosure}\n` : ""}`;
+};
+
 const renderWaiver = (result: WaiveCoverageResult): string =>
   `${result.status === "unchanged" ? "Already recorded" : "Recorded"} coverage waiver ${result.waiver.waiverId} by ${result.waiver.approvedBy}, bound to ${result.waiver.authorsDigest}.\n${
     result.covers
@@ -3752,6 +3927,24 @@ const runProposalLedgerCommand = (
       ...lockWaitInput(options),
     });
     writeOutput(result, options.json, renderRecordedReview(result));
+    return;
+  }
+  if (action === "record-decision") {
+    const result = recordCapDecision({
+      decisionId: requireCliOption(options.decisionId, "--decision-id"),
+      head,
+      proposalId,
+      receipt,
+      repositoryPath: options.repo,
+      ...(options.agentName === undefined ? {} : { agent: options.agentName }),
+      ...(options.instanceId === undefined
+        ? {}
+        : { instance: options.instanceId }),
+      ...executingIdentityOptions(options),
+      ...(request === undefined ? {} : { request }),
+      ...lockWaitInput(options),
+    });
+    writeOutput(result, options.json, renderCapDecision(result));
     return;
   }
   const result = waiveProposalCoverage({
@@ -3849,6 +4042,22 @@ const executingIdentityOptions = (
     : { identityReceipt: options.identityReceipt }),
 });
 
+// The executing identity a controller command compares reviewers with:
+// `executingIdentityOptions` plus the instance and model the harness reported.
+const controllerIdentityOptions = (
+  options: CliOptions
+): {
+  agent?: string;
+  harness?: string;
+  identityReceipt?: IdentityReceipt;
+  instance?: string;
+  session?: string;
+} => ({
+  ...(options.agentName === undefined ? {} : { agent: options.agentName }),
+  ...(options.instanceId === undefined ? {} : { instance: options.instanceId }),
+  ...executingIdentityOptions(options),
+});
+
 // `author attest` is a public command that takes the loop lock itself, so it
 // runs after `loop exec` returns and never inside it.
 const runAuthorCommand = (options: CliOptions): number => {
@@ -3920,18 +4129,26 @@ const runReviewerCommand = (options: CliOptions): number => {
 
 const PROPOSAL_LEDGER_ACTIONS = new Set([
   "record-authors",
+  "record-decision",
   "record-review",
   "waive-coverage",
 ]);
+
+// The proposal subcommands that combine the current request with the saved
+// review settings.
+const AUTHORING_REQUEST_ACTIONS = new Set(["record-decision", "record-review"]);
 
 // The audit is a check: its report goes to stdout either way, and a failing
 // body exits with the validation code instead of an error message.
 const runProposalCommand = (options: CliOptions): number => {
   const [action] = options.positional;
   // Checked before any subcommand runs, the audit included.
-  if (options.authoringRequest !== undefined && action !== "record-review") {
+  if (
+    options.authoringRequest !== undefined &&
+    !AUTHORING_REQUEST_ACTIONS.has(action ?? "")
+  ) {
     throw new SimpleChangesError(
-      "--authoring-request applies to proposal record-review only.",
+      "--authoring-request applies to proposal record-review and record-decision only.",
       EXIT_CODES.usage
     );
   }
@@ -3945,7 +4162,7 @@ const runProposalCommand = (options: CliOptions): number => {
   }
   if (options.positional.length !== 1 || action !== "audit") {
     throw new SimpleChangesError(
-      "proposal requires audit, record-authors, record-review, or waive-coverage",
+      "proposal requires audit, record-authors, record-decision, record-review, or waive-coverage",
       EXIT_CODES.usage
     );
   }
@@ -4127,6 +4344,24 @@ const renderHeldUnits = (
     )
     .join("");
 
+// The release install a skill repository's delivery depends on, and the
+// forks still pinned to an older release, which never count against it.
+const renderReleaseInstallDelivery = (
+  install: ReleaseInstallDelivery | undefined
+): string => {
+  if (!install) {
+    return "";
+  }
+  const pending = install.forkSyncs?.pending ?? [];
+  return [
+    `Release install: ${install.status}${install.required ? "" : " (not required)"}. ${install.reason}\n`,
+    ...pending.map(
+      (fork) =>
+        `Follow-up, not counted against delivery: sync fork ${fork.path} (pinned ${fork.pin}) with update-local-forks.\n`
+    ),
+  ].join("");
+};
+
 // A cleanup's non-fatal notes, one per line.
 const renderCleanupNotes = (notes: readonly string[]): string =>
   notes.map((note) => `Note: ${note}\n`).join("");
@@ -4160,6 +4395,27 @@ export const renderRemoteBranchCleanup = (
   return lines.join("");
 };
 
+// What finalization did about a missing shipment outcome, as one sentence
+// followed by a space, or nothing when no outcome was owed.
+export const renderOutcomeRecording = (
+  recording: LoopFinalizationResult["receipt"]["outcomeRecording"]
+): string => {
+  if (!recording) {
+    return "";
+  }
+  return recording.status === "recorded"
+    ? `Recorded the shipment outcome Git proves for ${recording.units.length} unit(s) (${recording.units.join(", ")}). `
+    : `Left the shipment outcome for you: ${recording.reasons.join("; ")}. `;
+};
+
+// The one step that comes next, after the remaining blockers.
+export const renderNextStep = (
+  step: LoopFinalizationResult["receipt"]["nextStep"]
+): string =>
+  step
+    ? ` Next: ${step.summary}${step.command ? ` Run: ${step.command}` : ""}`
+    : "";
+
 // Pins of branches deleted outside earlier runs that this close removed.
 export const renderExpiredExternalDeletionPins = (
   expired: LoopFinalizationResult["expiredExternalDeletionPins"]
@@ -4171,6 +4427,15 @@ export const renderExpiredExternalDeletionPins = (
     ),
     ...(expired?.errors ?? []).map((error) => `Pin expiry: ${error}\n`),
   ].join("");
+
+// `loop finalize --authoring-request`: the run's request layer, which
+// finalization applies to review revalidation as a resume does.
+const finalizationRequest = (
+  options: CliOptions
+): { authoringRequest?: AuthoringSidecar } =>
+  options.authoringRequest === undefined
+    ? {}
+    : { authoringRequest: parseAuthoringRequest(options.authoringRequest) };
 
 const runLoopFinalizationAction = (
   action: string,
@@ -4236,6 +4501,9 @@ const runLoopFinalizationAction = (
     return true;
   }
   if (action === "finalize") {
+    // The run's request layer, validated before anything else is read: an
+    // invalid request is a usage error that changes nothing.
+    const request = finalizationRequest(options);
     const workRepository = locateWorkDirectoryRepository(options.repo);
     let removedWorkDirectories: string[] = [];
     const result = finalizeLoop(
@@ -4244,6 +4512,7 @@ const runLoopFinalizationAction = (
       agentId,
       requireCliOption(options.reason, "--reason"),
       {
+        ...request,
         awaitingUser: options.awaitingUser,
         onClosed: () => {
           removedWorkDirectories = removeClosedRunWorkDirectories(() =>
@@ -4267,7 +4536,7 @@ const runLoopFinalizationAction = (
     }
     if (result.outcome === "relinquished") {
       throw new SimpleChangesError(
-        `Relinquished ${runId} with durable state; the shipment is incomplete. Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}`,
+        `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}`,
         EXIT_CODES.unsafe
       );
     }
@@ -4286,7 +4555,7 @@ const runLoopFinalizationAction = (
         removedWorkDirectories,
       },
       options.json,
-      `Completed and released ${runId}. Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
+      `Completed and released ${runId}. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderReleaseInstallDelivery(result.receipt.releaseInstall)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
     );
     return true;
   }
@@ -4817,6 +5086,7 @@ const runLoopShipmentAction = (
       {
         approvalReference: options.approvalReference,
         approvedBy: options.approvedBy,
+        controller: controllerIdentityOptions(options),
       },
       lockWaitOption(options)
     );
@@ -5250,12 +5520,14 @@ const runWorktreeMaintenance = (
     const receipt = standaloneWorktreeCleanup({
       agentId: requireCliOption(options.agentId, "--agent-id"),
       approvedBy: requireCliOption(options.approvedBy, "--approved-by"),
+      controllerIdentity: controllerIdentityOptions(options),
       lineageReceipt: options.lineageReceiptPath
         ? readJsonFile(options.lineageReceiptPath)
         : undefined,
       maxArchiveBytes: options.maxArchiveBytes,
       reason: requireCliOption(options.reason, "--reason"),
       repositoryPath: options.repo,
+      reviewerInstance: options.reviewerInstance,
       targetRef: options.targetRef,
     });
     writeOutput(
@@ -5793,6 +6065,7 @@ const runPrune = (options: CliOptions): void => {
   const report = pruneRepository({
     agentId: options.agentId,
     approvedBy: options.approvedBy,
+    controllerIdentity: controllerIdentityOptions(options),
     dryRun: options.dryRun,
     lineageReceipt: options.lineageReceiptPath
       ? readJsonFile(options.lineageReceiptPath)
@@ -5800,6 +6073,7 @@ const runPrune = (options: CliOptions): void => {
     maxArchiveBytes: options.maxArchiveBytes,
     reason: options.reason,
     repositoryPath: options.repo,
+    reviewerInstance: options.reviewerInstance,
     targetRef: options.targetRef,
   });
   writeOutput(report, options.json, renderPrune(report));
@@ -6364,6 +6638,7 @@ const LOCK_WAIT_COMMANDS = new Set([
   "loop record-scope",
   "loop refresh-scope",
   "proposal record-authors",
+  "proposal record-decision",
   "proposal record-review",
   "proposal waive-coverage",
   "worktree release",
@@ -6603,6 +6878,8 @@ const dispatchCommand = async (
       return EXIT_CODES.success;
     case "release-tag":
       return runReleaseTagCommand(options);
+    case "release-install":
+      return runReleaseInstallCommand(options);
     case "proposal-signatures":
       runProposalSignatures(options);
       return EXIT_CODES.success;

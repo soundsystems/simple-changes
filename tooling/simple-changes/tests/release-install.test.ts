@@ -845,19 +845,26 @@ process.exitCode = ${exitCode};`,
     }
   });
 
-  test("a smoke command that leaves a process behind is refused, and the process ends", async () => {
-    const fixture = outputFixture();
-    const pidFile = join(fixture.base, "background.pid");
-    // The background process holds the command's output open.
-    await expect(
-      record(fixture, {
-        smoke: ["sh", "-c", `sleep 30 & echo $! > "${pidFile}"; echo started`],
-      })
-    ).rejects.toThrow("left background processes");
-    const pid = Number(readFileSync(pidFile, "utf8").trim());
-    expect(() => process.kill(pid, 0)).toThrow();
-    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
-  });
+  test.skipIf(process.platform === "win32")(
+    "a smoke command that leaves a process behind is refused, and the process ends",
+    async () => {
+      const fixture = outputFixture();
+      const pidFile = join(fixture.base, "background.pid");
+      // The background process holds the command's output open.
+      await expect(
+        record(fixture, {
+          smoke: [
+            "sh",
+            "-c",
+            `sleep 30 & echo $! > "${pidFile}"; echo started`,
+          ],
+        })
+      ).rejects.toThrow("left background processes");
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+    }
+  );
 });
 
 describe("the repository kind a run opened under", () => {

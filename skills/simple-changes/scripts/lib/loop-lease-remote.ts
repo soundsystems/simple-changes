@@ -933,6 +933,18 @@ const validatedReconciliation = (
   return { receipt, split };
 };
 
+// Nothing is recorded, or reused, over a manifest that fails verification.
+const assertRecordableManifest = (verification: LoopVerification): void => {
+  if (!verification.ok) {
+    throw new SimpleChangesError(
+      `Cannot record remote branch reconciliation with manifest violations: ${verification.violations
+        .map((violation) => `${violation.code}:${violation.path}`)
+        .join(", ")}`,
+      EXIT_CODES.unsafe
+    );
+  }
+};
+
 /**
  * The body both recorders share, under the state lock. Ownership stays with
  * each caller. Every check here is the same code for `loop
@@ -959,14 +971,7 @@ const recordReconciliationUnderLock = (
       EXIT_CODES.unsafe
     );
   }
-  if (!verification.ok) {
-    throw new SimpleChangesError(
-      `Cannot record remote branch reconciliation with manifest violations: ${verification.violations
-        .map((violation) => `${violation.code}:${violation.path}`)
-        .join(", ")}`,
-      EXIT_CODES.unsafe
-    );
-  }
+  assertRecordableManifest(verification);
   if (!(targetUsesGitLab(inventory) && receipt.provider === "gitlab")) {
     throw new SimpleChangesError(
       "Remote branch reconciliation provider must match the target GitLab remote.",
@@ -1142,6 +1147,7 @@ export interface RemoteReconciliationAttempt {
   result: "recorded" | "unchanged" | "kept-newer" | "skipped" | "attempted";
   skippedBecause?: RemoteReconciliationSkip;
   source: "fetched" | "supplied" | "none";
+  /** Only when the lease keeps this snapshot: `recorded` or `unchanged`. */
   summary?: RemoteReconciliationSummary;
 }
 
@@ -1391,11 +1397,11 @@ const reconcileWithPages = (
     };
   }
   const { build, validated } = built;
-  const base = {
-    observedAt: validated.receipt.observedAt,
-    source,
-    summary: summaryOf(build),
-  };
+  // Only a snapshot the lease keeps reports its summary and returns its
+  // build: its proposals rest on the retained evidence and the holds just
+  // resolved. A rejected snapshot's proposals are never instructions.
+  const base = { observedAt: validated.receipt.observedAt, source };
+  const kept = { ...base, summary: summaryOf(build) };
   const recorded = lease.remoteBranchReconciliation;
   if (recorded) {
     const current = remoteReconciliationCurrent(lease, inventory) === null;
@@ -1409,14 +1415,14 @@ const reconcileWithPages = (
         validated
       )
     ) {
-      return { attempt: { ...base, result: "unchanged" }, build, lease };
+      return { attempt: { ...kept, result: "unchanged" }, build, lease };
     }
     // A newer observation is never replaced by an older one.
     if (
       Date.parse(recorded.observedAt) > Date.parse(validated.receipt.observedAt)
     ) {
       return current
-        ? { attempt: { ...base, result: "kept-newer" }, build, lease }
+        ? { attempt: { ...base, result: "kept-newer" }, lease }
         : {
             attempt: {
               ...base,
@@ -1426,14 +1432,13 @@ const reconcileWithPages = (
               ),
               result: "attempted",
             },
-            build,
             lease,
           };
     }
   }
   try {
     return {
-      attempt: { ...base, result: "recorded" },
+      attempt: { ...kept, result: "recorded" },
       build,
       lease: recordReconciliationUnderLock(
         lease,
@@ -1452,7 +1457,6 @@ const reconcileWithPages = (
         failure: reconciliationFailure("record-refused", error.message),
         result: "attempted",
       },
-      build,
       lease,
     };
   }
@@ -1532,11 +1536,15 @@ export const reconcileRemoteBranchesFromPages = (
               EXIT_CODES.unsafe
             );
           }
+          // The strict check comes first: `unchanged` and `kept-newer`
+          // reuse the recorded receipt without reaching the recorder.
+          const verification = verificationAgainst(lease, inventory);
+          assertRecordableManifest(verification);
           const result = reconcileWithPages(
             lease,
             inventory,
             remoteInventory,
-            verificationAgainst(lease, inventory)
+            verification
           );
           if (result.attempt.failure) {
             throw new SimpleChangesError(

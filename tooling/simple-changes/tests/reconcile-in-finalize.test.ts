@@ -12,6 +12,7 @@ import {
   recordRemoteBranchReconciliation,
   recordShipmentOutcome,
   startLoop,
+  verifyLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import {
   type FinalRemoteInventory,
@@ -565,6 +566,7 @@ describe("newer and older observations", () => {
     );
     const kept = finalize(run, supplied(older));
     expect(kept.receipt.remoteReconciliation?.result).toBe("kept-newer");
+    expect(kept.receipt.remoteReconciliation?.summary).toBeUndefined();
     expect(kept.outcome).toBe("completed");
 
     const stale = await shipRun({
@@ -594,7 +596,82 @@ describe("newer and older observations", () => {
     expect(failed.receipt.remoteReconciliation?.failure?.kind).toBe(
       "stale-snapshot"
     );
+    expect(failed.receipt.remoteReconciliation?.summary).toBeUndefined();
     expect(failed.outcome).toBe("relinquished");
+  });
+
+  test("12b. an older snapshot kept out by a newer receipt proposes nothing, in the build, the receipt, or the text (P1)", async () => {
+    const run = await shipRun();
+    // The older read: release/1 survived the merge of !96.
+    const older = run.pages(
+      run.finalState({
+        branches: [
+          branchRow("main", run.target, true),
+          branchRow("release/1", run.releaseHead),
+        ],
+      })
+    );
+    sleepSync(5);
+    // The newer read also sees !97 open from release/1, which needs it.
+    const newer = run.finalState({
+      branches: [
+        branchRow("main", run.target, true),
+        branchRow("release/1", run.releaseHead),
+      ],
+      mergeRequests: [
+        mergeRequestRow(96, "release/1", "merged", run.releaseHead),
+        mergeRequestRow(97, "release/1", "opened", run.releaseHead),
+      ],
+    });
+    recordRemoteBranchReconciliation(
+      run.root,
+      run.runId,
+      "controller",
+      buildRemoteInventory(run.pages(newer), {
+        opening: readLoopLease(run.root)?.openingRemoteInventory,
+      }).receipt
+    );
+    const recorded = readLoopLease(run.root)?.remoteBranchReconciliation;
+    const fetched = reconcileRemoteBranchesFromPages(
+      run.root,
+      run.runId,
+      "controller",
+      supplied(older) as Extract<FinalRemoteInventory, { kind: "pages" }>
+    );
+    expect(fetched.attempt.result).toBe("kept-newer");
+    expect(fetched.attempt.summary).toBeUndefined();
+    expect(fetched.build).toBeNull();
+    expect(readLoopLease(run.root)?.remoteBranchReconciliation).toEqual(
+      recorded
+    );
+    const pages = join(run.base, "older-pages.json");
+    writeFileSync(pages, JSON.stringify(older));
+    const finalized = runCli(run.root, [
+      "loop",
+      "finalize",
+      "--run-id",
+      run.runId,
+      "--agent-id",
+      "controller",
+      "--reason",
+      "Shipped release/1.",
+      "--final-remote-pages",
+      pages,
+    ]);
+    expect(finalized.exitCode).toBe(0);
+    expect(finalized.stdout).toContain(
+      "Remote-branch reconciliation kept-newer from the supplied pages"
+    );
+    expect(finalized.stdout).not.toContain("Proposed deletion");
+    const { lease, receipt } = finalizationRecord(run.root, run.runId).value;
+    expect(receipt.remoteReconciliation?.result).toBe("kept-newer");
+    expect(receipt.remoteReconciliation?.summary).toBeUndefined();
+    // The kept receipt preserves release/1 for !97, so nothing is pending.
+    expect(entryNamed(lease, "release/1")?.disposition).toBe(
+      "preserved-open-proposal"
+    );
+    expect(receipt.remoteBranches?.pending).toEqual([]);
+    expect(receipt.cleanupStatus).toBe("complete");
   });
 });
 
@@ -996,6 +1073,89 @@ const targetRun = (
       mergeRequestRow(15, "sub", "opened", ELSEWHERE.sub, "gone/topic"),
     ],
   });
+
+describe("input that cannot be read, and --fetch's manifest check", () => {
+  // One run per input: a decisions file cut short, or pages of the wrong shape.
+  const finalizeWithBroken = async (broken: "decisions" | "pages") => {
+    const run = await shipRun();
+    const pages = join(run.base, "pages.json");
+    writeFileSync(
+      pages,
+      broken === "pages"
+        ? JSON.stringify({ branchPages: {} })
+        : JSON.stringify(run.pages(run.finalState()))
+    );
+    const decisions = join(run.base, "decisions.json");
+    writeFileSync(decisions, '{"deletedBranches": [');
+    const finalized = cliFinalize(run, null, [
+      "--final-remote-pages",
+      pages,
+      ...(broken === "decisions" ? ["--decisions", decisions] : []),
+    ]);
+    expect(finalized.exitCode).toBe(5);
+    expect(finalized.stderr).toContain(`Relinquished ${run.runId}`);
+    const record = finalizationRecord(run.root, run.runId).value;
+    expect(record.receipt.controllerStatus).toBe("relinquished");
+    expect(record.receipt.remoteReconciliation).toMatchObject({
+      failure: { kind: "build-refused" },
+      result: "failed",
+      source: "supplied",
+    });
+    expect(readLoopLease(run.root)?.controller?.status).toBe("relinquished");
+  };
+
+  test("S1. an unreadable decisions file or malformed pages still finalize: relinquished, with the failure recorded", async () => {
+    await finalizeWithBroken("decisions");
+    await finalizeWithBroken("pages");
+  });
+
+  test("S2. --fetch refuses a changed preserved worktree even when it would keep the recorded receipt", async () => {
+    let side = "";
+    const run = await shipRun({
+      extra: (root) => {
+        side = join(root, "..", "side");
+        git(root, ["worktree", "add", "-q", "-b", "side", side]);
+        return [];
+      },
+    });
+    const pages = (): Extract<FinalRemoteInventory, { kind: "pages" }> =>
+      supplied(run.pages(run.finalState())) as Extract<
+        FinalRemoteInventory,
+        { kind: "pages" }
+      >;
+    const older = pages();
+    sleepSync(5);
+    expect(
+      reconcileRemoteBranchesFromPages(
+        run.root,
+        run.runId,
+        "controller",
+        pages()
+      ).attempt.result
+    ).toBe("recorded");
+    const recorded = readLoopLease(run.root)?.remoteBranchReconciliation;
+    writeFixture(side, "changed.ts", "export const changed = true;\n");
+    expect(
+      verifyLoop(run.root).violations.map((violation) => violation.code)
+    ).toContain("preserved-worktree-changed");
+    // The same ledger would be `unchanged`; the older one `kept-newer`.
+    for (const input of [pages(), older]) {
+      expect(() =>
+        reconcileRemoteBranchesFromPages(
+          run.root,
+          run.runId,
+          "controller",
+          input
+        )
+      ).toThrow(
+        "Cannot record remote branch reconciliation with manifest violations: preserved-worktree-changed:"
+      );
+    }
+    expect(readLoopLease(run.root)?.remoteBranchReconciliation).toEqual(
+      recorded
+    );
+  });
+});
 
 describe("30. last heads and pins in the report (R2-2, R3-1)", () => {
   test("30a. a pinned last head names the live pin and its expiry under the policy", async () => {

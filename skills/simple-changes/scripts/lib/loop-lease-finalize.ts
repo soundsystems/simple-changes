@@ -2496,7 +2496,8 @@ export interface LoopFinalizationReceipt {
    * What finalize did about the final remote-branch reconciliation: read
    * GitLab and recorded it, found it unchanged, kept a newer or a still
    * valid one after a failure, skipped it, or failed. Absent when finalize
-   * was given nothing to reconcile with.
+   * was given nothing to reconcile with, and on an untouched Ship run, whose
+   * close comes before this step and keeps the older receipt shape.
    */
   remoteReconciliation?: FinalizationRemoteReconciliation;
   /** Review attempts recorded during the run, per proposal, when a ledger exists. */
@@ -2523,6 +2524,10 @@ export interface FinalizationRemoteReconciliation {
     | "failed";
   skippedBecause?: RemoteReconciliationSkip;
   source: "fetched" | "supplied" | "none";
+  /**
+   * Only for `recorded` and `unchanged`: an older or refused snapshot's
+   * proposals are never shown as instructions.
+   */
   summary?: RemoteReconciliationSummary;
 }
 

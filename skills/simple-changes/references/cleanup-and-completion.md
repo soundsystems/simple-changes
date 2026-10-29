@@ -200,6 +200,9 @@ The receipt's `remoteReconciliation` says what happened: `recorded`;
 (nothing is written); `kept-newer`, when the recorded receipt was observed
 later; `skipped`, with `skippedBecause`; `kept-after-failure`, when the
 refresh failed but the gate still accepts the recorded receipt; or `failed`.
+Its `summary`, with the deletion proposals, appears only for `recorded` and
+`unchanged`: a snapshot the lease does not keep proposes nothing. An untouched
+Ship run closes before this step, so its receipt has no `remoteReconciliation`.
 A failure names its `kind` and redacted `detail` and keeps cleanup pending.
 Its `next` fits the lifecycle: a run left open resumes and finalizes again,
 while a closed run needs nothing resumed, because the next GitLab run
@@ -229,9 +232,10 @@ simple-changes loop finalize --run-id "$RUN_ID" --agent-id "$AGENT_ID" \
   --reason "$REASON" [--decisions "$WORK_DIR/decisions.json"]
 ```
 
-`--fetch` keeps the command's strict manifest check and prints the
-deletion proposals, with a reminder to pass the decisions file again beside
-each one a decision approved.
+`--fetch` keeps the command's strict manifest check, even when it keeps the
+recorded receipt, and prints the deletion proposals, with a reminder to pass
+the decisions file again beside each one a decision approved. When it keeps a
+newer recorded receipt, it prints none.
 
 ### Build the receipts from provider pages
 

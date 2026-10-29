@@ -437,8 +437,11 @@ A run is eligible when all of these hold:
      not `gitlab.com`;
    - the target branch from `targetBranchForRef`;
    - `confirmAbsent`: every branch name in the opening inventory.
-3. Compare the snapshot's target head with `currentTargetRevision(lease)`.
-   When they differ, the pages are not used, because finalize does not move
+3. Check the pages' shape against the pages schema, then compare the
+   snapshot's target head with `currentTargetRevision(lease)`. A `--decisions`
+   file or supplied pages that cannot be read or have the wrong shape become
+   a `build-refused` failure, so finalize still runs and relinquishes (build
+   review round 1, S1). When the heads differ, the pages are not used, because finalize does not move
    local refs and the receipt could never bind. The failure is recorded as
    `target-mismatch`.
 4. Pass `finalizeLoop` a new `remoteInventory` option: the pages or the
@@ -534,6 +537,11 @@ ancestry and supersession checks.
     otherwise. A newer observation is never replaced by an older one;
   - otherwise record the new receipt. A stale or no-longer-valid R is
     replaced, which is also how a missing sidecar heals.
+- **What is reported:** the attempt's `summary`, and the build `--fetch`
+  prints, only for `recorded` and `unchanged`, whose proposals rest on the
+  evidence the lease keeps and the holds just resolved. A snapshot that is
+  not kept (`kept-newer`, `stale-snapshot`, `record-refused`) proposes
+  nothing (build review round 1, P1).
 - **Fetch, build, or record failed:** write nothing more. In
   `finalizationDecision`, the gate judges R again, after any partial record
   attempt. R counts only if the gate accepts it: then the result is
@@ -669,7 +677,8 @@ them again.
   eligible, supplied pages are ignored with a note.
 - `loop reconcile-remote-branches --fetch [--decisions <file>]` (decision 5)
   runs Phase A and Phase B without finalizing. It keeps the command's strict
-  manifest check and prints the build summary, including
+  manifest check, applied before `unchanged` or `kept-newer` can reuse the
+  recorded receipt, and prints the build summary, including
   `deletionProposals`, `heldBranches`, and the decisions-file reminder.
   `--fetch` and `--receipt` are mutually exclusive.
 - The finalization receipt gains `remoteReconciliation`, next to 2a-i's

@@ -4524,17 +4524,31 @@ const DECISIONS_REMINDER =
  * snapshot from GitLab with read-only `glab api` GET calls, made here in the
  * CLI layer before any loop lock. Pages whose target head is not the run's
  * local target are not used, because finalize never moves local refs and
- * such a receipt could never bind. Any failure becomes a redacted failure,
- * so finalize can always finish.
+ * such a receipt could never bind. Any failure, an unreadable decisions file
+ * or malformed pages included, becomes a redacted failure, so finalize can
+ * always finish.
  */
 const gatherFinalRemotePages = (
   options: CliOptions,
   lease: LoopLease
 ): GatheredPages => {
   const source = options.finalRemotePagesPath ? "supplied" : "fetched";
-  const decisions = options.decisionsPath
-    ? { decisions: readJsonFile(options.decisionsPath) }
-    : {};
+  const refused = (error: unknown): GatheredPages => ({
+    failure: reconciliationFailure(
+      "build-refused",
+      error instanceof Error ? error.message : String(error)
+    ),
+    kind: "failed",
+    source,
+  });
+  let decisions: { decisions?: unknown };
+  try {
+    decisions = options.decisionsPath
+      ? { decisions: readJsonFile(options.decisionsPath) }
+      : {};
+  } catch (error) {
+    return refused(error);
+  }
   let pages: unknown;
   try {
     if (options.finalRemotePagesPath) {
@@ -4584,7 +4598,13 @@ const gatherFinalRemotePages = (
       source,
     };
   }
-  const mismatch = targetMismatch(lease, pages);
+  try {
+    // The builder checks the pages again; this read only needs their shape.
+    validateSchema("remote-inventory-pages", pages);
+  } catch (error) {
+    return refused(error);
+  }
+  const mismatch = targetMismatch(lease, pages as RemoteInventoryPages);
   return mismatch
     ? {
         failure: reconciliationFailure("target-mismatch", mismatch),
@@ -4595,11 +4615,13 @@ const gatherFinalRemotePages = (
 };
 
 // Why GitLab's target head and the run's local target differ, if they do.
-const targetMismatch = (lease: LoopLease, pages: unknown): string | null => {
-  const value = pages as Partial<RemoteInventoryPages> | null;
-  const branch = value?.targetBranch;
-  const provider = (value?.branchPages ?? [])
-    .flatMap((page) => page.branches ?? [])
+const targetMismatch = (
+  lease: LoopLease,
+  pages: RemoteInventoryPages
+): string | null => {
+  const branch = pages.targetBranch;
+  const provider = pages.branchPages
+    .flatMap((page) => page.branches)
     .find((item) => item.name === branch)?.headRevision;
   let local: string;
   try {
@@ -4755,6 +4777,10 @@ const runReconcileWithFetch = (
     gathered
   );
   const { attempt, build } = result;
+  const newer =
+    attempt.result === "kept-newer"
+      ? `The recorded reconciliation, observed at ${result.lease.remoteBranchReconciliation?.observedAt}, is newer than this snapshot (${attempt.observedAt}), so this snapshot proposes nothing; fetch again for current proposals.\n`
+      : "";
   writeOutput(
     {
       lease: result.lease,
@@ -4763,7 +4789,7 @@ const runReconcileWithFetch = (
       summary: build?.summary ?? null,
     },
     options.json,
-    `${attempt.result === "recorded" ? "Recorded" : `Kept (${attempt.result})`} the GitLab remote-branch reconciliation for ${runId}.\n${
+    `${attempt.result === "recorded" ? "Recorded" : `Kept (${attempt.result})`} the GitLab remote-branch reconciliation for ${runId}.\n${newer}${
       build ? renderRemoteInventoryBuild(build) : ""
     }${
       build?.summary.deletionProposals.some(

@@ -295,9 +295,8 @@ describe("skill release finalization", () => {
         fixture.root,
         ".git",
         "simple-changes",
-        "history",
-        fixture.lease.runId,
-        "opening-repository-kind.json"
+        "opening-repository-kind",
+        `${fixture.lease.runId}.json`
       )
     );
     const result = fixture.finalize();

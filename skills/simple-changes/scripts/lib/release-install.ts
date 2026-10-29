@@ -20,11 +20,14 @@ import { parseWorktreeList } from "./inventory.ts";
 import {
   readImmutableRecoveryEvent,
   recoveryHistoryDirectory,
+  requiredRunId,
+  STATE_DIRECTORY,
   targetFullRefs,
   withStateLock,
   writeImmutableRecoveryEvent,
 } from "./loop-lease-core.ts";
 import { readControllerLease } from "./loop-lease-mutation.ts";
+import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { type LoadedPolicy, loadPolicy, repositoryKindOf } from "./policy.ts";
 import { runGit, runGitBytes, runGuardInProcessGroup } from "./process.ts";
 import { redactArgv } from "./redact.ts";
@@ -761,7 +764,9 @@ export const readReleaseInstallReceipts = (
   );
 };
 
-const OPENING_KIND_EVENT = "opening-repository-kind.json";
+// `<common-git-dir>/simple-changes/opening-repository-kind/<run-id>.json`:
+// a sidecar of its own, so `loop start` leaves the run's history as before.
+const OPENING_KIND_DIRECTORY = "opening-repository-kind";
 const REPOSITORY_KINDS: ReadonlySet<unknown> = new Set([
   "application",
   "skill",
@@ -782,16 +787,20 @@ export type OpeningRepositoryKind = RepositoryKind | null | "unknown";
 const openingKindPath = (
   lease: Pick<LoopLease, "commonGitDirectory" | "runId">
 ): string =>
-  resolve(
-    recoveryHistoryDirectory(lease.commonGitDirectory, lease.runId),
-    OPENING_KIND_EVENT
+  assertNoSymlinkAncestors(
+    lease.commonGitDirectory,
+    join(
+      STATE_DIRECTORY,
+      OPENING_KIND_DIRECTORY,
+      `${requiredRunId(lease.runId)}.json`
+    )
   );
 
 /**
  * Records, as `loop start` opens a run, the repository kind its policy
  * names, so a policy rewritten during the run never removes the delivery
- * rule the run opened under. It is a file of its own in the run's history,
- * so the lease keeps the shape older runtimes read.
+ * rule the run opened under. It is a sidecar file of its own, so the lease
+ * keeps the shape older runtimes read.
  */
 export const recordOpeningRepositoryKind = (
   lease: Pick<LoopLease, "commonGitDirectory" | "createdAt" | "runId">,

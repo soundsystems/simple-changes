@@ -400,9 +400,8 @@ describe("the repository kind a run opened under", () => {
           join(
             fixture.lease.commonGitDirectory,
             "simple-changes",
-            "history",
-            fixture.lease.runId,
-            "opening-repository-kind.json"
+            "opening-repository-kind",
+            `${fixture.lease.runId}.json`
           )
         )
       ).toBe(true);

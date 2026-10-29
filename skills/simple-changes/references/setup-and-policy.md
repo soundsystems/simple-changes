@@ -362,7 +362,7 @@ from the repository's `.simple-changes.json`: personal preferences and
 `--policy-request` never supply one, and setup and `acknowledge-update` keep a
 saved value unchanged. `initialize --json` reports it as `repositoryKind`, or
 `null` when the repository names none. A run keeps the kind it opened under:
-`loop start` records it in the run's history, and finalization applies the
+`loop start` records it beside the run's state, and finalization applies the
 stricter of that kind and the current one, so a policy edit during the run,
 even one the run ships, never removes the `skill` rule. A run without that
 record, such as one opened before 0.34.0, uses the policy committed at its

@@ -389,7 +389,8 @@ const consumeMigrationAuthorization = (
   ) {
     throw new SimpleChangesError(
       "Only an exact automatic migration authorization can be consumed.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "migration-authorization-inexact" }
     );
   }
   const directory = resolve(
@@ -425,7 +426,8 @@ const consumeMigrationAuthorization = (
     throw SimpleChangesError.withCause(
       "This migration authorization was already consumed or could not be recorded; regenerate fresh pending, review, ledger, nonce, and command evidence.",
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "migration-authorization-consumed" }
     );
   }
   return receiptPath;
@@ -449,14 +451,16 @@ export const applyMigrationAuthorization = (
   ) {
     throw new SimpleChangesError(
       "Only an exact automatic migration authorization can be applied.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "migration-authorization-inexact" }
     );
   }
   const [executable, ...arguments_] = decision.authorizedCommand;
   if (!executable) {
     throw new SimpleChangesError(
       "The exact migration executable is missing.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "migration-authorization-inexact" }
     );
   }
   const directory = resolve(
@@ -476,7 +480,8 @@ export const applyMigrationAuthorization = (
   ) {
     throw new SimpleChangesError(
       "The migration adapter changed before execution; regenerate exact evidence.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "migration-authorization-inexact" }
     );
   }
   const snapshotPath = resolve(
@@ -497,14 +502,16 @@ export const applyMigrationAuthorization = (
       throw SimpleChangesError.withCause(
         "The consumed exact migration adapter could not start.",
         EXIT_CODES.unsafe,
-        result.error
+        result.error,
+        { guard: "migration-adapter-failed" }
       );
     }
     const exitCode = result.status ?? EXIT_CODES.unsafe;
     if (exitCode !== 0) {
       throw new SimpleChangesError(
         `The consumed exact migration adapter failed with exit code ${exitCode}: ${result.stderr.trim()}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "migration-adapter-failed" }
       );
     }
     return {

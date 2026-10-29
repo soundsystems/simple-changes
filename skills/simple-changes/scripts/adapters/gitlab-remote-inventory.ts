@@ -13,6 +13,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "../lib/errors.ts";
+import type { RefusalGuardId } from "../lib/refusal-guards.ts";
 import type { RemoteInventoryPages } from "../lib/remote-inventory.ts";
 import { validateSchema } from "../lib/schema.ts";
 
@@ -56,8 +57,8 @@ interface GitLabMergeRequest {
   target_project_id?: unknown;
 }
 
-const fail = (message: string): never => {
-  throw new SimpleChangesError(message, EXIT_CODES.inventory);
+const fail = (message: string, guard: RefusalGuardId): never => {
+  throw new SimpleChangesError(message, EXIT_CODES.inventory, { guard });
 };
 
 const parseArguments = (args: readonly string[]): FetchOptions | null => {
@@ -87,7 +88,8 @@ const parseArguments = (args: readonly string[]): FetchOptions | null => {
     index += 1;
   }
   const required = (flag: string): string =>
-    values.get(flag) ?? fail(`${flag} is required.\n${USAGE}`);
+    values.get(flag) ??
+    fail(`${flag} is required.\n${USAGE}`, "gitlab-inventory-failed");
   const hostname = values.get("--hostname");
   const rawDirectory = values.get("--raw-dir");
   return {
@@ -111,7 +113,8 @@ const glabGet = (options: FetchOptions, endpoint: string): Uint8Array => {
   );
   if (result.exitCode !== 0) {
     fail(
-      `glab api ${endpoint} failed: ${decoder.decode(result.stderr).trim() || `exit ${result.exitCode}`}`
+      `glab api ${endpoint} failed: ${decoder.decode(result.stderr).trim() || `exit ${result.exitCode}`}`,
+      "gitlab-inventory-failed"
     );
   }
   return result.stdout;
@@ -135,7 +138,10 @@ const fetchPages = <T>(
     const bytes = get(endpoint(page));
     const rows = JSON.parse(decoder.decode(bytes)) as unknown;
     if (!Array.isArray(rows)) {
-      fail(`GitLab returned a non-list ${kind} page ${page}.`);
+      fail(
+        `GitLab returned a non-list ${kind} page ${page}.`,
+        "gitlab-inventory-failed"
+      );
     }
     const cursorOut =
       (rows as unknown[]).length === PER_PAGE ? String(page + 1) : null;
@@ -151,7 +157,8 @@ const fetchPages = <T>(
     }
   }
   return fail(
-    `GitLab ${kind} pagination did not end within ${PAGE_LIMIT} pages.`
+    `GitLab ${kind} pagination did not end within ${PAGE_LIMIT} pages.`,
+    "gitlab-inventory-failed"
   );
 };
 
@@ -171,7 +178,8 @@ const normalizeBranch = (branch: GitLabBranch) => {
     typeof branch.protected !== "boolean"
   ) {
     return fail(
-      "GitLab returned a branch without a name, commit, or protection flag."
+      "GitLab returned a branch without a name, commit, or protection flag.",
+      "gitlab-inventory-failed"
     );
   }
   return {
@@ -192,7 +200,8 @@ const normalizeMergeRequest = (request: GitLabMergeRequest) => {
     !state
   ) {
     return fail(
-      `GitLab returned a merge request without an IID, source branch, or known state (${String(request.state)}).`
+      `GitLab returned a merge request without an IID, source branch, or known state (${String(request.state)}).`,
+      "gitlab-inventory-failed"
     );
   }
   return {
@@ -223,7 +232,8 @@ const openProposalTargets = (requests: readonly GitLabMergeRequest[]) =>
         request.target_branch.length === 0
       ) {
         return fail(
-          "GitLab returned an open merge request without an IID or target branch."
+          "GitLab returned an open merge request without an IID or target branch.",
+          "gitlab-inventory-failed"
         );
       }
       return {
@@ -318,7 +328,8 @@ const stableSnapshot = (
     previous = current;
   }
   return fail(
-    `the GitLab branch or merge request listing changed between every one of ${STABLE_READ_ATTEMPTS} reads; wait for it to settle and fetch again.`
+    `the GitLab branch or merge request listing changed between every one of ${STABLE_READ_ATTEMPTS} reads; wait for it to settle and fetch again.`,
+    "gitlab-inventory-failed"
   );
 };
 

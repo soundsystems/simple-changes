@@ -29,7 +29,8 @@ export class GuardedProcessGroupStillAliveError extends SimpleChangesError {
   constructor(command: string, processGroupId: number) {
     super(
       `${command} left guarded process group ${processGroupId} alive and it could not be terminated; the active-loop lock was retained for explicit recovery.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "process-group-survived" }
     );
     this.name = "GuardedProcessGroupStillAliveError";
     this.processGroupId = processGroupId;
@@ -153,7 +154,8 @@ const lingeringProcessGroupError = async (
   return terminated
     ? new SimpleChangesError(
         `${command} ${firstArgument ?? ""} left background processes in guarded process group ${processGroupId}; they were terminated before releasing the loop lease.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "process-group-survived" }
       )
     : new GuardedProcessGroupStillAliveError(command, processGroupId);
 };
@@ -217,7 +219,8 @@ const runCommand = (
     const detail = redactSecrets(stderr.trim() || stdout.trim());
     throw new SimpleChangesError(
       `${displayName} ${args[0] ?? ""} failed${detail ? `: ${detail}` : ""}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   }
   return { exitCode, stderr, stdout };
@@ -284,7 +287,8 @@ const resolveGit = (
       throw SimpleChangesError.withCause(
         DIRECT_GIT_UNAVAILABLE,
         EXIT_CODES.unsafe,
-        error
+        error,
+        { guard: "direct-git-unavailable" }
       );
     }
     return plain;
@@ -301,7 +305,9 @@ const resolveGit = (
     return { executable: developerGit, shim: false };
   }
   if (directOnly) {
-    throw new SimpleChangesError(DIRECT_GIT_UNAVAILABLE, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(DIRECT_GIT_UNAVAILABLE, EXIT_CODES.unsafe, {
+      guard: "direct-git-unavailable",
+    });
   }
   return { executable: "git", shim: true };
 };
@@ -401,7 +407,9 @@ export const gitExecutable = (): string => {
     directOnly
   );
   if (directOnly && cachedGitResolution.shim) {
-    throw new SimpleChangesError(DIRECT_GIT_UNAVAILABLE, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(DIRECT_GIT_UNAVAILABLE, EXIT_CODES.unsafe, {
+      guard: "direct-git-unavailable",
+    });
   }
   return cachedGitResolution.executable;
 };
@@ -528,7 +536,8 @@ export const runInProcessGroup = (
       rejectPromise(
         new SimpleChangesError(
           `Could not start guarded command ${command}.`,
-          EXIT_CODES.inventory
+          EXIT_CODES.inventory,
+          { guard: "guarded-command-start-failed" }
         )
       );
       return;
@@ -602,7 +611,8 @@ export const assertCommandSucceeded = (
     const detail = redactSecrets(result.stderr.trim() || result.stdout.trim());
     throw new SimpleChangesError(
       `${command} ${args[0] ?? ""} failed${detail ? `: ${detail}` : ""}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   }
   return result;
@@ -718,7 +728,8 @@ const lostGitAnswer = (
   }
   return new SimpleChangesError(
     `git ${boundedText(args.join(" "))} exited 0 without printing its answer, twice. Git always prints one for this question, so the output was lost on its way to this process (seen under heavy load). Refusing to act on a missing answer; retry the command. Diagnostics: git executable ${boundedText(executable)}; working directory ${boundedText(workingDirectory)}; repository ${boundedText(cwd)}.`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-answer-lost" }
   );
 };
 
@@ -962,7 +973,8 @@ export const runGitWithInput = (
     const detail = redactSecrets(stderr.trim() || stdout.trim());
     throw new SimpleChangesError(
       `git ${args[0] ?? ""} failed${detail ? `: ${detail}` : ""}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   }
   return { exitCode: result.exitCode, stderr, stdout };

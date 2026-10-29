@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { startLoop } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import { readRefusalLog } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import { changelogReceiptDigest } from "../../../skills/simple-changes/scripts/lib/release-gate.ts";
 import {
   type ReleaseTagInput,
@@ -1638,6 +1639,14 @@ describe("release-tag CLI", () => {
       reasonCode: "push-rejected",
       status: "blocked",
     });
+    // A blocked tag refuses by its exit code alone and still counts.
+    const refusals = () =>
+      readRefusalLog(join(fixture.root, ".git")).entries.map(
+        ({ command, exitCode, guard }) => ({ command, exitCode, guard })
+      );
+    expect(refusals()).toEqual([
+      { command: "release-tag", exitCode: 5, guard: "release-tag-blocked" },
+    ]);
     rmHook(fixture, "pre-receive");
     const text = runCli(fixture.root, [...base, "--tag-automation-authorized"]);
     expect(text.exitCode).toBe(0);
@@ -1658,6 +1667,8 @@ describe("release-tag CLI", () => {
     ]);
     expect(unverified.exitCode).toBe(3);
     expect(unverified.stderr).toContain("--prior-receipt");
+    // A dry run is read-only, so its refusal is not logged.
+    expect(refusals()).toHaveLength(1);
   });
 });
 

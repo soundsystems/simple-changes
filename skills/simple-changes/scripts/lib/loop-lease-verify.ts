@@ -737,7 +737,8 @@ const assertPinnedHeads = (
         facts,
         invocation
       ),
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "exec-pinned-refused" }
     );
   }
 };

@@ -96,7 +96,8 @@ const isAncestor = (
   }
   throw new SimpleChangesError(
     `Cannot tell whether ${descendant} contains ${ancestor}: ${result.stderr.trim() || `git merge-base exited ${result.exitCode}`}.`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "git-command-failed" }
   );
 };
 

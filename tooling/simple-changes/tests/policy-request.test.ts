@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { CURRENT_GUIDANCE_VERSION } from "../../../skills/simple-changes/scripts/lib/guidance-updates.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import { refusalLogPath } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import { decideReleaseGate } from "../../../skills/simple-changes/scripts/lib/release-gate.ts";
 import type {
   ChangelogReceiptV2,
@@ -640,10 +641,15 @@ describe("run-only setup and --policy-request", () => {
     }
     expect(claimStates(current)).not.toContain("released");
     expect(existsSync(activeLoopPath(current.repository))).toBe(false);
-    expect([
-      ...listPaths(current.configuration),
-      ...listPaths(current.repository.root),
-    ]).toEqual(before);
+    // The refusal log counts the refusals; it is no state. Only its first
+    // generation, which these refusals start, is exempt.
+    const refusalLog = refusalLogPath(join(current.repository.root, ".git"), 1);
+    expect(
+      [
+        ...listPaths(current.configuration),
+        ...listPaths(current.repository.root),
+      ].filter((path) => path !== refusalLog)
+    ).toEqual(before);
     // Negative control: the valid request releases the same claim.
     const valid = current.run([
       "initialize",

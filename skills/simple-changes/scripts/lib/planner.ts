@@ -246,7 +246,8 @@ export const validatePlanConservation = (
     if (accounted.has(key)) {
       throw new SimpleChangesError(
         `Changed path is accounted for more than once: ${key.replace("\0", ":")}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "plan-not-conserving" }
       );
     }
     accounted.add(key);
@@ -273,7 +274,8 @@ export const validatePlanConservation = (
     if (matches.length !== 1) {
       throw new SimpleChangesError(
         `Excluded path must resolve to exactly one changed path: ${exclusion.path}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "plan-not-conserving" }
       );
     }
     addAccounted(matches[0] ?? "");
@@ -296,7 +298,8 @@ export const validatePlanConservation = (
       .join("; ");
     throw new SimpleChangesError(
       `Plan does not conserve repository changes: ${details}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "plan-not-conserving" }
     );
   }
 };

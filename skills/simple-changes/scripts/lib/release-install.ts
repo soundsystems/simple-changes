@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { targetContainsRevision } from "./cleanup-core.ts";
-import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { EXIT_CODES, SimpleChangesError, wrappedRefusal } from "./errors.ts";
 import {
   completeLine,
   completeListing,
@@ -40,6 +40,7 @@ import {
   redactSecrets,
   URL_CREDENTIALS_PATTERN,
 } from "./redact.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import { validateSchema } from "./schema.ts";
 import type { LoopLease, RepositoryKind } from "./types.ts";
 
@@ -124,8 +125,8 @@ const byCodeUnit = (left: string, right: string): number => {
   return left < right ? -1 : 1;
 };
 
-const refused = (message: string): SimpleChangesError =>
-  new SimpleChangesError(message, EXIT_CODES.unsafe);
+const refused = (message: string, guard: RefusalGuardId): SimpleChangesError =>
+  new SimpleChangesError(message, EXIT_CODES.unsafe, { guard });
 
 const requiredText = (value: string, label: string): string => {
   const text = value.trim();
@@ -244,7 +245,8 @@ const objectHasher = (cwd: string): ObjectHasher => {
   ).line;
   if (!format) {
     throw refused(
-      "Could not read this repository's object format; retry the command."
+      "Could not read this repository's object format; retry the command.",
+      "release-tree-unreadable"
     );
   }
   return (type, bytes) =>
@@ -314,13 +316,15 @@ const taggedFiles = (
     const match = TREE_ENTRY_PATTERN.exec(entry);
     if (!match) {
       throw refused(
-        `Could not read the tagged skill tree entry ${JSON.stringify(entry)}; retry the command.`
+        `Could not read the tagged skill tree entry ${JSON.stringify(entry)}; retry the command.`,
+        "release-tree-unreadable"
       );
     }
     const [, mode, type, objectId, path] = match;
     if (type !== "blob" || !(mode === "100644" || mode === "100755")) {
       throw refused(
-        `The tagged skill holds ${path} as ${mode} ${type}; a packaged skill holds only regular files, so its install cannot be proven byte for byte.`
+        `The tagged skill holds ${path} as ${mode} ${type}; a packaged skill holds only regular files, so its install cannot be proven byte for byte.`,
+        "release-install-not-regular"
       );
     }
     files.set(path as string, objectId as string);
@@ -341,7 +345,8 @@ const taggedFiles = (
   }
   if (treeObjectId(root, hash) !== tree) {
     throw refused(
-      `The listing of the tagged skill tree ${tree} did not come back whole; retry the command.`
+      `The listing of the tagged skill tree ${tree} did not come back whole; retry the command.`,
+      "release-tree-unreadable"
     );
   }
   return files;
@@ -364,7 +369,8 @@ const installedFiles = (
         files.set(relativePath, hash("blob", readFileSync(path)));
       } else {
         throw refused(
-          `The installed copy holds ${relativePath}, which is not a regular file or directory; a packaged skill holds only regular files.`
+          `The installed copy holds ${relativePath}, which is not a regular file or directory; a packaged skill holds only regular files.`,
+          "release-install-not-regular"
         );
       }
     }
@@ -669,12 +675,13 @@ const runSmoke = async (
     // biome-ignore lint/style/useErrorCause: the cause would carry the argv unredacted.
     throw new SimpleChangesError(
       `The smoke command ${JSON.stringify(recorded)} could not run in ${installPath}: ${redactSmokeMessage((error as Error).message, smoke, recorded)}`,
-      error instanceof SimpleChangesError ? error.exitCode : EXIT_CODES.unsafe
+      ...wrappedRefusal(error, "release-smoke-failed")
     );
   }
   if (exitCode !== 0) {
     throw refused(
-      `The smoke command ${JSON.stringify(recorded)} exited ${exitCode} in ${installPath}; no install receipt was recorded. Its output is never shown or kept; to inspect it, ask the user to run the smoke command they approved in ${installPath}.`
+      `The smoke command ${JSON.stringify(recorded)} exited ${exitCode} in ${installPath}; no install receipt was recorded. Its output is never shown or kept; to inspect it, ask the user to run the smoke command they approved in ${installPath}.`,
+      "release-smoke-failed"
     );
   }
 };
@@ -721,7 +728,8 @@ export const recordReleaseInstall = async (
     )
   ) {
     throw refused(
-      `The install ${input.installPath} is not a directory. Install the release with the user's approval first, then record it.`
+      `The install ${input.installPath} is not a directory. Install the release with the user's approval first, then record it.`,
+      "release-install-missing"
     );
   }
   const installPath = realpathSync(input.installPath);
@@ -729,12 +737,13 @@ export const recordReleaseInstall = async (
     input.repositoryPath,
   ]);
   if (inside) {
-    throw refused(inside);
+    throw refused(inside, "release-install-path-unsafe");
   }
   const commit = releaseTagCommit(cwd, tag);
   if (!commit) {
     throw refused(
-      `No local tag ${tag} names a commit. Tag the release with release-tag first.`
+      `No local tag ${tag} names a commit. Tag the release with release-tag first.`,
+      "release-install-missing"
     );
   }
   const target = currentTarget(lease);
@@ -745,16 +754,20 @@ export const recordReleaseInstall = async (
     )
   ) {
     throw refused(
-      `Tag ${tag} (${commit}) is not on ${lease.targetRef}. Install only a release the target branch contains.`
+      `Tag ${tag} (${commit}) is not on ${lease.targetRef}. Install only a release the target branch contains.`,
+      "release-install-missing"
     );
   }
   const tree = skillTreeAt(cwd, commit, skillPath);
   if (!tree) {
-    throw refused(`Tag ${tag} has no directory ${skillPath}.`);
+    throw refused(
+      `Tag ${tag} has no directory ${skillPath}.`,
+      "release-install-missing"
+    );
   }
   const before = inspectInstalledCopy(cwd, tree, installPath);
   if ("reason" in before) {
-    throw refused(before.reason);
+    throw refused(before.reason, "release-install-mismatch");
   }
   const skillName = skillNameAt(cwd, commit, skillPath, objectHasher(cwd));
   const forkSyncs = forkSyncFollowUps(input.forkDiscovery, skillName, commit);
@@ -762,7 +775,8 @@ export const recordReleaseInstall = async (
   const after = inspectInstalledCopy(cwd, tree, installPath);
   if ("reason" in after || after.digest !== before.digest) {
     throw refused(
-      `The installed copy at ${installPath} changed while its smoke command ran; no install receipt was recorded.`
+      `The installed copy at ${installPath} changed while its smoke command ran; no install receipt was recorded.`,
+      "release-install-mismatch"
     );
   }
   return withStateLock(lease.commonGitDirectory, "release-install", () => {

@@ -27,6 +27,7 @@ import { sha256 } from "./hash.ts";
 import { locateRepository } from "./inventory.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { runGit } from "./process.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import { RUN_ID_PATTERN } from "./run-id.ts";
 
 // Agents write provider pages, receipts, proposal bodies, and decision files
@@ -173,10 +174,11 @@ const isWithin = (parent: string, child: string): boolean => {
   return !(path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path));
 };
 
-const unsafe = (message: string): SimpleChangesError =>
+const unsafe = (message: string, guard: RefusalGuardId): SimpleChangesError =>
   new SimpleChangesError(
     `${message} Remove it or set ${WORK_ROOT_ENVIRONMENT} to a private directory outside every checkout.`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard }
   );
 
 const protectedPaths = (repository: WorkDirectoryRepository): string[] => [
@@ -194,7 +196,8 @@ const assertOutsideRepository = (
   for (const protectedPath of protectedPaths(repository)) {
     if (isWithin(canonicalPath(protectedPath).path, path)) {
       throw unsafe(
-        `Refusing a work directory inside ${protectedPath}: ${path}.`
+        `Refusing a work directory inside ${protectedPath}: ${path}.`,
+        "workdir-unsafe"
       );
     }
   }
@@ -207,7 +210,10 @@ const assertHoldsNoCheckout = (
 ): void => {
   for (const protectedPath of protectedPaths(repository)) {
     if (isWithin(path, canonicalPath(protectedPath).path)) {
-      throw unsafe(`Refusing to remove ${path}, which holds ${protectedPath}.`);
+      throw unsafe(
+        `Refusing to remove ${path}, which holds ${protectedPath}.`,
+        "workdir-unsafe"
+      );
     }
   }
 };
@@ -232,7 +238,8 @@ const assertPrivateDirectory = (path: string): void => {
     writableByOthers(metadata.mode)
   ) {
     throw unsafe(
-      `Refusing a work directory that is a symlink, not a directory, owned by another user, or writable by others: ${path}.`
+      `Refusing a work directory that is a symlink, not a directory, owned by another user, or writable by others: ${path}.`,
+      "workdir-unsafe"
     );
   }
 };
@@ -251,7 +258,8 @@ const assertTrustedAncestors = (realPath: string): void => {
       (writableByOthers(metadata.mode) && !isSticky(metadata.mode))
     ) {
       throw unsafe(
-        `Refusing a work directory under ${current}, which another user could replace.`
+        `Refusing a work directory under ${current}, which another user could replace.`,
+        "workdir-unsafe"
       );
     }
     const parent = dirname(current);
@@ -335,14 +343,20 @@ const assertRepositoryWorkDirectory = (
     path.endsWith(sep) ||
     basename(parent) !== repositoryKey(repository)
   ) {
-    throw unsafe(`Not a work directory of this repository: ${path}.`);
+    throw unsafe(
+      `Not a work directory of this repository: ${path}.`,
+      "workdir-foreign"
+    );
   }
   assertTrustedAncestors(dirname(root));
   assertPrivateDirectory(root);
   assertPrivateDirectory(parent);
   assertPrivateDirectory(path);
   if (realpathSync(path) !== path) {
-    throw unsafe(`Not a work directory of this repository: ${path}.`);
+    throw unsafe(
+      `Not a work directory of this repository: ${path}.`,
+      "workdir-foreign"
+    );
   }
   assertOutsideRepository(repository, path);
 };
@@ -383,7 +397,8 @@ const bindingsDirectory = (
   if (!RUN_ID_PATTERN.test(runId)) {
     throw new SimpleChangesError(
       `Invalid run ID ${JSON.stringify(runId)}: it must match run-[a-z0-9-]+.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "run-id-invalid" }
     );
   }
   return assertNoSymlinkAncestors(
@@ -541,7 +556,8 @@ const assertNoPreservationCopy = (path: string): void => {
   }
   throw new SimpleChangesError(
     `It holds ${PRESERVATION_COPY}, so it may hold the only copy of uncommitted work. Once the target or a pushed branch is proven to contain that work, run \`chmod -R u+w ${shellWord(copy)}\` and \`simple-changes workdir remove ${shellWord(path)}\`.`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "workdir-holds-preservation" }
   );
 };
 
@@ -617,7 +633,8 @@ export const removeWorkDirectory = (
   ) {
     throw new SimpleChangesError(
       `${real} belongs to active run ${activeRunId}; its clean finalization removes it.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "workdir-active-run" }
     );
   }
   assertHoldsNoCheckout(repository, real);

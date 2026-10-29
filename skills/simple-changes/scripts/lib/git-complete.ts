@@ -36,7 +36,8 @@ export class LostGitAnswerError extends SimpleChangesError {
   constructor(message: string) {
     super(
       `${message} Refusing to act on a partial answer; retry the command.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-answer-lost" }
     );
   }
 }
@@ -245,7 +246,8 @@ export const completeChangedPaths = (
     if (quiet.exitCode !== 1) {
       throw new SimpleChangesError(
         `git ${subcommand} --quiet failed: ${quiet.stderr.trim() || `exit ${quiet.exitCode}`}`,
-        EXIT_CODES.inventory
+        EXIT_CODES.inventory,
+        { guard: "git-command-failed" }
       );
     }
   }
@@ -425,7 +427,8 @@ export const remoteIsConfigured = (cwd: string, name: string): boolean => {
   }
   throw new SimpleChangesError(
     `Could not tell whether ${name} is a configured remote: ${result.stderr.trim() || `exit ${result.exitCode}`}`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-command-failed" }
   );
 };
 
@@ -444,7 +447,8 @@ const exitCodeFound = (
   }
   throw new SimpleChangesError(
     `git ${args.join(" ")} failed: ${result.stderr.trim() || `exit ${result.exitCode}`}`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-command-failed" }
   );
 };
 
@@ -712,7 +716,8 @@ const indexFileOf = (cwd: string): { hashBytes: 20 | 32; path: string } => {
   const unanswered = (stderr: string) =>
     new SimpleChangesError(
       `Could not find the index Git keeps for ${cwd}: ${stderr.trim() || "Git failed"}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   if (path.line === null) {
     throw unanswered(path.stderr);
@@ -1003,7 +1008,8 @@ const binaryGit = (
     );
     throw new SimpleChangesError(
       `git ${args[0] ?? ""} failed${detail ? `: ${detail}` : ""}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   }
   return new Uint8Array(result.stdout);

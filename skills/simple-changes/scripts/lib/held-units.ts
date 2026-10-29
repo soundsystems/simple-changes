@@ -106,7 +106,8 @@ const heldUnitEvents = (lease: HeldUnitLease): HeldUnitEvent[] => {
       ) {
         throw new SimpleChangesError(
           `The held-unit history event ${name} for ${lease.runId} is not one loop hold-unit wrote. Restore the run's history; never edit a hold.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "held-record-tampered" }
         );
       }
       return event as unknown as HeldUnitEvent;
@@ -135,7 +136,8 @@ const sameJson = (left: unknown, right: unknown): boolean =>
 const tampered = (runId: string, unitId: string, detail: string): never => {
   throw new SimpleChangesError(
     `The held-unit record for ${runId} is not the one loop hold-unit wrote for unit ${unitId}: ${detail}. Restore the record this run wrote; never edit or copy a hold.`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "held-record-tampered" }
   );
 };
 
@@ -242,7 +244,8 @@ export const readHeldUnits = (lease: HeldUnitLease): HeldUnitHold[] => {
     ) {
       throw new SimpleChangesError(
         `Unit ${event.unitId} was held in ${lease.runId} at ${event.recordedAt}, but the held-unit record no longer contains that hold. Restore the record this run wrote; nothing is cleaned or closed until then.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "held-record-tampered" }
       );
     }
   }
@@ -255,7 +258,8 @@ export const readHeldUnits = (lease: HeldUnitLease): HeldUnitHold[] => {
   ) {
     throw new SimpleChangesError(
       `The lease of ${lease.runId} and its held-unit record disagree about which units are held. Restore the record and lease this run wrote; nothing is cleaned or closed until then.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "held-record-tampered" }
     );
   }
   return holds;
@@ -274,7 +278,8 @@ const readHeldUnitRecord = (lease: HeldUnitLease): HeldUnitHold[] => {
   if (record.runId !== lease.runId) {
     throw new SimpleChangesError(
       `The held-unit record for ${lease.runId} names run ${record.runId}. Restore the record this run wrote; do not copy another run's.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "held-record-tampered" }
     );
   }
   const seen = new Set<string>();
@@ -323,7 +328,8 @@ export const recordedHeldSourcePaths = (
     if (record.runId !== runId) {
       throw new SimpleChangesError(
         `The held-unit record ${name} names run ${record.runId}. Restore the record that run wrote.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "held-record-tampered" }
       );
     }
     for (const hold of record.holds) {
@@ -347,7 +353,8 @@ export const assertNoHeldUnits = (
   if (holds.length > 0) {
     throw new SimpleChangesError(
       `Loop ${lease.runId} held ${holds.map((hold) => hold.unit.id).join(", ")}, so ${action} cannot close it: that would report held work as finished. Record its outcome and run \`simple-changes loop finalize\`, which reports held units apart from delivered work, or replan the run.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "held-units-open" }
     );
   }
 };
@@ -444,7 +451,8 @@ export const assertHeldScopeConservation = (
     if (seen.has(item)) {
       throw new SimpleChangesError(
         `Holding would account for ${item.replace("\0", ":")} more than once; a held unit's paths must leave the delivered set and join the exclusions exactly once.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "hold-not-conserving" }
       );
     }
     seen.add(item);
@@ -460,7 +468,8 @@ export const assertHeldScopeConservation = (
     const [first] = [...missing, ...unexpected];
     throw new SimpleChangesError(
       `Holding would not conserve the frozen scope's paths${first ? `: ${first.replace("\0", ":")}` : ""}. Every original path must stay delivered, preserved, or excluded exactly once.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-not-conserving" }
     );
   }
 };

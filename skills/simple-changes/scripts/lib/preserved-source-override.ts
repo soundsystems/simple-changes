@@ -49,7 +49,8 @@ const assertNamesOneUnit = (
   ) {
     throw new SimpleChangesError(
       `Invalid shipment outcome: each ${field} must name exactly one recorded unit, at most once.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
 };
@@ -73,7 +74,8 @@ export const composeShipmentOutcome = (
   if (handoffs.some((item) => byUnit.has(item.unitId))) {
     throw new SimpleChangesError(
       "Invalid shipment outcome: a unit may carry a preservedSourceOverride or a preservedSourceHandoff, not both.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   return {
@@ -105,7 +107,8 @@ const takeReviewerInstance = (
   if (!carriesEvidence) {
     throw new SimpleChangesError(
       `Invalid shipment outcome: ${label} belongs beside a preservedSourceOverride or preservedSourceHandoff, and that unit carries neither.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   return parseReportedIdentity(unit[REVIEWER_INSTANCE_FIELD], label);
@@ -123,7 +126,8 @@ const takeUnitField = (
   if (!isRecord(value) || value.unitId !== unit.unitId) {
     throw new SimpleChangesError(
       `Invalid shipment outcome: the ${field} on unit ${String(unit.unitId)} must be an object naming that unit.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   return value;
@@ -274,7 +278,8 @@ export const recordedPreservedSourceEvidence = (
     ) {
       throw new SimpleChangesError(
         `Shipment outcome for ${runId} was recorded with preserved-source overrides or handoffs whose sidecar is missing, or with held units that are missing or changed; record the outcome again.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "outcome-sidecar-missing" }
       );
     }
     return NO_EVIDENCE;
@@ -312,7 +317,9 @@ export const recordedPreservedSourceEvidence = (
     recomposed === null ||
     boundOutcomeDigest(recomposed, holdDigests) !== receiptDigest
   ) {
-    throw new SimpleChangesError(OVERRIDES_UNBOUND, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(OVERRIDES_UNBOUND, EXIT_CODES.unsafe, {
+      guard: "outcome-sidecar-missing",
+    });
   }
   return { handoffs, overrides };
 };

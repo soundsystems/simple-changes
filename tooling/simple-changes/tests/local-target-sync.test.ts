@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
+import { EXIT_CODES } from "../../../skills/simple-changes/scripts/lib/errors.ts";
 import {
   captureInventory,
   compareSnapshots,
@@ -29,6 +30,11 @@ import {
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
+import {
+  type RefusalEntry,
+  refusalLogGeneration,
+  refusalLogGenerations,
+} from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import type { ChangeUnit } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import { claimWorktree } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { runWithFakeGit } from "./fake-git.ts";
@@ -1644,6 +1650,78 @@ describe("one holder scan before every move of a branch", () => {
       // The rebase finishes, and moves parked as it planned to.
       expect(finishRebase(other)).toBe(0);
       expect(branchAt(run.root, "parked")).not.toBe(run.opening);
+    }
+  );
+});
+
+describe("the refusal log of a finalization the holder scan leaves open", () => {
+  const cliPath = fileURLToPath(
+    new URL(
+      "../../../skills/simple-changes/scripts/simple-changes.ts",
+      import.meta.url
+    )
+  );
+
+  // Every entry of the run's refusal log, oldest first.
+  const logged = (root: string): RefusalEntry[] => {
+    const state = join(root, ".git", "simple-changes");
+    return refusalLogGenerations(state).flatMap((generation) =>
+      readFileSync(join(state, refusalLogGeneration(generation)), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as RefusalEntry)
+    );
+  };
+
+  test.each([
+    ["already at the target", true, ["primary-off-target"]],
+    ["behind the target", false, ["primary-off-target", "target-behind"]],
+  ] as const)(
+    "main %s and reserved by a real `rebase --update-refs` in another checkout, with a clean primary on side: the CLI counts the refusal under the step's own blocker kind, with every kind that stood",
+    (_, atTarget, kinds) => {
+      const run = behindRun((fixture) => {
+        git(fixture.root, ["switch", "-q", "-c", "side"]);
+        if (atTarget) {
+          git(fixture.root, ["branch", "-f", "main", fixture.target]);
+        }
+        stopRebaseReservingMain(
+          fixture,
+          atTarget ? fixture.target : fixture.opening
+        );
+      }, true);
+      const finalized = spawnSync(
+        [
+          process.execPath,
+          cliPath,
+          "loop",
+          "finalize",
+          "--run-id",
+          run.runId,
+          "--agent-id",
+          "controller",
+          "--reason",
+          "Delivered the change.",
+          "--repo",
+          run.root,
+        ],
+        {
+          env: { ...process.env, SIMPLE_CHANGES_SKILL_ROOTS: "" },
+          stderr: "pipe",
+          stdout: "pipe",
+        }
+      );
+      expect(finalized.exitCode).toBe(EXIT_CODES.unsafe);
+      expect(new TextDecoder().decode(finalized.stderr)).toContain(
+        `Relinquished ${run.runId}`
+      );
+      expect(logged(run.root).at(-1)).toMatchObject({
+        blockers: [...kinds],
+        command: "loop finalize",
+        exitCode: EXIT_CODES.unsafe,
+        guard: "primary-off-target",
+        runId: run.runId,
+      });
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
     }
   );
 });

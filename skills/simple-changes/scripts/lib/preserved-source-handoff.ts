@@ -1,4 +1,5 @@
 import { isLossyName } from "./inventory.ts";
+import { approverIsReviewerFailure } from "./receipt-instances.ts";
 import type { SourceWorktreeDelta } from "./source-worktree-delta.ts";
 import type {
   LoopOpeningWorktree,
@@ -19,6 +20,11 @@ const APPROVAL_WINDOW_MS = 60 * 60 * 1000;
 
 /** The committed copy, read from Git only after the cheaper checks pass. */
 export interface PreservedSourceHandoffCopy {
+  /**
+   * The agent IDs the review ledger attests for the copy commit, recorded
+   * and effective, or null when the ledger is malformed.
+   */
+  attestedAuthors: () => readonly string[] | null;
   /** Paths the copy commit changed against its only parent; null otherwise. */
   changedPaths: () => readonly string[] | null;
   /** Whether the copy commit is contained in the run's opening target. */
@@ -313,6 +319,31 @@ const provenanceFailure = (context: CheckedContext): string | null => {
   return null;
 };
 
+// After every earlier rule: the approver may not be the reviewer, and the
+// copy commit's attested authors are authors, so neither the reviewer nor
+// the approver may be one of them.
+const copyAuthorFailure = (context: CheckedContext): string | null => {
+  const { copy, handoff } = context;
+  const approver = approverIsReviewerFailure(
+    handoff.approvedBy,
+    handoff.reviewerAgentId
+  );
+  if (approver) {
+    return approver;
+  }
+  const authors = copy.attestedAuthors();
+  if (authors === null) {
+    return `the review ledger is malformed, so committed copy ${handoff.copyRevision}'s attested authors cannot be read`;
+  }
+  if (authors.some((author) => sameAgent(author, handoff.reviewerAgentId))) {
+    return `reviewer ${handoff.reviewerAgentId} is an attested author of committed copy ${handoff.copyRevision}; the review must be independent`;
+  }
+  if (authors.some((author) => sameAgent(author, handoff.approvedBy))) {
+    return `approver ${handoff.approvedBy} is an attested author of committed copy ${handoff.copyRevision}; the approval must come from the user`;
+  }
+  return null;
+};
+
 /**
  * Why a user-approved handoff of a preserved source does not hold, or null
  * when it does. The source stays dirty in place, detached or on a branch,
@@ -352,6 +383,7 @@ export const preservedSourceHandoffFailure = (
     approvalFailure(checked, recordedAt) ??
     bindingFailure(checked) ??
     pathFailure(checked) ??
-    provenanceFailure(checked)
+    provenanceFailure(checked) ??
+    copyAuthorFailure(checked)
   );
 };

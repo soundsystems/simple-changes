@@ -2399,7 +2399,7 @@ export const latestRecordedHead = (proposal: ProposalRecord): string | null =>
  * else cannot tell the instance, and the gate refuses it. Logical ids,
  * models and harnesses are never consulted here.
  */
-const executorIndependence = (
+export const executorIndependence = (
   reviewer: RuntimeIdentity,
   author: RuntimeIdentity
 ): "independent" | "same" | "unknown" => {
@@ -3402,7 +3402,7 @@ const executingInstance = (input: ExecutingIdentityInput): string | null => {
  * rather than recording a parent harness's session. Instance and agent are
  * what the harness reported to the agent, recorded `null` when absent.
  */
-const executingIdentity = (
+export const executingIdentity = (
   input: ExecutingIdentityInput,
   command: string
 ): ExecutingIdentity => {

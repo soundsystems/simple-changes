@@ -32,16 +32,19 @@ import {
   matchingOverride,
   matchingRemovalDisposition,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+  PRESERVED_SOURCE_INSTANCES_DIRECTORY,
   PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
   REMOTE_RECONCILIATION_MODES,
   readImmutableRecoveryEvent,
   readLeaseFromCommonDirectory,
   readReceiptSidecar,
+  readStoredReceiptSidecar,
   recoveryHistoryDirectory,
   removeControllerBinding,
   requiredText,
   requireLease,
   requireOwnedLease,
+  type StoredReceiptSidecar,
   targetBranchForRef,
   targetUsesGitLab,
   withMutationEvidence,
@@ -59,6 +62,7 @@ import {
 } from "./loop-lease-remote.ts";
 import {
   preservedSourceHandoffIssue,
+  preservedSourceInstanceIssue,
   preservedSourceOverrideIssue,
   targetTreeEntry,
   worktreeSourceEntry,
@@ -79,6 +83,11 @@ import {
 } from "./preserved-source-override.ts";
 import { primaryDeliveryProof } from "./primary-delivery-proof.ts";
 import { runGit } from "./process.ts";
+import {
+  boundInstancesRecord,
+  controllerParties,
+  preservedSourceEntries,
+} from "./receipt-instances.ts";
 import {
   type RemoteBranchCleanupReport,
   remoteBranchCleanupReport,
@@ -1996,6 +2005,86 @@ const preservedSourceIssue = (
     : null;
 };
 
+// Why the instance record is missing or unreadable, and the only remedy:
+// evidence is never attached to an outcome recorded without it.
+const instanceEvidenceMissing = (detail: string): string =>
+  `independence-unproven: ${detail}, so the reviewers of its preserved-source overrides and handoffs cannot be shown to be other agent instances than the controller that recorded it and the authors. Nothing shows which controller session or instance recorded it, so the evidence cannot be attached afterwards: get a new review and approval, then record the outcome again.`;
+
+/**
+ * Why the agent-instance evidence of the recorded outcome's overrides and
+ * handoffs does not hold: the instance record for the exact outcome digest
+ * must exist and bind every override and handoff, and each reviewer must
+ * still be another agent instance than the recording controller and every
+ * author the run can see now. Instance evidence proves independence, not
+ * that preserved work is protected, so archival never requires it.
+ */
+const preservedSourceInstanceBlockers = (
+  lease: LoopLease,
+  evidence: PreservedSourceEvidence
+): string[] => {
+  const outcome = lease.shipmentOutcome;
+  const entries = preservedSourceEntries(evidence);
+  if (!outcome || entries.length === 0) {
+    return [];
+  }
+  let stored: StoredReceiptSidecar;
+  try {
+    stored = readStoredReceiptSidecar(
+      lease.commonGitDirectory,
+      PRESERVED_SOURCE_INSTANCES_DIRECTORY,
+      lease.runId,
+      outcome.receiptDigest
+    );
+  } catch (error) {
+    return [
+      instanceEvidenceMissing(
+        `the agent-instance record of ${lease.runId}'s outcome cannot be read (${error instanceof Error ? error.message : String(error)})`
+      ),
+    ];
+  }
+  if (!stored.present) {
+    return [
+      instanceEvidenceMissing(
+        `the shipment outcome of ${lease.runId} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it`
+      ),
+    ];
+  }
+  const bound = boundInstancesRecord(
+    stored.value,
+    lease.runId,
+    outcome.receiptDigest,
+    entries
+  );
+  if ("mismatch" in bound) {
+    return [
+      `independence-unproven: the agent-instance record of ${lease.runId} does not match the recorded outcome (${bound.mismatch}), and a recorded one never changes. Restore it, or record the outcome again after a new review and approval.`,
+    ];
+  }
+  const { controller } = bound.record;
+  const controllers = controllerParties(
+    controller.agentId,
+    controller.identity,
+    controller.boundSession
+  );
+  return entries.flatMap((source) => {
+    const unit = bound.record.units.find(
+      (item) => item.unitId === source.entry.unitId
+    );
+    const issue = preservedSourceInstanceIssue(
+      lease,
+      source,
+      unit?.reviewer.identity ?? null,
+      controllers,
+      "reviewerInstance on the unit"
+    );
+    return issue
+      ? [
+          `Manually approved preserved source ${source.entry.sourceWorktree} is not shown to be independently reviewed: ${issue}`,
+        ]
+      : [];
+  });
+};
+
 const shipmentOutcomeCompletionBlockers = (
   lease: LoopLease,
   inventory: RepositoryInventory,
@@ -2079,7 +2168,12 @@ const shipmentOutcomeCompletionBlockers = (
         ]
       : [];
   });
-  return [...targetBlockers, ...unitBlockers, ...sourceBlockers];
+  return [
+    ...targetBlockers,
+    ...unitBlockers,
+    ...sourceBlockers,
+    ...preservedSourceInstanceBlockers(lease, evidence),
+  ];
 };
 
 const repositoryCleanupBlockers = (

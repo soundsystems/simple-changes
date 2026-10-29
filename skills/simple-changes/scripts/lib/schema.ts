@@ -31,6 +31,7 @@ export const SCHEMA_NAMES = [
   "shipment-outcome",
   "preserved-source-override",
   "preserved-source-handoff",
+  "preserved-source-instances",
   "changelog-author",
   "held-units",
   "remote-branch-reconciliation",
@@ -39,6 +40,7 @@ export const SCHEMA_NAMES = [
   "remote-branch-open-targets",
   "replacement-lineage-receipt",
   "replacement-lineage-removal",
+  "replacement-lineage-instances",
   "remote-branch-external-deletions",
   "remote-inventory-pages",
   "remote-inventory-decisions",
@@ -60,9 +62,13 @@ export const SCHEMA_NAMES = [
   "identity-receipt",
 ] as const;
 export type SchemaName = (typeof SCHEMA_NAMES)[number];
+// Packaged schemas other schemas reference but `validate` does not offer as
+// a kind: the review ledger has its own validator, and its identity
+// definition is the one receipts reuse.
+const REFERENCED_SCHEMA_NAMES = ["review-ledger"] as const;
 const schemas = new Map<string, JsonSchema>();
 
-for (const schemaName of SCHEMA_NAMES) {
+for (const schemaName of [...SCHEMA_NAMES, ...REFERENCED_SCHEMA_NAMES]) {
   const filename = `${schemaName}.schema.json`;
   const schema = JSON.parse(
     readFileSync(resolve(schemaDirectory, filename), "utf8")
@@ -390,7 +396,9 @@ export const validateSchema = <T>(
   value: unknown
 ): T => {
   const filename = `${schemaName}.schema.json`;
-  const schema = schemas.get(filename);
+  const schema = (SCHEMA_NAMES as readonly string[]).includes(schemaName)
+    ? schemas.get(filename)
+    : undefined;
   if (!schema) {
     throw new SimpleChangesError(
       `Unknown schema: ${schemaName}`,

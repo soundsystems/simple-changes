@@ -88,7 +88,10 @@ objection. The same instance never counts, even when a record names a
 different harness or model for it: an equal instance ID is the same agent
 under any session, and one session is the same agent unless both records
 name different instances in it. Records that show neither are refused
-(`independence-unproven`), never guessed.
+(`independence-unproven`), never guessed. The same rule decides the reviewer
+of a [reviewed replacement lineage](replacement-lineage.md#remove-a-reviewed-replaced-checkout)
+and of a [preserved-source override](focused-units.md#preserved-source-override)
+or handoff, where the controller counts as well as the authors.
 When the review role sets `adversarial: true`, review also needs
 **diversity**: a different harness, or the same harness with a different
 model ID, from every author. Model IDs are what harnesses report, such as

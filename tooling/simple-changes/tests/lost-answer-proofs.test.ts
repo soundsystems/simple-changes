@@ -1807,6 +1807,8 @@ try {
     approvedBy: "the-user",
     dryRun: false,
     lineageReceipt: ${JSON.stringify(setup.receipt)},
+    controllerIdentity: { instance: "controller-instance" },
+    reviewerInstance: { agent: null, harness: "codex", instance: "reviewer-instance", session: null },
     reason: "Remove the reviewed obsolete source.",
     repositoryPath: ${JSON.stringify(setup.root)},
   });

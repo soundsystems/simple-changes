@@ -175,6 +175,7 @@ import {
   readyWorkStatus,
   recordReadyWork,
 } from "./lib/ready-work.ts";
+import { parseReviewerInstanceOption } from "./lib/receipt-instances.ts";
 import { redactSecrets } from "./lib/redact.ts";
 import {
   checkReleaseConsistency,
@@ -228,6 +229,7 @@ import {
   type RecordCapDecisionResult,
   type RecordReviewResult,
   type ReviewLedgerResumeState,
+  type RuntimeIdentity,
   recordCapDecision,
   recordProposalAuthors,
   recordReviewAttempt,
@@ -436,7 +438,9 @@ Usage:
     [--output FILE] [--json] [--repo PATH]
   simple-changes loop record-outcome --run-id ID --agent-id ID
     --receipt SHIPMENT_OUTCOME_FILE
-    [--approved-by USER --approval-reference REFERENCE]
+    [--approved-by USER --approval-reference REFERENCE
+     [--instance ID] [--agent MODEL_ID]
+     [--harness ID | --identity-receipt JSON|@FILE]]
     [--wait-lock [--timeout-ms N]] [--json] [--repo PATH]
   simple-changes loop hold-unit --run-id ID --agent-id ID --unit UNIT_ID
     --reason TEXT --readiness-evidence "UNIT_ID: TEXT" [...]
@@ -506,7 +510,9 @@ Usage:
     [--json] [--repo PATH]
   simple-changes worktree refresh-index [--json] [--repo PATH]
   simple-changes worktree cleanup --agent-id ID --approved-by ID --reason TEXT
-    [--target REF] [--lineage-receipt FILE [--max-archive-bytes N]]
+    [--target REF] [--lineage-receipt FILE --reviewer-instance JSON|@FILE
+     [--max-archive-bytes N] [--instance ID] [--agent MODEL_ID]
+     [--harness ID | --identity-receipt JSON|@FILE]]
     [--json] [--repo PATH]
   simple-changes worktree archives [--json] [--repo PATH]
   simple-changes worktree restore-archive --archive ID [--extract-to DIR]
@@ -528,7 +534,9 @@ Usage:
   simple-changes hold publish --agent-id ID --hold-id ID [--remote NAME]
     [--json] [--repo PATH]
   simple-changes prune --approved-by ID --reason TEXT [--target REF]
-    [--agent-id ID --lineage-receipt FILE [--max-archive-bytes N]]
+    [--agent-id ID --lineage-receipt FILE --reviewer-instance JSON|@FILE
+     [--max-archive-bytes N] [--instance ID] [--agent MODEL_ID]
+     [--harness ID | --identity-receipt JSON|@FILE]]
     [--dry-run] [--json] [--repo PATH]
   simple-changes prepare-agent --run-id ID --agent-id ID --purpose SLUG
     [--unit ID] [--json] [--repo PATH]
@@ -599,8 +607,16 @@ runs in. When the environment names sessions of two harnesses, as when one
 harness starts another, a command that records or checks the executing
 session (author attest, proposal record-authors, worktree claim commands,
 every loop start, resume and takeover, workdir inside a run, a direct loop
-turn-check) refuses without one. A receipt must agree with the session the
-environment reports and with --harness, --session, --agent and --instance.
+turn-check, prune and worktree cleanup with --lineage-receipt, loop
+record-outcome with a preserved-source override or handoff) refuses without
+one. A receipt must agree with the session the environment reports and with
+--harness, --session, --agent and --instance.
+
+--reviewer-instance JSON|@FILE relays the identity a lineage receipt's
+reviewer reported, in the review ledger's shape ({"agent", "harness",
+"instance", "session"}, null where not reported); an override or handoff unit
+carries it as reviewerInstance. The reviewer must be another agent instance
+than the controller and every author, or the command refuses.
 `;
 
 const WHOLE_NUMBER_PATTERN = /^[0-9]+$/u;
@@ -757,6 +773,8 @@ interface CliOptions {
   repoProvided: boolean;
   requestAction?: "request-pause" | "request-detach" | "notify-resume";
   requestPath?: string;
+  // --reviewer-instance: the identity a lineage reviewer reported.
+  reviewerInstance?: RuntimeIdentity;
   reviewLoopRule?: "add" | "leave";
   roots: string[];
   runId?: string;
@@ -884,6 +902,7 @@ const VALUED_OPTIONS = new Set([
   "--instance",
   "--leave-uncovered",
   "--lineage-receipt",
+  "--reviewer-instance",
   "--max-archive-bytes",
   "--older-than",
   "--archive",
@@ -1467,6 +1486,10 @@ const applyLedgerValuedOption = (
   }
   if (option === "--identity-receipt") {
     options.identityReceipt = parseIdentityReceipt(value);
+    return true;
+  }
+  if (option === "--reviewer-instance") {
+    options.reviewerInstance = parseReviewerInstanceOption(value);
     return true;
   }
   if (option === "--replays") {
@@ -3936,6 +3959,22 @@ const executingIdentityOptions = (
     : { identityReceipt: options.identityReceipt }),
 });
 
+// The executing identity a controller command compares reviewers with:
+// `executingIdentityOptions` plus the instance and model the harness reported.
+const controllerIdentityOptions = (
+  options: CliOptions
+): {
+  agent?: string;
+  harness?: string;
+  identityReceipt?: IdentityReceipt;
+  instance?: string;
+  session?: string;
+} => ({
+  ...(options.agentName === undefined ? {} : { agent: options.agentName }),
+  ...(options.instanceId === undefined ? {} : { instance: options.instanceId }),
+  ...executingIdentityOptions(options),
+});
+
 // `author attest` is a public command that takes the loop lock itself, so it
 // runs after `loop exec` returns and never inside it.
 const runAuthorCommand = (options: CliOptions): number => {
@@ -4912,6 +4951,7 @@ const runLoopShipmentAction = (
       {
         approvalReference: options.approvalReference,
         approvedBy: options.approvedBy,
+        controller: controllerIdentityOptions(options),
       },
       lockWaitOption(options)
     );
@@ -5345,12 +5385,14 @@ const runWorktreeMaintenance = (
     const receipt = standaloneWorktreeCleanup({
       agentId: requireCliOption(options.agentId, "--agent-id"),
       approvedBy: requireCliOption(options.approvedBy, "--approved-by"),
+      controllerIdentity: controllerIdentityOptions(options),
       lineageReceipt: options.lineageReceiptPath
         ? readJsonFile(options.lineageReceiptPath)
         : undefined,
       maxArchiveBytes: options.maxArchiveBytes,
       reason: requireCliOption(options.reason, "--reason"),
       repositoryPath: options.repo,
+      reviewerInstance: options.reviewerInstance,
       targetRef: options.targetRef,
     });
     writeOutput(
@@ -5888,6 +5930,7 @@ const runPrune = (options: CliOptions): void => {
   const report = pruneRepository({
     agentId: options.agentId,
     approvedBy: options.approvedBy,
+    controllerIdentity: controllerIdentityOptions(options),
     dryRun: options.dryRun,
     lineageReceipt: options.lineageReceiptPath
       ? readJsonFile(options.lineageReceiptPath)
@@ -5895,6 +5938,7 @@ const runPrune = (options: CliOptions): void => {
     maxArchiveBytes: options.maxArchiveBytes,
     reason: options.reason,
     repositoryPath: options.repo,
+    reviewerInstance: options.reviewerInstance,
     targetRef: options.targetRef,
   });
   writeOutput(report, options.json, renderPrune(report));

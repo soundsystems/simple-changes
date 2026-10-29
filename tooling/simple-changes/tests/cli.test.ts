@@ -4411,3 +4411,82 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     }
   });
 });
+
+describe("--reviewer-instance", () => {
+  const run = (root: string, args: string[]) => {
+    const result = spawnSync(
+      [process.execPath, cliPath, ...args, "--json", "--repo", root],
+      { stderr: "pipe", stdout: "pipe" }
+    );
+    return {
+      exitCode: result.exitCode,
+      stderr: decoder.decode(result.stderr),
+    };
+  };
+  const prune = ["prune", "--approved-by", "the-user", "--reason", "Tidy."];
+
+  test("takes the reviewer's identity as JSON or @file, and only with a lineage receipt", () => {
+    const fixture = createTestRepository();
+    repositories.push(fixture);
+    const identity = {
+      agent: null,
+      harness: "codex",
+      instance: null,
+      session: "thread-reviewer",
+    };
+    writeFixture(fixture.root, "reviewer.json", JSON.stringify(identity));
+    for (const value of [
+      JSON.stringify(identity),
+      `@${resolve(fixture.root, "reviewer.json")}`,
+    ]) {
+      const result = run(fixture.root, [
+        ...prune,
+        "--dry-run",
+        "--reviewer-instance",
+        value,
+      ]);
+      expect(result.exitCode).toBe(EXIT_CODES.usage);
+      expect(result.stderr).toContain(
+        "--reviewer-instance applies only with --lineage-receipt"
+      );
+    }
+    const malformed = run(fixture.root, [
+      ...prune,
+      "--reviewer-instance",
+      "{not json",
+    ]);
+    expect(malformed.exitCode).toBe(EXIT_CODES.usage);
+    expect(malformed.stderr).toContain(
+      "--reviewer-instance must be JSON or @path to a JSON file"
+    );
+    const partial = run(fixture.root, [
+      ...prune,
+      "--reviewer-instance",
+      JSON.stringify({ session: "thread-reviewer" }),
+    ]);
+    expect(partial.exitCode).toBe(EXIT_CODES.usage);
+    expect(partial.stderr).toContain(
+      "--reviewer-instance must be a reported identity"
+    );
+  });
+
+  test("is in help beside the identity flags of the commands that compare instances", () => {
+    const result = spawnSync([process.execPath, cliPath, "help"], {
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    const help = decoder.decode(result.stdout);
+    expect(help).toContain(
+      "[--agent-id ID --lineage-receipt FILE --reviewer-instance JSON|@FILE"
+    );
+    expect(help).toContain(
+      "[--target REF] [--lineage-receipt FILE --reviewer-instance JSON|@FILE"
+    );
+    expect(help).toContain(
+      "turn-check, prune and worktree cleanup with --lineage-receipt, loop\nrecord-outcome with a preserved-source override or handoff) refuses without"
+    );
+    expect(help).toContain(
+      "--reviewer-instance JSON|@FILE relays the identity a lineage receipt's"
+    );
+  });
+});

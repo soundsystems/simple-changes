@@ -376,6 +376,31 @@ recommended answer records no `reviewLoop` key, so a file that keeps the
 recommendations stays readable by runtimes before 0.31.0; see
 [review rounds](review-and-merge.md#review-rounds).
 
+Only when that answer keeps a round cap (not **Never; review until clean**),
+ask **When reviews reach the round cap, who should decide what to do next?**
+
+1. **A fast model decides, then tells you (Recommended)**: records
+   `review.extensions.capDecision: "decide"` and a `capDecider` at
+   `fast-capable` and `medium`. With two or more recorded agents, recommend
+   one other than the author's (the running one), shown by display name, as
+   "`<agent>`, a fast model at medium effort": another vendor's model is
+   the least likely to share the author's blind spots, and it is not the
+   instance that wrote the code. With one recorded agent, recommend that
+   agent as a separate instance, and say that it may be the author's model
+   family, which is allowed because independence is per instance.
+2. **Ask me every time**: records `capDecision: "ask"`, today's behavior.
+3. **A specific model**: ask for the agent, the model ID (ask again for a
+   display name or an effort label, as the reviewer question does), and the
+   effort, `medium` recommended.
+
+With no agent identified, offer only options 2 and 3. Say: "This chooses who
+makes the call at the round cap. It grants no push, merge, deploy or
+migration authority and never skips a review. You see the decision and the
+reason before merge." The fields and the rubric are in
+[authoring preferences](setup-and-policy.md#authoring-preferences) and
+[review rounds](review-and-merge.md#review-rounds); setup writes these two
+`extensions` members itself.
+
 While `authoringQuestion.review` is `pending`, `initialize` also prints the
 question itself as `authoringReviewQuestion`; ask it once in each write-capable
 run before mutation, whatever the guidance version, because acknowledging an
@@ -386,6 +411,14 @@ than two agents end up recorded). It is null while only one answer is possible,
 one recorded agent and an unidentified running agent; the question stays
 pending until the owner records another agent. If no different reviewer model is named, ask R1 again
 rather than recording **Any independent reviewer**.
+
+An existing sidecar whose review role keeps a round cap and records no
+`review.extensions.capDecision` gets the round-cap question the same way:
+`initialize` prints it as `authoringCapDecisionQuestion` in each
+write-capable run, whatever the guidance version, and until it is answered
+the agent asks the user at the cap. Record the answer with `setup
+--authoring`, passing the whole current sidecar with the review role's two
+members added, since an answer replaces the file.
 
 Say: "This is a preference, not a permission. The agent still asks before
 launching another tool for the first time, and every proposal and review is

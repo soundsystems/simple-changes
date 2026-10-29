@@ -4,6 +4,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -84,6 +85,11 @@ const PRESERVED_SOURCE_OVERRIDE_DIRECTORY = "preserved-source-override";
 // Its own sidecar, so an older runtime's strict override reader never sees a
 // handoff and an outcome carrying one fails closed there.
 const PRESERVED_SOURCE_HANDOFF_DIRECTORY = "preserved-source-handoff";
+
+// One immutable record per recorded outcome digest, outside that digest, so
+// older runtimes, which never open it, still read the lease and the override
+// and handoff sidecars exactly.
+const PRESERVED_SOURCE_INSTANCES_DIRECTORY = "preserved-source-instances";
 
 const CHANGELOG_AUTHOR_DIRECTORY = "changelog-author";
 
@@ -1534,6 +1540,7 @@ type ReceiptSidecarDirectory =
   | typeof CHANGELOG_AUTHOR_DIRECTORY
   | typeof HELD_UNITS_DIRECTORY
   | typeof PRESERVED_SOURCE_HANDOFF_DIRECTORY
+  | typeof PRESERVED_SOURCE_INSTANCES_DIRECTORY
   | typeof PRESERVED_SOURCE_OVERRIDE_DIRECTORY
   | typeof REMOTE_BRANCH_ANCESTRY_DIRECTORY
   | typeof REMOTE_BRANCH_SUPERSESSION_DIRECTORY
@@ -1585,6 +1592,83 @@ const readReceiptSidecar = (
     return null;
   }
   return readImmutableRecoveryEvent<object>(path);
+};
+
+/** A create-only sidecar as stored: absent, or whatever its file holds. */
+export type StoredReceiptSidecar =
+  | { present: false }
+  | { present: true; value: unknown };
+
+/**
+ * Reads a create-only receipt sidecar, telling a missing file apart from
+ * any content, JSON `null` included: only a missing file is absent. Content
+ * that is not JSON refuses.
+ */
+const readStoredReceiptSidecar = (
+  commonGitDirectory: string,
+  directory: ReceiptSidecarDirectory,
+  runId: string,
+  receiptDigest: string
+): StoredReceiptSidecar => {
+  const path = receiptSidecarPath(
+    commonGitDirectory,
+    directory,
+    runId,
+    receiptDigest
+  );
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
+    return { present: false };
+  }
+  try {
+    return { present: true, value: readImmutableRecoveryEvent<object>(path) };
+  } catch (error) {
+    if (error instanceof SimpleChangesError) {
+      throw error;
+    }
+    throw SimpleChangesError.withCause(
+      `The ${directory} sidecar ${path} is not JSON: ${error instanceof Error ? error.message : String(error)}`,
+      EXIT_CODES.unsafe,
+      error
+    );
+  }
+};
+
+/**
+ * Publishes a receipt sidecar create-only: it is linked into place, so it
+ * never replaces a file, a link, or anything else already at its path.
+ * Returns false, writing nothing, when something is there. Callers hold the
+ * state lock.
+ */
+const createReceiptSidecar = (
+  lease: LoopLease,
+  directory: ReceiptSidecarDirectory,
+  record: object,
+  receiptDigest: string
+): boolean => {
+  const path = receiptSidecarPath(
+    lease.commonGitDirectory,
+    directory,
+    lease.runId,
+    receiptDigest
+  );
+  ensureStateDirectory(lease.commonGitDirectory, dirname(path));
+  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporaryPath, `${JSON.stringify(record, null, 2)}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  try {
+    linkSync(temporaryPath, path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      return false;
+    }
+    throw error;
+  } finally {
+    rmSync(temporaryPath, { force: true });
+  }
 };
 
 /**
@@ -1808,6 +1892,7 @@ export {
   CHANGELOG_AUTHOR_DIRECTORY,
   concurrentClaimFor,
   controllerLifecycle,
+  createReceiptSidecar,
   currentTargetRevision,
   DIGEST_PATTERN,
   effectiveShipmentScopeFrozenAt,
@@ -1822,6 +1907,7 @@ export {
   nothingAtPath,
   ownerProcessEvidence,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+  PRESERVED_SOURCE_INSTANCES_DIRECTORY,
   PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
   processGroupIsAlive,
   processIsAlive,
@@ -1834,6 +1920,7 @@ export {
   readImmutableRecoveryEvent,
   readLockOwner,
   readReceiptSidecar,
+  readStoredReceiptSidecar,
   recoveryHistoryDirectory,
   recoveryHistoryPath,
   refreshControllerSession,
@@ -1848,6 +1935,7 @@ export {
   scopeInvariantDigest,
   staleLeaseRecoveryCommand,
   targetBranchForRef,
+  targetFullRefs,
   targetUsesGitLab,
   transferController,
   withAsyncStateLock,

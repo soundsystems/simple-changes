@@ -32,7 +32,9 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/replacement-lineage.ts";
 import {
   applyReplayRecord,
+  attestCommits,
   emptyReviewLedger,
+  type RuntimeIdentity,
   reviewLedgerPath,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
@@ -75,6 +77,21 @@ const CONTROLLER = "controller-agent";
 const AUTHOR = "author-agent";
 const REVIEWER = "reviewer-agent";
 const APPROVER = "the-user";
+// The identities a reviewed removal compares by agent instance: the
+// reviewer's as the controller relays it, and the controller's own.
+const REVIEWER_IDENTITY = {
+  agent: null,
+  harness: "codex",
+  instance: null,
+  session: "reviewer-thread",
+};
+const CONTROLLER_SESSION = "controller-session";
+const LINEAGE_IDENTITIES = {
+  controllerIdentity: {
+    environment: { CLAUDE_CODE_SESSION_ID: CONTROLLER_SESSION },
+  },
+  reviewerInstance: REVIEWER_IDENTITY,
+};
 const MINUTE = 60_000;
 const decoder = new TextDecoder();
 const CLI_PATH = resolve(
@@ -148,6 +165,10 @@ const MISSING_REASSIGN_PATTERN = /holds no reassign receipt/u;
 const REDIRECTED_GIT_PATTERN =
   /would make Git read or remove something other than the checkout itself/u;
 const DAYS_FALLBACK_PATTERN = /^archiveRetention\.days 0 /u;
+const OWN_REFS_ORPHAN_LOG_PATTERN =
+  /own refs could not be confirmed: refs\/worktree\/orphan on disk but not in Git's listing\. .*the checkout was kept/u;
+const REFTABLE_PATTERN =
+  /own refs could not be confirmed: its refs are kept in Git's reftable format/u;
 
 let repositories: TestRepository[] = [];
 
@@ -176,10 +197,13 @@ const commonDirectory = (root: string): string =>
  * replacement commits whose patch IDs differ. With `sameBytes`, one broader
  * replacement carries the source's exact bytes plus another file; otherwise
  * two replacements change the bytes the review refined. A merged side
- * checkout is the normal cleanup's control.
+ * checkout is the normal cleanup's control. `initArguments` go to `git init`.
  */
-const lineageFixture = (sameBytes: boolean): LineageFixture => {
-  const fixture = createTestRepository();
+const lineageFixture = (
+  sameBytes: boolean,
+  initArguments: readonly string[] = []
+): LineageFixture => {
+  const fixture = createTestRepository(initArguments);
   repositories.push(fixture);
   const mergedPath = join(fixture.base, "merged-unit");
   git(fixture.root, ["worktree", "add", "-b", "merged-unit", mergedPath]);
@@ -287,6 +311,7 @@ const prune = (
     agentId: CONTROLLER,
     approvedBy: APPROVER,
     dryRun: options.dryRun ?? false,
+    ...LINEAGE_IDENTITIES,
     lineageReceipt: receipt,
     now: options.now,
     reason: "Remove the reviewed obsolete source.",
@@ -615,9 +640,16 @@ const expectRefusal = (run: () => unknown, pattern: RegExp): void => {
   expect((caught as Error).message).toMatch(pattern);
 };
 
-const lineageRecords = (root: string): Record<string, unknown>[] => {
+// The removal records; each removal's instance record sits beside them.
+const lineageRecords = (
+  root: string,
+  kind: "removal" | "instances" = "removal"
+): Record<string, unknown>[] => {
   const directory = replacementLineageDirectory(commonDirectory(root));
   return readdirSync(directory)
+    .filter(
+      (name) => name.endsWith("-instances.json") === (kind === "instances")
+    )
     .sort()
     .map(
       (name) =>
@@ -786,6 +818,7 @@ describe("reviewed replacement lineage cleanup", () => {
     const result = standaloneWorktreeCleanup({
       agentId: CONTROLLER,
       approvedBy: APPROVER,
+      ...LINEAGE_IDENTITIES,
       lineageReceipt: receipt,
       reason: "Remove the reviewed obsolete source.",
       repositoryPath: lineage.fixture.root,
@@ -833,6 +866,7 @@ describe("reviewed replacement lineage cleanup", () => {
         standaloneWorktreeCleanup({
           agentId: CONTROLLER,
           approvedBy: APPROVER,
+          ...LINEAGE_IDENTITIES,
           lineageReceipt: receipt,
           reason: "Remove the reviewed obsolete source.",
           repositoryPath: lineage.fixture.root,
@@ -1172,6 +1206,7 @@ describe("reviewed replacement lineage cleanup", () => {
     const result = standaloneWorktreeCleanup({
       agentId: CONTROLLER,
       approvedBy: APPROVER,
+      ...LINEAGE_IDENTITIES,
       lineageReceipt: receiptFor(lineage),
       reason: "Remove the reviewed obsolete source.",
       repositoryPath: lineage.fixture.root,
@@ -1206,6 +1241,82 @@ describe("reviewed replacement lineage cleanup", () => {
       UNOVERRIDABLE_PATTERN
     );
     expectNothingWritten(lineage);
+  });
+
+  // Filter driver names the command line cannot override exactly, written
+  // into the shared configuration as raw bytes (issue #20).
+  const oddDriverNames: Array<{
+    driver: Buffer;
+    name: string;
+    reason: string;
+  }> = [
+    { driver: Buffer.alloc(0), name: "an empty name", reason: "is empty" },
+    {
+      driver: Buffer.from("watch\u2028name"),
+      name: "a name with U+2028",
+      reason: "contains a line break",
+    },
+    {
+      driver: Buffer.from("watch\u2029name"),
+      name: "a name with U+2029",
+      reason: "contains a line break",
+    },
+    {
+      driver: Buffer.concat([Buffer.from("watch"), Buffer.from([0xff])]),
+      name: "a name with the raw byte 0xFF",
+      reason: "is not valid UTF-8",
+    },
+  ];
+
+  // An acting clean filter under `driver`, which the attributes select for
+  // a stat-dirty file, so any status in the source would run it.
+  const configureDriver = (lineage: LineageFixture, driver: Buffer): string => {
+    const { marker, script } = actingScript(
+      lineage,
+      "clean-filter",
+      "exec cat"
+    );
+    const common = commonDirectory(lineage.fixture.root);
+    appendFileSync(
+      join(common, "config"),
+      Buffer.concat([
+        Buffer.from('[filter "'),
+        driver,
+        Buffer.from(`"]\n\tclean = ${script}\n`),
+      ])
+    );
+    mkdirSync(join(common, "info"), { recursive: true });
+    writeFileSync(
+      join(common, "info", "attributes"),
+      Buffer.concat([Buffer.from("a.ts filter="), driver, Buffer.from("\n")])
+    );
+    keepRehashing(lineage);
+    return marker;
+  };
+
+  for (const odd of oddDriverNames) {
+    test(`a filter driver with ${odd.name} is refused before anything is written`, () => {
+      const lineage = lineageFixture(false);
+      const marker = configureDriver(lineage, odd.driver);
+      expectRefusal(
+        () => prune(lineage, receiptFor(lineage)),
+        new RegExp(
+          `names a driver that ${odd.reason}, so it cannot be overridden on the command line`,
+          "u"
+        )
+      );
+      expect(existsSync(marker)).toBe(false);
+      expectNothingWritten(lineage);
+    });
+  }
+
+  test("a filter driver whose name is other UTF-8 is emptied, confirmed and kept from running (control)", () => {
+    const lineage = lineageFixture(false);
+    const marker = configureDriver(lineage, Buffer.from("wätch näme"));
+    const report = prune(lineage, receiptFor(lineage));
+    expect(report.errors).toEqual([]);
+    expect(report.reviewedReplacement?.worktreeRemoved).toBe(true);
+    expect(existsSync(marker)).toBe(false);
   });
 
   test("no hook of any name runs from the pin through branch deletion", () => {
@@ -1525,6 +1636,7 @@ describe("reviewed replacement lineage cleanup", () => {
           standaloneWorktreeCleanup({
             agentId: CONTROLLER,
             approvedBy: APPROVER,
+            ...LINEAGE_IDENTITIES,
             lineageReceipt: receiptFor(lineage),
             reason: "Remove the reviewed obsolete source.",
             repositoryPath: lineage.fixture.root,
@@ -1569,6 +1681,10 @@ describe("reviewed replacement lineage cleanup", () => {
         APPROVER,
         "--lineage-receipt",
         receiptPath,
+        "--reviewer-instance",
+        JSON.stringify(REVIEWER_IDENTITY),
+        "--instance",
+        "controller-instance",
         "--dry-run",
         "--json",
         "--repo",
@@ -1594,6 +1710,7 @@ describe("reviewed replacement lineage cleanup", () => {
         pruneRepository({
           approvedBy: APPROVER,
           dryRun: true,
+          ...LINEAGE_IDENTITIES,
           lineageReceipt: receiptFor(lineage),
           repositoryPath: lineage.fixture.root,
         }),
@@ -1801,6 +1918,7 @@ describe("reviewed replacement lineage cleanup", () => {
           agentId: CONTROLLER,
           approvedBy: APPROVER,
           dryRun: false,
+          ...LINEAGE_IDENTITIES,
           lineageReceipt: receipt,
           maxArchiveBytes: 1,
           reason: "Remove the reviewed obsolete source.",
@@ -2019,6 +2137,76 @@ describe("reviewed replacement lineage cleanup", () => {
     expect(git(lineage.path, ["rev-parse", "refs/worktree/rescue"])).toBe(
       rescue
     );
+  });
+
+  test("an older commit only a per-worktree ref's reflog keeps is pinned (issue #26)", () => {
+    const lineage = lineageFixture(false);
+    const { root } = lineage.fixture;
+    const work = (message: string) =>
+      git(lineage.path, [
+        "commit-tree",
+        "HEAD^{tree}",
+        "-p",
+        "HEAD",
+        "-m",
+        message,
+      ]);
+    const older = work("Older rescue work");
+    const newer = work("Newer rescue work");
+    git(lineage.path, [
+      "update-ref",
+      "--create-reflog",
+      "refs/worktree/rescue",
+      older,
+    ]);
+    git(lineage.path, ["update-ref", "refs/worktree/rescue", newer]);
+
+    const report = prune(lineage, receiptFor(lineage));
+
+    expect(report.errors).toEqual([]);
+    const archive = reportedArchive(report);
+    for (const commit of [older, newer]) {
+      const pin = `refs/simple-changes/archives/${archive.archiveId}/objects/${commit}`;
+      expect(git(root, ["rev-parse", pin])).toBe(commit);
+    }
+  });
+
+  test("a per-worktree reflog whose ref Git does not list refuses and keeps the checkout", () => {
+    const lineage = lineageFixture(false);
+    const orphan = git(lineage.path, [
+      "commit-tree",
+      "HEAD^{tree}",
+      "-p",
+      "HEAD",
+      "-m",
+      "Work only a leftover reflog names",
+    ]);
+    const log = join(
+      privateGitDirectoryOf(lineage.path),
+      "logs",
+      "refs",
+      "worktree",
+      "orphan"
+    );
+    mkdirSync(dirname(log), { recursive: true });
+    writeFileSync(
+      log,
+      `${"0".repeat(40)} ${orphan} Draft <draft@example.com> 1700000000 +0000\tleft behind\n`
+    );
+    expectRefusal(
+      () => prune(lineage, receiptFor(lineage)),
+      OWN_REFS_ORPHAN_LOG_PATTERN
+    );
+    expectNothingWritten(lineage);
+  });
+
+  test("a checkout whose refs are kept in reftable refuses and is kept", () => {
+    const lineage = lineageFixture(false, ["--ref-format=reftable"]);
+    expect(git(lineage.path, ["rev-parse", "--show-ref-format"])).toBe(
+      "reftable"
+    );
+    expectRefusal(() => prune(lineage, receiptFor(lineage)), REFTABLE_PATTERN);
+    expectNothingWritten(lineage);
   });
 
   test("a branch description goes with the removed branch and comes back with it", () => {
@@ -2698,6 +2886,8 @@ try {
     approvedBy: ${JSON.stringify(APPROVER)},
     dryRun: false,
     lineageReceipt: ${JSON.stringify(receiptFor(lineage))},
+    controllerIdentity: ${JSON.stringify(LINEAGE_IDENTITIES.controllerIdentity)},
+    reviewerInstance: ${JSON.stringify(REVIEWER_IDENTITY)},
     reason: "Remove the reviewed obsolete source.",
     repositoryPath: ${JSON.stringify(lineage.fixture.root)},
   });
@@ -2766,5 +2956,493 @@ try {
       REACH,
       "Git could not tell which commits in the checkout's reflogs other refs keep"
     );
+  });
+});
+
+describe("the checkout's own refs, with Git's listing lost or cut short", () => {
+  const cleanups: (() => void)[] = [];
+  afterEach(() => {
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      cleanup();
+    }
+  });
+  const worktreeMaintenancePath = fileURLToPath(
+    new URL(
+      "../../../skills/simple-changes/scripts/lib/worktree-maintenance.ts",
+      import.meta.url
+    )
+  );
+  const LISTING = "refs/bisect refs/worktree refs/rewritten";
+
+  // Two per-worktree refs, `refs/worktree/rescue` with an older commit
+  // only its reflog keeps, then the reviewed removal in a child whose Git
+  // loses the per-worktree ref listing the first `lost` times, as `mode`.
+  const removeWithLostListing = (lost: number, mode: "empty" | "lines:1") => {
+    const lineage = lineageFixture(false);
+    const work = (message: string) =>
+      git(lineage.path, [
+        "commit-tree",
+        "HEAD^{tree}",
+        "-p",
+        "HEAD",
+        "-m",
+        message,
+      ]);
+    const older = work("Older rescue work");
+    git(lineage.path, [
+      "update-ref",
+      "--create-reflog",
+      "refs/worktree/rescue",
+      older,
+    ]);
+    git(lineage.path, [
+      "update-ref",
+      "refs/worktree/rescue",
+      work("Newer rescue work"),
+    ]);
+    git(lineage.path, [
+      "update-ref",
+      "refs/worktree/second",
+      work("Second rescue work"),
+    ]);
+    const result = runWithFakeGit(
+      {
+        body: `import { pruneRepository } from ${JSON.stringify(worktreeMaintenancePath)};
+try {
+  const report = pruneRepository({
+    agentId: ${JSON.stringify(CONTROLLER)},
+    approvedBy: ${JSON.stringify(APPROVER)},
+    dryRun: false,
+    lineageReceipt: ${JSON.stringify(receiptFor(lineage))},
+    controllerIdentity: ${JSON.stringify(LINEAGE_IDENTITIES.controllerIdentity)},
+    reviewerInstance: ${JSON.stringify(REVIEWER_IDENTITY)},
+    reason: "Remove the reviewed obsolete source.",
+    repositoryPath: ${JSON.stringify(lineage.fixture.root)},
+  });
+  console.log(JSON.stringify({
+    pinRefs: report.reviewedReplacement?.pinRefs ?? [],
+    removed: report.reviewedReplacement?.worktreeRemoved ?? false,
+  }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.message }));
+}
+`,
+        flag: LISTING,
+        lost,
+        mode,
+      },
+      (cleanup) => cleanups.push(cleanup)
+    );
+    return { lineage, older, ...result };
+  };
+
+  test("with the listing whole, the older commit is pinned (control)", () => {
+    const { older, remaining, reply } = removeWithLostListing(0, "empty");
+    expect(remaining).toBe(0);
+    const { pinRefs: pinned, removed } = reply as {
+      pinRefs: string[];
+      removed: boolean;
+    };
+    expect(removed).toBe(true);
+    expect(pinned.some((ref) => ref.endsWith(`/objects/${older}`))).toBe(true);
+  });
+
+  test("a listing lost entirely refuses and keeps the checkout", () => {
+    const { lineage, remaining, reply } = removeWithLostListing(1, "empty");
+    expect(remaining).toBe(0);
+    const { error } = reply as { error: string };
+    expect(error).toContain(
+      "the checkout's own refs could not be confirmed: refs/worktree/rescue, refs/worktree/second on disk but not in Git's listing"
+    );
+    expectNothingWritten(lineage);
+  });
+
+  test("a listing cut at an entry's end refuses and keeps the checkout", () => {
+    const { lineage, remaining, reply } = removeWithLostListing(1, "lines:1");
+    expect(remaining).toBe(0);
+    const { error } = reply as { error: string };
+    expect(error).toContain(
+      "the checkout's own refs could not be confirmed: refs/worktree/second on disk but not in Git's listing"
+    );
+    expectNothingWritten(lineage);
+  });
+});
+
+// Refusals the agent-instance tests match.
+const SAME_INSTANCE_PATTERN = /reviewer-not-independent: reviewer reviewer-b/u;
+const INSTANCE_UNPROVEN_PATTERN = /independence-unproven: /u;
+const SAME_AS_CONTROLLER_PATTERN =
+  /as controller controller-agent \(equal session session-controller\)/u;
+const SAME_AS_ATTESTED_AUTHOR_PATTERN =
+  /the attested author author-a of commit [0-9a-f]{40} \(equal session session-author-a/u;
+const SAME_AS_TAKEOVER_SESSION_PATTERN =
+  /author-c, which held claim .* \(equal session session-author-c\)/u;
+const SAME_ATTESTED_INSTANCE_PATTERN =
+  /\(equal instance i-1; recorded instance i-1, session session-author-a\)/u;
+const SAME_AS_CLAIM_SESSION_PATTERN =
+  /author-a, which held claim .* \(equal session session-author-a\)/u;
+const NO_REVIEWER_INSTANCE_PATTERN =
+  /independence-unproven: the receipt names reviewer reviewer-b, but no reviewer instance was given.*Pass --reviewer-instance/u;
+const REVIEWER_SHOWS_NOTHING_PATTERN =
+  /reviewer-b's reported identity names neither an agent instance nor a session/u;
+const CLAIM_NEEDS_SESSION_PATTERN =
+  /claim .* records only the session that held it, and reviewer reviewer-b reports no session/u;
+const CONTROLLER_SHOWS_NOTHING_PATTERN =
+  /independence-unproven: this command reports no harness session and no --instance for controller controller-agent/u;
+const AUTHOR_SHOWS_NOTHING_PATTERN =
+  /attested author author-z recorded neither an instance nor a session.*--complete-identity/u;
+
+// Agent-instance independence (0.34.0): the reviewer is compared with the
+// controller's executing identity, every attested author of a unique
+// commit, and every session that held a claim on the checkout. One agent
+// instance recorded under two agent IDs is refused.
+describe("reviewed replacement lineage by agent instance", () => {
+  const S_A = "session-author-a";
+  const S_C2 = "session-author-c";
+  const S_K = "session-controller";
+  const T_R = "thread-reviewer";
+  const AUTHOR_A = "author-a";
+  const AUTHOR_C = "author-c";
+  const REVIEWER_B = "reviewer-b";
+  const SESSION_VARIABLES = ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"];
+
+  const inSession = <T>(session: string | null, step: () => T): T => {
+    for (const name of SESSION_VARIABLES) {
+      Reflect.deleteProperty(process.env, name);
+    }
+    if (session) {
+      process.env.CLAUDE_CODE_SESSION_ID = session;
+    }
+    try {
+      return step();
+    } finally {
+      for (const name of SESSION_VARIABLES) {
+        Reflect.deleteProperty(process.env, name);
+      }
+    }
+  };
+
+  const reported = (identity: Partial<RuntimeIdentity>): RuntimeIdentity => ({
+    agent: null,
+    harness: null,
+    instance: null,
+    session: null,
+    ...identity,
+  });
+
+  /**
+   * Fixture A: author-a attests the first unique commit as instance i-1 in
+   * Claude session S_A and claims the checkout there; an approved takeover
+   * reassigns the claim to author-c in S_C2, which releases it. The
+   * controller runs in S_K. With `bare`, nothing is attested or marked.
+   */
+  const instanceFixture = (bare = false): LineageFixture => {
+    const lineage = lineageFixture(false);
+    if (bare) {
+      return lineage;
+    }
+    const { root } = lineage.fixture;
+    const claim = inSession(S_A, () =>
+      claimWorktree(root, AUTHOR_A, lineage.path, "claude-code")
+    );
+    attestCommits({
+      commits: [lineage.commits[0] ?? ""],
+      environment: { CLAUDE_CODE_SESSION_ID: S_A },
+      instance: "i-1",
+      logicalId: AUTHOR_A,
+      repositoryPath: lineage.path,
+    });
+    const current = captureInventory(root).worktrees.find(
+      (worktree) => worktree.path === lineage.path
+    );
+    inSession(S_C2, () => {
+      takeoverWorktreeClaim({
+        action: "reassign",
+        approvedBy: APPROVER,
+        claimId: claim.claimId,
+        expectedBranch: current?.branch ?? null,
+        expectedHeadSha: current?.headSha ?? null,
+        expectedStatusDigest: current?.changeDigest ?? "",
+        newAgentId: AUTHOR_C,
+        reason: "The first session ended and cannot be contacted.",
+        repositoryPath: root,
+      });
+      releaseWorktreeClaim(root, AUTHOR_C, claim.claimId);
+    });
+    return lineage;
+  };
+
+  const receiptOf = (lineage: LineageFixture): ReplacementLineageReceipt => {
+    const receipt = receiptFor(lineage);
+    receipt.review.reviewerAgentId = REVIEWER_B;
+    return receipt;
+  };
+
+  const pruneAs = (
+    lineage: LineageFixture,
+    options: {
+      controller?: Record<string, unknown>;
+      dryRun?: boolean;
+      receipt?: ReplacementLineageReceipt;
+      reviewer?: RuntimeIdentity | undefined;
+    }
+  ) =>
+    pruneRepository({
+      agentId: CONTROLLER,
+      approvedBy: APPROVER,
+      controllerIdentity: options.controller ?? {
+        environment: { CLAUDE_CODE_SESSION_ID: S_K },
+      },
+      dryRun: options.dryRun ?? false,
+      lineageReceipt: options.receipt ?? receiptOf(lineage),
+      reason: "Remove the reviewed obsolete source.",
+      repositoryPath: lineage.fixture.root,
+      reviewerInstance: options.reviewer,
+    });
+
+  test("accepts another instance and records both identities beside the intent", () => {
+    const lineage = instanceFixture();
+    const reviewer = reported({ harness: "codex", session: T_R });
+    const receipt = receiptOf(lineage);
+    const plan = pruneAs(lineage, { dryRun: true, receipt, reviewer });
+    expect(plan.reviewedReplacement?.instances).toEqual({
+      attestationsCompared: 1,
+      claimSessionsCompared: 2,
+      controller: reported({ harness: "claude-code", session: S_K }),
+      reviewer,
+      verdict: "independent",
+    });
+    expectNothingWritten(lineage);
+    const report = pruneAs(lineage, { receipt, reviewer });
+    const outcome = report.reviewedReplacement;
+    expect(outcome?.worktreeRemoved).toBe(true);
+    expect(outcome?.receiptDigest).toBe(
+      plan.reviewedReplacement?.receiptDigest
+    );
+    expect(outcome?.archive.archiveId).toContain(
+      outcome?.receiptDigest.slice(0, 8) ?? "-"
+    );
+    const [instances] = lineageRecords(lineage.fixture.root, "instances");
+    const [intent] = lineageRecords(lineage.fixture.root);
+    expect(instances).toEqual({
+      approver: { kind: "user" },
+      controller: {
+        agentId: CONTROLLER,
+        identity: reported({ harness: "claude-code", session: S_K }),
+        source: "executing",
+      },
+      kind: "replacement-lineage-instances",
+      receiptDigest: intent?.receiptDigest,
+      recordedAt: expect.any(String),
+      removalId: intent?.removalId,
+      reviewer: { agentId: REVIEWER_B, identity: reviewer, source: "reported" },
+      schemaVersion: 1,
+    });
+    expect(
+      validateSchema<unknown>("replacement-lineage-instances", instances)
+    ).toEqual(instances);
+    expect(outcome?.recordPaths).toHaveLength(3);
+  });
+
+  test.each([
+    [
+      "the controller's session",
+      reported({ session: S_K }),
+      SAME_AS_CONTROLLER_PATTERN,
+    ],
+    [
+      "the attested author's session",
+      reported({ session: S_A }),
+      SAME_AS_ATTESTED_AUTHOR_PATTERN,
+    ],
+    [
+      "the takeover's session",
+      reported({ session: S_C2 }),
+      SAME_AS_TAKEOVER_SESSION_PATTERN,
+    ],
+    [
+      "the attested author's instance",
+      reported({ instance: "i-1", session: "elsewhere" }),
+      SAME_ATTESTED_INSTANCE_PATTERN,
+    ],
+  ] as const)(
+    "refuses a reviewer in %s under another agent ID and writes nothing",
+    (_case, reviewer, detail) => {
+      const lineage = instanceFixture();
+      expectRefusal(
+        () => pruneAs(lineage, { reviewer }),
+        SAME_INSTANCE_PATTERN
+      );
+      expectRefusal(() => pruneAs(lineage, { reviewer }), detail);
+      expectNothingWritten(lineage);
+    }
+  );
+
+  test("a claim session alone refuses once no attestation names it", () => {
+    const lineage = instanceFixture();
+    rmSync(reviewLedgerPath(commonDirectory(lineage.fixture.root)));
+    expectRefusal(
+      () => pruneAs(lineage, { reviewer: reported({ session: S_A }) }),
+      SAME_AS_CLAIM_SESSION_PATTERN
+    );
+    expectNothingWritten(lineage);
+  });
+
+  test("one session with different instances is two agents, as in the ledger", () => {
+    const lineage = instanceFixture();
+    const reviewer = reported({ instance: "i-r", session: S_K });
+    const plan = pruneAs(lineage, {
+      controller: {
+        environment: { CLAUDE_CODE_SESSION_ID: S_K },
+        instance: "i-2",
+      },
+      dryRun: true,
+      reviewer,
+    });
+    expect(plan.reviewedReplacement?.instances.verdict).toBe("independent");
+    expectRefusal(
+      () => pruneAs(lineage, { dryRun: true, reviewer }),
+      SAME_AS_CONTROLLER_PATTERN
+    );
+    expectNothingWritten(lineage);
+  });
+
+  test("refuses whenever an instance cannot be shown, before anything is written", () => {
+    const lineage = instanceFixture();
+    const controller = {
+      environment: { CLAUDE_CODE_SESSION_ID: S_K },
+      instance: "i-2",
+    };
+    expectRefusal(
+      () => pruneAs(lineage, { reviewer: undefined }),
+      NO_REVIEWER_INSTANCE_PATTERN
+    );
+    expectRefusal(
+      () => pruneAs(lineage, { reviewer: reported({ harness: "codex" }) }),
+      REVIEWER_SHOWS_NOTHING_PATTERN
+    );
+    expectRefusal(
+      () =>
+        pruneAs(lineage, {
+          controller,
+          reviewer: reported({ instance: "i-r" }),
+        }),
+      CLAIM_NEEDS_SESSION_PATTERN
+    );
+    expectRefusal(
+      () =>
+        pruneAs(lineage, {
+          controller: {},
+          reviewer: reported({ session: T_R }),
+        }),
+      CONTROLLER_SHOWS_NOTHING_PATTERN
+    );
+    expect(
+      (() => {
+        try {
+          pruneAs(lineage, {
+            controller: {
+              environment: {
+                CLAUDE_CODE_SESSION_ID: S_K,
+                CODEX_THREAD_ID: "child-thread",
+              },
+            },
+            reviewer: reported({ session: T_R }),
+          });
+          return null;
+        } catch (error) {
+          return (error as SimpleChangesError).exitCode;
+        }
+      })()
+    ).toBe(2);
+    expectNothingWritten(lineage);
+  });
+
+  test("refuses an attested author that recorded neither instance nor session", () => {
+    const lineage = instanceFixture(true);
+    const { root } = lineage.fixture;
+    const claim = claimWorktree(root, "author-z", lineage.path, "claude-code");
+    attestCommits({
+      commits: [lineage.commits[1] ?? ""],
+      environment: {},
+      logicalId: "author-z",
+      repositoryPath: lineage.path,
+    });
+    releaseWorktreeClaim(root, "author-z", claim.claimId);
+    expectRefusal(
+      () => pruneAs(lineage, { reviewer: reported({ session: T_R }) }),
+      AUTHOR_SHOWS_NOTHING_PATTERN
+    );
+    expectNothingWritten(lineage);
+  });
+
+  test("an unchanged receipt approved before the flag existed passes once the identity is relayed", () => {
+    const lineage = instanceFixture();
+    const receipt = receiptOf(lineage);
+    expectRefusal(
+      () => pruneAs(lineage, { receipt, reviewer: undefined }),
+      INSTANCE_UNPROVEN_PATTERN
+    );
+    expectNothingWritten(lineage);
+    const report = pruneAs(lineage, {
+      receipt,
+      reviewer: reported({ harness: "codex", session: T_R }),
+    });
+    expect(report.reviewedReplacement?.worktreeRemoved).toBe(true);
+    expect(report.reviewedReplacement?.receiptDigest).toBe(
+      lineageRecords(lineage.fixture.root)[0]?.receiptDigest as string
+    );
+  });
+
+  test("--reviewer-instance without a lineage receipt is a usage error", () => {
+    const lineage = instanceFixture(true);
+    let caught: unknown = null;
+    try {
+      pruneRepository({
+        approvedBy: APPROVER,
+        dryRun: true,
+        repositoryPath: lineage.fixture.root,
+        reviewerInstance: reported({ session: T_R }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as SimpleChangesError).exitCode).toBe(2);
+    expect((caught as Error).message).toContain(
+      "--reviewer-instance applies only with --lineage-receipt"
+    );
+  });
+
+  test("an unattested commit and an unmarked claim stay under the agent-ID rule alone", () => {
+    const lineage = instanceFixture(true);
+    const { root } = lineage.fixture;
+    const claim = claimWorktree(root, AUTHOR_A, lineage.path, "claude-code");
+    releaseWorktreeClaim(root, AUTHOR_A, claim.claimId);
+    // An instance-only reviewer can be compared with neither a session-only
+    // record nor a claim mark, so this passes only because none exists.
+    const plan = pruneAs(lineage, {
+      controller: { instance: "i-2" },
+      dryRun: true,
+      reviewer: reported({ instance: "i-r" }),
+    });
+    expect(plan.reviewedReplacement?.instances).toMatchObject({
+      attestationsCompared: 0,
+      claimSessionsCompared: 0,
+      verdict: "independent",
+    });
+    // The agent-ID rule still refuses the unmarked claim's owner.
+    const receipt = receiptOf(lineage);
+    receipt.review.reviewerAgentId = AUTHOR_A;
+    expectRefusal(
+      () =>
+        pruneAs(lineage, {
+          controller: { instance: "i-2" },
+          dryRun: true,
+          receipt,
+          reviewer: reported({ instance: "i-r" }),
+        }),
+      REVIEWER_IS_AUTHOR_PATTERN
+    );
+    expectNothingWritten(lineage);
   });
 });

@@ -407,6 +407,14 @@ export const gitExecutable = (): string => {
 };
 
 export interface ProcessGroupRunOptions {
+  /**
+   * With captured output, read both streams and drop every byte, never
+   * decoding, keeping, forwarding, or returning any, so both come back
+   * empty; and settle once the command exits rather than once its output
+   * closes, so neither a flood of output nor a descendant that holds the
+   * output open stalls the run or its process-group cleanup.
+   */
+  discardOutput?: boolean;
   /** Extra environment for the child, on top of this process's own. */
   environment: Record<string, string>;
   /**
@@ -431,6 +439,26 @@ export interface ProcessGroupRunDependencies {
     options: SpawnOptions
   ) => ChildProcess;
 }
+
+// Resolves once `stream` closes, or at once when there is none.
+const streamClosed = (stream: ChildProcess["stdout"]): Promise<void> =>
+  new Promise((resolveClosed) => {
+    if (stream) {
+      stream.once("close", () => resolveClosed());
+    } else {
+      resolveClosed();
+    }
+  });
+
+// Resolves once `promise` does, or after `ms`, whichever comes first.
+const settledWithin = (promise: Promise<unknown>, ms: number): Promise<void> =>
+  new Promise((resolvePromise) => {
+    const timer = setTimeout(resolvePromise, ms);
+    promise.then(() => {
+      clearTimeout(timer);
+      resolvePromise();
+    });
+  });
 
 const PROCESS_GROUP_RUN: ProcessGroupRunDependencies = {
   cleanupUnregistered: (command, childPid) =>
@@ -475,14 +503,24 @@ export const runInProcessGroup = (
     }
     let stdout = "";
     let stderr = "";
-    child.stdout?.setEncoding("utf8");
-    child.stderr?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr?.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
+    // With output discarded, when both of its streams have closed.
+    const discarded = options.discardOutput
+      ? Promise.all([streamClosed(child.stdout), streamClosed(child.stderr)])
+      : null;
+    if (discarded) {
+      // Flowing with no reader: each chunk is read and dropped as it comes.
+      child.stdout?.resume();
+      child.stderr?.resume();
+    } else {
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr?.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+    }
     child.once("error", rejectPromise);
     const childPid = child.pid;
     if (!childPid) {
@@ -517,13 +555,20 @@ export const runInProcessGroup = (
       );
       return;
     }
-    child.once("close", async (code) => {
+    child.once(discarded ? "exit" : "close", async (code: number | null) => {
       const exitCode = code ?? 1;
       const processGroupError = await lingeringProcessGroupError(
         command,
         args[0],
         childPid
       );
+      if (discarded) {
+        // With the group gone its output closes; whatever still holds it
+        // open from outside the group is cut off after the same grace.
+        await settledWithin(discarded, PROCESS_GROUP_EXIT_GRACE_MS);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
       if (processGroupError) {
         rejectPromise(processGroupError);
         return;
@@ -678,6 +723,17 @@ const lostGitAnswer = (
 };
 
 /**
+ * Git sees real objects and history only: no replacement refs and no legacy
+ * graft file, either of which can show a commit with another tree or other
+ * parents than the ones it has. The environment the merge gate reads with
+ * (`REAL_HISTORY_ENVIRONMENT` in tooling/merge-gate/merge-gate.ts).
+ */
+export const REAL_HISTORY_ENVIRONMENT = {
+  GIT_GRAFT_FILE: "/dev/null/no-grafts",
+  GIT_NO_REPLACE_OBJECTS: "1",
+} as const;
+
+/**
  * Runs Git in `cwd`. A read-only question that Git always answers, but which
  * comes back with exit 0 and no output, is asked once more; a second empty
  * answer refuses with a retryable error instead of returning it, so no caller
@@ -714,6 +770,29 @@ export const runGit = (
     throw lostGitAnswer(executable, cwd, args);
   }
   return retried;
+};
+
+/**
+ * Runs Git in `cwd` and returns its output as the bytes Git printed, never
+ * decoded, for answers whose exact bytes matter (a configuration key whose
+ * name is not valid UTF-8). A failure is returned with its exit code.
+ */
+export const runGitBytes = (
+  cwd: string,
+  args: readonly string[],
+  environment: Record<string, string> = {}
+): { exitCode: number; stderr: string; stdout: Buffer } => {
+  const result = spawnSync([gitExecutable(), "-C", cwd, ...args], {
+    cwd,
+    env: { ...process.env, ...environment, LC_ALL: "C" },
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+  return {
+    exitCode: result.exitCode,
+    stderr: textDecoder.decode(result.stderr),
+    stdout: Buffer.from(result.stdout),
+  };
 };
 
 export type GitRequest = GitWorkerRequest;

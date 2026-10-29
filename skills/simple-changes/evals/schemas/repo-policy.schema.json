@@ -90,6 +90,10 @@
         }
       }
     },
+    "repositoryKind": {
+      "description": "What delivery means for this repository. Absent keeps today's inferred behavior. Read only from the repository's own policy file.",
+      "enum": ["application", "skill", "library"]
+    },
     "proposalScheduling": {
       "enum": ["balanced", "consecutive", "parallel"]
     },

@@ -463,6 +463,14 @@
   publication and tag automation is reviewed, to the run's single-URL target
   remote, read back before any local tag ref exists. It never moves, replaces,
   or deletes a tag.
+- A repository whose policy names `repositoryKind: "skill"` reports delivery
+  `verified` only with a `release-install` receipt recorded after an approved
+  install: the installed copy matches the tagged skill tree byte for byte, a
+  named smoke command passed against it, and the tag contains the run's
+  delivery. Finalization never installs and never blocks on the install, and
+  pending fork syncs are listed as follow-ups that never count against
+  delivery. The stricter of the kind a run opened under and the current one
+  applies. A policy without `repositoryKind` keeps today's behavior.
 - Public-version preferences remain exclusively owned by Simple Changelogs.
   Version direction is distinct from a blocker, approvals are digest- and
   revision-bound, and final deployment requires the verified reconciliation

@@ -525,6 +525,7 @@ export const recordProvenShipmentOutcome = (
   let consistent = false;
   try {
     checked = checkShipmentOutcomeInput(
+      lease.ownerAgentId,
       provenReceipt(lease, evidence, attributions.attributed)
     );
     const candidate: LoopLease = {

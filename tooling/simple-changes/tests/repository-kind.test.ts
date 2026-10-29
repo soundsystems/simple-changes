@@ -229,6 +229,18 @@ describe("repository kind guidance", () => {
     }
   });
 
+  test("the README security model lists what release-install touches", () => {
+    const readme = normalized("README.md");
+    for (const rule of [
+      "**Release install receipts.**",
+      "`release-install` reads every file of the installed copy named by `--install`, outside the checkout, and runs the `--smoke` argv once in that directory with the CLI's environment",
+      "It writes only its receipt under `.git/simple-changes/`, never the install.",
+      "It refuses an install inside the checkout, runs the smoke command without a shell in its own process group, and records nothing unless the copy matched the tag both before and after the smoke command.",
+    ]) {
+      expect(readme).toContain(rule);
+    }
+  });
+
   test("cleanup and completion reports the install in the finalization receipt", () => {
     const cleanup = normalized(
       "skills/simple-changes/references/cleanup-and-completion.md"

@@ -499,7 +499,7 @@ const assertRemoteBranchSupersession = (
         .exitCode !== 0
     ) {
       throw new SimpleChangesError(
-        `Supersession of ${supersession.branch} is not verified: deleted head ${head} is not present locally. Fetch it first at full depth (GitLab keeps a merge request's head at refs/merge-requests/<iid>/head after its branch is deleted). ${reportable}`,
+        `Supersession of ${supersession.branch} is not verified: deleted head ${head} is not present locally. Fetch it first at full depth; a merge request's refs/merge-requests/<iid>/head is only a route, so use it only when the fetched commit is exactly that head. ${reportable}`,
         EXIT_CODES.unsafe
       );
     }
@@ -597,7 +597,7 @@ const assertTargetContainsDeletedHeads = (
         .exitCode !== 0
     ) {
       throw new SimpleChangesError(
-        `target-contains-head proof for ${branch.name} is not verified: deleted head ${head} is not present locally. Fetch it first at full depth (GitLab keeps a merge request's head at refs/merge-requests/<iid>/head after its branch is deleted); if no clone or merge request still has it, stop and report the branch to the user. ${reportable}`,
+        `target-contains-head proof for ${branch.name} is not verified: deleted head ${head} is not present locally. Fetch it first at full depth; a merge request's refs/merge-requests/<iid>/head is only a route, so use it only when the fetched commit is exactly that head, and if no clone or merge request still has it, stop and report the branch to the user. ${reportable}`,
         EXIT_CODES.unsafe
       );
     }

@@ -505,8 +505,9 @@ object: a file whose bytes, filtered as `git add` would filter them
 whose target bytes are, read between two matching lstat calls. A split
 index, an index version other than 2, 3, or 4, a required index extension
 Simple Changes does not read, and a sparse directory entry present on disk
-are never proven to hide nothing; turn the split index off with
-`git update-index --no-split-index`, or run `git sparse-checkout reapply`. An author
+are never proven to hide nothing; turn the split index off (set
+`core.splitIndex` to false and run `git update-index --no-split-index`), or
+run `git sparse-checkout reapply`. An author
 checkout the worktree listing leaves out counts as gone only when its
 directory is. The same holds for an
 unchanged primary whose scoped dirty paths were packaged elsewhere and shipped

@@ -2629,7 +2629,7 @@ const UNPROVEN_PRIMARY: Record<
   incomparable: (path) =>
     `the primary checkout ${path} holds a change whose identity cannot be compared, such as a directory, special or unreadable file, or skip-worktree or assume-unchanged entry; ship or move it out, then finalize again`,
   index: (path) =>
-    `the primary checkout ${path} is not proven to hide no change from Git's status: a file marked assume-unchanged or skip-worktree, which status looks away from, is not proven to match its index entry (\`git ls-files -v\` tags such files in lowercase or S), or the index cannot be read whole, such as a split index; clear the mark with \`git update-index --no-assume-unchanged --no-skip-worktree <path>\` and classify any change that shows, or turn the split index off, then finalize again`,
+    `the primary checkout ${path} is not proven to hide no change from Git's status: a file marked assume-unchanged or skip-worktree, which status looks away from, is not proven to match its index entry (\`git ls-files -v\` tags such files in lowercase or S), or the index cannot be read whole, such as a split index; clear each mark, one per command, with \`git update-index --no-assume-unchanged <path>\` and \`git update-index --no-skip-worktree <path>\`, and classify any change that shows, or turn the split index off, then finalize again`,
   listing: (path) =>
     `the primary checkout ${path} is not proven to hold only what its status listed: Git found another change, or a listed path changed, so the listing may have been cut short; classify every change in it, then finalize again`,
   unrecorded: (path) =>

@@ -13,7 +13,9 @@ import {
 } from "./emergency-shipping.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
+  blockerKindsByPriority,
   DELIVERY_UNVERIFIED_BLOCKER,
+  FINALIZE_INCOMPLETE_GUARD,
   type FinalizationNextStep,
   finalizationNextStep,
 } from "./finalization-next-step.ts";
@@ -3586,7 +3588,13 @@ export const endLoop = (
         }
         const blockers = loopCompletionBlockers(lease, inventory, verification);
         if (blockers.length > 0) {
-          throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe);
+          const kinds = blockerKindsByPriority(blockers);
+          throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe, {
+            blockers: kinds,
+            guard:
+              kinds.find((kind) => kind !== "other") ??
+              FINALIZE_INCOMPLETE_GUARD,
+          });
         }
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
         removeIdentityBaselines(lease);

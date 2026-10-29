@@ -131,6 +131,23 @@ const PRIORITY: readonly FinalizationBlockerKind[] = [
 ];
 
 /**
+ * The guard the refusal log records for an unfinished finalization or
+ * `loop end` when no blocker kind names the rule that stopped it.
+ */
+export const FINALIZE_INCOMPLETE_GUARD = "finalize-incomplete";
+
+/**
+ * The kinds of `blockers`, each once, in the order the next step takes them;
+ * the refusal log records them for an unfinished `loop end`.
+ */
+export const blockerKindsByPriority = (
+  blockers: readonly string[]
+): FinalizationBlockerKind[] => {
+  const kinds = new Set(blockers.map(finalizationBlockerKind));
+  return PRIORITY.filter((kind) => kinds.has(kind));
+};
+
+/**
  * The one step that comes next for a run finalization left open: the
  * blocker it addresses, what to do in plain words, and the command that does
  * it, filled in except for the files you write and the approvals you name.

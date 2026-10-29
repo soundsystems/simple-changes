@@ -36,7 +36,8 @@ export class LostGitAnswerError extends SimpleChangesError {
   constructor(message: string) {
     super(
       `${message} Refusing to act on a partial answer; retry the command.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-answer-lost" }
     );
   }
 }

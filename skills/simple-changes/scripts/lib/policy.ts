@@ -352,9 +352,9 @@ export const writePolicyFile = (
 };
 
 /**
- * Setup rebuilds a policy from its answers and never asks about `execGuard`
- * or `repositoryKind`, so a rewrite keeps the values already saved in that
- * same file, unchanged.
+ * Setup rebuilds a policy from its answers and never asks about `execGuard`,
+ * `refusalLog`, or `repositoryKind`, so a rewrite keeps the values already
+ * saved in that same file, unchanged.
  */
 export const withSavedUnaskedSettings = (
   path: string,
@@ -363,10 +363,11 @@ export const withSavedUnaskedSettings = (
   if (!existsSync(path)) {
     return policy;
   }
-  const { execGuard, repositoryKind } = parsePolicyFile(path);
+  const { execGuard, refusalLog, repositoryKind } = parsePolicyFile(path);
   return {
     ...policy,
     ...(execGuard ? { execGuard } : {}),
+    ...(refusalLog ? { refusalLog } : {}),
     ...(repositoryKind ? { repositoryKind } : {}),
   };
 };
@@ -920,7 +921,7 @@ export const parsePolicyRequest = (text: string): RepoPolicy => {
     );
   }
   let validated: StoredRepoPolicy &
-    Pick<RepoPolicy, "execGuard" | "repositoryKind">;
+    Pick<RepoPolicy, "execGuard" | "refusalLog" | "repositoryKind">;
   try {
     validated = validateSchema<StoredRepoPolicy>("repo-policy", parsed);
   } catch (error) {
@@ -942,6 +943,9 @@ export const parsePolicyRequest = (text: string): RepoPolicy => {
     throw policyRequestError(
       "repositoryKind can only be saved repository policy"
     );
+  }
+  if (validated.refusalLog !== undefined) {
+    throw policyRequestError("refusalLog can only be saved repository policy");
   }
   if (validated.guidance.version !== CURRENT_GUIDANCE_VERSION) {
     throw policyRequestError(

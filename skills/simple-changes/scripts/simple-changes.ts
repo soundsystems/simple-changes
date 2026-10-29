@@ -47,6 +47,10 @@ import {
   probeCoordinationAdapter,
 } from "./lib/coordination-adapter.ts";
 import { EXIT_CODES, SimpleChangesError } from "./lib/errors.ts";
+import {
+  blockerKindsByPriority,
+  FINALIZE_INCOMPLETE_GUARD,
+} from "./lib/finalization-next-step.ts";
 import { createFork } from "./lib/fork.ts";
 import {
   acknowledgedGuidance,
@@ -178,6 +182,14 @@ import {
 import { parseReviewerInstanceOption } from "./lib/receipt-instances.ts";
 import { redactSecrets } from "./lib/redact.ts";
 import {
+  locateRefusalLog,
+  readRefusalLog,
+  recordRefusal,
+  refusalCommand,
+  renderRefusalReport,
+  summarizeRefusals,
+} from "./lib/refusal-log.ts";
+import {
   checkReleaseConsistency,
   type ReleaseConsistencyReport,
   renderReleaseConsistency,
@@ -248,6 +260,7 @@ import {
   renderReviewerRoom,
   reviewerRoom,
 } from "./lib/reviewer-room.ts";
+import { RUN_ID_PATTERN } from "./lib/run-id.ts";
 import {
   type RuntimeFreshness,
   runtimeFreshness,
@@ -416,6 +429,7 @@ Usage:
   simple-changes inventory [--json] [--repo PATH]
   simple-changes status [--all [--root DIR ...]] [--json] [--repo PATH]
   simple-changes preview [--json] [--repo PATH] [--settle-ms N]
+  simple-changes report refusals [--json] [--repo PATH]
   simple-changes remote-inventory build --pages PAGES_FILE
     [--opening-remote-inventory FILE [--decisions FILE]] [--output FILE]
     [--json]
@@ -1953,6 +1967,39 @@ const runPreview = async (options: CliOptions): Promise<void> => {
   const comparison = compareSnapshots(opening, current);
   const plan = buildPreviewPlan(opening, current, comparison);
   writeOutput(plan, options.json, renderPlan(plan));
+};
+
+// What the refusal log records for a relinquished finalization: the blocker
+// its next step addresses, and every blocker kind that stood.
+const relinquishedGuard = (
+  result: LoopFinalizationResult
+): { blockers: string[]; guard: string } => {
+  const kind = result.receipt.nextStep?.kind;
+  return {
+    blockers: blockerKindsByPriority(result.blockers),
+    guard:
+      kind === undefined || kind === "other" ? FINALIZE_INCOMPLETE_GUARD : kind,
+  };
+};
+
+// Read-only: it reads where refusals are logged and writes nothing, not even
+// the state directory.
+const runReport = (options: CliOptions): void => {
+  if (options.positional.length !== 1 || options.positional[0] !== "refusals") {
+    throw new SimpleChangesError("report requires refusals", EXIT_CODES.usage);
+  }
+  const location = locateRefusalLog(options.repo);
+  if (location === null) {
+    throw new SimpleChangesError(
+      `Cannot find the repository of ${options.repo} from its .git entries; run report refusals inside a checkout, with GIT_DIR and GIT_COMMON_DIR unset.`,
+      EXIT_CODES.inventory
+    );
+  }
+  const report = summarizeRefusals(
+    readRefusalLog(location.commonGitDirectory),
+    location
+  );
+  writeOutput(report, options.json, renderRefusalReport(report));
 };
 
 const defaultChoiceIndex = (
@@ -4537,7 +4584,8 @@ const runLoopFinalizationAction = (
     if (result.outcome === "relinquished") {
       throw new SimpleChangesError(
         `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        relinquishedGuard(result)
       );
     }
     if (result.closedWithoutMutation) {
@@ -6746,6 +6794,94 @@ const invocationHarnessFor = (
   return harness;
 };
 
+// Commands that never log their refusals: preview records nothing, the
+// turn-end hook writes only its session index, and the others only display
+// or validate. A dry run and a preview-mode initialization are read-only
+// too. A read-only guard check, such as loop guard, still logs: a guard
+// firing is what the log counts.
+const READ_ONLY_COMMANDS = new Set([
+  "--help",
+  "--version",
+  "-h",
+  "-v",
+  "help",
+  "inventory",
+  "preview",
+  "release-notes",
+  "report",
+  "status",
+  "validate",
+  "verify-markdown",
+  "version",
+]);
+const READ_ONLY_SUBCOMMANDS = new Set([
+  "loop replan-status",
+  "loop status",
+  "loop turn-check",
+  "reviewer room",
+  "worktree status",
+]);
+
+const optionValue = (
+  args: readonly string[],
+  option: string
+): string | undefined => {
+  const index = args.indexOf(option);
+  return index >= 0 ? args[index + 1] : undefined;
+};
+
+/**
+ * Records a refusal the handler has already reported in the repository's
+ * local refusal log (`lib/refusal-log.ts`), when the command may write and
+ * the policy leaves the log on. Best effort: nothing it does or fails to do
+ * reaches the output or the exit code. `options` is null when the arguments
+ * themselves were refused.
+ */
+const logRefusal = (
+  command: string,
+  args: readonly string[],
+  options: CliOptions | null,
+  error: SimpleChangesError
+): void => {
+  try {
+    const [firstArgument] = args;
+    const subcommand =
+      options?.positional[0] ??
+      (firstArgument?.startsWith("-") ? undefined : firstArgument);
+    if (
+      READ_ONLY_COMMANDS.has(command) ||
+      READ_ONLY_SUBCOMMANDS.has(`${command} ${subcommand}`) ||
+      args.includes("--dry-run") ||
+      optionValue(args, "--mode") === "preview"
+    ) {
+      return;
+    }
+    const repository = optionValue(args, "--repo");
+    recordRefusal({
+      command: refusalCommand(command, subcommand),
+      error,
+      paths: options
+        ? [
+            options.worktreePath,
+            options.filePath,
+            options.skillDirectory,
+            ...options.evidencePaths,
+          ].filter((path) => path !== undefined)
+        : [],
+      repository:
+        options?.repo ??
+        (repository === undefined ? process.cwd() : resolve(repository)),
+      runId:
+        options?.runId !== undefined && RUN_ID_PATTERN.test(options.runId)
+          ? options.runId
+          : null,
+      version: VERSION,
+    });
+  } catch {
+    // The refusal is already reported; a log it could not reach changes nothing.
+  }
+};
+
 const dispatchCommand = async (
   command: string,
   options: CliOptions
@@ -6810,6 +6946,9 @@ const dispatchCommand = async (
       return EXIT_CODES.success;
     case "preview":
       await runPreview(options);
+      return EXIT_CODES.success;
+    case "report":
+      runReport(options);
       return EXIT_CODES.success;
     case "loop":
       await (options.positional[0] === "turn-check"
@@ -6922,8 +7061,10 @@ const executeCommand = async (
 
 export const runCli = async (args: string[]): Promise<number> => {
   const [command = "help", ...rest] = args;
+  let options: CliOptions | null = null;
   try {
-    return await executeCommand(command, parseOptions(rest));
+    options = parseOptions(rest);
+    return await executeCommand(command, options);
   } catch (error) {
     const simpleError =
       error instanceof SimpleChangesError
@@ -6945,6 +7086,9 @@ export const runCli = async (args: string[]): Promise<number> => {
         ? `${JSON.stringify({ error: message, exitCode: simpleError.exitCode, ok: false, ...lockWait })}\n`
         : `simple-changes: ${message}\n`
     );
+    if (error instanceof SimpleChangesError) {
+      logRefusal(command, rest, options, error);
+    }
     return simpleError.exitCode;
   }
 };

@@ -300,7 +300,8 @@ const acquireStateLock = (
       throw SimpleChangesError.withCause(
         `Active-loop state is busy at ${lockPath}.${detail} Retry after it finishes, or use loop recover only after proving the owner process is dead.`,
         EXIT_CODES.unsafe,
-        error
+        error,
+        { guard: "state-lock-busy" }
       );
     }
     const permissionError = permissionDeniedLoopStateError(lockPath, error);
@@ -475,7 +476,10 @@ export class LoopLockWaitError extends SimpleChangesError {
   readonly lockWait: LoopLockWaitReport;
 
   constructor(message: string, report: LoopLockWaitReport, cause: unknown) {
-    super(message, EXIT_CODES.unsafe, { cause });
+    super(message, EXIT_CODES.unsafe, {
+      cause,
+      guard: "state-lock-wait-ended",
+    });
     this.name = "LoopLockWaitError";
     this.lockWait = report;
   }

@@ -150,6 +150,11 @@ export interface RepoPolicy {
   proposalScheduling: "balanced" | "consecutive" | "parallel";
   proposalSignatures: "agent-and-version" | "none";
   questions: "blocking-only" | "always" | "never";
+  /**
+   * Repository-only; `off` stops the local refusal log, and absence, like
+   * `on`, keeps it.
+   */
+  refusalLog?: "on" | "off";
   /** Repository-only; absent keeps today's inferred behavior. */
   repositoryKind?: RepositoryKind;
   review: "repository-policy" | "independent" | "provider-policy";

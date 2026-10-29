@@ -1,0 +1,832 @@
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmdirSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "bun";
+import {
+  EXIT_CODES,
+  SimpleChangesError,
+} from "../../../skills/simple-changes/scripts/lib/errors.ts";
+import { FINALIZATION_BLOCKER_PATTERNS } from "../../../skills/simple-changes/scripts/lib/finalization-next-step.ts";
+import {
+  DEFAULT_POLICY,
+  parsePolicyRequest,
+  withSavedUnaskedSettings,
+} from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import {
+  locateRefusalLog,
+  NAMED_GUARDS,
+  REFUSAL_LOG_FILE,
+  REFUSAL_LOG_MAX_BYTES,
+  REFUSAL_LOG_PREVIOUS_FILE,
+  REFUSAL_LOG_ROTATE_BYTES,
+  type RefusalEntry,
+  readRefusalLog,
+  recordRefusal,
+  refusalGuard,
+} from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
+import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
+import {
+  createTestRepository,
+  git,
+  type TestRepository,
+  writeFixture,
+} from "./helpers.ts";
+
+setDefaultTimeout(60_000);
+
+const decoder = new TextDecoder();
+const testDirectory = dirname(fileURLToPath(import.meta.url));
+const scriptsDirectory = resolve(
+  testDirectory,
+  "../../../skills/simple-changes/scripts"
+);
+const cliPath = join(scriptsDirectory, "simple-changes.ts");
+const refusalLogModule = join(scriptsDirectory, "lib", "refusal-log.ts");
+const errorsModule = join(scriptsDirectory, "lib", "errors.ts");
+const referencePath = resolve(
+  testDirectory,
+  "../../../skills/simple-changes/references/setup-and-policy.md"
+);
+
+const repositories: TestRepository[] = [];
+afterEach(() => {
+  for (const repository of repositories.splice(0)) {
+    repository.cleanup();
+  }
+});
+
+/** A repository that already holds Simple Changes state, as a used one does. */
+const usedRepository = (): TestRepository & { state: string } => {
+  const repository = createTestRepository();
+  repositories.push(repository);
+  const state = join(repository.root, ".git", "simple-changes");
+  mkdirSync(state, { mode: 0o700 });
+  return { ...repository, state };
+};
+
+const cli = (
+  args: string[],
+  options: { cwd?: string; env?: Record<string, string | undefined> } = {}
+) => {
+  const result = spawnSync([process.execPath, cliPath, ...args], {
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    env: {
+      ...process.env,
+      SIMPLE_CHANGES_SKILL_ROOTS: "",
+      ...options.env,
+    },
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+  return {
+    exitCode: result.exitCode,
+    stderr: decoder.decode(result.stderr),
+    stdout: decoder.decode(result.stdout),
+  };
+};
+
+const logLines = (state: string, name = REFUSAL_LOG_FILE): string[] => {
+  const path = join(state, name);
+  return existsSync(path)
+    ? readFileSync(path, "utf8").split("\n").filter(Boolean)
+    : [];
+};
+
+const entries = (state: string): RefusalEntry[] =>
+  logLines(state).map((line) => JSON.parse(line) as RefusalEntry);
+
+const policyText = (extra: Record<string, unknown>): string =>
+  `${JSON.stringify({ ...DEFAULT_POLICY, ...extra }, null, 2)}\n`;
+
+// A refusal whose message starts with a named guard, built in this file.
+const named = (code: string, exitCode: number = EXIT_CODES.validation) =>
+  new SimpleChangesError(`${code}: refused for the test.`, exitCode);
+
+describe("refusal log entries", () => {
+  test("a CLI refusal appends one entry with only the documented fields, after the unchanged refusal", () => {
+    const repository = usedRepository();
+    const refused = cli([
+      "loop",
+      "finalize",
+      "--agent-id",
+      "agent-a",
+      "--reason",
+      "test",
+      "--repo",
+      repository.root,
+    ]);
+    expect(refused.exitCode).toBe(EXIT_CODES.usage);
+    expect(refused.stderr).toBe(
+      "simple-changes: --run-id is required for this command\n"
+    );
+    const [entry, ...rest] = entries(repository.state);
+    expect(rest).toEqual([]);
+    expect(Object.keys(entry ?? {}).sort()).toEqual([
+      "at",
+      "command",
+      "exitCode",
+      "guard",
+      "paths",
+      "runId",
+      "schemaVersion",
+      "version",
+    ]);
+    expect(entry).toMatchObject({
+      command: "loop finalize",
+      exitCode: EXIT_CODES.usage,
+      guard: "site:simple-changes.requireCliOption",
+      paths: [],
+      runId: null,
+      schemaVersion: 1,
+    });
+    expect(Date.parse(entry?.at ?? "")).toBeGreaterThan(Date.now() - 60_000);
+    expect(cli(["--version"]).stdout.trim()).toBe(entry?.version ?? "");
+  });
+
+  test("records no message text, credential, or path outside the checkout, and keeps the run ID", () => {
+    const repository = usedRepository();
+    writeFixture(repository.root, "docs/guide.md", "# Guide\n");
+    const token = "glpat-abcdefghijklmnopqrstuvwx";
+    const outcome = recordRefusal({
+      command: "loop exec",
+      error: new SimpleChangesError(
+        `Refused with token=${token} at ${repository.base}/private`,
+        EXIT_CODES.unsafe,
+        { guard: `custom password=${token}` }
+      ),
+      paths: [
+        join(repository.root, "docs", "guide.md"),
+        join(repository.root, `ghp_${"a1B2c3D4".repeat(3)}`, "file.txt"),
+        join(repository.base, "outside.txt"),
+        "/etc/passwd",
+        repository.root,
+      ],
+      repository: repository.root,
+      runId: "run-abc-123",
+      version: "9.9.9",
+    });
+    expect(outcome).toBe("recorded");
+    const text = readFileSync(join(repository.state, REFUSAL_LOG_FILE), "utf8");
+    expect(text).not.toContain(token);
+    expect(text).not.toContain("Refused with");
+    expect(text).not.toContain(repository.base);
+    expect(text).not.toContain("passwd");
+    expect(entries(repository.state)).toEqual([
+      expect.objectContaining({
+        command: "loop exec",
+        guard: "custom [REDACTED]",
+        paths: ["docs/guide.md", "."],
+        runId: "run-abc-123",
+        version: "9.9.9",
+      }),
+    ]);
+  });
+
+  test("records the active loop's run when no --run-id was given, and an unknown command as unknown", () => {
+    const repository = usedRepository();
+    writeFileSync(
+      join(repository.state, "active-loop.json"),
+      JSON.stringify({ runId: "run-active-1" })
+    );
+    const refused = cli(["NOT A COMMAND", "--repo", repository.root]);
+    expect(refused.exitCode).toBe(EXIT_CODES.usage);
+    expect(entries(repository.state)).toEqual([
+      expect.objectContaining({
+        command: "unknown",
+        runId: "run-active-1",
+      }),
+    ]);
+  });
+
+  test("records nothing in a repository that holds no Simple Changes state", () => {
+    const repository = createTestRepository();
+    repositories.push(repository);
+    const refused = cli(["loop", "finalize", "--repo", repository.root]);
+    expect(refused.exitCode).toBe(EXIT_CODES.usage);
+    expect(existsSync(join(repository.root, ".git", "simple-changes"))).toBe(
+      false
+    );
+  });
+
+  test("a linked worktree logs in the common Git directory, with paths relative to its own checkout", () => {
+    const repository = usedRepository();
+    const linked = join(repository.base, "linked");
+    git(repository.root, ["worktree", "add", "-b", "linked", linked]);
+    const location = locateRefusalLog(join(linked, "."));
+    expect(location).toEqual({
+      checkout: realpathSync(linked),
+      commonGitDirectory: realpathSync(join(repository.root, ".git")),
+      primaryCheckout: repository.root,
+    });
+    expect(
+      recordRefusal({
+        command: "worktree claim",
+        error: named("state-lock-busy"),
+        paths: [join(linked, "README.md"), join(repository.root, "README.md")],
+        repository: linked,
+        runId: null,
+        version: "0.0.0",
+      })
+    ).toBe("recorded");
+    expect(entries(repository.state)).toEqual([
+      expect.objectContaining({ paths: ["README.md"] }),
+    ]);
+    // Git's own discovery limits hold: a ceiling or GIT_DIR stops the search.
+    expect(
+      locateRefusalLog(join(repository.root, "docs-missing"), {
+        GIT_CEILING_DIRECTORIES: repository.base,
+      })
+    ).toBeNull();
+    expect(locateRefusalLog(repository.root, { GIT_DIR: "/elsewhere" })).toBe(
+      null
+    );
+  });
+});
+
+describe("guard IDs", () => {
+  test("a site's ID beats its message, a registered message code beats the stack, and the stack names the rest", () => {
+    expect(
+      refusalGuard(
+        new SimpleChangesError("decider-is-author: x", 3, {
+          guard: "state-lock-busy",
+        })
+      ).guard
+    ).toBe("state-lock-busy");
+    expect(refusalGuard(named("decider-is-author")).guard).toBe(
+      "decider-is-author"
+    );
+    // A message that starts like a code but names no guard, such as a run ID.
+    const runPrefixed = refusalGuard(
+      new SimpleChangesError("run-abc: the run is closed.", 5)
+    );
+    expect(runPrefixed.guard).not.toBe("run-abc");
+    expect(runPrefixed.guard).toBe("unclassified");
+    let caught: unknown = null;
+    try {
+      parsePolicyRequest("{");
+    } catch (error) {
+      caught = error;
+    }
+    expect(refusalGuard(caught as SimpleChangesError)).toEqual({
+      blockers: [],
+      guard: "site:policy.parsePolicyRequest",
+    });
+  });
+
+  test("every named guard has exactly one row in the reference, and every row names a guard", () => {
+    const reference = readFileSync(referencePath, "utf8");
+    const section = reference.slice(
+      reference.indexOf("## Refusal log"),
+      reference.indexOf("## Completed-work handoff checkpoint")
+    );
+    const rows = [...section.matchAll(/^\| `([^`]+)` \| (.+) \|$/gmu)];
+    const ids = rows.map(([, id]) => id ?? "");
+    expect(new Set(ids).size).toBe(ids.length);
+    expect([...ids].sort()).toEqual([...NAMED_GUARDS].sort());
+    for (const [, , rule] of rows) {
+      expect((rule ?? "").trim().length).toBeGreaterThan(20);
+    }
+    for (const [kind] of FINALIZATION_BLOCKER_PATTERNS) {
+      expect(NAMED_GUARDS.has(kind)).toBe(true);
+    }
+  });
+
+  test("every message code a refusal site writes is a named guard", () => {
+    // `<code>: ` at the start of a string or template, as refusal sites write
+    // them; the CLI's own `simple-changes: ` prefix and an adapter's stderr
+    // label are not refusals.
+    const notGuards = new Set(["gitlab-remote-inventory", "simple-changes"]);
+    const sources = [
+      cliPath,
+      ...readdirSync(join(scriptsDirectory, "lib"))
+        .filter((name) => name.endsWith(".ts"))
+        .map((name) => join(scriptsDirectory, "lib", name)),
+    ];
+    const found = new Set<string>();
+    for (const source of sources) {
+      const text = readFileSync(source, "utf8");
+      for (const [, code] of text.matchAll(
+        /["`]([a-z][a-z0-9]*(?:-[a-z0-9]+)+): /gu
+      )) {
+        found.add(code ?? "");
+      }
+      for (const [, code] of text.matchAll(
+        /refuseDecision\(\s*"([a-z][a-z0-9-]*)"/gu
+      )) {
+        found.add(code ?? "");
+      }
+    }
+    const unnamed = [...found].filter(
+      (code) => !(NAMED_GUARDS.has(code) || notGuards.has(code))
+    );
+    expect(unnamed).toEqual([]);
+    expect(found.has("decider-is-author")).toBe(true);
+    expect(found.has("independence-unproven")).toBe(true);
+  });
+});
+
+describe("real refusal paths", () => {
+  const ship = (repository: TestRepository) => {
+    const environment = {
+      SIMPLE_CHANGES_CONFIG_DIR: join(repository.base, "config"),
+      SIMPLE_CHANGES_WORK_ROOT: join(repository.base, "work"),
+    };
+    const started = cli(
+      [
+        "loop",
+        "start",
+        "--mode",
+        "ship",
+        "--agent-id",
+        "controller",
+        "--json",
+        "--repo",
+        repository.root,
+      ],
+      { env: environment }
+    );
+    expect(started.exitCode).toBe(0);
+    const { lease } = JSON.parse(started.stdout) as {
+      lease: { runId: string };
+    };
+    return { environment, runId: lease.runId };
+  };
+
+  test("an unfinished loop end and finalize count under their blocker, with every blocker kind", () => {
+    const repository = createTestRepository();
+    repositories.push(repository);
+    const { environment, runId } = ship(repository);
+    writeFixture(repository.root, "change.txt", "changed\n");
+    git(repository.root, ["add", "change.txt"]);
+    git(repository.root, ["commit", "-m", "Move the target"]);
+    const state = join(repository.root, ".git", "simple-changes");
+    const ended = cli(
+      [
+        "loop",
+        "end",
+        "--run-id",
+        runId,
+        "--agent-id",
+        "controller",
+        "--repo",
+        repository.root,
+      ],
+      { env: environment }
+    );
+    expect(ended.exitCode).toBe(EXIT_CODES.unsafe);
+    expect(ended.stderr).toStartWith(
+      "simple-changes: Record the exact reviewed shipment outcome"
+    );
+    const finalized = cli(
+      [
+        "loop",
+        "finalize",
+        "--run-id",
+        runId,
+        "--agent-id",
+        "controller",
+        "--reason",
+        "Stop here.",
+        "--repo",
+        repository.root,
+      ],
+      { env: environment }
+    );
+    expect(finalized.exitCode).toBe(EXIT_CODES.unsafe);
+    expect(finalized.stderr).toContain(`Relinquished ${runId}`);
+    expect(entries(state)).toEqual([
+      expect.objectContaining({
+        blockers: ["outcome-missing"],
+        command: "loop end",
+        exitCode: EXIT_CODES.unsafe,
+        guard: "outcome-missing",
+        runId,
+      }),
+      expect.objectContaining({
+        blockers: ["outcome-missing"],
+        command: "loop finalize",
+        guard: "outcome-missing",
+        runId,
+      }),
+    ]);
+  });
+
+  test("a busy state lock counts as state-lock-busy", () => {
+    const repository = createTestRepository();
+    repositories.push(repository);
+    const { environment, runId } = ship(repository);
+    const state = join(repository.root, ".git", "simple-changes");
+    mkdirSync(join(state, "active-loop.lock"));
+    const refused = cli(
+      [
+        "loop",
+        "guard",
+        "--run-id",
+        runId,
+        "--agent-id",
+        "controller",
+        "--repo",
+        repository.root,
+      ],
+      { env: environment }
+    );
+    expect(refused.exitCode).toBe(EXIT_CODES.unsafe);
+    expect(refused.stderr).toContain("Active-loop state is busy");
+    expect(entries(state).at(-1)).toMatchObject({
+      command: "loop guard",
+      guard: "state-lock-busy",
+      runId,
+    });
+  });
+});
+
+describe("size cap", () => {
+  const filler = (bytes: number, guard = "old-entry"): string => {
+    const line = `${JSON.stringify({
+      at: "2026-01-01T00:00:00.000Z",
+      command: "loop guard",
+      exitCode: 5,
+      guard,
+      paths: [],
+      runId: null,
+      schemaVersion: 1,
+      version: "0.0.0",
+    })}\n`;
+    return line.repeat(Math.ceil(bytes / line.length));
+  };
+
+  const record = (repository: TestRepository) =>
+    recordRefusal({
+      command: "loop guard",
+      error: named("state-lock-busy"),
+      paths: [],
+      repository: repository.root,
+      runId: null,
+      version: "0.0.0",
+    });
+
+  test("a full generation is renamed over the previous one on the next write", () => {
+    const repository = usedRepository();
+    writeFileSync(
+      join(repository.state, REFUSAL_LOG_PREVIOUS_FILE),
+      filler(1000, "oldest")
+    );
+    const full = filler(REFUSAL_LOG_ROTATE_BYTES);
+    writeFileSync(join(repository.state, REFUSAL_LOG_FILE), full);
+    expect(record(repository)).toBe("recorded");
+    expect(
+      readFileSync(join(repository.state, REFUSAL_LOG_PREVIOUS_FILE), "utf8")
+    ).toBe(full);
+    expect(entries(repository.state)).toEqual([
+      expect.objectContaining({ guard: "state-lock-busy" }),
+    ]);
+    expect(readdirSync(repository.state).sort()).toEqual([
+      REFUSAL_LOG_PREVIOUS_FILE,
+      REFUSAL_LOG_FILE,
+    ]);
+    const { entries: all, skipped } = readRefusalLog(
+      join(repository.root, ".git")
+    );
+    expect(skipped).toBe(0);
+    expect(all.filter((entry) => entry.guard === "oldest")).toEqual([]);
+    expect(all.at(-1)?.guard).toBe("state-lock-busy");
+  });
+
+  test("while another writer rotates, a generation at the hard cap takes no more entries; a stale rotation lock is cleared", () => {
+    const repository = usedRepository();
+    const current = join(repository.state, REFUSAL_LOG_FILE);
+    const huge = filler(REFUSAL_LOG_MAX_BYTES);
+    writeFileSync(current, huge);
+    const lock = join(repository.state, "refusals.rotate.lock");
+    mkdirSync(lock);
+    expect(record(repository)).toBe("full");
+    expect(readFileSync(current, "utf8")).toBe(huge);
+    // A lock older than any rotation was left by a crash: the writer clears
+    // it, and the next one rotates.
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    expect(record(repository)).toBe("full");
+    expect(existsSync(lock)).toBe(false);
+    expect(record(repository)).toBe("recorded");
+    expect(logLines(repository.state)).toHaveLength(1);
+  });
+
+  test("concurrent writers never interleave or lose a line, across a rotation", async () => {
+    const repository = usedRepository();
+    // Start just below the rotation size so the writers cross it.
+    const start = filler(REFUSAL_LOG_ROTATE_BYTES - 20_000);
+    writeFileSync(join(repository.state, REFUSAL_LOG_FILE), start);
+    const startLines = start.split("\n").filter(Boolean).length;
+    const script = join(repository.base, "writer.ts");
+    writeFileSync(
+      script,
+      `import { SimpleChangesError } from ${JSON.stringify(errorsModule)};
+import { recordRefusal } from ${JSON.stringify(refusalLogModule)};
+const [writer, count, repository] = process.argv.slice(2);
+for (let index = 0; index < Number(count); index += 1) {
+  const outcome = recordRefusal({
+    command: "loop guard",
+    error: new SimpleChangesError("state-lock-busy: x", 5),
+    paths: [],
+    repository,
+    runId: \`run-w\${writer}-\${index}\`,
+    version: "0.0.0",
+  });
+  if (outcome !== "recorded") throw new Error(outcome);
+}
+`
+    );
+    const writers = 12;
+    const perWriter = 40;
+    const processes = Array.from({ length: writers }, (_, writer) =>
+      spawn(
+        [
+          process.execPath,
+          script,
+          String(writer),
+          String(perWriter),
+          repository.root,
+        ],
+        { stderr: "pipe", stdout: "pipe" }
+      )
+    );
+    const exits = await Promise.all(processes.map((child) => child.exited));
+    expect(exits).toEqual(Array.from({ length: writers }, () => 0));
+    expect(existsSync(join(repository.state, REFUSAL_LOG_PREVIOUS_FILE))).toBe(
+      true
+    );
+    const { entries: all, skipped } = readRefusalLog(
+      join(repository.root, ".git")
+    );
+    expect(skipped).toBe(0);
+    expect(all).toHaveLength(startLines + writers * perWriter);
+    const runs = new Set(
+      all.flatMap((entry) => (entry.runId === null ? [] : [entry.runId]))
+    );
+    expect(runs.size).toBe(writers * perWriter);
+  });
+});
+
+describe("opt-out", () => {
+  test('"refusalLog": "off" in the repository policy stops the log; absent or "on" keeps it', () => {
+    const repository = usedRepository();
+    const refuse = () =>
+      cli(["loop", "finalize", "--repo", repository.root]).exitCode;
+    writeFileSync(
+      join(repository.root, ".simple-changes.json"),
+      policyText({ refusalLog: "off" })
+    );
+    expect(refuse()).toBe(EXIT_CODES.usage);
+    expect(logLines(repository.state)).toEqual([]);
+    writeFileSync(
+      join(repository.root, ".simple-changes.json"),
+      policyText({ refusalLog: "on" })
+    );
+    expect(refuse()).toBe(EXIT_CODES.usage);
+    expect(logLines(repository.state)).toHaveLength(1);
+    writeFileSync(
+      join(repository.root, ".simple-changes.json"),
+      policyText({})
+    );
+    expect(refuse()).toBe(EXIT_CODES.usage);
+    expect(logLines(repository.state)).toHaveLength(2);
+    // A policy that cannot be read might hold the opt-out.
+    writeFileSync(join(repository.root, ".simple-changes.json"), "{ not json");
+    refuse();
+    expect(logLines(repository.state)).toHaveLength(2);
+  });
+
+  test("the policy schema accepts only on and off, setup keeps the saved value, and a run-only request cannot name it", () => {
+    const policy = { ...DEFAULT_POLICY, refusalLog: "off" };
+    expect(validateSchema("repo-policy", policy)).toMatchObject({
+      refusalLog: "off",
+    });
+    expect(() =>
+      validateSchema("repo-policy", { ...DEFAULT_POLICY, refusalLog: "maybe" })
+    ).toThrow();
+    const repository = createTestRepository();
+    repositories.push(repository);
+    const path = join(repository.root, ".simple-changes.json");
+    writeFileSync(path, policyText({ refusalLog: "off" }));
+    expect(withSavedUnaskedSettings(path, DEFAULT_POLICY).refusalLog).toBe(
+      "off"
+    );
+    expect(() => parsePolicyRequest(JSON.stringify(policy))).toThrow(
+      "refusalLog can only be saved repository policy"
+    );
+  });
+});
+
+describe("read-only commands", () => {
+  test("preview, a dry run, the turn-end hook, and display-only commands refuse without writing the log", () => {
+    const repository = usedRepository();
+    for (const args of [
+      ["preview", "--settle-ms", "never"],
+      ["initialize", "--mode", "preview", "--unknown-option"],
+      [
+        "prune",
+        "--dry-run",
+        "--target",
+        "refs/heads/missing",
+        "--repo",
+        repository.root,
+      ],
+      ["reviewer", "room", "--would-author", "no-slash"],
+      ["loop", "turn-check", "--unknown-option"],
+      ["status", "--unknown-option"],
+      ["report", "everything"],
+    ]) {
+      const refused = cli(args, { cwd: repository.root });
+      expect(refused.exitCode).not.toBe(0);
+    }
+    expect(readdirSync(repository.state)).toEqual([]);
+  });
+});
+
+describe("logging never changes the refusal", () => {
+  const refusal = (root: string) =>
+    cli(["loop", "finalize", "--agent-id", "a", "--json", "--repo", root]);
+
+  test("an unwritable, linked, or replaced log leaves the output and exit code as they were", () => {
+    const control = usedRepository();
+    const expected = refusal(control.root);
+    expect(expected.exitCode).toBe(EXIT_CODES.usage);
+    expect(logLines(control.state)).toHaveLength(1);
+
+    // An unwritable state directory makes the append throw.
+    const unwritable = usedRepository();
+    chmodSync(unwritable.state, 0o500);
+    try {
+      expect(refusal(unwritable.root)).toEqual(expected);
+    } finally {
+      chmodSync(unwritable.state, 0o700);
+    }
+    expect(readdirSync(unwritable.state)).toEqual([]);
+
+    // A state directory that is a link, a log that is a link, and a log
+    // with a second name are never written through.
+    const linkedState = usedRepository();
+    const elsewhere = join(linkedState.base, "elsewhere");
+    mkdirSync(elsewhere);
+    rmdirSync(linkedState.state);
+    symlinkSync(elsewhere, linkedState.state);
+    expect(refusal(linkedState.root)).toEqual(expected);
+    expect(readdirSync(elsewhere)).toEqual([]);
+
+    const linkedLog = usedRepository();
+    const target = join(linkedLog.base, "target.txt");
+    writeFileSync(target, "");
+    symlinkSync(target, join(linkedLog.state, REFUSAL_LOG_FILE));
+    expect(refusal(linkedLog.root)).toEqual(expected);
+    expect(readFileSync(target, "utf8")).toBe("");
+
+    const hardLinked = usedRepository();
+    const other = join(hardLinked.base, "other.txt");
+    writeFileSync(other, "");
+    linkSync(other, join(hardLinked.state, REFUSAL_LOG_FILE));
+    expect(refusal(hardLinked.root)).toEqual(expected);
+    expect(readFileSync(other, "utf8")).toBe("");
+
+    const directoryLog = usedRepository();
+    mkdirSync(join(directoryLog.state, REFUSAL_LOG_FILE));
+    expect(refusal(directoryLog.root)).toEqual(expected);
+  });
+});
+
+describe("report refusals", () => {
+  test("counts by guard, blocker, and command, skips malformed lines, and writes nothing", () => {
+    const repository = usedRepository();
+    const add = (
+      command: string,
+      error: SimpleChangesError,
+      at: string
+    ): void => {
+      recordRefusal({
+        command,
+        error,
+        now: new Date(at),
+        paths: [],
+        repository: repository.root,
+        runId: null,
+        version: "0.0.0",
+      });
+    };
+    add("loop guard", named("state-lock-busy"), "2026-10-01T00:00:00.000Z");
+    add("loop exec", named("state-lock-busy"), "2026-10-03T00:00:00.000Z");
+    add(
+      "loop end",
+      new SimpleChangesError("blocked", EXIT_CODES.unsafe, {
+        blockers: ["outcome-missing", "primary-dirty"],
+        guard: "outcome-missing",
+      }),
+      "2026-10-02T00:00:00.000Z"
+    );
+    add(
+      "proposal record-decision",
+      named("decider-is-author"),
+      "2026-10-04T00:00:00.000Z"
+    );
+    const path = join(repository.state, REFUSAL_LOG_FILE);
+    writeFileSync(
+      path,
+      `${readFileSync(path, "utf8")}{"cut":\nnot json\n{"schemaVersion":2}\n`
+    );
+    const before = readdirSync(repository.state).sort();
+    const beforeText = readFileSync(path, "utf8");
+
+    const json = cli([
+      "report",
+      "refusals",
+      "--json",
+      "--repo",
+      repository.root,
+    ]);
+    expect(json.exitCode).toBe(0);
+    expect(json.stderr).toBe("");
+    const report = JSON.parse(json.stdout) as Record<string, unknown>;
+    expect(report).toMatchObject({
+      blockers: [
+        {
+          count: 1,
+          kind: "outcome-missing",
+          lastAt: "2026-10-02T00:00:00.000Z",
+        },
+        { count: 1, kind: "primary-dirty" },
+      ],
+      enabled: true,
+      entries: 4,
+      firstAt: "2026-10-01T00:00:00.000Z",
+      guards: [
+        {
+          count: 2,
+          guard: "state-lock-busy",
+          lastAt: "2026-10-03T00:00:00.000Z",
+        },
+        { count: 1, guard: "decider-is-author" },
+        { count: 1, guard: "outcome-missing" },
+      ],
+      lastAt: "2026-10-04T00:00:00.000Z",
+      log: join(repository.root, ".git", "simple-changes", REFUSAL_LOG_FILE),
+      skipped: 3,
+    });
+
+    const text = cli(["report", "refusals", "--repo", repository.root]);
+    expect(text.exitCode).toBe(0);
+    expect(text.stdout).toContain("Logging: on (no repository policy)");
+    expect(text.stdout).toContain(
+      "Entries: 4, 2026-10-01T00:00:00.000Z to 2026-10-04T00:00:00.000Z"
+    );
+    expect(text.stdout).toContain("Skipped lines: 3");
+    expect(text.stdout).toContain(
+      "\nBy guard:\n       2  state-lock-busy  (last 2026-10-03T00:00:00.000Z)\n       1  decider-is-author"
+    );
+    expect(text.stdout).toContain(
+      "Finalization blockers:\n       1  outcome-missing"
+    );
+    expect(text.stdout).toContain("By command:\n");
+    expect(readdirSync(repository.state).sort()).toEqual(before);
+    expect(readFileSync(path, "utf8")).toBe(beforeText);
+  });
+
+  test("a repository without a log reports nothing and still writes nothing", () => {
+    const repository = createTestRepository();
+    repositories.push(repository);
+    writeFileSync(
+      join(repository.root, ".simple-changes.json"),
+      policyText({ refusalLog: "off" })
+    );
+    const report = cli([
+      "report",
+      "refusals",
+      "--json",
+      "--repo",
+      repository.root,
+    ]);
+    expect(report.exitCode).toBe(0);
+    expect(JSON.parse(report.stdout)).toMatchObject({
+      enabled: false,
+      entries: 0,
+      guards: [],
+      reason: 'refusalLog is "off" in .simple-changes.json',
+    });
+    expect(existsSync(join(repository.root, ".git", "simple-changes"))).toBe(
+      false
+    );
+    const usage = cli(["report", "--repo", repository.root]);
+    expect(usage.exitCode).toBe(EXIT_CODES.usage);
+    expect(usage.stderr).toBe("simple-changes: report requires refusals\n");
+  });
+});

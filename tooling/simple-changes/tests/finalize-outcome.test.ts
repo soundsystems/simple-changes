@@ -32,6 +32,7 @@ import type {
   LoopLease,
   ShipmentOutcomeReceipt,
 } from "../../../skills/simple-changes/scripts/lib/types.ts";
+import { claimWorktree } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { runWithFakeGit } from "./fake-git.ts";
 import {
   createTestRepository,
@@ -1270,5 +1271,308 @@ describe("finalize records target changes the run's reviewed authors brought in"
     expect(readLoopLease(run.root)?.shipmentOutcome).toBeUndefined();
     expect(result.receipt.outcomeRecording?.status).toBe("not-recorded");
     expect(result.receipt.nextStep?.kind).toBe("outcome-missing");
+  });
+});
+
+// Runs finalize in a child whose Git loses `lost` answers to the status of
+// `checkout` (see fake-git.ts), and returns what finalize decided.
+const finalizeWithLostStatus = (
+  repositoryPath: string,
+  runId: string,
+  checkout: string,
+  lost: number
+) =>
+  runWithFakeGit(
+    {
+      body: `import { finalizeLoop, readLoopLease } from ${JSON.stringify(libraryPath("loop-lease.ts"))};
+const result = finalizeLoop(${JSON.stringify(repositoryPath)}, ${JSON.stringify(runId)}, ${JSON.stringify(CONTROLLER)}, "Merged.");
+console.log(JSON.stringify({
+  blockers: result.blockers,
+  deliveryStatus: result.receipt.deliveryStatus,
+  outcome: result.outcome,
+  recording: result.receipt.outcomeRecording ?? null,
+  stored: readLoopLease(${JSON.stringify(repositoryPath)})?.shipmentOutcome ?? null,
+}));
+`,
+      flag: `${checkout} status`,
+      lost,
+    },
+    (cleanup) => cleanups.push(cleanup)
+  ).reply as {
+    blockers: string[];
+    deliveryStatus: string;
+    outcome: string;
+    recording: { reasons?: string[]; status: string } | null;
+    stored: unknown;
+  };
+
+describe("the automatic outcome and verified delivery with a lost status answer", () => {
+  // An empty status answer cannot be told from a lost one, so a checkout
+  // counts as clean only when Git's exit codes confirm nothing is staged,
+  // unstaged or untracked.
+  test("a lost status answer never lets a run author's unfinished checkout attribute its head", () => {
+    for (const lost of [1, 40]) {
+      const run = authorRun();
+      review(run.author, run.head, "clean");
+      merge(run.root, run.head);
+      writeFixture(run.author, "unfinished.txt", "unfinished work\n");
+
+      const reply = finalizeWithLostStatus(
+        run.root,
+        run.lease.runId,
+        run.author,
+        lost
+      );
+
+      expect(reply).toMatchObject({
+        deliveryStatus: "unverified",
+        outcome: "relinquished",
+        recording: { status: "not-recorded" },
+        stored: null,
+      });
+      expect(reply.recording?.reasons?.[0]).toContain(run.author);
+      expect(readFileSync(join(run.author, "unfinished.txt"), "utf8")).toBe(
+        "unfinished work\n"
+      );
+    }
+  });
+
+  test("a claimed run author's checkout with its status lost throughout never closes as verified delivery", () => {
+    const run = authorRun();
+    review(run.author, run.head, "clean");
+    merge(run.root, run.head);
+    writeFixture(run.author, "unfinished.txt", "unfinished work\n");
+    const blob = git(run.root, ["rev-parse", `${run.head}:feature.txt`]);
+    recordShipmentOutcome(run.root, run.lease.runId, CONTROLLER, {
+      additionalPaths: [
+        {
+          classification: "external-target-change",
+          entry: `100644:blob:${blob}`,
+          path: "feature.txt",
+          reason: "Merged reviewed head of the run's author.",
+        },
+      ],
+      runId: run.lease.runId,
+      schemaVersion: 1,
+      targetRevision: run.head,
+      units: [],
+    } satisfies ShipmentOutcomeReceipt);
+    // The author's active claim keeps cleanup from trying the checkout.
+    claimWorktree(run.root, AUTHOR, run.author, "codex");
+
+    const reply = finalizeWithLostStatus(
+      run.root,
+      run.lease.runId,
+      run.author,
+      40
+    );
+
+    expect(reply).toMatchObject({
+      deliveryStatus: "unverified",
+      outcome: "relinquished",
+    });
+    expect(existsSync(join(run.author, "unfinished.txt"))).toBe(true);
+  });
+
+  test("a unit source's lost status never reads as its shipped head", () => {
+    const { author, lease, root } = shipFixture();
+    ship(root);
+    writeFixture(author, "unfinished.txt", "new source work\n");
+
+    const reply = finalizeWithLostStatus(author, lease.runId, author, 40);
+
+    expect(reply).toMatchObject({
+      deliveryStatus: "unverified",
+      outcome: "relinquished",
+      recording: {
+        reasons: [expect.stringContaining("does not show its shipped head")],
+        status: "not-recorded",
+      },
+      stored: null,
+    });
+    expect(readFileSync(join(author, "unfinished.txt"), "utf8")).toBe(
+      "new source work\n"
+    );
+  });
+
+  test("a primary checkout's lost status never closes the run", () => {
+    const run = authorRun();
+    review(run.author, run.head, "clean");
+    merge(run.root, run.head);
+    writeFixture(run.root, "stray.txt", "work in the primary\n");
+
+    const reply = finalizeWithLostStatus(
+      run.root,
+      run.lease.runId,
+      run.root,
+      40
+    );
+
+    expect(reply.outcome).toBe("relinquished");
+    expect(reply.blockers).toContainEqual(
+      expect.stringContaining(`Clean primary checkout ${run.root}`)
+    );
+    expect(readFileSync(join(run.root, "stray.txt"), "utf8")).toBe(
+      "work in the primary\n"
+    );
+  });
+});
+
+/**
+ * Prepares a run author that commits `file` and records its head for review
+ * as `proposalId`.
+ */
+const preparedAuthor = (
+  root: string,
+  runId: string,
+  agentId: string,
+  file: string,
+  proposalId: string,
+  base: string
+) => {
+  const prepared = prepareAgentWorktree(root, runId, agentId, agentId);
+  writeFixture(prepared.path, file, `${agentId}'s change\n`);
+  const head = commitAll(prepared.path, `Change ${file}`);
+  const environment = { CLAUDE_CODE_SESSION_ID: `${agentId}-session` };
+  attestCommits({
+    agent: "model-alpha",
+    commits: [head],
+    environment,
+    instance: `${agentId}-instance`,
+    logicalId: agentId,
+    repositoryPath: prepared.path,
+  });
+  recordProposalAuthors({
+    base,
+    environment,
+    head,
+    proposalId,
+    repositoryPath: prepared.path,
+  });
+  return { head, path: prepared.path, proposalId };
+};
+
+// A clean review of `head` as `proposalId`: by another model and harness,
+// which passes an adversarial gate, or by another instance of the author's
+// own, which only the default gate accepts.
+const reviewAs = (
+  cwd: string,
+  proposalId: string,
+  head: string,
+  reviewer: "other-model" | "same-model"
+) =>
+  recordReviewAttempt({
+    attemptId: randomUUID(),
+    head,
+    proposalId,
+    receipt: {
+      effort: "xhigh",
+      effortSource: "configured",
+      findingsCount: 0,
+      requested: {
+        effort: "xhigh",
+        harness: reviewer === "other-model" ? "codex" : "claude-code",
+        model: reviewer === "other-model" ? "model-beta" : "model-alpha",
+      },
+      verdict: "clean",
+      verified: {
+        agent: reviewer === "other-model" ? "model-beta" : "model-alpha",
+        harness: reviewer === "other-model" ? "codex" : "claude-code",
+        instance: "reviewer-instance",
+        session: "reviewer-session",
+      },
+    },
+    repositoryPath: cwd,
+  });
+
+describe("a retry with the run's request keeps every author checkout the outcome needs", () => {
+  test("keeps an attributed author's checkout beside one that needs the request, and the retry records both", () => {
+    const fixture = repository();
+    const { root } = fixture;
+    git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(root, [
+      "symbolic-ref",
+      "refs/remotes/origin/HEAD",
+      "refs/remotes/origin/main",
+    ]);
+    const lease = startLoop(root, CONTROLLER, "ship");
+    const first = preparedAuthor(
+      root,
+      lease.runId,
+      "author-a",
+      "a.txt",
+      "group/project!1",
+      lease.targetRevision
+    );
+    const second = preparedAuthor(
+      root,
+      lease.runId,
+      "author-b",
+      "b.txt",
+      "group/project!2",
+      lease.targetRevision
+    );
+    // A's review passes the adversarial gate; B's counts only under the
+    // saved gate, so B needs the run's request.
+    expect(
+      reviewAs(first.path, first.proposalId, first.head, "other-model").attempt
+        .accepted
+    ).toBe(true);
+    expect(
+      reviewAs(second.path, second.proposalId, second.head, "same-model")
+        .attempt.accepted
+    ).toBe(true);
+    const target = git(root, [
+      "commit-tree",
+      "-p",
+      first.head,
+      "-p",
+      second.head,
+      "-m",
+      "Merge both authors",
+      git(root, [
+        "merge-tree",
+        "--write-tree",
+        "--allow-unrelated-histories",
+        first.head,
+        second.head,
+      ]),
+    ]);
+    merge(root, target);
+
+    const result = finalizeLoop(root, lease.runId, CONTROLLER, "Merged.");
+
+    expect(result.outcome).toBe("relinquished");
+    expect(readLoopLease(root)?.shipmentOutcome).toBeUndefined();
+    const recording = result.receipt.outcomeRecording;
+    expect(recording?.status).toBe("not-recorded");
+    expect(
+      recording?.status === "not-recorded"
+        ? [...(recording.keptForRetry ?? [])].sort()
+        : null
+    ).toEqual([first.path, second.path].sort());
+    expect(existsSync(first.path)).toBe(true);
+    expect(existsSync(second.path)).toBe(true);
+
+    // The retry the step names records the whole outcome, and cleanup then
+    // removes both kept checkouts.
+    startLoop(root, "controller-2", "resume", undefined, {
+      request: SAVED_GATE_REQUEST,
+    });
+    const retried = finalizeLoop(root, lease.runId, "controller-2", "Merged.", {
+      authoringRequest: SAVED_GATE_REQUEST,
+    });
+
+    expect(retried.outcome).toBe("completed");
+    expect(retried.receipt.outcomeRecording?.status).toBe("recorded");
+    expect(
+      archived(retried.receiptPath)
+        .lease.shipmentOutcome?.receipt.additionalPaths.map((item) => item.path)
+        .sort()
+    ).toEqual(["a.txt", "b.txt"]);
+    expect(retried.cleanup.removedWorktrees).toEqual(
+      expect.arrayContaining([first.path, second.path])
+    );
   });
 });

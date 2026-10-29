@@ -482,7 +482,15 @@ current target may finish while an unchanged primary explicitly preserved by
 the scope or unrelated late arrivals remain untouched. Delivery is never
 verified while an author checkout the run prepared, other than a scoped
 unit's source, has any staged, unstaged, or untracked change: that is the
-run's own unfinished work, which the target lacks. The same holds for an
+run's own unfinished work, which the target lacks. Wherever finalization
+counts a checkout as clean (an author's or source's head as delivered, a
+clean primary, a removal, a claim released as shipped), it must be proven
+clean: its status lists nothing, and because an empty status cannot be told
+from one lost on its way, `git diff --cached --quiet`, `git diff --quiet`,
+and `git ls-files --others --exclude-standard --error-unmatch` must confirm
+by exit code that nothing is staged, unstaged, or untracked. An author
+checkout the worktree listing leaves out counts as gone only when its
+directory is. The same holds for an
 unchanged primary whose scoped dirty paths were packaged elsewhere and shipped
 as reviewed results recorded in the target: delivery is proven when its branch
 and content digest match the baseline, its HEAD is contained in the target, and
@@ -627,8 +635,8 @@ When a run has a frozen shipment scope and no recorded outcome, `loop
 finalize` records the outcome itself if Git proves it, before any cleanup.
 It reads the same evidence as `loop draft-outcome` and records through the
 same checks as `loop record-outcome`, with no placeholder and no
-`draftReview`. Every Git answer it rests on is read whole, and one lost or
-cut short leaves the outcome for you. The outcome is proven only when all of
+`draftReview`. Every Git answer it rests on is read whole or confirmed by
+an exit code, and one lost or cut short leaves the outcome for you. The outcome is proven only when all of
 these hold:
 
 - every scoped unit's final target entries, including deletions, are
@@ -646,9 +654,9 @@ these hold:
   `--authoring-request`, which you pass to `loop finalize` too and which is
   never saved. Without it, finalize cannot tell whether the run's request
   made the gate adversarial, so it counts only a review that passes the
-  adversarial gate. That author's checkout must be clean, with nothing
-  staged, unstaged, or untracked as Git reads its status whole, since any
-  change there is work the target lacks. One such head explains the path,
+  adversarial gate. That author's checkout must be
+  [proven clean](#complete-and-finalize), since any change there is work
+  the target lacks. One such head explains the path,
   not two;
 - something was delivered: a scoped unit or such a path;
 - with that outcome, each unit's source shows its shipped head in the
@@ -678,7 +686,8 @@ source has work the target lacks. A reason naming a step you can take now
 comes first. Draft it with `loop draft-outcome`, review it, and record it
 with `loop record-outcome`. When a review counts only with the run's
 `--authoring-request`, the first reason says to pass it, and automatic
-cleanup keeps those author checkouts, listed in
+cleanup keeps every author checkout the outcome reads, those whose review
+needs the request and those already attributed a path, listed in
 `outcomeRecording.keptForRetry`, so a retry can still read their heads:
 resume the run with the request and finalize with it again. Once an outcome
 is recorded, a later finalization cleans them up as usual. An outcome you

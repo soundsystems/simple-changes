@@ -363,6 +363,58 @@ export const remoteIsConfigured = (cwd: string, name: string): boolean => {
   );
 };
 
+// Whether a question Git answers by exit code alone found something: 0 for
+// nothing, 1 for something. Any other answer throws, so an unknown answer
+// never reads as nothing.
+const exitCodeFound = (
+  cwd: string,
+  args: readonly string[],
+  found: 0 | 1
+): boolean => {
+  const result = runGit(cwd, args, true);
+  if (result.exitCode === 0 || result.exitCode === 1) {
+    return result.exitCode === found;
+  }
+  throw new SimpleChangesError(
+    `git ${args.join(" ")} failed: ${result.stderr.trim() || `exit ${result.exitCode}`}`,
+    EXIT_CODES.inventory
+  );
+};
+
+/**
+ * Whether a checkout has nothing staged, unstaged or untracked. Its status
+ * (`status --porcelain=v1 -z --untracked-files=all`) must list nothing, but
+ * an empty status cannot be told from one lost on its way, so three exit
+ * codes, which a lost answer cannot fake, must agree: `diff --cached
+ * --quiet` for the index, `diff --quiet` for the files, and `ls-files
+ * --others --exclude-standard --error-unmatch`, which fails only when no
+ * untracked file matches. Submodules count, as the status shows them. A
+ * failed question throws. `cwd` is the checkout's top level.
+ */
+export const checkoutIsClean = (cwd: string): boolean => {
+  const diff = ["--no-ext-diff", "--no-textconv", "--ignore-submodules=none"];
+  return (
+    !(
+      exitCodeFound(cwd, ["diff", "--cached", "--quiet", ...diff], 1) ||
+      exitCodeFound(cwd, ["diff", "--quiet", ...diff], 1) ||
+      exitCodeFound(
+        cwd,
+        [
+          "ls-files",
+          "--others",
+          "--exclude-standard",
+          "--error-unmatch",
+          "--",
+          ".",
+        ],
+        0
+      )
+    ) &&
+    runGit(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+      .stdout === ""
+  );
+};
+
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 

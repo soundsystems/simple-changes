@@ -13,7 +13,7 @@ import {
 import { resolve } from "node:path";
 import { inspectChangelogCoordination } from "./changelog-coordination.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { completeListing } from "./git-complete.ts";
+import { checkoutIsClean, completeListing } from "./git-complete.ts";
 import { gitReportedPath, verifiedGitDirectories } from "./git-location.ts";
 import { sha256 } from "./hash.ts";
 import { assertSafeRelativePath } from "./path-safety.ts";
@@ -356,6 +356,40 @@ const inventoryWorktree = (
     isCurrent: worktree.path === currentPath,
     isPrimary: worktree.path === primaryPath,
   };
+};
+
+// What `provenCleanWorktree` found for each captured worktree, so one
+// decision asks Git once per capture.
+const provenClean = new WeakMap<WorktreeInventory, boolean>();
+
+/**
+ * Whether a captured worktree is proven clean: Git read its status, which
+ * lists nothing staged, unstaged or untracked, and its exit codes confirm it
+ * now (see `checkoutIsClean`). An inventory's empty status cannot be told
+ * from one lost on its way, so a decision that a checkout holds no work, such
+ * as counting its head as delivered, removing it, or releasing its claim,
+ * asks this, never `changes.length` alone. A checkout that cannot be read,
+ * or whose Git fails, is not proven clean.
+ */
+export const provenCleanWorktree = (worktree: WorktreeInventory): boolean => {
+  const known = provenClean.get(worktree);
+  if (known !== undefined) {
+    return known;
+  }
+  let clean = false;
+  if (
+    !(worktree.bare || worktree.prunable) &&
+    worktree.changes.length === 0 &&
+    existsSync(worktree.path)
+  ) {
+    try {
+      clean = checkoutIsClean(worktree.path);
+    } catch {
+      clean = false;
+    }
+  }
+  provenClean.set(worktree, clean);
+  return clean;
 };
 
 // Each worktree's status reads only its own index and files, so the statuses

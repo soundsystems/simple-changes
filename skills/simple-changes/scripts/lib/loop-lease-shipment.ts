@@ -3,7 +3,11 @@ import { lstatSync, readlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { targetContainsRevision } from "./cleanup-core.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { completeChangedPaths, LostGitAnswerError } from "./git-complete.ts";
+import {
+  completeChangedPaths,
+  completeLine,
+  LostGitAnswerError,
+} from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
 import { readHeldUnits } from "./held-units.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
@@ -1002,44 +1006,52 @@ const preservedSourceOverrideIssue = (
   );
 };
 
+// A commit's ID followed by its parents' IDs, as `rev-list --parents` lists it.
+const COMMIT_AND_PARENTS = /^[0-9a-f]{40,64}(?: [0-9a-f]{40,64})*$/u;
+
+/**
+ * The paths a single-parent commit changed against its parent, or null when
+ * `revision` is not such a commit or Git cannot read it. Both answers are
+ * read whole, a listing checked against Git's own count (see
+ * `completeChangedPaths`), so a listing cut short never reads as a copy that
+ * changed only some paths; one lost twice is refused.
+ */
+export const singleParentCommitPaths = (
+  repositoryPath: string,
+  revision: string
+): string[] | null => {
+  const parents = completeLine(
+    repositoryPath,
+    ["rev-list", "--parents", "--max-count=1", `${revision}^{commit}`],
+    COMMIT_AND_PARENTS
+  );
+  const [commit, parent, ...others] = parents.line?.split(" ") ?? [];
+  if (commit !== revision || !parent || others.length > 0) {
+    return null;
+  }
+  try {
+    return completeChangedPaths(
+      repositoryPath,
+      "diff-tree",
+      ["-r", "--no-renames", "--ignore-submodules=none"],
+      [parent, revision, "--"]
+    );
+  } catch (error) {
+    if (error instanceof LostGitAnswerError) {
+      throw error;
+    }
+    return null;
+  }
+};
+
 // The copy commit a handoff names, read lazily from the primary's Git.
 const handoffCopy = (
   lease: LoopLease,
   receipt: ShipmentOutcomeReceipt,
   copyRevision: string
 ): PreservedSourceHandoffCopy => ({
-  changedPaths: () => {
-    const parents = runGit(
-      lease.primaryCheckout,
-      ["rev-list", "--parents", "--max-count=1", `${copyRevision}^{commit}`],
-      true
-    );
-    const [commit, parent, ...others] = parents.stdout.trim().split(" ");
-    if (
-      parents.exitCode !== 0 ||
-      commit !== copyRevision ||
-      !parent ||
-      others.length > 0
-    ) {
-      return null;
-    }
-    const diff = runGit(
-      lease.primaryCheckout,
-      [
-        "diff-tree",
-        "-r",
-        "--no-renames",
-        "--name-only",
-        "-z",
-        "--ignore-submodules=none",
-        parent,
-        copyRevision,
-        "--",
-      ],
-      true
-    );
-    return diff.exitCode === 0 ? diff.stdout.split("\0").filter(Boolean) : null;
-  },
+  changedPaths: () =>
+    singleParentCommitPaths(lease.primaryCheckout, copyRevision),
   containedInOpeningTarget: () =>
     targetContainsRevision(
       lease.primaryCheckout,

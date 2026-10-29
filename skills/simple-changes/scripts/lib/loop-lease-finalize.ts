@@ -28,6 +28,7 @@ import {
   exactBranchRefusal,
   isLossyName,
   locateRepository,
+  provenCleanWorktree,
 } from "./inventory.ts";
 import {
   assertControllerActive,
@@ -221,6 +222,12 @@ const emptyFinalizationCleanup = (): FinalizationCleanupResult => ({
   removedWorktrees: [],
 });
 
+// A worktree holds no work when Git lists it as prunable and its directory
+// is gone, so there is nothing in it to lose, or when it is proven clean.
+const holdsNoWork = (worktree: WorktreeInventory): boolean =>
+  (worktree.prunable && !existsSync(worktree.path)) ||
+  provenCleanWorktree(worktree);
+
 const completedHandoffContainment = (
   registered: LoopWorktreeLease,
   claim: WorktreeClaim,
@@ -230,8 +237,10 @@ const completedHandoffContainment = (
   targetRevision: string
 ): TargetContainmentMethod | null => {
   if (
-    !completedReleaseMatches(registered, claim, worktree, release) ||
-    worktree.changes.length > 0
+    !(
+      completedReleaseMatches(registered, claim, worktree, release) &&
+      holdsNoWork(worktree)
+    )
   ) {
     return null;
   }
@@ -260,9 +269,9 @@ const obsoleteClaimReleaseReason = (
   return claim.owner.agentId === lease.ownerAgentId &&
     claim.headSha === worktree.headSha &&
     claim.changeDigest === worktree.changeDigest &&
-    worktree.changes.length === 0 &&
     worktree.headSha &&
-    targetContainsRevision(repositoryPath, targetRevision, worktree.headSha)
+    targetContainsRevision(repositoryPath, targetRevision, worktree.headSha) &&
+    provenCleanWorktree(worktree)
     ? "shipped"
     : null;
 };
@@ -508,7 +517,8 @@ const automaticCleanupCandidates = (
         registered.role !== "retained" &&
         worktree.changes.length === 0 &&
         worktree.headSha &&
-        (targetContained || dispositionContained)
+        (targetContained || dispositionContained) &&
+        holdsNoWork(worktree)
     );
     if (!(basicCandidate && registered)) {
       return false;
@@ -925,8 +935,8 @@ const switchCleanPrimaryToTarget = (
   );
   if (
     !primary ||
-    primary.changes.length > 0 ||
-    primary.branch === targetBranch
+    primary.branch === targetBranch ||
+    !provenCleanWorktree(primary)
   ) {
     return;
   }
@@ -1534,7 +1544,7 @@ const reconcilePrimarySynchronization = (
     primary.branch !== expected.branch ||
     primary.headSha !== expected.baselineHeadSha ||
     primary.changeDigest !== expected.baselineChangeDigest ||
-    primary.changes.length > 0
+    !provenCleanWorktree(primary)
   ) {
     return lease;
   }
@@ -1569,10 +1579,10 @@ const preparePrimarySynchronization = (
   );
   if (
     !(intent && primary) ||
-    primary.changes.length > 0 ||
     primary.branch !== registered.branch ||
     primary.headSha !== registered.baselineHeadSha ||
-    primary.changeDigest !== registered.baselineChangeDigest
+    primary.changeDigest !== registered.baselineChangeDigest ||
+    !provenCleanWorktree(primary)
   ) {
     return false;
   }
@@ -2131,7 +2141,7 @@ const repositoryCleanupBlockers = (
       `Restore primary checkout ${lease.primaryCheckout} to local target branch ${targetBranch} before ending the loop.`
     );
   }
-  if (primaryWorktree && primaryWorktree.changes.length > 0) {
+  if (primaryWorktree && !provenCleanWorktree(primaryWorktree)) {
     blockers.push(
       `Clean primary checkout ${lease.primaryCheckout} before ending the loop; preserve uncertain changes instead of discarding them.`
     );
@@ -2209,10 +2219,13 @@ const loopCompletionBlockers = (
         .join(", ")}`
     );
   }
+  // A worktree the listing leaves out is gone only when its directory is:
+  // a listing cut at an entry's end still reads as whole.
   const liveRunWorktrees = lease.worktrees.filter(
     (worktree) =>
       worktree.createdByRun &&
-      inventory.worktrees.some((current) => current.path === worktree.path)
+      (inventory.worktrees.some((current) => current.path === worktree.path) ||
+        existsSync(worktree.path))
   );
   if (!scopedCompletion && liveRunWorktrees.length > 0) {
     blockers.push(
@@ -2484,20 +2497,27 @@ const hasVerifiedDelivery = (
   }
   // A checkout this run prepared for an author that still has any change
   // holds work the target lacks, so the run has not finished delivering,
-  // whatever the outcome shows. A scoped unit's source is judged as that
-  // unit's below, where a held or user-preserved source may stay dirty.
+  // whatever the outcome shows. Each must be proven clean, or gone: its
+  // directory removed, since a listing cut at an entry's end leaves a live
+  // checkout out. A scoped unit's source is judged as that unit's below,
+  // where a held or user-preserved source may stay dirty.
   const sources = new Set(scope.plan.units.map((unit) => unit.sourceWorktree));
   if (
-    lease.worktrees.some(
-      (registered) =>
-        registered.role === "author" &&
-        registered.createdByRun &&
-        !sources.has(registered.path) &&
-        inventory.worktrees.some(
-          (worktree) =>
-            worktree.path === registered.path && worktree.changes.length > 0
+    lease.worktrees.some((registered) => {
+      if (
+        !(
+          registered.role === "author" &&
+          registered.createdByRun &&
+          !sources.has(registered.path)
         )
-    )
+      ) {
+        return false;
+      }
+      const worktree = inventory.worktrees.find(
+        (item) => item.path === registered.path
+      );
+      return worktree ? !holdsNoWork(worktree) : existsSync(registered.path);
+    })
   ) {
     return false;
   }
@@ -2524,7 +2544,8 @@ const hasVerifiedDelivery = (
       source.changes.length === 0 &&
       source.headSha &&
       targetContainmentAudit(lease.primaryCheckout, target, source.headSha)
-        .method
+        .method &&
+      holdsNoWork(source)
     ) {
       return true;
     }
@@ -2563,6 +2584,11 @@ const preservesUnchangedPrimary = (
   // The proof compares branches by name, which a branch that is not exact
   // cannot prove.
   if (!(primary && registered && scope) || isLossyName(primary.branch)) {
+    return false;
+  }
+  // An empty status matches a clean baseline's digest even when it was lost
+  // on its way, so it counts as unchanged only when proven clean.
+  if (primary.changes.length === 0 && !provenCleanWorktree(primary)) {
     return false;
   }
   // A held unit's primary paths are excluded, never delivered.
@@ -2652,7 +2678,9 @@ const allHeldCompletion = (
   }
   const primary = inventory.worktrees.find((worktree) => worktree.isPrimary);
   return (
-    !primary?.changes.length || preservesUnchangedPrimary(lease, inventory)
+    !primary ||
+    provenCleanWorktree(primary) ||
+    preservesUnchangedPrimary(lease, inventory)
   );
 };
 
@@ -2772,7 +2800,8 @@ const finalizationDecision = (
   const scopedCompletion =
     heldOnly ||
     (verifiedDelivery &&
-      (!primary?.changes.length ||
+      (!primary ||
+        provenCleanWorktree(primary) ||
         preservesUnchangedPrimary(lease, finalInventory)));
   const verification = shipmentFinalizationVerification(
     lease,
@@ -2893,7 +2922,7 @@ const releaseDeliveredSourceClaims = (
       source &&
       source.branch === claim.branch &&
       !isLossyName(source.branch) &&
-      source.changes.length === 0
+      holdsNoWork(source)
     ) {
       releaseClaimUnderLock(
         lease.commonGitDirectory,

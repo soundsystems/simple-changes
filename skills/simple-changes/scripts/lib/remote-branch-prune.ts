@@ -812,6 +812,11 @@ export interface RemoteBranchCleanupInput {
   receipt: RemoteBranchReconciliationReceipt;
   /** `archiveRetention.days`, for `pinExpiresAt`; the default otherwise. */
   retentionDays?: number;
+  /**
+   * Whether the run closes with this report. Its advice then names only
+   * what a closed run leaves possible, never a step that needs its lease.
+   */
+  runCloses?: boolean;
   /** The run whose pins to check; without it no pin is claimed. */
   runId?: string;
 }
@@ -934,8 +939,8 @@ const keptFields = (keep: LastHeadKeep) => ({
   pinRef: keep.pinRef,
 });
 
-const UNEXPLAINED_DELETION =
-  "No merged merge request, recorded decision, or approval in this run proves this deletion, so it is treated as deleted outside this run. If this run deleted it under a decisions file, pass that file to `loop finalize --decisions`.";
+const unexplainedDeletion = (runCloses: boolean): string =>
+  `No merged merge request, recorded decision, or approval in this run proves this deletion, so it is treated as deleted outside this run. ${runCloses ? "If this run deleted it under a decisions file, the run closed without that file, so the deletion stays recorded as outside the run." : "If this run deleted it under a decisions file, pass that file to `loop finalize --decisions`."}`;
 
 const finalRecords = (entry: RemoteBranchReconciliationEntry) =>
   entry.proposals.filter((proposal) => proposal.observedFinally !== false);
@@ -1166,7 +1171,7 @@ const deletedItems = (
       deletedExternally.push({
         lastHeadRevision: head,
         name: entry.name,
-        note: `This branch was deleted outside this run; its last head was ${head}. It is not counted as delivered or obsolete. ${UNEXPLAINED_DELETION} ${keep.sentence}`,
+        note: `This branch was deleted outside this run; its last head was ${head}. It is not counted as delivered or obsolete. ${unexplainedDeletion(input.runCloses === true)} ${keep.sentence}`,
         ...keptFields(keep),
       });
     }
@@ -1246,7 +1251,7 @@ const cleanupItem = (
   repositoryPath: string,
   patchIdCache: Map<string, Map<string, string>>,
   errors: string[],
-  shallow: boolean
+  { runCloses, shallow }: { runCloses: boolean; shallow: boolean }
 ): RemoteBranchCleanupItem | null => {
   const head = entry.finalHeadRevision;
   const moved =
@@ -1273,7 +1278,7 @@ const cleanupItem = (
     shallow ? unsettled(`${SHALLOW_ADVICE}.`) : null;
   if (!headIsLocal(repositoryPath, head)) {
     return unsettled(
-      "the head is not present locally, so its containment could not be checked; fetch the branch and finalize again."
+      `the head is not present locally, so its containment could not be checked; ${runCloses ? "fetch the branch, and the next run's finalize checks it again." : "fetch the branch and finalize again."}`
     );
   }
   const commit = `${head}^{commit}`;
@@ -1410,7 +1415,7 @@ export const remoteBranchCleanupReport = (
       repositoryPath,
       patchIdCache,
       reasons.length > 0 ? [] : errors,
-      shallow
+      { runCloses: input.runCloses === true, shallow }
     );
     if (!item) {
       continue;

@@ -4713,7 +4713,16 @@ const finalizeSkip = (
   return options.noRemoteFetch ? "opted-out" : null;
 };
 
-// What finalize did about the final remote-branch reconciliation.
+// A closed run can no longer guard, verify, or record a deletion, so its
+// proposals lead to a fresh Reconcile run, whose own proposals decide.
+const CLOSED_RUN_DELETIONS =
+  "The run closed, so it deletes nothing more. To delete these branches, start a fresh Reconcile run: fetch and build an opening inventory, `loop start --mode reconcile --opening-remote-inventory <file>`, then `loop reconcile-remote-branches --fetch` for refreshed proposals. Delete only a branch that run proposes, at the head it names, with `loop guard`, that exact deletion, and `loop verify`, then finalize that run.";
+
+const CLOSED_RUN_DECISIONS =
+  "A branch a decision approved needs that decision again in the new run (`--decisions`).";
+
+// What finalize did about the final remote-branch reconciliation of a run
+// it closed.
 export const renderRemoteReconciliation = (
   field: FinalizationRemoteReconciliation | undefined
 ): string => {
@@ -4737,9 +4746,15 @@ export const renderRemoteReconciliation = (
       `Remote-branch reconciliation ${field.result} ${from}${field.observedAt ? ` observed at ${field.observedAt}` : ""}.`
     );
   }
-  for (const proposal of field.summary?.deletionProposals ?? []) {
+  const proposals = field.summary?.deletionProposals ?? [];
+  for (const proposal of proposals) {
     lines.push(
-      `Proposed deletion: ${proposal.name} at ${proposal.headRevision} (${proposal.proof}); run \`loop guard\`, delete exactly that branch at that head, run \`loop verify\`, then finalize again.${proposal.basis === "decision" ? ` ${DECISIONS_REMINDER}` : ""}`
+      `Proposed deletion: ${proposal.name} at ${proposal.headRevision} (${proposal.proof}).`
+    );
+  }
+  if (proposals.length > 0) {
+    lines.push(
+      `${CLOSED_RUN_DELETIONS}${proposals.some((proposal) => proposal.basis === "decision") ? ` ${CLOSED_RUN_DECISIONS}` : ""}`
     );
   }
   return lines.map((line) => `${line}\n`).join("");

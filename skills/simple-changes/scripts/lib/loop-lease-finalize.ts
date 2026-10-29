@@ -2594,7 +2594,8 @@ const heldUnitsField = (
  */
 const remoteBranchesField = (
   lease: LoopLease,
-  inventory: RepositoryInventory
+  inventory: RepositoryInventory,
+  runCloses: boolean
 ): Pick<LoopFinalizationReceipt, "remoteBranches"> => {
   const receipt = lease.remoteBranchReconciliation;
   if (!receipt) {
@@ -2611,6 +2612,7 @@ const remoteBranchesField = (
         orphaned: recordedOrphanedProposals(lease),
         receipt,
         retentionDays: archiveRetentionPolicy(inventory.policy.value).days,
+        runCloses,
         runId: lease.runId,
       }),
     };
@@ -3249,7 +3251,11 @@ const finalizationDecision = (
           controllerStatus: "relinquished",
           shipmentStatus: "open",
         };
-  const remoteBranches = remoteBranchesField(lease, finalInventory);
+  const remoteBranches = remoteBranchesField(
+    lease,
+    finalInventory,
+    blockers.length === 0
+  );
   const report = remoteBranches.remoteBranches;
   // A failed refresh keeps cleanup pending even on a receipt kept valid.
   const cleanupPending =

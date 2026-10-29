@@ -193,6 +193,71 @@ describe("finalize records the final remote-branch reconciliation", () => {
     ]);
   });
 
+  test("2b. a closed run's cleanup steps never need its lease: proposals lead to a fresh Reconcile run (R3-P1)", async () => {
+    // release/1 survived its merge, and a preserved branch's head is not in
+    // this clone, so finalize proposes one deletion and reports one error.
+    const run = await shipRun({
+      extra: () => [branchRow("elsewhere", "c".repeat(40))],
+    });
+    const fake = installFakeGlab(
+      run.base,
+      run.finalState({
+        branches: [
+          branchRow("main", run.target, true),
+          branchRow("elsewhere", "c".repeat(40)),
+          branchRow("release/1", run.releaseHead),
+        ],
+      })
+    );
+    const finalized = runCli(
+      run.root,
+      [
+        "loop",
+        "finalize",
+        "--run-id",
+        run.runId,
+        "--agent-id",
+        "controller",
+        "--reason",
+        "Shipped release/1.",
+      ],
+      { PATH: `${fake.bin}:${process.env.PATH}` }
+    );
+    expect(finalized.stderr).toBe("");
+    expect(finalized.exitCode).toBe(0);
+    expect(finalized.stdout).toContain(`Completed and released ${run.runId}.`);
+    expect(finalized.stdout).toContain(
+      `Proposed deletion: release/1 at ${run.releaseHead} (merged-proposal-head).`
+    );
+    expect(finalized.stdout).toContain(
+      "The run closed, so it deletes nothing more. To delete these branches, start a fresh Reconcile run"
+    );
+    expect(finalized.stdout).toContain(
+      "`loop reconcile-remote-branches --fetch`"
+    );
+    expect(finalized.stdout).toContain(
+      "elsewhere at cccccccccccccccccccccccccccccccccccccccc: the head is not present locally, so its containment could not be checked; fetch the branch, and the next run's finalize checks it again."
+    );
+    expect(finalized.stdout).not.toContain("finalize again");
+    // The steps the old text named need the lease this close removed.
+    expect(readLoopLease(run.root)).toBeNull();
+    const guard = runCli(run.root, [
+      "loop",
+      "guard",
+      "--run-id",
+      run.runId,
+      "--agent-id",
+      "controller",
+    ]);
+    expect(guard.exitCode).toBe(5);
+    const { receipt } = finalizationRecord(run.root, run.runId).value;
+    expect(receipt.shipmentStatus).toBe("closed");
+    expect(receipt.nextStep).toBeUndefined();
+    expect(JSON.stringify(receipt.remoteBranches)).not.toContain(
+      "finalize again"
+    );
+  });
+
   test("3. a current manual receipt with nothing changed is kept unchanged, with no new sidecar", async () => {
     const run = await shipRun({
       extra: (root) => [
@@ -465,12 +530,32 @@ describe("decisions at finalize", () => {
     expect(item?.pinRef).toStartWith(
       `refs/simple-changes/external/${run.runId}/`
     );
+    // The run closed, so no `loop finalize --decisions` can follow (R3-P1).
     expect(item?.note).toContain(
-      "If this run deleted it under a decisions file, pass that file to `loop finalize --decisions`."
+      "If this run deleted it under a decisions file, the run closed without that file, so the deletion stays recorded as outside the run."
     );
+    expect(item?.note).not.toContain("loop finalize");
     expect(
       finalized.receipt.remoteReconciliation?.summary?.externallyDeletedBranches
     ).toEqual([{ lastHeadRevision: run.openingHead, name: "docs/old" }]);
+  });
+
+  test("4b. on a run another blocker keeps open, the same note names the file for the next finalize", async () => {
+    const run = await docsRun();
+    writeFixture(run.root, "README.md", "# Changed after the merge\n");
+    const finalized = finalize(
+      run,
+      supplied(
+        run.pages(
+          run.finalState({ branches: [branchRow("main", run.target, true)] })
+        )
+      )
+    );
+    expect(finalized.outcome).toBe("relinquished");
+    const [item] = finalized.receipt.remoteBranches?.deletedExternally ?? [];
+    expect(item?.note).toContain(
+      "If this run deleted it under a decisions file, pass that file to `loop finalize --decisions`."
+    );
   });
 
   test("4c. a recorded deletion carries its proof: unchanged, re-checked after the target moves, and dropped for an open MR", async () => {

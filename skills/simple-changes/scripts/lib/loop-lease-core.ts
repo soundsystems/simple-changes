@@ -80,6 +80,11 @@ const PRESERVED_SOURCE_OVERRIDE_DIRECTORY = "preserved-source-override";
 // handoff and an outcome carrying one fails closed there.
 const PRESERVED_SOURCE_HANDOFF_DIRECTORY = "preserved-source-handoff";
 
+// One immutable record per recorded outcome digest, outside that digest, so
+// older runtimes, which never open it, still read the lease and the override
+// and handoff sidecars exactly.
+const PRESERVED_SOURCE_INSTANCES_DIRECTORY = "preserved-source-instances";
+
 const CHANGELOG_AUTHOR_DIRECTORY = "changelog-author";
 
 const HELD_UNITS_DIRECTORY = "held-units";
@@ -1487,6 +1492,7 @@ type ReceiptSidecarDirectory =
   | typeof CHANGELOG_AUTHOR_DIRECTORY
   | typeof HELD_UNITS_DIRECTORY
   | typeof PRESERVED_SOURCE_HANDOFF_DIRECTORY
+  | typeof PRESERVED_SOURCE_INSTANCES_DIRECTORY
   | typeof PRESERVED_SOURCE_OVERRIDE_DIRECTORY
   | typeof REMOTE_BRANCH_ANCESTRY_DIRECTORY
   | typeof REMOTE_BRANCH_SUPERSESSION_DIRECTORY
@@ -1775,6 +1781,7 @@ export {
   nothingAtPath,
   ownerProcessEvidence,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+  PRESERVED_SOURCE_INSTANCES_DIRECTORY,
   PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
   processGroupIsAlive,
   processIsAlive,

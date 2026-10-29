@@ -15,7 +15,10 @@ import {
   matchingOverride,
   ownerProcessEvidence,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+  PRESERVED_SOURCE_INSTANCES_DIRECTORY,
   PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
+  readControllerBinding,
+  readReceiptSidecar,
   requiredRunId,
   requiredText,
   requireLease,
@@ -43,6 +46,22 @@ import {
   splitShipmentOutcomeInput,
 } from "./preserved-source-override.ts";
 import { runGit } from "./process.ts";
+import {
+  boundInstancesRecord,
+  type ControllerParty,
+  commitAttestations,
+  controllerParties,
+  instanceIndependence,
+  type PreservedSourceEntry,
+  preservedSourceEntries,
+  preservedSourceInstancesRecord,
+  sameInstanceEvidence,
+} from "./receipt-instances.ts";
+import {
+  type ExecutingIdentityInput,
+  executingIdentity,
+  type RuntimeIdentity,
+} from "./review-ledger.ts";
 import { validateSchema } from "./schema.ts";
 import { sourceWorktreeDelta } from "./source-worktree-delta.ts";
 import type {
@@ -56,9 +75,12 @@ import type {
   ShipmentOutcomeReceipt,
 } from "./types.ts";
 import {
+  claimSessionMarks,
   readCoordinationDocumentFromCommonDirectory,
   withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
+
+const TRAILING_STOP = /\.$/u;
 
 export const LS_TREE_ENTRY_PATTERN = /^(\d+)\s+(blob|commit)\s+([0-9a-f]+)\t/u;
 
@@ -934,6 +956,17 @@ const handoffCopy = (
   receipt: ShipmentOutcomeReceipt,
   copyRevision: string
 ): PreservedSourceHandoffCopy => ({
+  attestedAuthors: () => {
+    const attestations = commitAttestations(lease.commonGitDirectory, [
+      copyRevision,
+    ]);
+    return attestations === null
+      ? null
+      : [...attestations.effective, ...attestations.recorded].flatMap(
+          ({ attestation }) =>
+            attestation.logicalId ? [attestation.logicalId] : []
+        );
+  },
   changedPaths: () => {
     const parents = runGit(
       lease.primaryCheckout,
@@ -1053,17 +1086,84 @@ const preservedSourceHandoffIssue = (
   );
 };
 
+/**
+ * Why an override's or handoff's reviewer is not shown to be another agent
+ * instance than the controllers and the authors, or null. The authors are
+ * read live: every session that held the source's claim, and, for a handoff,
+ * the copy commit's attested authors. Reads the coordination document, so
+ * callers hold the worktree-coordination lock.
+ */
+const preservedSourceInstanceIssue = (
+  lease: LoopLease,
+  source: PreservedSourceEntry,
+  reviewer: RuntimeIdentity | null,
+  controllers: readonly ControllerParty[],
+  reviewerInput: string
+): string | null => {
+  const { entry } = source;
+  const copyRevision =
+    source.evidence === "handoff" ? source.entry.copyRevision : null;
+  const attestations =
+    copyRevision === null
+      ? { effective: [], recorded: [] }
+      : commitAttestations(lease.commonGitDirectory, [copyRevision]);
+  if (attestations === null) {
+    return `the review ledger is malformed, so committed copy ${copyRevision}'s attested authors cannot be read`;
+  }
+  const document = readCoordinationDocumentFromCommonDirectory(
+    lease.commonGitDirectory
+  );
+  // The callers end the reason with their own full stop.
+  return (
+    instanceIndependence({
+      attestations,
+      claimMarks: claimSessionMarks(document, new Set([entry.claimId])),
+      controllers,
+      reviewer: { agentId: entry.reviewerAgentId, identity: reviewer },
+      reviewerInput,
+      unshownAuthorStep:
+        "Ask that author to run `simple-changes author attest --commit <sha> --complete-identity` from its own session, then record the outcome again.",
+    })?.message.replace(TRAILING_STOP, "") ?? null
+  );
+};
+
+/** The identities `loop record-outcome` compares each reviewer with. */
+interface RecordingInstances {
+  controllers: readonly ControllerParty[];
+  reviewers: ReadonlyMap<string, RuntimeIdentity>;
+}
+
+const UNIT_REVIEWER_INPUT = "reviewerInstance on the unit";
+
 interface PreservedSourceEvidenceForUnit {
   handoff: PreservedSourceHandoffReceipt | undefined;
+  instances: RecordingInstances | null;
   override: PreservedSourceOverrideReceipt | undefined;
 }
+
+// The instance check for one recorded override or handoff, after its own
+// checks passed.
+const recordingInstanceIssue = (
+  lease: LoopLease,
+  entry: PreservedSourceEntry,
+  instances: RecordingInstances | null
+): string | null =>
+  instances
+    ? preservedSourceInstanceIssue(
+        lease,
+        entry,
+        instances.reviewers.get(entry.entry.unitId) ?? null,
+        instances.controllers,
+        UNIT_REVIEWER_INPUT
+      )
+    : "the controller's identity was not resolved";
 
 const assertDirectOutcomeMatchesSource = (
   lease: LoopLease,
   inventory: RepositoryInventory,
   receipt: ShipmentOutcomeReceipt,
   unit: OutcomeUnit,
-  { handoff, override }: PreservedSourceEvidenceForUnit,
+  { handoff, instances, override }: PreservedSourceEvidenceForUnit,
   expected: PlannedUnit,
   openingChanges: OpeningShipmentChange[],
   recordedAt: string
@@ -1071,15 +1171,21 @@ const assertDirectOutcomeMatchesSource = (
   let reviewedPrimaryResultAllowed: boolean | null = null;
   let preservedSourceOverrideAllowed = false;
   if (handoff) {
-    const issue = preservedSourceHandoffIssue(
-      lease,
-      inventory,
-      receipt,
-      unit,
-      handoff,
-      expected,
-      recordedAt
-    );
+    const issue =
+      preservedSourceHandoffIssue(
+        lease,
+        inventory,
+        receipt,
+        unit,
+        handoff,
+        expected,
+        recordedAt
+      ) ??
+      recordingInstanceIssue(
+        lease,
+        { entry: handoff, evidence: "handoff" },
+        instances
+      );
     if (issue) {
       throw new SimpleChangesError(
         `Shipment outcome unit ${unit.unitId} has invalid preserved-source handoff: ${issue}.`,
@@ -1090,15 +1196,21 @@ const assertDirectOutcomeMatchesSource = (
     return;
   }
   if (override) {
-    const issue = preservedSourceOverrideIssue(
-      lease,
-      inventory,
-      receipt,
-      unit,
-      override,
-      expected,
-      recordedAt
-    );
+    const issue =
+      preservedSourceOverrideIssue(
+        lease,
+        inventory,
+        receipt,
+        unit,
+        override,
+        expected,
+        recordedAt
+      ) ??
+      recordingInstanceIssue(
+        lease,
+        { entry: override, evidence: "override" },
+        instances
+      );
     if (issue) {
       throw new SimpleChangesError(
         `Shipment outcome unit ${unit.unitId} has invalid manual preserved-source override: ${issue}.`,
@@ -1148,6 +1260,7 @@ const validateShipmentOutcomeUnits = (
   renameOriginals: Map<string, string>,
   evidence: {
     handoffs: readonly PreservedSourceHandoffReceipt[];
+    instances: RecordingInstances | null;
     overrides: readonly PreservedSourceOverrideReceipt[];
   },
   recordedAt: string,
@@ -1218,6 +1331,7 @@ const validateShipmentOutcomeUnits = (
       unit,
       {
         handoff: evidence.handoffs.find((item) => item.unitId === unit.unitId),
+        instances: evidence.instances,
         override: evidence.overrides.find(
           (item) => item.unitId === unit.unitId
         ),
@@ -1301,6 +1415,12 @@ const assertCompleteTargetDelta = (
 export interface PreservedSourceApproval {
   approvalReference?: string | undefined;
   approvedBy?: string | undefined;
+  /**
+   * `--harness`, `--identity-receipt`, `--instance`, `--agent`, and
+   * `--session` for the controller, resolved only when the outcome carries
+   * an override or handoff.
+   */
+  controller?: Omit<ExecutingIdentityInput, "logicalId"> | undefined;
 }
 
 /**
@@ -1425,6 +1545,134 @@ const assertNoOutcomeDraftPlaceholders = (receipt: unknown): void => {
   }
 };
 
+/**
+ * When this recording only attaches instance evidence to an outcome a
+ * runtime before 0.34.0 recorded, the time it was recorded; otherwise null.
+ * It does when the lease's outcome has exactly this digest, the outcome
+ * carries an override or handoff, no instance record exists for it, and no
+ * controller handoff happened since, so the recording controller is still
+ * the one that runs this.
+ */
+const attachesInstanceEvidence = (
+  lease: LoopLease,
+  outcomeDigest: string,
+  entries: readonly PreservedSourceEntry[],
+  existing: unknown
+): string | null => {
+  const recorded = lease.shipmentOutcome;
+  if (
+    entries.length === 0 ||
+    existing !== null ||
+    recorded?.receiptDigest !== outcomeDigest
+  ) {
+    return null;
+  }
+  const recordedAt = Date.parse(recorded.recordedAt);
+  const handedOff = controllerLifecycle(lease).handoffs.some(
+    (handoff) => !(Date.parse(handoff.at) <= recordedAt)
+  );
+  return handedOff ? null : recorded.recordedAt;
+};
+
+interface InstanceRecording {
+  /** The original recording time when this only attaches evidence. */
+  attach: string | null;
+  boundSession: { harness: string; sessionId: string } | null;
+  input: {
+    agentId: string;
+    controllerIdentity: RuntimeIdentity | null;
+    entries: readonly PreservedSourceEntry[];
+    outcomeDigest: string;
+    reviewers: ReadonlyMap<string, RuntimeIdentity>;
+  };
+  /** What each reviewer is compared with, or null without any reviewer. */
+  instances: RecordingInstances | null;
+  /** The record already stored for this outcome digest, or null. */
+  stored: unknown;
+}
+
+// What recording this outcome compares, and whether it only attaches
+// instance evidence to an outcome recorded without it. Callers hold the
+// loop state lock.
+const instanceRecording = (
+  lease: LoopLease,
+  input: InstanceRecording["input"]
+): InstanceRecording => {
+  const { agentId, controllerIdentity, entries, outcomeDigest } = input;
+  const boundSession = readControllerBinding(lease)?.session ?? null;
+  const stored =
+    entries.length === 0
+      ? null
+      : readReceiptSidecar(
+          lease.commonGitDirectory,
+          PRESERVED_SOURCE_INSTANCES_DIRECTORY,
+          lease.runId,
+          outcomeDigest
+        );
+  return {
+    attach: attachesInstanceEvidence(lease, outcomeDigest, entries, stored),
+    boundSession,
+    input,
+    instances: controllerIdentity
+      ? {
+          controllers: controllerParties(
+            agentId,
+            controllerIdentity,
+            boundSession
+          ),
+          reviewers: input.reviewers,
+        }
+      : null,
+    stored,
+  };
+};
+
+// The instance record is created once per outcome digest and never
+// rewritten: a retry that says the same thing writes nothing, and any
+// difference refuses before anything is written.
+const writeInstanceRecord = (
+  lease: LoopLease,
+  recording: InstanceRecording,
+  now: string
+): void => {
+  const { controllerIdentity, entries, outcomeDigest } = recording.input;
+  if (!controllerIdentity) {
+    return;
+  }
+  const record = preservedSourceInstancesRecord({
+    boundSession: recording.boundSession,
+    controllerAgentId: recording.input.agentId,
+    controllerIdentity,
+    entries,
+    outcomeDigest,
+    recordedAt: now,
+    recording: recording.attach ? "attached-later" : "with-outcome",
+    reviewers: recording.input.reviewers,
+    runId: lease.runId,
+  });
+  if (recording.stored === null) {
+    writeReceiptSidecar(
+      lease,
+      PRESERVED_SOURCE_INSTANCES_DIRECTORY,
+      record,
+      outcomeDigest
+    );
+    return;
+  }
+  const stored = boundInstancesRecord(
+    recording.stored,
+    lease.runId,
+    outcomeDigest,
+    entries
+  );
+  if (!("record" in stored && sameInstanceEvidence(stored.record, record))) {
+    throw new SimpleChangesError(
+      `An agent-instance record for this exact outcome of ${lease.runId} already exists with other reviewers or another controller identity, and a recorded one never changes. Nothing was written. Finish the run with the outcome as recorded, or record a new outcome after a new review and approval.`,
+      EXIT_CODES.unsafe
+    );
+  }
+};
+
 export const recordShipmentOutcome = (
   repositoryPath: string,
   runIdInput: string,
@@ -1450,9 +1698,19 @@ export const recordShipmentOutcome = (
   assertNoOutcomeDraftPlaceholders(receiptInput);
   // Overrides and handoffs ride on the receipt's units but are stored beside
   // the lease; the recorded digest covers the complete receipt, both included.
-  const { handoffs, overrides, receipt, receiptDigest } =
+  const { handoffs, overrides, receipt, receiptDigest, reviewerInstances } =
     splitShipmentOutcomeInput(receiptInput);
   assertPreservedSourceApproval([...overrides, ...handoffs], approval);
+  const entries = preservedSourceEntries({ handoffs, overrides });
+  // The controller's executing identity, resolved before any lock, only for
+  // an outcome whose reviewers are compared with it.
+  const controllerIdentity =
+    entries.length === 0
+      ? null
+      : executingIdentity(
+          { ...approval?.controller, logicalId: agentId },
+          "loop record-outcome with a preserved-source override or handoff"
+        ).identity;
   const opening = locateRepository(repositoryPath);
   // The coordination lock keeps the claim a preserved-source override binds
   // from changing between validation and the lease write.
@@ -1496,15 +1754,33 @@ export const recordShipmentOutcome = (
             lease.targetRevision,
             receipt.targetRevision
           );
-          const recordedAt = new Date().toISOString();
+          const now = new Date().toISOString();
           const holds = readHeldUnits(lease);
+          // The recorded digest also binds every held unit, so a runtime
+          // that does not know held units refuses this outcome, and a hold
+          // added, removed, or changed later no longer matches it.
+          const outcomeDigest = boundOutcomeDigest(
+            receiptDigest,
+            holds.map((hold) => hold.holdDigest)
+          );
+          const recording = instanceRecording(lease, {
+            agentId,
+            controllerIdentity,
+            entries,
+            outcomeDigest,
+            reviewers: reviewerInstances,
+          });
+          const { attach, instances } = recording;
+          // An attach judges every check, the approval window included, at
+          // the time the outcome was recorded, so the user is not asked again.
+          const recordedAt = attach ?? now;
           const { accountedPaths, scopedPaths } = validateShipmentOutcomeUnits(
             lease,
             inventory,
             receipt,
             targetDeltaPaths,
             renameOriginals,
-            { handoffs, overrides },
+            { handoffs, instances, overrides },
             recordedAt,
             holds
           );
@@ -1516,13 +1792,14 @@ export const recordShipmentOutcome = (
             targetDeltaPaths
           );
           assertCompleteTargetDelta(lease, receipt, accountedPaths);
-          // The recorded digest also binds every held unit, so a runtime
-          // that does not know held units refuses this outcome, and a hold
-          // added, removed, or changed later no longer matches it.
-          const outcomeDigest = boundOutcomeDigest(
-            receiptDigest,
-            holds.map((hold) => hold.holdDigest)
-          );
+          writeInstanceRecord(lease, recording, now);
+          if (attach) {
+            return {
+              receiptDigest: outcomeDigest,
+              recordedAt: attach,
+              summary: `Attached agent-instance evidence for ${entries.length} preserved-source override(s) and handoff(s) to the shipment outcome recorded at ${attach}; the outcome, its digest, and its approval are unchanged.`,
+            };
+          }
           // A null record removes a sidecar left by an earlier outcome.
           writeReceiptSidecar(
             lease,
@@ -1621,6 +1898,7 @@ export {
   openingScopeFailure,
   owesFirstScope,
   preservedSourceHandoffIssue,
+  preservedSourceInstanceIssue,
   preservedSourceOverrideIssue,
   worktreeSourceEntry,
 };

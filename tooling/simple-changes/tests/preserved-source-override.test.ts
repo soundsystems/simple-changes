@@ -1,5 +1,18 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  afterEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  setSystemTime,
+  test,
+} from "bun:test";
+import {
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
@@ -10,19 +23,24 @@ import {
   endLoop,
   finalizeLoop,
   loopLeasePath,
+  loopManifestDigest,
   loopReplanStatus,
   readLoopLease,
   recordShipmentOutcome,
   recordShipmentScope,
   replanLoop,
   startLoop,
+  takeoverLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
 import {
   type PreservedSourceOverrideContext,
   preservedSourceOverrideFailure,
+  recordedPreservedSourceEvidence,
   splitShipmentOutcomeInput,
 } from "../../../skills/simple-changes/scripts/lib/preserved-source-override.ts";
+import type { PreservedSourceInstancesRecord } from "../../../skills/simple-changes/scripts/lib/receipt-instances.ts";
+import type { RuntimeIdentity } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import type {
   ChangePlan,
@@ -66,6 +84,16 @@ const APPROVAL_ERROR = /manual user approval/;
 const PATH_ERROR = /cover every scoped/;
 const DIRTY_ERROR = /dirty, claimed/;
 const COORDINATION_BUSY = /Worktree coordination state is busy/;
+const DIGEST_FILE_PATTERN = /[0-9a-f]{64}\.json$/u;
+// The reviewer's reported identity and the controller's own instance, which
+// 0.34.0 compares by agent instance.
+const REVIEWER_INSTANCE = {
+  agent: null,
+  harness: "codex",
+  instance: "reviewer-instance",
+  session: "reviewer-thread",
+};
+const CONTROLLER_IDENTITY = { instance: "controller-instance" };
 
 const context = (): PreservedSourceOverrideContext => {
   const current: WorktreeInventory = {
@@ -326,13 +354,21 @@ describe("loop record-outcome with a preserved-source override", () => {
     repositories.length = 0;
   });
 
-  const equivalentFixture = () => {
+  // `authorSession`: the Codex thread the author claims its checkout in.
+  const equivalentFixture = (authorSession: string | null = null) => {
     const fixture = createTestRepository();
     repositories.push(fixture);
     const author = join(fixture.base, "author");
     git(fixture.root, ["worktree", "add", "-b", "author-feature", author]);
     writeFixture(author, "feature.ts", "export const value = 1;\n");
-    claimWorktree(author, "author", author, "codex");
+    if (authorSession) {
+      process.env.CODEX_THREAD_ID = authorSession;
+    }
+    try {
+      claimWorktree(author, "author", author, "codex");
+    } finally {
+      Reflect.deleteProperty(process.env, "CODEX_THREAD_ID");
+    }
     const lease = startLoop(fixture.root, "controller", "ship");
     const opening = captureInventory(fixture.root);
     const preview = buildPreviewPlan(
@@ -408,7 +444,12 @@ describe("loop record-outcome with a preserved-source override", () => {
           evidence: ["Independent review found the target form equivalent."],
           finalPaths: [{ entry: targetEntry, path: "feature.ts" }],
           originalPaths: [],
-          ...(withOverride ? { preservedSourceOverride: override } : {}),
+          ...(withOverride
+            ? {
+                preservedSourceOverride: override,
+                reviewerInstance: REVIEWER_INSTANCE,
+              }
+            : {}),
           summary: "Reviewed equivalent target result",
           unitId: unit.id,
         },
@@ -417,6 +458,7 @@ describe("loop record-outcome with a preserved-source override", () => {
     const approval = {
       approvalReference: override.approvalReference,
       approvedBy: override.approvedBy,
+      controller: CONTROLLER_IDENTITY,
     };
     const sidecarPath = join(
       captureInventory(fixture.root).repository.commonGitDirectory,
@@ -520,9 +562,16 @@ describe("loop record-outcome with a preserved-source override", () => {
       schemaVersion: 1,
     });
     // The recorded digest covers the complete receipt as submitted, overrides
-    // included, not only the receipt the lease stores.
+    // included, not only the receipt the lease stores. The reviewer's
+    // identity is not part of it.
+    const submitted = fixture.outcome(true);
     expect(lease.shipmentOutcome?.receiptDigest).toBe(
-      sha256Json(fixture.outcome(true))
+      sha256Json({
+        ...submitted,
+        units: submitted.units.map(
+          ({ reviewerInstance: _reviewer, ...unit }) => unit
+        ),
+      })
     );
     expect(lease.shipmentOutcome?.receiptDigest).not.toBe(
       sha256Json(lease.shipmentOutcome?.receipt)
@@ -774,6 +823,435 @@ describe("loop record-outcome with a preserved-source override", () => {
       expect(() =>
         endLoop(fixture.root, fixture.lease.runId, "controller")
       ).toThrow(COORDINATION_BUSY);
+    });
+  });
+  describe("by agent instance", () => {
+    const S_A = "thread-author";
+    const S_K = "session-controller";
+    const T_R = "thread-reviewer";
+    const NOT_INDEPENDENT = "reviewer-not-independent";
+    const UNPROVEN = "independence-unproven";
+    afterEach(() => {
+      setSystemTime();
+    });
+
+    const reported = (identity: Partial<RuntimeIdentity>): RuntimeIdentity => ({
+      agent: null,
+      harness: null,
+      instance: null,
+      session: null,
+      ...identity,
+    });
+
+    type Fixture = ReturnType<typeof equivalentFixture>;
+
+    // The outcome with its override, the reviewer's identity as given (or
+    // none), and the controller running in S_K.
+    const submitted = (
+      fixture: Fixture,
+      reviewer: RuntimeIdentity | null
+    ): ShipmentOutcomeInput => {
+      const input = fixture.outcome(true);
+      return {
+        ...input,
+        units: input.units.map(({ reviewerInstance: _given, ...unit }) => ({
+          ...unit,
+          ...(reviewer ? { reviewerInstance: reviewer } : {}),
+        })),
+      };
+    };
+
+    const record = (
+      fixture: Fixture,
+      reviewer: RuntimeIdentity | null = reported({
+        harness: "codex",
+        session: T_R,
+      }),
+      agentId = "controller"
+    ) =>
+      recordShipmentOutcome(
+        fixture.root,
+        fixture.lease.runId,
+        agentId,
+        submitted(fixture, reviewer),
+        {
+          ...fixture.approval,
+          controller: { environment: { CLAUDE_CODE_SESSION_ID: S_K } },
+        }
+      );
+
+    const instancesDirectory = (fixture: Fixture): string =>
+      join(
+        captureInventory(fixture.root).repository.commonGitDirectory,
+        "simple-changes",
+        "preserved-source-instances",
+        fixture.lease.runId
+      );
+
+    const instancesPath = (fixture: Fixture): string =>
+      join(
+        instancesDirectory(fixture),
+        `${readLoopLease(fixture.root)?.shipmentOutcome?.receiptDigest}.json`
+      );
+
+    const exitCodeOf = (step: () => unknown): number | null => {
+      try {
+        step();
+        return null;
+      } catch (error) {
+        return (error as { exitCode?: number }).exitCode ?? -1;
+      }
+    };
+
+    const expectPreserved = (fixture: Fixture): void => {
+      expect(readFileSync(join(fixture.author, "feature.ts"), "utf8")).toBe(
+        "export const value = 1;\n"
+      );
+      expect(
+        readWorktreeCoordination(fixture.root).claims.some(
+          (claim) => claim.path === fixture.author && claim.state === "active"
+        )
+      ).toBe(true);
+    };
+
+    test("records instance evidence outside the outcome, which older runtimes keep reading", () => {
+      const fixture = equivalentFixture(S_A);
+      const result = record(fixture);
+      const lease = readLoopLease(fixture.root) as LoopLease;
+      const outcome = lease.shipmentOutcome;
+      // The digest is the one 0.33.0 computes: the reviewer's identity is
+      // not part of it, and the lease and override sidecar keep their shape.
+      const { receipt, receiptDigest } = splitShipmentOutcomeInput(
+        submitted(fixture, null)
+      );
+      expect(result.receiptDigest).toBe(receiptDigest);
+      expect(outcome?.receiptDigest).toBe(receiptDigest);
+      expect(validateSchema<LoopLease>("loop-lease", lease)).toEqual(lease);
+      const sidecar = JSON.parse(readFileSync(fixture.sidecarPath, "utf8"));
+      expect(sidecar).toEqual({
+        overrides: splitShipmentOutcomeInput(submitted(fixture, null))
+          .overrides,
+        receiptDigest,
+        runId: fixture.lease.runId,
+        schemaVersion: 1,
+      });
+      expect(
+        validateSchema("preserved-source-override", sidecar)
+      ).toBeDefined();
+      // 0.33.0's finalize reader accepts the stored evidence unchanged, and
+      // its record path refuses a receipt that carries a reviewer identity.
+      expect(
+        recordedPreservedSourceEvidence(
+          sidecar,
+          null,
+          fixture.lease.runId,
+          receipt,
+          receiptDigest
+        ).overrides
+      ).toHaveLength(1);
+      expect(() =>
+        validateSchema("shipment-outcome", fixture.outcome(true))
+      ).toThrow();
+      const instances = JSON.parse(
+        readFileSync(
+          join(instancesDirectory(fixture), `${receiptDigest}.json`),
+          "utf8"
+        )
+      ) as PreservedSourceInstancesRecord;
+      expect(instances).toEqual({
+        controller: {
+          agentId: "controller",
+          boundSession: null,
+          identity: reported({ harness: "claude-code", session: S_K }),
+          source: "executing",
+        },
+        kind: "preserved-source-instances",
+        outcomeDigest: receiptDigest,
+        recordedAt: expect.any(String),
+        recording: "with-outcome",
+        runId: fixture.lease.runId,
+        schemaVersion: 1,
+        units: [
+          {
+            approver: { kind: "user" },
+            evidence: "override",
+            evidenceDigest: sha256Json(sidecar.overrides[0]),
+            reviewer: {
+              agentId: "independent-reviewer",
+              identity: reported({ harness: "codex", session: T_R }),
+              source: "reported",
+            },
+            unitId: sidecar.overrides[0].unitId,
+          },
+        ],
+      });
+      const finalized = finalizeLoop(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        "Reviewed equivalent form shipped."
+      );
+      expect(finalized.blockers).toEqual([]);
+      expectPreserved(fixture);
+    });
+
+    test.each([
+      ["the controller's session", S_K],
+      ["the author's claim session", S_A],
+    ])(
+      "refuses a reviewer in %s under another agent ID and writes nothing",
+      (_case, session) => {
+        const fixture = equivalentFixture(S_A);
+        expect(exitCodeOf(() => record(fixture, reported({ session })))).toBe(
+          3
+        );
+        expect(() => record(fixture, reported({ session }))).toThrow(
+          NOT_INDEPENDENT
+        );
+        expect(readLoopLease(fixture.root)?.shipmentOutcome).toBeUndefined();
+        expect(existsSync(instancesDirectory(fixture))).toBe(false);
+        expect(existsSync(fixture.sidecarPath)).toBe(false);
+      }
+    );
+
+    test("refuses an approver who is the reviewer", () => {
+      const fixture = equivalentFixture(S_A);
+      const input = submitted(fixture, reported({ session: T_R }));
+      for (const unit of input.units) {
+        if (unit.preservedSourceOverride) {
+          unit.preservedSourceOverride.approvedBy = "independent-reviewer";
+        }
+      }
+      expect(() =>
+        recordShipmentOutcome(
+          fixture.root,
+          fixture.lease.runId,
+          "controller",
+          input,
+          {
+            approvalReference: fixture.approval.approvalReference,
+            approvedBy: "independent-reviewer",
+            controller: { environment: { CLAUDE_CODE_SESSION_ID: S_K } },
+          }
+        )
+      ).toThrow(
+        "approver-is-reviewer: the approver independent-reviewer is the reviewer"
+      );
+      expect(readLoopLease(fixture.root)?.shipmentOutcome).toBeUndefined();
+    });
+
+    test("refuses a missing or misplaced reviewer identity", () => {
+      const fixture = equivalentFixture(S_A);
+      expect(exitCodeOf(() => record(fixture, null))).toBe(3);
+      expect(() => record(fixture, null)).toThrow(
+        `${UNPROVEN}: the receipt names reviewer independent-reviewer, but no reviewer instance was given`
+      );
+      const misplaced = {
+        ...fixture.outcome(false),
+        units: fixture.outcome(false).units.map((unit) => ({
+          ...unit,
+          reviewerInstance: reported({ session: T_R }),
+        })),
+      };
+      expect(
+        exitCodeOf(() =>
+          recordShipmentOutcome(
+            fixture.root,
+            fixture.lease.runId,
+            "controller",
+            misplaced
+          )
+        )
+      ).toBe(3);
+      expect(() =>
+        recordShipmentOutcome(
+          fixture.root,
+          fixture.lease.runId,
+          "controller",
+          misplaced
+        )
+      ).toThrow("belongs beside a preservedSourceOverride");
+      expect(readLoopLease(fixture.root)?.shipmentOutcome).toBeUndefined();
+    });
+
+    const edits: [string, (path: string, fixture: Fixture) => void, string][] =
+      [
+        [
+          "deleted",
+          (path) => rmSync(path),
+          "recorded without agent-instance evidence",
+        ],
+        [
+          "kept under another digest",
+          (path) =>
+            renameSync(
+              path,
+              path.replace(DIGEST_FILE_PATTERN, `${"0".repeat(64)}.json`)
+            ),
+          "recorded without agent-instance evidence",
+        ],
+        [
+          "given another reviewer",
+          (path) => {
+            const stored = JSON.parse(readFileSync(path, "utf8"));
+            stored.units[0].reviewer.agentId = "another-reviewer";
+            writeFileSync(path, JSON.stringify(stored));
+          },
+          "does not match the recorded outcome",
+        ],
+        [
+          "given the controller's session as the reviewer's",
+          (path) => {
+            const stored = JSON.parse(readFileSync(path, "utf8"));
+            stored.units[0].reviewer.identity.session = S_K;
+            writeFileSync(path, JSON.stringify(stored));
+          },
+          NOT_INDEPENDENT,
+        ],
+        [
+          "given an extra unit",
+          (path) => {
+            const stored = JSON.parse(readFileSync(path, "utf8"));
+            stored.units.push({ ...stored.units[0], unitId: "another-unit" });
+            writeFileSync(path, JSON.stringify(stored));
+          },
+          "does not match the recorded outcome",
+        ],
+        [
+          "left without units",
+          (path) => {
+            const stored = JSON.parse(readFileSync(path, "utf8"));
+            stored.units = [];
+            writeFileSync(path, JSON.stringify(stored));
+          },
+          "does not match the recorded outcome",
+        ],
+      ];
+
+    test.each(edits)(
+      "an instance record %s keeps the run open with its source",
+      (_case, edit, expected) => {
+        const fixture = equivalentFixture(S_A);
+        record(fixture);
+        edit(instancesPath(fixture), fixture);
+        const result = finalizeLoop(
+          fixture.root,
+          fixture.lease.runId,
+          "controller",
+          "Instance evidence changed."
+        );
+        expect(result.outcome).toBe("relinquished");
+        expect(result.blockers.join(" ")).toContain(expected);
+        expectPreserved(fixture);
+      }
+    );
+
+    test("an identical retry writes nothing new; another identity for the outcome refuses", () => {
+      const fixture = equivalentFixture(S_A);
+      record(fixture);
+      const path = instancesPath(fixture);
+      const before = readFileSync(path, "utf8");
+      record(fixture);
+      expect(readFileSync(path, "utf8")).toBe(before);
+      const lease = readFileSync(
+        loopLeasePath(
+          captureInventory(fixture.root).repository.commonGitDirectory
+        ),
+        "utf8"
+      );
+      const other = reported({ harness: "codex", session: "thread-other" });
+      expect(exitCodeOf(() => record(fixture, other))).toBe(5);
+      expect(() => record(fixture, other)).toThrow(
+        "already exists with other reviewers or another controller identity"
+      );
+      expect(readFileSync(path, "utf8")).toBe(before);
+      expect(
+        readFileSync(
+          loopLeasePath(
+            captureInventory(fixture.root).repository.commonGitDirectory
+          ),
+          "utf8"
+        )
+      ).toBe(lease);
+    });
+
+    test("attaches evidence to an outcome recorded without it, keeping its time and approval", () => {
+      const fixture = equivalentFixture(S_A);
+      const approvedAt = Date.parse(
+        fixture.outcome(true).units[0]?.preservedSourceOverride?.approvedAt ??
+          ""
+      );
+      // Recorded half an hour after the approval.
+      setSystemTime(new Date(approvedAt + 30 * 60_000));
+      const recorded = record(fixture);
+      // On disk this is what 0.33.0 records.
+      rmSync(instancesPath(fixture));
+      expect(() =>
+        endLoop(fixture.root, fixture.lease.runId, "controller")
+      ).toThrow(
+        `${UNPROVEN}: the shipment outcome of ${fixture.lease.runId} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it`
+      );
+      expectPreserved(fixture);
+      const leasePath = loopLeasePath(
+        captureInventory(fixture.root).repository.commonGitDirectory
+      );
+      const before = readFileSync(leasePath, "utf8");
+      // More than an hour after the approval, within an hour of recording:
+      // the window is judged at the recorded time, so no new approval.
+      setSystemTime(new Date(approvedAt + 75 * 60_000));
+      const attached = record(fixture);
+      expect(attached.recordedAt).toBe(recorded.recordedAt);
+      expect(attached.receiptDigest).toBe(recorded.receiptDigest);
+      expect(readFileSync(leasePath, "utf8")).toBe(before);
+      const instances = JSON.parse(
+        readFileSync(instancesPath(fixture), "utf8")
+      ) as PreservedSourceInstancesRecord;
+      expect(instances.recording).toBe("attached-later");
+      expect(existsSync(fixture.sidecarPath)).toBe(true);
+      setSystemTime();
+      const finalized = finalizeLoop(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        "Instance evidence attached."
+      );
+      expect(finalized.blockers).toEqual([]);
+      expectPreserved(fixture);
+    });
+
+    test("no attach after a controller takeover that followed the recording", () => {
+      const fixture = equivalentFixture(S_A);
+      const recorded = record(fixture);
+      rmSync(instancesPath(fixture));
+      const lease = readLoopLease(fixture.root) as LoopLease;
+      takeoverLoop(
+        fixture.root,
+        lease.runId,
+        "controller-2",
+        loopManifestDigest(lease),
+        "repository-owner",
+        "The recording controller ended."
+      );
+      setSystemTime(
+        new Date(
+          Date.parse(
+            fixture.outcome(true).units[0]?.preservedSourceOverride
+              ?.approvedAt ?? ""
+          ) +
+            61 * 60_000
+        )
+      );
+      expect(() => record(fixture, undefined, "controller-2")).toThrow(
+        "manual user approval is missing, stale, or predates independent review"
+      );
+      expect(readLoopLease(fixture.root)?.shipmentOutcome?.recordedAt).toBe(
+        recorded.recordedAt
+      );
+      expect(
+        existsSync(
+          join(instancesDirectory(fixture), `${recorded.receiptDigest}.json`)
+        )
+      ).toBe(false);
     });
   });
 });

@@ -424,9 +424,26 @@ export type ShipmentOutcomeInput = Omit<ShipmentOutcomeReceipt, "units"> & {
     ShipmentOutcomeReceipt["units"][number] & {
       preservedSourceHandoff?: PreservedSourceHandoffReceipt;
       preservedSourceOverride?: PreservedSourceOverrideReceipt;
+      /**
+       * The reviewer's identity as it reported it, beside an override or
+       * handoff. It is never stored with the outcome and is not part of its
+       * digest; the instance record keeps it.
+       */
+      reviewerInstance?: ReportedIdentity;
     }
   >;
 };
+
+/**
+ * A runtime identity in the review ledger's shape, as an agent reported it:
+ * `null` where it reported nothing.
+ */
+export interface ReportedIdentity {
+  agent: string | null;
+  harness: string | null;
+  instance: string | null;
+  session: string | null;
+}
 
 /** The sidecar beside the lease that holds one outcome's overrides. */
 export interface PreservedSourceOverrideRecord {

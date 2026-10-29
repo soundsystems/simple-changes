@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   captureInventory,
@@ -14,9 +15,11 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import {
   acceptPausedWorktreeChange,
+  endLoop,
   finalizeLoop,
   type HoldUnitApproval,
   holdScopedUnit,
+  loopLeasePath,
   readLoopLease,
   recordShipmentOutcome,
   recordShipmentScope,
@@ -31,6 +34,11 @@ import {
   recordedPreservedSourceEvidence,
   splitShipmentOutcomeInput,
 } from "../../../skills/simple-changes/scripts/lib/preserved-source-override.ts";
+import {
+  emptyReviewLedger,
+  type RuntimeIdentity,
+  reviewLedgerPath,
+} from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import type {
   ChangePlan,
@@ -80,6 +88,15 @@ const PAUSE_ERROR = /accepted preserve-in-place pause/;
 const CLAIM_ERROR = /original owner's accepted claim/;
 const OWNER_ERROR = /different owner/;
 const APPROVAL_ERROR = /approval to keep the source in place/;
+// The reviewer's reported identity and the controller's own instance, which
+// 0.34.0 compares by agent instance.
+const REVIEWER_INSTANCE = {
+  agent: null,
+  harness: "codex",
+  instance: "reviewer-instance",
+  session: "reviewer-thread",
+};
+const CONTROLLER_IDENTITY = { instance: "controller-instance" };
 const REVIEW_ERROR = /independent review of the handed-off/;
 const BINDING_ERROR = /does not bind this exact run/;
 const PATH_ERROR = /cover every scoped path/;
@@ -167,6 +184,7 @@ const context = (): PreservedSourceHandoffContext => {
     commonGitDirectory: COMMON,
     controllerAgentId: "controller",
     copy: {
+      attestedAuthors: () => ["controller"],
       changedPaths: () => [...sourceEntries.keys()],
       containedInOpeningTarget: () => false,
       containedInTarget: () => true,
@@ -807,16 +825,30 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
    */
   const handoffFixture = (
     options: {
+      /** The delegate that attested the copy commit, in its Codex thread. */
+      copyAuthor?: { agentId: string; thread: string };
       copyDocs?: string;
       copyExtra?: boolean;
       heldSibling?: boolean;
       hiddenEdit?: boolean;
       ignoredSubmodule?: boolean;
       nestedRepository?: boolean;
+      /** The Claude session the owner claims and pauses its source in. */
+      ownerSession?: string;
       rename?: boolean;
       symlinkedDirectory?: boolean;
     } = {}
   ) => {
+    const asOwner = <T>(step: () => T): T => {
+      if (options.ownerSession) {
+        process.env.CLAUDE_CODE_SESSION_ID = options.ownerSession;
+      }
+      try {
+        return step();
+      } finally {
+        Reflect.deleteProperty(process.env, "CLAUDE_CODE_SESSION_ID");
+      }
+    };
     const fixture = createTestRepository();
     repositories.push(fixture);
     writeFixture(fixture.root, "docs.md", "# Workflow\n");
@@ -881,7 +913,9 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
       ]);
       writeFixture(source, "module/library.ts", "export const edited = 1;\n");
     }
-    const claim = claimWorktree(source, "owner", source, "claude-code");
+    const claim = asOwner(() =>
+      claimWorktree(source, "owner", source, "claude-code")
+    );
     const sibling = join(fixture.base, "sibling");
     if (options.heldSibling) {
       // A second checkout whose unit review found not ready.
@@ -935,13 +969,15 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
         observationDigest: observed.observationDigest,
       });
     }
-    const pause = pauseClaimedWorktree(
-      source,
-      "owner",
-      source,
-      lease.runId,
-      "preserve-in-place",
-      "Keep the original detached source for its owner."
+    const pause = asOwner(() =>
+      pauseClaimedWorktree(
+        source,
+        "owner",
+        source,
+        lease.runId,
+        "preserve-in-place",
+        "Keep the original detached source for its owner."
+      )
     );
     acceptPausedWorktreeChange(
       fixture.root,
@@ -960,6 +996,25 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
       writeFixture(fixture.root, "GUIDE.md", "# Fixture\n");
     }
     const copy = commitAll(fixture.root, "Copy the detached source");
+    if (options.copyAuthor) {
+      // The delegate's attestation of the copy, as the ledger records it.
+      const ledger = emptyReviewLedger();
+      ledger.attestations[copy] = [
+        {
+          agent: "gpt-6.1-sol",
+          harness: "codex",
+          instance: null,
+          logicalId: options.copyAuthor.agentId,
+          recordedAt: new Date().toISOString(),
+          session: options.copyAuthor.thread,
+        },
+      ];
+      const path = reviewLedgerPath(
+        captureInventory(fixture.root).repository.commonGitDirectory
+      );
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${JSON.stringify(ledger, null, 2)}\n`);
+    }
     writeFixture(fixture.root, "docs.md", REVIEWED_DOCS);
     const target = commitAll(fixture.root, "Integrate reviewed docs");
     const entryAt = (revision: string, path: string): string | null => {
@@ -1035,7 +1090,12 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
             path,
           })),
           originalPaths: [],
-          ...(withHandoff ? { preservedSourceHandoff: withHandoff } : {}),
+          ...(withHandoff
+            ? {
+                preservedSourceHandoff: withHandoff,
+                reviewerInstance: REVIEWER_INSTANCE,
+              }
+            : {}),
           summary: "Delivered the detached workflow source",
           unitId: unit.id,
         },
@@ -1044,6 +1104,7 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
     const approval = {
       approvalReference: handoff.approvalReference,
       approvedBy: handoff.approvedBy,
+      controller: CONTROLLER_IDENTITY,
     };
     const common = captureInventory(fixture.root).repository.commonGitDirectory;
     const sidecarPath = join(
@@ -1099,8 +1160,15 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
     // its own sidecar, and the digest covers the complete receipt.
     expect(JSON.stringify(lease)).not.toContain("preservedSourceHandoff");
     expect(validateSchema<LoopLease>("loop-lease", lease)).toEqual(lease);
+    // The reviewer's reported identity is not part of the digest.
+    const submitted = fixture.outcome();
     expect(lease.shipmentOutcome?.receiptDigest).toBe(
-      sha256Json(fixture.outcome())
+      sha256Json({
+        ...submitted,
+        units: submitted.units.map(
+          ({ reviewerInstance: _reviewer, ...unit }) => unit
+        ),
+      })
     );
     const sidecar = JSON.parse(
       readFileSync(fixture.sidecarPath, "utf8")
@@ -1401,5 +1469,175 @@ describe("loop record-outcome with a detached preserved-source handoff", () => {
         outcome.receiptDigest
       )
     ).toThrow("sidecar is missing");
+  });
+  describe("by agent instance", () => {
+    const S_O = "session-owner";
+    const T_C = "thread-copier";
+    const S_K = "session-controller";
+    const T_R = "thread-reviewer";
+    const NOT_INDEPENDENT = "reviewer-not-independent";
+
+    const reported = (identity: Partial<RuntimeIdentity>): RuntimeIdentity => ({
+      agent: null,
+      harness: null,
+      instance: null,
+      session: null,
+      ...identity,
+    });
+
+    const fixtureWithSessions = () =>
+      handoffFixture({
+        copyAuthor: { agentId: "copier", thread: T_C },
+        ownerSession: S_O,
+      });
+
+    const recordAs = (
+      fixture: Fixture,
+      reviewer: RuntimeIdentity,
+      handoff: PreservedSourceHandoffReceipt = fixture.handoff,
+      controller: Record<string, unknown> = {
+        environment: { CLAUDE_CODE_SESSION_ID: S_K },
+      }
+    ) => {
+      const input = fixture.outcome(handoff);
+      return recordShipmentOutcome(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        {
+          ...input,
+          units: input.units.map((unit) => ({
+            ...unit,
+            reviewerInstance: reviewer,
+          })),
+        },
+        {
+          approvalReference: handoff.approvalReference,
+          approvedBy: handoff.approvedBy,
+          controller,
+        }
+      );
+    };
+
+    const instancesPath = (fixture: Fixture, digest: string): string =>
+      join(
+        fixture.common,
+        "simple-changes",
+        "preserved-source-instances",
+        fixture.lease.runId,
+        `${digest}.json`
+      );
+
+    test.each([
+      ["the owner's claim session", S_O, "owner, which held claim"],
+      ["the copy author's thread", T_C, "the attested author copier of commit"],
+      ["the controller's session", S_K, "as controller controller"],
+    ])(
+      "refuses a reviewer in %s under another agent ID",
+      (_case, session, party) => {
+        const fixture = fixtureWithSessions();
+        let caught: unknown = null;
+        try {
+          recordAs(fixture, reported({ session }));
+        } catch (error) {
+          caught = error;
+        }
+        expect((caught as { exitCode?: number }).exitCode).toBe(3);
+        expect((caught as Error).message).toContain(NOT_INDEPENDENT);
+        expect((caught as Error).message).toContain(party);
+        expect(readLoopLease(fixture.root)?.shipmentOutcome).toBeUndefined();
+        expectSourcePreserved(fixture);
+      }
+    );
+
+    test("refuses the copy's attested author as reviewer or approver, and the reviewer as approver", () => {
+      const fixture = fixtureWithSessions();
+      const reviewer = reported({ harness: "codex", session: T_R });
+      expect(() =>
+        recordAs(fixture, reviewer, {
+          ...fixture.handoff,
+          reviewerAgentId: "copier",
+        })
+      ).toThrow(
+        `reviewer copier is an attested author of committed copy ${fixture.handoff.copyRevision}`
+      );
+      expect(() =>
+        recordAs(fixture, reviewer, {
+          ...fixture.handoff,
+          approvedBy: "copier",
+        })
+      ).toThrow(
+        `approver copier is an attested author of committed copy ${fixture.handoff.copyRevision}`
+      );
+      expect(() =>
+        recordAs(fixture, reviewer, {
+          ...fixture.handoff,
+          approvedBy: fixture.handoff.reviewerAgentId,
+        })
+      ).toThrow("approver-is-reviewer");
+      expect(readLoopLease(fixture.root)?.shipmentOutcome).toBeUndefined();
+    });
+
+    test("finishes with instance evidence, and attaches it to an outcome recorded without", () => {
+      const fixture = fixtureWithSessions();
+      const reviewer = reported({ harness: "codex", session: T_R });
+      const recorded = recordAs(fixture, reviewer);
+      const path = instancesPath(fixture, recorded.receiptDigest);
+      const written = readFileSync(path, "utf8");
+      expect(JSON.parse(written)).toMatchObject({
+        recording: "with-outcome",
+        units: [{ evidence: "handoff", reviewer: { identity: reviewer } }],
+      });
+      rmSync(path);
+      expect(() =>
+        endLoop(fixture.root, fixture.lease.runId, "controller")
+      ).toThrow("recorded without agent-instance evidence");
+      const leasePath = loopLeasePath(fixture.common);
+      const before = readFileSync(leasePath, "utf8");
+      const attached = recordAs(fixture, reviewer);
+      expect(attached.recordedAt).toBe(recorded.recordedAt);
+      expect(readFileSync(leasePath, "utf8")).toBe(before);
+      expect(JSON.parse(readFileSync(path, "utf8")).recording).toBe(
+        "attached-later"
+      );
+      // An identical retry changes nothing; another identity refuses.
+      const attachedRecord = readFileSync(path, "utf8");
+      recordAs(fixture, reviewer);
+      expect(readFileSync(path, "utf8")).toBe(attachedRecord);
+      expect(() =>
+        recordAs(fixture, reported({ harness: "codex", session: "thread-x" }))
+      ).toThrow("already exists");
+      const result = finalizeLoop(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        "Copy and reviewed docs shipped; the original source stays."
+      );
+      expect(result.blockers).toEqual([]);
+      expect(result.outcome).toBe("completed");
+      expectSourcePreserved(fixture);
+    });
+
+    test("an owner claim made with no session is compared by agent ID only", () => {
+      const fixture = handoffFixture();
+      // An instance-only reviewer cannot be compared with a session mark, so
+      // this passes only because the owner's claim carries none.
+      recordAs(
+        fixture,
+        reported({ instance: "reviewer-instance" }),
+        undefined,
+        {
+          instance: "controller-instance",
+        }
+      );
+      const result = finalizeLoop(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        "Copy and reviewed docs shipped; the original source stays."
+      );
+      expect(result.blockers).toEqual([]);
+      expectSourcePreserved(fixture);
+    });
   });
 });

@@ -14,6 +14,7 @@ import { startLoop } from "../../../skills/simple-changes/scripts/lib/loop-lease
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
 import {
   forkSyncFollowUps,
+  openingRepositoryKind,
   readReleaseInstallReceipts,
   recordReleaseInstall,
 } from "../../../skills/simple-changes/scripts/lib/release-install.ts";
@@ -390,6 +391,26 @@ describe("release install receipt", () => {
   });
 });
 
+describe("the repository kind a run opened under", () => {
+  test("loop start records it beside the lease", () => {
+    for (const kind of ["skill", "application"] as const) {
+      const fixture = skillReleaseFixture(kind);
+      expect(
+        existsSync(
+          join(
+            fixture.lease.commonGitDirectory,
+            "simple-changes",
+            "history",
+            fixture.lease.runId,
+            "opening-repository-kind.json"
+          )
+        )
+      ).toBe(true);
+      expect(openingRepositoryKind(fixture.lease)).toBe(kind);
+    }
+  });
+});
+
 describe("release install Git answers lost or cut short", () => {
   // `lost` answers are cut short (by default to their first twelve bytes),
   // as seen under heavy load, then Git answers truthfully.
@@ -514,5 +535,24 @@ try {
     ).rejects.toThrow(
       `is inside this repository's checkout or Git directory at ${bare}`
     );
+  });
+
+  test("the committed opening policy is read whole, or the kind is unknown", () => {
+    const fixture = skillReleaseFixture();
+    // A run with no opening record falls back to the committed policy.
+    const kind = `install.openingRepositoryKind(${JSON.stringify({
+      commonGitDirectory: fixture.lease.commonGitDirectory,
+      primaryCheckout: fixture.root,
+      runId: "run-without-record",
+      targetRevision: fixture.release,
+    })})`;
+    expect(inChild(kind, "cat-file blob", 1)).toEqual({
+      remaining: 0,
+      reply: { value: "skill" },
+    });
+    expect(inChild(kind, "cat-file blob", 2)).toEqual({
+      remaining: 0,
+      reply: { value: "unknown" },
+    });
   });
 });

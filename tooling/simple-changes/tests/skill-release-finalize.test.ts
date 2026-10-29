@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   captureInventory,
@@ -50,9 +50,13 @@ const installSkill = (directory: string, guide: string): void => {
 /**
  * A repository with the given policy kind (or none) whose Ship run delivers
  * one change to the packaged skill, merged into `main` and tagged `v1.0.0`.
- * `v0.9.0` tags the release before the run. Nothing is installed yet.
+ * `v0.9.0` tags the release before the run. Nothing is installed yet. With
+ * `removeKind`, the run also ships a policy without `repositoryKind`.
  */
-const deliveredSkillRelease = (repositoryKind: string | null) => {
+const deliveredSkillRelease = (
+  repositoryKind: string | null,
+  { removeKind = false } = {}
+) => {
   const fixture = createTestRepository();
   fixtures.push(fixture);
   writeFixture(
@@ -72,6 +76,13 @@ const deliveredSkillRelease = (repositoryKind: string | null) => {
   const author = join(fixture.base, "shipping");
   git(fixture.root, ["worktree", "add", "-b", "shipping", author]);
   writeFixture(author, GUIDE, "# Guide 1.0\n");
+  if (removeKind) {
+    writeFixture(
+      author,
+      ".simple-changes.json",
+      `${JSON.stringify(DEFAULT_POLICY, null, 2)}\n`
+    );
+  }
   const lease = startLoop(author, "controller", "ship");
   const opening = captureInventory(author);
   const preview = buildPreviewPlan(
@@ -90,7 +101,7 @@ const deliveredSkillRelease = (repositoryKind: string | null) => {
       })),
   };
   recordShipmentScope(author, lease.runId, "controller", plan);
-  git(author, ["add", GUIDE]);
+  git(author, ["add", "."]);
   git(author, ["commit", "-m", "Update the guide"]);
   git(fixture.root, ["merge", "--ff-only", "shipping"]);
   const target = git(fixture.root, ["rev-parse", "HEAD"]);
@@ -103,12 +114,10 @@ const deliveredSkillRelease = (repositoryKind: string | null) => {
     units: plan.units.map((unit) => ({
       disposition: "delivered",
       evidence: ["Target contains the reviewed guide."],
-      finalPaths: [
-        {
-          entry: `100644:blob:${git(fixture.root, ["rev-parse", `${target}:${GUIDE}`])}`,
-          path: GUIDE,
-        },
-      ],
+      finalPaths: unit.paths.map((path) => ({
+        entry: `100644:blob:${git(fixture.root, ["rev-parse", `${target}:${path}`])}`,
+        path,
+      })),
       originalPaths: [],
       summary: "Guide updated",
       unitId: unit.id,
@@ -256,6 +265,47 @@ describe("skill release finalization", () => {
       repositoryKind: null,
       required: false,
       status: "not-matching",
+    });
+  });
+
+  test("removing skill during the run keeps the install rule it opened under", () => {
+    const fixture = deliveredSkillRelease("skill", { removeKind: true });
+    expect(
+      readFileSync(`${fixture.root}/.simple-changes.json`, "utf8")
+    ).not.toContain("repositoryKind");
+    const result = fixture.finalize();
+    expect(result.outcome).toBe("completed");
+    expect(result.receipt.deliveryStatus).toBe("unverified");
+    expect(result.receipt.releaseInstall).toMatchObject({
+      openingRepositoryKind: "skill",
+      repositoryKind: null,
+      required: true,
+      status: "missing",
+      targetDelivery: "verified",
+    });
+    expect(result.receipt.releaseInstall?.reason).toContain(
+      'The run opened while the policy named repositoryKind "skill"'
+    );
+  });
+
+  test("without its opening record, the policy committed at the opening target decides", () => {
+    const fixture = deliveredSkillRelease("skill", { removeKind: true });
+    rmSync(
+      join(
+        fixture.root,
+        ".git",
+        "simple-changes",
+        "history",
+        fixture.lease.runId,
+        "opening-repository-kind.json"
+      )
+    );
+    const result = fixture.finalize();
+    expect(result.receipt.deliveryStatus).toBe("unverified");
+    expect(result.receipt.releaseInstall).toMatchObject({
+      openingRepositoryKind: "skill",
+      repositoryKind: null,
+      required: true,
     });
   });
 });

@@ -191,6 +191,8 @@ describe("repository kind guidance", () => {
       "Without `repositoryKind`, the repository keeps today's inferred behavior exactly; no existing policy needs an edit.",
       "Like `execGuard`, it is read only from the repository's `.simple-changes.json`: personal preferences and `--policy-request` never supply one, and setup and `acknowledge-update` keep a saved value unchanged.",
       "`initialize --json` reports it as `repositoryKind`, or `null` when the repository names none.",
+      "A run keeps the kind it opened under: `loop start` records it in the run's history, and finalization applies the stricter of that kind and the current one, so a policy edit during the run, even one the run ships, never removes the `skill` rule.",
+      "A run without that record, such as one opened before 0.34.0, uses the policy committed at its opening target, and a kind that cannot be read counts as `skill`.",
       "It never grants push, merge, tag, install, publish, or deploy authority, and it never skips review.",
       "Runtimes older than 0.34.0 reject a policy that names `repositoryKind` as an unknown field, because the policy schema is closed. Commit the key only after every Simple Changes copy that reads the repository, including repository forks, runs 0.34.0 or later.",
     ]) {
@@ -249,6 +251,7 @@ describe("repository kind guidance", () => {
     );
     for (const rule of [
       "the finalization receipt also carries `releaseInstall`.",
+      "the current `repositoryKind` and the `openingRepositoryKind` (`unknown` when unreadable)",
       "In a skill repository, `deliveryStatus` is `verified` only when `releaseInstall.status` is `verified`: the tag still names the recorded commit, that commit contains the run's shipment outcome and is on the target, and the installed copy still matches the receipt byte for byte.",
       "A missing or stale install never blocks closing and never keeps a delivered source's claim; report it so the user can finish it.",
       "Record the install before finalizing, because a closed run cannot record one.",

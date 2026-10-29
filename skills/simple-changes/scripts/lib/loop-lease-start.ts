@@ -29,6 +29,7 @@ import {
 } from "./loop-lease-core.ts";
 import { buildPreviewPlan } from "./planner.ts";
 import { runGit } from "./process.ts";
+import { recordOpeningRepositoryKind } from "./release-install.ts";
 import { validateOpeningRemoteInventory } from "./remote-branch-reconciliation.ts";
 import {
   heldLoopLock,
@@ -331,6 +332,8 @@ export const startLoop = (
               recordedAt: now,
             };
           }
+          // Before the lease, so no run exists without its opening kind.
+          recordOpeningRepositoryKind(lease, inventory.policy);
           const written = writeLease(lease);
           writeControllerBinding(written, {
             awaitingUser: null,

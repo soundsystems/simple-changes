@@ -745,7 +745,7 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 - Triggered by: `simple-changes release-install`, which the run's controller
   runs after the user approved installing a tagged skill release, and `loop
   finalize` in a run that recorded one or whose repository policy names
-  `repositoryKind: "skill"`.
+  `repositoryKind: "skill"`, now or when the run opened.
 - Can touch: `release-install` reads every file of the installed copy named
   by `--install`, outside every checkout and the Git directory, and runs the
   `--smoke` argv once in that directory with the CLI's environment, so the

@@ -433,7 +433,8 @@
   named smoke command passed against it, and the tag contains the run's
   delivery. Finalization never installs and never blocks on the install, and
   pending fork syncs are listed as follow-ups that never count against
-  delivery. A policy without `repositoryKind` keeps today's behavior.
+  delivery. The stricter of the kind a run opened under and the current one
+  applies. A policy without `repositoryKind` keeps today's behavior.
 - Public-version preferences remain exclusively owned by Simple Changelogs.
   Version direction is distinct from a blocker, approvals are digest- and
   revision-bound, and final deployment requires the verified reconciliation

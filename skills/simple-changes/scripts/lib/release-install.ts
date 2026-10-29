@@ -761,18 +761,146 @@ export const readReleaseInstallReceipts = (
   );
 };
 
+const OPENING_KIND_EVENT = "opening-repository-kind.json";
+const REPOSITORY_KINDS: ReadonlySet<unknown> = new Set([
+  "application",
+  "skill",
+  "library",
+]);
+
+interface OpeningRepositoryKindRecord {
+  kind: "opening-repository-kind";
+  recordedAt: string;
+  repositoryKind: RepositoryKind | null;
+  runId: string;
+  schemaVersion: 1;
+}
+
+/** A kind, none, or `unknown` when the kind a run opened under is unreadable. */
+export type OpeningRepositoryKind = RepositoryKind | null | "unknown";
+
+const openingKindPath = (
+  lease: Pick<LoopLease, "commonGitDirectory" | "runId">
+): string =>
+  resolve(
+    recoveryHistoryDirectory(lease.commonGitDirectory, lease.runId),
+    OPENING_KIND_EVENT
+  );
+
+/**
+ * Records, as `loop start` opens a run, the repository kind its policy
+ * names, so a policy rewritten during the run never removes the delivery
+ * rule the run opened under. It is a file of its own in the run's history,
+ * so the lease keeps the shape older runtimes read.
+ */
+export const recordOpeningRepositoryKind = (
+  lease: Pick<LoopLease, "commonGitDirectory" | "createdAt" | "runId">,
+  policy: Pick<LoadedPolicy, "source" | "value">
+): void => {
+  writeImmutableRecoveryEvent<OpeningRepositoryKindRecord>(
+    openingKindPath(lease),
+    {
+      kind: "opening-repository-kind",
+      recordedAt: lease.createdAt,
+      repositoryKind: repositoryKindOf(policy),
+      runId: lease.runId,
+      schemaVersion: 1,
+    }
+  );
+};
+
+// The kind `loop start` recorded, or undefined when there is no intact
+// record: a run opened before 0.34.0, or a record lost since.
+const recordedOpeningKind = (
+  lease: Pick<LoopLease, "commonGitDirectory" | "runId">
+): RepositoryKind | null | undefined => {
+  try {
+    const path = openingKindPath(lease);
+    if (!existsSync(path)) {
+      return;
+    }
+    const record =
+      readImmutableRecoveryEvent<Partial<OpeningRepositoryKindRecord>>(path);
+    if (
+      record.kind === "opening-repository-kind" &&
+      record.runId === lease.runId &&
+      (record.repositoryKind === null ||
+        REPOSITORY_KINDS.has(record.repositoryKind))
+    ) {
+      return record.repositoryKind;
+    }
+  } catch {
+    // An unreadable record is no record.
+  }
+  return undefined;
+};
+
+// The kind the policy committed at the run's pinned opening target names,
+// its bytes checked against their blob ID. A runtime before 0.34.0 opens no
+// run under a policy that names a kind, so this decides only for a record
+// lost since; anything unreadable is `unknown`.
+const committedOpeningKind = (
+  lease: Pick<LoopLease, "primaryCheckout" | "targetRevision">
+): OpeningRepositoryKind => {
+  const cwd = lease.primaryCheckout;
+  try {
+    const blob = completeObjectId(
+      cwd,
+      `${lease.targetRevision}:.simple-changes.json`
+    );
+    if (!blob) {
+      return null;
+    }
+    const hash = objectHasher(cwd);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = runGitBytes(cwd, ["cat-file", "blob", blob]);
+      if (result.exitCode === 0 && hash("blob", result.stdout) === blob) {
+        const policy = JSON.parse(result.stdout.toString("utf8")) as unknown;
+        const kind = isRecord(policy) ? policy.repositoryKind : undefined;
+        if (kind === undefined) {
+          return null;
+        }
+        return REPOSITORY_KINDS.has(kind)
+          ? (kind as RepositoryKind)
+          : "unknown";
+      }
+    }
+  } catch {
+    // Unreadable reads as unknown.
+  }
+  return "unknown";
+};
+
+/** The repository kind the run opened under, as finalization reads it. */
+export const openingRepositoryKind = (
+  lease: Pick<
+    LoopLease,
+    "commonGitDirectory" | "primaryCheckout" | "runId" | "targetRevision"
+  >
+): OpeningRepositoryKind => {
+  const recorded = recordedOpeningKind(lease);
+  return recorded === undefined ? committedOpeningKind(lease) : recorded;
+};
+
 /**
  * What a finalization reports about the release install. Present only when
- * the repository's policy names `skill` or the run recorded an install.
+ * the policy names `skill`, now or when the run opened, or the run recorded
+ * an install.
  */
 export interface ReleaseInstallDelivery {
   /** The chosen receipt's fork follow-ups; never counted against delivery. */
   forkSyncs: ReleaseInstallForkSyncs | null;
   installPath: string | null;
+  /** The kind the run opened under; see `openingRepositoryKind`. */
+  openingRepositoryKind: OpeningRepositoryKind;
   reason: string;
   receiptPath: string | null;
+  /** The kind the policy names now. */
   repositoryKind: RepositoryKind | null;
-  /** Whether verified delivery needs the install: a `skill` repository. */
+  /**
+   * Whether verified delivery needs the install: the policy names `skill`
+   * now or did when the run opened, or that opening kind is unreadable.
+   */
   required: boolean;
   status: "verified" | "missing" | "not-matching";
   tag: string | null;
@@ -820,6 +948,24 @@ const installMismatch = (
     : `The installed copy at ${receipt.install.path} changed after its receipt was recorded.`;
 };
 
+// Why delivery does or does not depend on the install, when the current
+// policy alone does not say.
+const kindNote = (
+  repositoryKind: RepositoryKind | null,
+  openingKind: OpeningRepositoryKind
+): string => {
+  if (repositoryKind === "skill") {
+    return "";
+  }
+  if (openingKind === "skill") {
+    return ' The run opened while the policy named repositoryKind "skill", so delivery still depends on the install.';
+  }
+  if (openingKind === "unknown") {
+    return " The repository kind the run opened under could not be read, so delivery depends on the install, as in a skill repository.";
+  }
+  return ' This repository\'s policy does not name repositoryKind "skill", now or when the run opened, so delivery does not depend on the install.';
+};
+
 const MISSING_INSTALL_REASON =
   "No release install receipt was recorded in this run. In a skill repository, delivery is verified only once a release containing this run's delivery is installed with the user's approval and recorded with `release-install` before finalizing. A merge that is not released and installed reaches no one yet.";
 
@@ -827,9 +973,11 @@ const MISSING_INSTALL_REASON =
  * The delivery status a finalization reports, and its `releaseInstall`
  * field. In a `skill` repository, delivery to the target is reported
  * `verified` only with a recorded install that still matches its tag and
- * contains the run's delivery. Any other kind, or none, keeps today's
- * status, and without an install receipt the receipt is unchanged. It
- * never adds a blocker, and an error reads as no proof.
+ * contains the run's delivery. The stricter of the kind the run opened
+ * under and the current one applies, so removing `skill` during the run
+ * keeps the rule. Any other kind, or none, keeps today's status, and
+ * without an install receipt the receipt is unchanged. It never adds a
+ * blocker, and an error reads as no proof.
  */
 export const releaseInstallDelivery = (
   lease: LoopLease,
@@ -840,7 +988,11 @@ export const releaseInstallDelivery = (
   field: { releaseInstall?: ReleaseInstallDelivery };
 } => {
   const repositoryKind = repositoryKindOf(policy);
-  const required = repositoryKind === "skill";
+  const openingKind = openingRepositoryKind(lease);
+  const required =
+    repositoryKind === "skill" ||
+    openingKind === "skill" ||
+    openingKind === "unknown";
   let receipts: Array<{ path: string; receipt: ReleaseInstallReceipt }> = [];
   try {
     receipts = readReleaseInstallReceipts(lease);
@@ -872,9 +1024,7 @@ export const releaseInstallDelivery = (
       chosen.mismatch ??
       `The installed copy of ${chosen.receipt.tag.name} at ${chosen.receipt.install.path} matches the tag byte for byte and passed its smoke command.`;
   }
-  if (!required) {
-    reason = `${reason} This repository's policy does not name repositoryKind "skill", so delivery does not depend on the install.`;
-  }
+  reason = `${reason}${kindNote(repositoryKind, openingKind)}`;
   return {
     deliveryStatus:
       targetDelivered && (!required || status === "verified")
@@ -884,6 +1034,7 @@ export const releaseInstallDelivery = (
       releaseInstall: {
         forkSyncs: chosen?.receipt.forkSyncs ?? null,
         installPath: chosen?.receipt.install.path ?? null,
+        openingRepositoryKind: openingKind,
         reason,
         receiptPath: chosen?.path ?? null,
         repositoryKind,

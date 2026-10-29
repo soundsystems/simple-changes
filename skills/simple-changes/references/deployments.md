@@ -223,10 +223,10 @@ contract allows at most one of each before blocking.
 ## Skill releases
 
 A skill reaches people through its installed copy, not its tag. In a
-repository whose policy names `repositoryKind: "skill"` (see
-[setup and policy](setup-and-policy.md#repository-kind)), a run reports
-delivery `verified` only with a release install receipt for the release that
-contains everything the run delivered.
+repository whose policy names `repositoryKind: "skill"`, now or when the run
+opened (see [setup and policy](setup-and-policy.md#repository-kind)), a run
+reports delivery `verified` only with a release install receipt for the
+release that contains everything the run delivered.
 
 Installing a release is an outward step that needs the user's approval, like
 a merge or a tag. It is never part of `loop finalize`, which finishes without

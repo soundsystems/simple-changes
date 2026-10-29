@@ -361,8 +361,13 @@ exactly; no existing policy needs an edit. Like `execGuard`, it is read only
 from the repository's `.simple-changes.json`: personal preferences and
 `--policy-request` never supply one, and setup and `acknowledge-update` keep a
 saved value unchanged. `initialize --json` reports it as `repositoryKind`, or
-`null` when the repository names none. A kind decides what counts as
-delivered. It never grants push, merge, tag, install, publish, or deploy
+`null` when the repository names none. A run keeps the kind it opened under:
+`loop start` records it in the run's history, and finalization applies the
+stricter of that kind and the current one, so a policy edit during the run,
+even one the run ships, never removes the `skill` rule. A run without that
+record, such as one opened before 0.34.0, uses the policy committed at its
+opening target, and a kind that cannot be read counts as `skill`. A kind
+decides what counts as delivered. It never grants push, merge, tag, install, publish, or deploy
 authority, and it never skips review.
 
 Runtimes older than 0.34.0 reject a policy that names `repositoryKind` as an

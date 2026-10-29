@@ -516,13 +516,15 @@ during the run per proposal (`reviewAttempts`), and any units held with `loop
 hold-unit` (`heldUnits`), which stay preserved and never count as delivered. A closed shipment with pending cleanup does not block the next
 shipment; run guarded `prune` separately when safe.
 
-When the repository's policy names `repositoryKind: "skill"`, or the run
-recorded a [release install receipt](deployments.md#skill-releases), the
-finalization receipt also carries `releaseInstall`. It reports the install's
-`status` (`verified`, `missing`, or `not-matching`), whether delivery
-`required` it, `targetDelivery` (delivery to the target alone), the tag, the
-install and receipt paths, a `reason`, and the receipt's `forkSyncs`. In a
-skill repository, `deliveryStatus` is `verified` only when
+When the repository's policy names `repositoryKind: "skill"`, now or when
+the run opened (see [repository kind](setup-and-policy.md#repository-kind)),
+or the run recorded a [release install receipt](deployments.md#skill-releases),
+the finalization receipt also carries `releaseInstall`. It reports the
+install's `status` (`verified`, `missing`, or `not-matching`), whether
+delivery `required` it, the current `repositoryKind` and the
+`openingRepositoryKind` (`unknown` when unreadable), `targetDelivery`
+(delivery to the target alone), the tag, the install and receipt paths, a
+`reason`, and the receipt's `forkSyncs`. In a skill repository, `deliveryStatus` is `verified` only when
 `releaseInstall.status` is `verified`: the tag still names the recorded
 commit, that commit contains the run's shipment outcome and is on the target,
 and the installed copy still matches the receipt byte for byte. A missing or

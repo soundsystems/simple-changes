@@ -1,21 +1,33 @@
+import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { completeChangedPaths } from "./git-complete.ts";
 import { readHeldUnits } from "./held-units.ts";
 import {
   checkShipmentOutcomeInput,
   recordCheckedShipmentOutcomeUnderLocks,
+  targetTreeEntry,
 } from "./loop-lease-shipment.ts";
+import { runGit } from "./process.ts";
+import { heldLoopLock, reviewedProposalHeads } from "./review-ledger.ts";
 import {
   type ShipmentOutcomeEvidence,
+  type ShipmentOutcomeUnitEvidence,
   shipmentOutcomeEvidence,
 } from "./shipment-outcome-draft.ts";
-import type { LoopLease, ShipmentOutcomeReceipt } from "./types.ts";
+import type {
+  LoopLease,
+  RepositoryInventory,
+  ShipmentOutcomeReceipt,
+} from "./types.ts";
 
 /**
  * `loop finalize` records the exact shipment outcome itself when Git proves
  * it: the same evidence `loop draft-outcome` reads, written as plain facts
  * instead of placeholders, then the same checks `loop record-outcome` runs.
- * Anything Git cannot prove stays for the agent, with the reason in the
- * finalization receipt. See references/cleanup-and-completion.md, "Record a
- * proven outcome".
+ * A target change outside every scoped unit counts only when the review
+ * ledger shows one of the run's own authors brought it in at a reviewed
+ * head. Anything Git cannot prove stays for the agent, with the reason in
+ * the finalization receipt. See references/cleanup-and-completion.md,
+ * "Record a proven outcome".
  */
 
 /** What finalization did about a missing shipment outcome. */
@@ -34,6 +46,13 @@ export type FinalizationOutcomeRecording =
 
 const PATH_LIMIT = 5;
 const TEXT_LIMIT = 500;
+// How a reviewed range's changed paths are read: the same listing as the
+// target delta, so a path is compared with the path it names.
+const RANGE_DIFF_OPTIONS = [
+  "--no-renames",
+  "--no-ext-diff",
+  "--ignore-submodules=none",
+] as const;
 
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -43,16 +62,186 @@ const listed = (paths: readonly string[]): string => {
   return `${paths.slice(0, PATH_LIMIT).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
 };
 
+// Exit 0 is yes and 1 is no; any other answer is no answer, never a no.
+const isAncestor = (
+  root: string,
+  ancestor: string,
+  descendant: string
+): boolean => {
+  const result = runGit(
+    root,
+    ["merge-base", "--is-ancestor", ancestor, descendant],
+    true
+  );
+  if (result.exitCode === 0 || result.exitCode === 1) {
+    return result.exitCode === 0;
+  }
+  throw new SimpleChangesError(
+    `Cannot tell whether ${descendant} contains ${ancestor}: ${result.stderr.trim() || `git merge-base exited ${result.exitCode}`}.`,
+    EXIT_CODES.unsafe
+  );
+};
+
+/** One of the run's own authors at a head an accepted clean review covers. */
+interface ReviewedAuthorHead {
+  agentId: string;
+  attemptId: string;
+  /** The reviewed range is `base..head`, as `record-authors` recorded it. */
+  base: string;
+  head: string;
+  proposalId: string;
+}
+
+/** A target change outside every scoped unit, and the author head it came from. */
+interface AuthorAttribution {
+  author: ReviewedAuthorHead;
+  entry: string | null;
+  path: string;
+}
+
+/**
+ * The authors this run prepared (registered as `author` and created by the
+ * run) whose current head is a proposal's latest recorded head with an
+ * accepted clean review that still passes the ledger's gate, and which
+ * reached the target during the run: the target contains it and the opening
+ * target did not. The caller holds the loop lock.
+ */
+const reviewedRunAuthorHeads = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  targetRevision: string
+): ReviewedAuthorHead[] => {
+  const authors = lease.worktrees.filter(
+    (worktree) =>
+      worktree.role === "author" && worktree.createdByRun && worktree.agentId
+  );
+  if (authors.length === 0) {
+    return [];
+  }
+  const root = lease.primaryCheckout;
+  const reviewed = reviewedProposalHeads(
+    heldLoopLock(lease.commonGitDirectory, "loop finalize"),
+    root
+  );
+  return authors.flatMap((registered): ReviewedAuthorHead[] => {
+    const head = inventory.worktrees.find(
+      (worktree) => worktree.path === registered.path
+    )?.headSha;
+    const review = head
+      ? reviewed.find((item) => item.head === head)
+      : undefined;
+    if (
+      !(
+        head &&
+        review &&
+        isAncestor(root, head, targetRevision) &&
+        !isAncestor(root, head, lease.targetRevision)
+      )
+    ) {
+      return [];
+    }
+    return [{ ...review, agentId: registered.agentId as string }];
+  });
+};
+
+/**
+ * Attributes each target change outside every scoped unit to the one
+ * reviewed author head whose reviewed range changed that path to exactly
+ * its final target entry, a deletion included. A path no such head
+ * explains, or that two heads would explain, stays unexplained.
+ */
+const authorAttributions = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  evidence: ShipmentOutcomeEvidence
+): { attributed: AuthorAttribution[]; unexplained: string[] } => {
+  if (evidence.additionalPaths.length === 0) {
+    return { attributed: [], unexplained: [] };
+  }
+  const root = lease.primaryCheckout;
+  const ranges = reviewedRunAuthorHeads(
+    lease,
+    inventory,
+    evidence.targetRevision
+  ).map((author) => ({
+    author,
+    paths: new Set(
+      completeChangedPaths(root, "diff", RANGE_DIFF_OPTIONS, [
+        `${author.base}...${author.head}`,
+      ])
+    ),
+  }));
+  const attributed: AuthorAttribution[] = [];
+  const unexplained: string[] = [];
+  for (const item of evidence.additionalPaths) {
+    const sources = ranges.filter(
+      ({ author, paths }) =>
+        paths.has(item.path) &&
+        targetTreeEntry(root, author.head, item.path) === item.entry
+    );
+    const [source] = sources;
+    if (
+      source &&
+      new Set(sources.map(({ author }) => author.head)).size === 1
+    ) {
+      attributed.push({
+        author: source.author,
+        entry: item.entry,
+        path: item.path,
+      });
+    } else {
+      unexplained.push(item.path);
+    }
+  }
+  return { attributed, unexplained };
+};
+
+/**
+ * A unit's rename originals its source does not show it renamed. Git pairs
+ * any deletion with an added copy of the same bytes as a rename, whoever
+ * made either, so an original counts only when it is itself a scoped path,
+ * whose entry is checked like any other, or when the frozen scope recorded
+ * the source renaming it to a scoped path and the target no longer has it.
+ */
+const unprovenOriginals = (
+  lease: LoopLease,
+  unit: ShipmentOutcomeUnitEvidence
+): string[] => {
+  const planned = lease.shipmentScope?.plan.units.find(
+    (item) => item.id === unit.unitId
+  );
+  const scoped = new Set(planned?.paths ?? []);
+  const renamed = (path: string): boolean =>
+    (lease.shipmentScope?.openingChanges ?? []).some(
+      (change) =>
+        change.worktreePath === planned?.sourceWorktree &&
+        change.originalPath === path &&
+        scoped.has(change.path)
+    );
+  return unit.originalPaths
+    .filter(
+      (item) =>
+        !(scoped.has(item.path) || (item.entry === null && renamed(item.path)))
+    )
+    .map((item) => item.path);
+};
+
 /**
  * Why Git does not prove this outcome, or nothing when it does: every scoped
- * unit's final target entries are exactly the opening source result its
- * frozen scope recorded, and no other path changed on the target.
+ * unit's final target entries, rename originals included, are exactly the
+ * opening source result its frozen scope recorded, every other path that
+ * changed on the target came from a reviewed run author head, and something
+ * was delivered.
  */
-const unprovenReasons = (evidence: ShipmentOutcomeEvidence): string[] => {
+const unprovenReasons = (
+  lease: LoopLease,
+  evidence: ShipmentOutcomeEvidence,
+  attributions: { attributed: AuthorAttribution[]; unexplained: string[] }
+): string[] => {
   const reasons: string[] = [];
-  if (evidence.units.length === 0) {
+  if (evidence.units.length === 0 && attributions.attributed.length === 0) {
     reasons.push(
-      "the scope has no unit to deliver, so there is no delivery to prove"
+      "the scope has no unit to deliver and no reviewed run author brought a change into the target, so there is no delivery to prove"
     );
   }
   for (const unit of evidence.units) {
@@ -61,10 +250,16 @@ const unprovenReasons = (evidence: ShipmentOutcomeEvidence): string[] => {
         `unit ${unit.unitId}'s final target entry for ${listed(unit.mismatchedPaths)} differs from the result its scope recorded, so the target does not show it shipped as scoped`
       );
     }
+    const originals = unprovenOriginals(lease, unit);
+    if (originals.length > 0) {
+      reasons.push(
+        `the target removed ${listed(originals)}, which Git pairs with unit ${unit.unitId}'s scoped path(s) as a rename, but its source did not rename it, so only a reviewer can say who removed it`
+      );
+    }
   }
-  if (evidence.additionalPaths.length > 0) {
+  if (attributions.unexplained.length > 0) {
     reasons.push(
-      `${evidence.additionalPaths.length} path(s) changed on the target outside every scoped unit (${listed(evidence.additionalPaths.map((item) => item.path))}); only a reviewer can say whether each was release preparation, another change, or unscoped work`
+      `${attributions.unexplained.length} path(s) changed on the target outside every scoped unit, and no reviewed head of this run's own authors brought exactly that entry (${listed(attributions.unexplained)}); only a reviewer can say whether each was release preparation, another change, or unscoped work`
     );
   }
   return reasons;
@@ -73,15 +268,26 @@ const unprovenReasons = (evidence: ShipmentOutcomeEvidence): string[] => {
 /**
  * The receipt Git proves, in facts rather than placeholders. It says what
  * the bytes show and that it is not review evidence, since controller-written
- * outcome data never proves independent review.
+ * outcome data never proves independent review; an attributed path names
+ * the review the ledger holds for it.
  */
 const provenReceipt = (
   lease: LoopLease,
-  evidence: ShipmentOutcomeEvidence
+  evidence: ShipmentOutcomeEvidence,
+  attributed: readonly AuthorAttribution[]
 ): ShipmentOutcomeReceipt => {
   const target = evidence.targetRevision.slice(0, 12);
   return {
-    additionalPaths: [],
+    additionalPaths: attributed.map(({ author, entry, path }) => ({
+      classification: "external-target-change" as const,
+      entry,
+      path,
+      reason:
+        `Recorded by loop finalize from Git and the review ledger: at target ${target} this path has exactly its entry at head ${author.head.slice(0, 12)} of run author ${author.agentId}, which the target contains and whose reviewed range changed it; review attempt ${author.attemptId} of proposal ${author.proposalId} accepted that head clean.`.slice(
+          0,
+          TEXT_LIMIT
+        ),
+    })),
     runId: lease.runId,
     schemaVersion: 1,
     targetRevision: evidence.targetRevision,
@@ -123,13 +329,15 @@ export interface ProvenOutcomeChecks {
 
 /**
  * Records the outcome Git proves for a run with a frozen scope and no
- * outcome yet. The caller holds the loop and worktree-coordination locks.
+ * outcome yet, at the worktree heads `inventory` shows. The caller holds the
+ * loop and worktree-coordination locks.
  * Returns the lease to continue with and what happened, or a null recording
  * when no outcome was owed. Every refusal keeps the lease as it was.
  */
 export const recordProvenShipmentOutcome = (
   repositoryPath: string,
   lease: LoopLease,
+  inventory: RepositoryInventory,
   checks: ProvenOutcomeChecks
 ): { lease: LoopLease; recording: FinalizationOutcomeRecording | null } => {
   if (!lease.shipmentScope || lease.shipmentOutcome) {
@@ -167,7 +375,15 @@ export const recordProvenShipmentOutcome = (
       `Git could not show the shipment evidence: ${errorText(error)}`,
     ]);
   }
-  const reasons = unprovenReasons(evidence);
+  let attributions: ReturnType<typeof authorAttributions>;
+  try {
+    attributions = authorAttributions(lease, inventory, evidence);
+  } catch (error) {
+    return notRecorded([
+      `the review ledger and Git could not show which reviewed author head brought each other target change: ${errorText(error)}`,
+    ]);
+  }
+  const reasons = unprovenReasons(lease, evidence, attributions);
   if (reasons.length > 0) {
     return notRecorded(reasons);
   }
@@ -175,7 +391,9 @@ export const recordProvenShipmentOutcome = (
   let verified = false;
   let consistent = false;
   try {
-    checked = checkShipmentOutcomeInput(provenReceipt(lease, evidence));
+    checked = checkShipmentOutcomeInput(
+      provenReceipt(lease, evidence, attributions.attributed)
+    );
     const candidate: LoopLease = {
       ...lease,
       shipmentOutcome: {
@@ -196,7 +414,7 @@ export const recordProvenShipmentOutcome = (
   }
   if (!verified) {
     return notRecorded([
-      "the target holds every scoped unit's exact result, but a unit's source checkout does not show its shipped head in the target: it has other changes, or the target does not contain its head",
+      "the target holds every scoped unit's exact result, but a unit's source checkout does not show its shipped head in the target (it has other changes, or the target does not contain its head), or the target changes prove no delivery",
     ]);
   }
   if (!consistent) {

@@ -2987,7 +2987,7 @@ const finalizeOwnedLoop = (
   const openingVerification = verificationAgainst(lease, inventory);
   // Record the outcome Git proves before cleanup, as the agent would have,
   // so cleanup and the decision below judge the run with it.
-  const proven = recordProvenShipmentOutcome(repositoryPath, lease, {
+  const proven = recordProvenShipmentOutcome(repositoryPath, lease, inventory, {
     awaitingUser: awaitingUser !== null,
     deliveryVerified: (candidate) => hasVerifiedDelivery(candidate, inventory),
     verificationOk: (candidate) =>

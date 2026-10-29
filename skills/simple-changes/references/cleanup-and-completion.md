@@ -610,8 +610,10 @@ A ready clean branch is represented by its existing committed revision and
 independent review, not invented dirty paths in the conserved opening plan.
 After its authorized merge, record its exact target delta in `additionalPaths`
 as `external-target-change`, with the reviewed source/MR evidence in each reason.
-A nonempty, fully reconciled target delta can satisfy delivery completion even
-when the conserved plan has no dirty units. Finalization still checks the current
+Finalization records this itself when the review ledger proves it (see
+[Record a proven outcome](#record-a-proven-outcome)). A nonempty, fully
+reconciled target delta can satisfy delivery completion even when the
+conserved plan has no dirty units. Finalization still checks the current
 target and every entry, every scoped source's cleanliness and containment, and
 unchanged excluded primary state; it does not release unrelated authors' claims.
 An empty outcome supplies no verified delivery evidence.
@@ -622,12 +624,19 @@ When a run has a frozen shipment scope and no recorded outcome, `loop
 finalize` records the outcome itself if Git proves it, before any cleanup.
 It reads the same evidence as `loop draft-outcome` and records through the
 same checks as `loop record-outcome`, with no placeholder and no
-`draftReview`. Git proves the outcome only when all of these hold:
+`draftReview`. The outcome is proven only when all of these hold:
 
-- every scoped unit's final target entries, including deletions and rename
-  originals, are exactly the opening source result its frozen scope
-  recorded;
-- no other path changed on the target since loop start;
+- every scoped unit's final target entries, including deletions, are
+  exactly the opening source result its frozen scope recorded, and each
+  rename original Git pairs with a scoped path is a scoped path itself or
+  one the frozen scope recorded the source renaming;
+- every other path that changed on the target since loop start has exactly
+  its entry at the head of an author this run prepared, whose reviewed range
+  changed that path. The target contains that head and the opening target
+  did not, and the review ledger holds an accepted clean review of it, as
+  its proposal's latest recorded head, that still passes the ledger's gate
+  as a resume revalidates it. One such head explains the path, not two;
+- something was delivered: a scoped unit or such a path;
 - with that outcome, each unit's source shows its shipped head in the
   target, as [verified delivery](#complete-and-finalize) requires, and the
   run's worktrees match its records as finalization judges them.
@@ -635,20 +644,24 @@ same checks as `loop record-outcome`, with no placeholder and no
 Each unit is recorded as `delivered` when one of its paths changed on the
 target during the run, and as `target-equivalent` when none did. Its summary
 and evidence say what Git showed and that this proves the bytes, not review;
-review evidence stays in the review ledger and the proposals.
+review evidence stays in the review ledger and the proposals. Each other path
+is an ordinary `additionalPaths` entry, `external-target-change`, whose reason
+names the author, its head, and the review attempt.
 
 Finalization leaves the outcome for you, and says why in `outcomeRecording`,
 when the run holds any [held unit](focused-units.md#held-unit), when it is
-pausing for the user's answer, when a scope has no unit to deliver, when a
-unit's target bytes differ from its scope (such as a review-driven change),
-when any other path changed on the target (release preparation, another
-person's merge, or work outside the scope look the same to Git), or when a
-source has work the target lacks. Draft it with `loop draft-outcome`, review
-it, and record it with `loop record-outcome`. An outcome you recorded is
-never replaced. Like any recorded outcome, the one finalization records ends
-`loop replan` and `loop hold-unit` for the run, and it stays in the lease when
-another blocker keeps the run open, so the next finalization does not record
-it again. If the target moves afterward, draft and record the outcome again.
+pausing for the user's answer, when nothing was delivered, when a unit's
+target bytes differ from its scope (such as a review-driven change), when the
+target removed a file Git pairs with a scoped path as a rename that the source
+did not make, when another path changed on the target that no reviewed head of
+the run's own authors brought in exactly (release preparation, another
+person's merge, or work outside the run), or when a source has work the target
+lacks. Draft it with `loop draft-outcome`, review it, and record it with `loop
+record-outcome`. An outcome you recorded is never replaced. Like any
+recorded outcome, the one finalization records ends `loop replan` and `loop
+hold-unit` for the run, and it stays in the lease when another blocker keeps
+the run open, so the next finalization does not record it again. If the
+target moves afterward, draft and record the outcome again.
 
 ### The next step
 

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +19,11 @@ import {
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
+import {
+  attestCommits,
+  recordProposalAuthors,
+  recordReviewAttempt,
+} from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import type {
   ChangePlan,
   ChangeUnit,
@@ -36,6 +42,8 @@ import {
 setDefaultTimeout(60_000);
 
 const CONTROLLER = "controller";
+// The reason for a deletion Git pairs with a scoped addition as a rename.
+const UNRENAMED_ORIGINAL = /old\.txt.*source did not rename it/u;
 
 let fixtures: TestRepository[] = [];
 afterEach(() => {
@@ -69,9 +77,10 @@ const cliPath = fileURLToPath(
  * its opening bytes, with an unrelated file left in the primary. The caller
  * then ships it (or not) and finalizes without recording an outcome.
  */
-const shipFixture = () => {
+const shipFixture = (seed?: (root: string) => void) => {
   const fixture = repository();
   const { root } = fixture;
+  seed?.(root);
   writeFixture(root, "personal.txt", "unrelated work\n");
   const author = join(fixture.base, "shipping");
   git(root, ["worktree", "add", "-q", "-b", "shipping", author]);
@@ -276,6 +285,27 @@ describe("finalize records a proven shipment outcome", () => {
     });
   });
 
+  test("leaves the outcome when the target removed a file Git pairs with the unit's addition as a rename", () => {
+    // The unit adds feature.txt and keeps old.txt, which has the same bytes.
+    const { author, lease, root } = shipFixture((seeded) => {
+      writeFixture(seeded, "old.txt", "shipped feature\n");
+      commitAll(seeded, "Keep a copy");
+    });
+    ship(root);
+    // Someone else removes old.txt on the target.
+    git(root, ["rm", "-q", "old.txt"]);
+    git(root, ["commit", "-q", "-m", "Remove the old copy"]);
+
+    const result = finalizeLoop(author, lease.runId, CONTROLLER, "Shipped.");
+
+    expect(result.outcome).toBe("relinquished");
+    expect(readLoopLease(root)?.shipmentOutcome).toBeUndefined();
+    expect(result.receipt.outcomeRecording).toEqual({
+      reasons: [expect.stringMatching(UNRENAMED_ORIGINAL)],
+      status: "not-recorded",
+    });
+  });
+
   test("leaves the outcome when the source has work the target lacks", () => {
     const { author, lease, root } = shipFixture();
     ship(root);
@@ -467,5 +497,180 @@ describe("finalize never records an outcome for a held unit", () => {
     expect(result.receipt.heldUnits?.map((unit) => unit.unitId)).toEqual([
       "role",
     ]);
+  });
+});
+
+const PROPOSAL = "group/project!7";
+const AUTHOR = "delivery-author";
+const AUTHOR_SESSION = { CLAUDE_CODE_SESSION_ID: "author-session" };
+
+/**
+ * A Ship run that starts clean, so its conserved scope has no unit, and
+ * prepares one author whose committed head is recorded for review. The
+ * caller reviews it, merges a head by moving the remote-tracking target, and
+ * finalizes without recording an outcome.
+ */
+const authorRun = () => {
+  const fixture = repository();
+  const { root } = fixture;
+  git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+  git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+  git(root, [
+    "symbolic-ref",
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+  ]);
+  // A clean start records its empty scope itself.
+  const lease = startLoop(root, CONTROLLER, "ship");
+  expect(lease.shipmentScope?.plan.units).toEqual([]);
+  const prepared = prepareAgentWorktree(root, lease.runId, AUTHOR, "delivery");
+  writeFixture(prepared.path, "feature.txt", "reviewed feature\n");
+  const head = commitAll(prepared.path, "Feature");
+  attestCommits({
+    agent: "model-alpha",
+    commits: [head],
+    environment: AUTHOR_SESSION,
+    instance: "author-instance",
+    logicalId: AUTHOR,
+    repositoryPath: prepared.path,
+  });
+  recordProposalAuthors({
+    base: lease.targetRevision,
+    environment: AUTHOR_SESSION,
+    head,
+    proposalId: PROPOSAL,
+    repositoryPath: prepared.path,
+  });
+  return { ...fixture, author: prepared.path, head, lease };
+};
+
+// An independent review of `head`, in another instance and harness.
+const review = (cwd: string, head: string, verdict: "clean" | "findings") =>
+  recordReviewAttempt({
+    attemptId: randomUUID(),
+    head,
+    proposalId: PROPOSAL,
+    receipt: {
+      effort: "xhigh",
+      effortSource: "configured",
+      findingsCount: verdict === "clean" ? 0 : 1,
+      requested: { effort: "xhigh", harness: "codex", model: "model-beta" },
+      verdict,
+      verified: {
+        agent: "model-beta",
+        harness: "codex",
+        instance: "reviewer-instance",
+        session: "reviewer-thread",
+      },
+    },
+    repositoryPath: cwd,
+  });
+
+const merge = (root: string, head: string): void => {
+  git(root, ["update-ref", "refs/remotes/origin/main", head]);
+};
+
+describe("finalize records target changes the run's reviewed authors brought in", () => {
+  test("records a committed author's reviewed, merged head as additional paths and closes verified", () => {
+    const run = authorRun();
+    const reviewed = review(run.author, run.head, "clean");
+    expect(reviewed.attempt.accepted).toBe(true);
+    merge(run.root, run.head);
+    const blob = git(run.root, ["rev-parse", `${run.head}:feature.txt`]);
+
+    const result = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      CONTROLLER,
+      "Merged the reviewed head."
+    );
+
+    expect(result.outcome).toBe("completed");
+    expect(result.receipt).toMatchObject({
+      deliveryStatus: "verified",
+      outcomeRecording: { status: "recorded", units: [] },
+      shipmentStatus: "closed",
+    });
+    const stored = archived(result.receiptPath).lease.shipmentOutcome?.receipt;
+    expect(stored?.units).toEqual([]);
+    expect(stored?.additionalPaths).toEqual([
+      {
+        classification: "external-target-change",
+        entry: `100644:blob:${blob}`,
+        path: "feature.txt",
+        reason: expect.stringContaining(reviewed.attempt.attemptId),
+      },
+    ]);
+    const reason = stored?.additionalPaths[0]?.reason ?? "";
+    expect(reason).toContain(AUTHOR);
+    expect(reason).toContain(run.head.slice(0, 12));
+    expect(reason).toContain(PROPOSAL);
+    expect(result.cleanup.removedWorktrees).toContain(run.author);
+  });
+
+  test("leaves the outcome when a change from outside the run also reached the target", () => {
+    const run = authorRun();
+    review(run.author, run.head, "clean");
+    // Another person's change lands on the target beside the merge.
+    writeFixture(run.root, "other.txt", "another person's change\n");
+    commitAll(run.root, "Another change");
+    git(run.root, ["merge", "-q", "--no-edit", run.head]);
+    merge(run.root, git(run.root, ["rev-parse", "HEAD"]));
+
+    const result = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      CONTROLLER,
+      "Merged."
+    );
+
+    expect(result.outcome).toBe("relinquished");
+    expect(readLoopLease(run.root)?.shipmentOutcome).toBeUndefined();
+    expect(result.receipt.outcomeRecording).toEqual({
+      reasons: [expect.stringContaining("(other.txt)")],
+      status: "not-recorded",
+    });
+  });
+
+  test("leaves the outcome when the merged head has a commit after the reviewed one", () => {
+    const run = authorRun();
+    review(run.author, run.head, "clean");
+    writeFixture(run.author, "feature.txt", "changed after review\n");
+    merge(run.root, commitAll(run.author, "Unreviewed change"));
+
+    const result = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      CONTROLLER,
+      "Merged."
+    );
+
+    expect(result.outcome).toBe("relinquished");
+    expect(readLoopLease(run.root)?.shipmentOutcome).toBeUndefined();
+    expect(result.receipt.outcomeRecording).toEqual({
+      reasons: [
+        expect.stringContaining("the scope has no unit to deliver"),
+        expect.stringContaining("(feature.txt)"),
+      ],
+      status: "not-recorded",
+    });
+  });
+
+  test("leaves the outcome when the review found problems", () => {
+    const run = authorRun();
+    review(run.author, run.head, "findings");
+    merge(run.root, run.head);
+
+    const result = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      CONTROLLER,
+      "Merged."
+    );
+
+    expect(result.outcome).toBe("relinquished");
+    expect(readLoopLease(run.root)?.shipmentOutcome).toBeUndefined();
+    expect(result.receipt.outcomeRecording?.status).toBe("not-recorded");
+    expect(result.receipt.nextStep?.kind).toBe("outcome-missing");
   });
 });

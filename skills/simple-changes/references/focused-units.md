@@ -70,7 +70,8 @@ reconciliation or added by external target movement as a short
 the exact entries and refuses an omitted unit, wrong blob/mode/gitlink, moved
 target, or unreported final-target delta. The controller records this receipt;
 it adds no user approval step, and existing cleanup safety remains unchanged.
-When Git alone proves the outcome, `loop finalize` records it for you; see
+When Git and the review ledger prove the outcome, `loop finalize` records it
+for you; see
 [record a proven outcome](cleanup-and-completion.md#record-a-proven-outcome).
 
 Start from a draft instead of writing the receipt by hand:

@@ -98,9 +98,14 @@
   resuming controller. An untouched Ship run still closes instead.
 - Finalization records a missing shipment outcome itself only when Git proves
   it: every scoped unit's final target entries are exactly the opening source
-  result its frozen scope recorded, no other path changed on the target, and
-  with that outcome each source shows its shipped head in the target and
-  verification passes as finalization judges it. It uses the evidence of
+  result its frozen scope recorded, rename originals included only when the
+  source renamed them; every other target change has exactly its entry at a
+  head of an author the run prepared that the target contains, that the
+  review ledger shows reviewed clean, and whose reviewed range changed it
+  (recorded as an ordinary `additionalPaths` entry naming that review);
+  something was delivered; and with that outcome each source shows its
+  shipped head in the target and verification passes as finalization judges
+  it. It uses the evidence of
   `loop draft-outcome` and the checks of `loop record-outcome`, writes facts
   rather than placeholders, never replaces a recorded outcome, never records
   while the run pauses for the user, and never records for a run that holds

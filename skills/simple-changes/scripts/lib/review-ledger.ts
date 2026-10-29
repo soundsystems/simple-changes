@@ -4763,6 +4763,66 @@ export const loadReviewLedgerForResume = (
   return { ...base, proposals };
 };
 
+/** A proposal's latest recorded head and the clean review that covers it. */
+export interface ReviewedProposalHead {
+  attemptId: string;
+  /** The base `record-authors` recorded: the review covered `base..head`. */
+  base: string;
+  head: string;
+  proposalId: string;
+}
+
+/**
+ * Each proposal whose latest recorded head an accepted clean attempt still
+ * covers, revalidated exactly as `loop start --mode resume` revalidates it.
+ * `loop finalize` reads it under the loop lock it holds. An absent or
+ * malformed ledger, or unreadable preferences, cover nothing.
+ */
+export const reviewedProposalHeads = (
+  lock: HeldLoopLock,
+  primaryCheckout: string
+): ReviewedProposalHead[] => {
+  heldLoopLock(lock.commonGitDirectory, lock.operation);
+  const current = readReviewLedger(lock.commonGitDirectory);
+  if (current.state !== "valid") {
+    return [];
+  }
+  const settings = authoringSettings(primaryCheckout, undefined);
+  return Object.entries(current.ledger.proposals).flatMap(
+    ([proposalId, proposal]): ReviewedProposalHead[] => {
+      const head = latestRecordedHead(proposal);
+      const record = head ? ownValue(proposal.heads, head) : undefined;
+      if (!(head && record)) {
+        return [];
+      }
+      const reviewed = [...proposal.attempts]
+        .reverse()
+        .find(
+          (attempt) =>
+            attempt.verdict === "clean" &&
+            attempt.headRevision === head &&
+            revalidateAttempt(
+              current.ledger,
+              proposalId,
+              head,
+              attempt,
+              settings
+            ).revalidated
+        );
+      return reviewed
+        ? [
+            {
+              attemptId: reviewed.attemptId,
+              base: record.base,
+              head,
+              proposalId,
+            },
+          ]
+        : [];
+    }
+  );
+};
+
 export type ReviewAttemptSummary = Pick<
   ReviewAttempt,
   | "acceptanceReason"

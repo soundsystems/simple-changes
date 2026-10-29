@@ -25,6 +25,7 @@ import {
   MOST_CAPABLE,
   type RepositoryAuthoring,
   type ResolvedCapDecider,
+  type ResolvedCapDecision,
   type ResolvedReviewLoop,
   type ReviewEscalationTrigger,
   resolveRepositoryAuthoring,
@@ -302,8 +303,17 @@ export interface ReviewerResolution {
   capDecider: ResolvedCapDecider | null;
   capDecision: CapDecisionSetting;
   // The proposal's recorded round-cap decisions, oldest first; empty before
-  // a proposal is named.
+  // a proposal is named. They are history: only currentCapDecision, when
+  // valid, is carried out.
   capDecisions: CapDecisionRecord[];
+  // The shared gate's verdict now on the decision recorded for the
+  // proposal's latest round, as a record-decision retry reports it; null
+  // when that round has none or the setting is ask.
+  currentCapDecision: {
+    decisionId: string;
+    reason: string | null;
+    valid: boolean;
+  } | null;
   effort: AuthoringEffort | null;
   effortSource: "configured" | "escalation" | null;
   harness: string | null;
@@ -2730,11 +2740,18 @@ export const latestReviewRound = <
 /** What a reached round cap asks for under the round-cap setting. */
 export interface CapStep {
   decider: ResolvedCapDecider | null;
-  // The decision recorded for the proposal's latest round, if any.
+  // The decision recorded for the proposal's latest round, when it passes
+  // the gate record-decision applies; only this one is carried out.
   decision: CapDecisionRecord | null;
   // Why no decision can be made or trusted here; then the user is asked.
   problem: string | null;
+  // The decision recorded for the latest round that the gate rejects now,
+  // kept as history, with the step that replaces it.
+  rejected: { decisionId: string; next: string; reason: string } | null;
   setting: CapDecisionSetting;
+  // Why the latest round, which has no decision, cannot be decided yet,
+  // with the step that comes first.
+  waiting: string | null;
 }
 
 const ASK_AT_CAP =
@@ -2768,6 +2785,12 @@ const capMessage = (counted: string, cap: CapStep | undefined): string => {
   }
   if (cap.problem) {
     return `${counted}. The round-cap decision is decide, but ${cap.problem}: stop and ${ASK_AT_CAP}.`;
+  }
+  if (cap.rejected) {
+    return `${counted}. ${cap.rejected.next}`;
+  }
+  if (cap.waiting) {
+    return `${counted}. The round-cap decision is decide, but the latest round cannot be decided yet: ${cap.waiting}`;
   }
   const { decision } = cap;
   if (decision) {
@@ -2993,9 +3016,11 @@ const verifiedEvidence = (
 ): {
   attempts: ReviewAttempt[];
   authors: Attestation[];
+  commonGitDirectory: string;
   decisions: CapDecisionsState;
   evidence: ReviewerProposalEvidence;
   failure: ReviewerReason | null;
+  ledger: ReviewLedger | null;
 } => {
   const head = resolveCommit(repositoryRoot, headInput, "--head");
   const { commonGitDirectory } = locateRepository(repositoryRoot).repository;
@@ -3014,9 +3039,11 @@ const verifiedEvidence = (
     return {
       attempts: [],
       authors: [],
+      commonGitDirectory,
       decisions: { decisions: {}, errors: [] },
       evidence,
       failure: state.reason,
+      ledger: null,
     };
   }
   const proposal = ownValue(state.ledger.proposals, proposalId);
@@ -3027,9 +3054,11 @@ const verifiedEvidence = (
     return {
       attempts,
       authors: [],
+      commonGitDirectory,
       decisions,
       evidence,
       failure: "authors-not-recorded",
+      ledger: state.ledger,
     };
   }
   const coverage = headCoverage(state.ledger, record.commits);
@@ -3049,46 +3078,92 @@ const verifiedEvidence = (
   return {
     attempts,
     authors: uniqueAuthors(coverage),
+    commonGitDirectory,
     decisions,
     evidence,
     failure: decision.covered ? null : "coverage-incomplete",
+    ledger: state.ledger,
   };
 };
 
-// The cap step for a proposal: the recorded decision for its latest round,
-// or why a `decide` cannot be carried out.
+// The cap step for a proposal at `head`: the decision recorded for its
+// latest round when the shared gate passes it, else why it is rejected and
+// what replaces it, why the round cannot be decided yet, or why a `decide`
+// cannot be carried out.
+// Why a `decide` setting cannot be carried out at all, or null.
+const capSettingProblem = (
+  cap: ResolvedCapDecision,
+  decisions: CapDecisionsState
+): string | null => {
+  if (cap.problems.length > 0) {
+    return `its settings cannot be read (${cap.problems.join("; ")})`;
+  }
+  if (decisions.errors.length > 0) {
+    return `the recorded decisions cannot be read (${decisions.errors.join("; ")}); ask the owner to repair the ledger`;
+  }
+  return cap.decider?.status === "unresolved"
+    ? "no decider agent can be resolved; record capDecider with setup --authoring"
+    : null;
+};
+
 const capStepFor = (
   authoring: RepositoryAuthoring,
-  proposalId: string,
-  verified: { attempts: ReviewAttempt[]; decisions: CapDecisionsState }
-): { decisions: CapDecisionRecord[]; step: CapStep } => {
+  target: { head: string; proposalId: string },
+  verified: ReturnType<typeof verifiedEvidence>
+): {
+  current: ReviewerResolution["currentCapDecision"];
+  decisions: CapDecisionRecord[];
+  step: CapStep;
+} => {
   const cap = authoring.capDecision;
   const decisions =
-    ownValue(verified.decisions.decisions, proposalId) ?? ([] as const);
-  const round = latestReviewRound(verified.attempts);
-  let problem: string | null = null;
-  if (cap.setting === "decide") {
-    if (cap.problems.length > 0) {
-      problem = `its settings cannot be read (${cap.problems.join("; ")})`;
-    } else if (verified.decisions.errors.length > 0) {
-      problem = `the recorded decisions cannot be read (${verified.decisions.errors.join("; ")}); ask the owner to repair the ledger`;
-    } else if (cap.decider?.status === "unresolved") {
-      problem =
-        "no decider agent can be resolved; record capDecider with setup --authoring";
+    ownValue(verified.decisions.decisions, target.proposalId) ?? ([] as const);
+  const step: CapStep = {
+    decider: cap.decider,
+    decision: null,
+    problem:
+      cap.setting === "decide"
+        ? capSettingProblem(cap, verified.decisions)
+        : null,
+    rejected: null,
+    setting: cap.setting,
+    waiting: null,
+  };
+  let current: ReviewerResolution["currentCapDecision"] = null;
+  if (cap.setting === "decide" && step.problem === null && verified.ledger) {
+    const round = latestReviewRound(verified.attempts);
+    const recorded =
+      decisions.find(
+        (entry) => round !== null && entry.roundAttemptId === round.attemptId
+      ) ?? null;
+    const failure = capDecisionValidity(verified.ledger, {
+      authoring,
+      candidate: recorded ? { decision: recorded, kind: "recorded" } : null,
+      commonGitDirectory: verified.commonGitDirectory,
+      decisions,
+      head: target.head,
+      proposalId: target.proposalId,
+    });
+    if (recorded) {
+      current = {
+        decisionId: recorded.decisionId,
+        reason: failure?.reason ?? null,
+        valid: failure === null,
+      };
+    }
+    if (recorded && failure === null) {
+      step.decision = recorded;
+    } else if (recorded && failure) {
+      step.rejected = {
+        decisionId: recorded.decisionId,
+        next: rejectedDecisionNext(recorded.decisionId, failure),
+        reason: failure.reason,
+      };
+    } else if (failure) {
+      step.waiting = failure.reason;
     }
   }
-  return {
-    decisions: [...decisions],
-    step: {
-      decider: cap.decider,
-      decision:
-        decisions.find(
-          (entry) => round !== null && entry.roundAttemptId === round.attemptId
-        ) ?? null,
-      problem,
-      setting: cap.setting,
-    },
-  };
+  return { current, decisions: [...decisions], step };
 };
 
 /**
@@ -3128,6 +3203,7 @@ export const resolveReviewer = (input: {
     capDecider: input.authoring.capDecision.decider,
     capDecision: input.authoring.capDecision.setting,
     capDecisions: [],
+    currentCapDecision: null,
     effort: null,
     effortSource: null,
     harness: null,
@@ -3159,8 +3235,9 @@ export const resolveReviewer = (input: {
     review.reviewLoop.escalateOn
   );
   if (verified && target) {
-    const cap = capStepFor(input.authoring, target.proposalId, verified);
+    const cap = capStepFor(input.authoring, target, verified);
     resolution.capDecisions = cap.decisions;
+    resolution.currentCapDecision = cap.current;
     resolution.loop = reviewLoopStatus(
       verified.attempts,
       review.reviewLoop,
@@ -5030,60 +5107,6 @@ const requireDecider = (
   return capDecision.decider;
 };
 
-// The round the decision answers: the latest one of the proposal's latest
-// recorded head, at a reached cap, not yet decided, with complete coverage.
-const decidableRound = (
-  ledger: ReviewLedger,
-  decisions: readonly CapDecisionRecord[],
-  input: {
-    head: string;
-    loop: ResolvedReviewLoop;
-    proposalId: string;
-  }
-): { coverage: HeadCoverage; round: ReviewAttempt } => {
-  const proposal = ownValue(ledger.proposals, input.proposalId);
-  const head = proposal ? ownValue(proposal.heads, input.head) : undefined;
-  if (!(proposal && head)) {
-    return refuseDecision(
-      "authors-not-recorded",
-      `run proposal record-authors for ${input.proposalId} at ${input.head} first.`
-    );
-  }
-  if (latestRecordedHead(proposal) !== input.head) {
-    refuseDecision(
-      "stale-head",
-      `${input.head} is not the latest head recorded for ${input.proposalId}; review the latest head, whose rounds get their own decisions.`
-    );
-  }
-  const round = latestReviewRound(proposal.attempts);
-  if (
-    round === null ||
-    reviewLoopStatus(proposal.attempts, input.loop).roundCap !== "reached"
-  ) {
-    return refuseDecision(
-      "round-cap-not-reached",
-      "the round cap is not reached; findings inside the change's goal are fixed without a decision."
-    );
-  }
-  const decided = decisions.find(
-    (entry) => entry.roundAttemptId === round.attemptId
-  );
-  if (decided) {
-    refuseDecision(
-      "decision-conflict",
-      `round ${round.attemptId} already has decision ${decided.decisionId}; the next round past the cap gets its own.`
-    );
-  }
-  const coverage = headCoverage(ledger, head.commits);
-  if (!coverageDecision(head, coverage).covered) {
-    refuseDecision(
-      "coverage-incomplete",
-      "the head's authors are not fully recorded or waived, so the decider's independence cannot be checked; record or waive them first."
-    );
-  }
-  return { coverage, round };
-};
-
 // The rubric's limits the ledger can check: never ship past a blocking or
 // ungraded finding (a reached cap means the latest round reported
 // findings), and one automatic redesign per proposal.
@@ -5112,49 +5135,229 @@ const assertWithinRubric = (
   }
 };
 
-/**
- * Why a recorded decision no longer applies, or null: the checks a new one
- * passes, run again now. The setting may have turned to ask, a newer head or
- * round may have come, or the head's coverage or the rubric may no longer
- * allow it; its storage never changes, but its step is not carried out.
- */
-const decisionProblem = (
+// What the gate judges: a decision already recorded, a decider's new answer
+// with the identity recording it, or, before any decider has answered,
+// whether the latest round can be decided at all.
+type CapCandidate =
+  | { kind: "new"; payload: CapDecisionPayload; recordedBy: RuntimeIdentity }
+  | { decision: CapDecisionRecord; kind: "recorded" }
+  | null;
+
+interface CapGateInput {
+  authoring: Pick<
+    RepositoryAuthoring,
+    "capDecision" | "effective" | "repairRequired"
+  >;
+  candidate: CapCandidate;
+  commonGitDirectory: string;
+  // The proposal's recorded decisions, oldest first.
+  decisions: readonly CapDecisionRecord[];
+  // The head the caller names: `--head` of record-decision or initialize.
+  head: string;
+  proposalId: string;
+}
+
+// The gate's head and round checks: the named head, and a recorded
+// decision's, is the latest recorded one, and its latest round is at a
+// reached cap, read that head, and is the round a recorded decision answers
+// or one no other decision answers.
+const gateRound = (
   ledger: ReviewLedger,
-  prior: CapDecisionRecord,
-  input: {
-    authoring: Pick<RepositoryAuthoring, "capDecision" | "repairRequired">;
-    commonGitDirectory: string;
-    decisions: readonly CapDecisionRecord[];
-    loop: ResolvedReviewLoop;
-    proposalId: string;
+  input: CapGateInput
+): {
+  head: ProposalHead;
+  others: readonly CapDecisionRecord[];
+  round: ReviewAttempt;
+} => {
+  const { candidate, proposalId } = input;
+  const proposal = ownValue(ledger.proposals, proposalId);
+  const head = proposal ? ownValue(proposal.heads, input.head) : undefined;
+  if (!(proposal && head)) {
+    return refuseDecision(
+      "authors-not-recorded",
+      `run proposal record-authors for ${proposalId} at ${input.head} first.`
+    );
   }
-): string | null => {
-  try {
-    requireDecider(input.authoring);
-    const others = input.decisions.filter(
-      (entry) => entry.decisionId !== prior.decisionId
-    );
-    const { coverage, round } = decidableRound(ledger, others, {
-      head: prior.headRevision,
-      loop: input.loop,
-      proposalId: input.proposalId,
-    });
-    if (round.attemptId !== prior.roundAttemptId) {
-      return `round-superseded: round ${round.attemptId} came after the round it answers and needs its own decision; start a fresh decider as initialize's reviewer.loop says, and record its answer under a new decision id.`;
+  const recorded = candidate?.kind === "recorded" ? candidate.decision : null;
+  const latest = latestRecordedHead(proposal);
+  for (const named of [input.head, recorded?.headRevision ?? input.head]) {
+    if (named !== latest) {
+      refuseDecision(
+        "stale-head",
+        `${named} is not the latest head recorded for ${proposalId}; review the latest head, whose rounds get their own decisions.`
+      );
     }
-    assertDeciderIndependent(
-      prior.decider,
-      coverage,
-      controllerIdentities(input.commonGitDirectory, prior.recordedBy)
+  }
+  const round = latestReviewRound(proposal.attempts);
+  if (
+    round === null ||
+    reviewLoopStatus(
+      proposal.attempts,
+      input.authoring.effective.review.reviewLoop
+    ).roundCap !== "reached"
+  ) {
+    return refuseDecision(
+      "round-cap-not-reached",
+      "the round cap is not reached; findings inside the change's goal are fixed without a decision."
     );
-    assertWithinRubric(prior, round, others);
+  }
+  if (round.headRevision !== input.head) {
+    refuseDecision(
+      "stale-round",
+      `the latest review round, ${round.attemptId}, read ${round.headRevision}, not ${input.head}, so its findings are not this head's; review ${input.head} again, and decide its round by its own findings.`
+    );
+  }
+  if (recorded && recorded.roundAttemptId !== round.attemptId) {
+    refuseDecision(
+      "round-superseded",
+      `round ${round.attemptId} came after the round it answers and needs its own decision; start a fresh decider as initialize's reviewer.loop says, and record its answer under a new decision id.`
+    );
+  }
+  const others = recorded
+    ? input.decisions.filter(
+        (entry) => entry.decisionId !== recorded.decisionId
+      )
+    : input.decisions;
+  const decided = others.find(
+    (entry) => entry.roundAttemptId === round.attemptId
+  );
+  if (decided) {
+    refuseDecision(
+      "decision-conflict",
+      `round ${round.attemptId} already has decision ${decided.decisionId}; the next round past the cap gets its own.`
+    );
+  }
+  return { head, others, round };
+};
+
+/**
+ * The one gate every round-cap decision passes, before it is recorded and
+ * each time it would be acted on: `proposal record-decision`, a retry of
+ * one, and initialize's `reviewer.loop`. The setting in force is `decide`
+ * with a decider that resolves; the named head, and the decision's own, is
+ * the proposal's latest recorded head; its latest round is at a reached cap
+ * and read that head, so a delayed review of an older head never supplies
+ * the grades; a recorded decision answers that round, and a new one finds it
+ * undecided; the head's coverage is complete; the decider reported its
+ * harness and model ID and is independent of every author and the
+ * controller; and the rubric allows the outcome against that round's
+ * grades. It refuses with a reason code, and changes nothing.
+ */
+const assertCapGate = (
+  ledger: ReviewLedger,
+  input: CapGateInput
+): { decider: ResolvedCapDecider; round: ReviewAttempt } => {
+  const decider = requireDecider(input.authoring);
+  const { head, others, round } = gateRound(ledger, input);
+  const coverage = headCoverage(ledger, head.commits);
+  if (!coverageDecision(head, coverage).covered) {
+    refuseDecision(
+      "coverage-incomplete",
+      "the head's authors are not fully recorded or waived, so the decider's independence cannot be checked; record or waive them first."
+    );
+  }
+  const { candidate } = input;
+  if (candidate === null) {
+    return { decider, round };
+  }
+  const answer =
+    candidate.kind === "recorded" ? candidate.decision : candidate.payload;
+  const recordedBy =
+    candidate.kind === "recorded"
+      ? candidate.decision.recordedBy
+      : candidate.recordedBy;
+  if (
+    reportedHarness(answer.decider.harness) === null ||
+    reportedModelId(answer.decider.agent) === null
+  ) {
+    refuseDecision(
+      "decider-identity-missing",
+      `the decider must report its harness and the model ID it ran. ${MODEL_ID_REQUIRED}`
+    );
+  }
+  assertDeciderIndependent(
+    answer.decider,
+    coverage,
+    controllerIdentities(input.commonGitDirectory, recordedBy)
+  );
+  assertWithinRubric(answer, round, others);
+  return { decider, round };
+};
+
+interface CapGateFailure {
+  code: string;
+  // The code and its explanation, as a refusal prints them.
+  reason: string;
+}
+
+const REASON_CODE = /^([a-z-]+): /u;
+
+/** The gate's verdict without throwing: null when it passes. */
+const capDecisionValidity = (
+  ledger: ReviewLedger,
+  input: CapGateInput
+): CapGateFailure | null => {
+  try {
+    assertCapGate(ledger, input);
     return null;
   } catch (error) {
-    if (error instanceof SimpleChangesError) {
-      return error.message;
+    if (!(error instanceof SimpleChangesError)) {
+      throw error;
     }
-    throw error;
+    return {
+      code: REASON_CODE.exec(error.message)?.[1] ?? "refused",
+      reason: error.message,
+    };
   }
+};
+
+// Reasons whose own text names the step that comes first: review or record
+// the latest head, or follow the latest round, after which the gate runs
+// again. Under any other a recorded decision keeps its round, which gets no
+// second decision, so the user is asked unless the reason already says so.
+const CAP_WAIT_CODES = new Set([
+  "authors-not-recorded",
+  "coverage-incomplete",
+  "round-superseded",
+  "stale-head",
+  "stale-round",
+]);
+const CAP_ASK_CODES = new Set([
+  "authoring-repair",
+  "cap-decision-ask",
+  "decider-unresolved",
+]);
+
+/**
+ * The step after a recorded decision the gate rejects: never its outcome.
+ * The decision stays in the ledger as history.
+ */
+const rejectedDecisionNext = (
+  decisionId: string,
+  failure: CapGateFailure
+): string => {
+  const lead = `Decision ${decisionId} is recorded but no longer applies, so do not carry it out`;
+  return CAP_WAIT_CODES.has(failure.code) || CAP_ASK_CODES.has(failure.code)
+    ? `${lead}: ${failure.reason}`
+    : `${lead} (${failure.code}); its round keeps that decision and gets no other, so ${ASK_AT_CAP}.`;
+};
+
+// Set when the decider ran other than the configured target: another
+// harness, or in the same one a model ID that differs canonically from a
+// configured model ID. A sentinel is the decider's to resolve, so any model
+// ID it reports satisfies it.
+const deciderDisclosure = (
+  decision: Pick<CapDecisionRecord, "decider" | "requested">
+): string | null => {
+  const { decider, requested } = decision;
+  const sameModel =
+    requested.model === FAST_CAPABLE ||
+    requested.model === MOST_CAPABLE ||
+    (canonicalModelId(requested.model) !== null &&
+      canonicalModelId(requested.model) === canonicalModelId(decider.agent));
+  return decider.harness === requested.harness && sameModel
+    ? null
+    : `Configured ${requested.model} in ${requested.harness}; the decider reported ${decider.agent} in ${decider.harness}.`;
 };
 
 const appendDecision = (
@@ -5174,14 +5377,13 @@ const appendDecision = (
 
 /**
  * `proposal record-decision`: records the round-cap decision a fresh agent
- * instance made, in the ledger root's `extensions.capDecisions`. It is
- * accepted only under `capDecision: "decide"` (a request may turn that into
- * `ask`), when the proposal's latest recorded head is the one named, its
- * round cap is reached, its coverage is complete or waived, and the decider
- * is independent of every author and of the controller and reported the
- * model ID it ran. A decision that would ship with a blocking or ungraded
- * finding open, or a second automatic redesign, is refused: those go to the
- * user. One decision per round; idempotent on `decisionId`.
+ * instance made, in the ledger root's `extensions.capDecisions`, once the
+ * shared gate (`assertCapGate`) passes it: `decide` in force (a request may
+ * turn that into `ask`), the named head the latest recorded one, its latest
+ * round at a reached cap and of that head, coverage complete or waived, an
+ * independent decider that reported the model ID it ran, and an outcome the
+ * rubric allows. One decision per round; idempotent on `decisionId`, where a
+ * retry runs the same gate before repeating the step.
  */
 export const recordCapDecision = (
   input: RecordCapDecisionInput
@@ -5222,50 +5424,39 @@ export const recordCapDecision = (
         decisionId,
         capDecisionKey({ ...payload, headRevision: head }, proposalId)
       );
+      const gate = {
+        authoring,
+        commonGitDirectory,
+        decisions: ownValue(state.decisions, proposalId) ?? [],
+        head,
+        proposalId,
+      };
       if (prior) {
         // Like a review retry, storage stays as recorded, but the step is
-        // given only when the decision still applies now.
-        const reason = decisionProblem(ledger, prior, {
-          authoring,
-          commonGitDirectory,
-          decisions: ownValue(state.decisions, proposalId) ?? [],
-          loop: authoring.effective.review.reviewLoop,
-          proposalId,
+        // given only when the decision passes the gate now.
+        const failure = capDecisionValidity(ledger, {
+          ...gate,
+          candidate: { decision: prior, kind: "recorded" },
         });
         return {
-          currentValidity: { reason, valid: reason === null },
+          currentValidity: {
+            reason: failure?.reason ?? null,
+            valid: failure === null,
+          },
           decision: prior,
-          disclosure: null,
+          disclosure: deciderDisclosure(prior),
           ledgerPath,
           next:
-            reason === null
+            failure === null
               ? decisionNext(prior)
-              : `Decision ${prior.decisionId} is recorded but no longer applies, so do not carry it out: ${reason}`,
+              : rejectedDecisionNext(prior.decisionId, failure),
           status: "unchanged" as const,
         };
       }
-      const decider = requireDecider(authoring);
-      const decisions = ownValue(state.decisions, proposalId) ?? [];
-      const { coverage, round } = decidableRound(ledger, decisions, {
-        head,
-        loop: authoring.effective.review.reviewLoop,
-        proposalId,
+      const { decider, round } = assertCapGate(ledger, {
+        ...gate,
+        candidate: { kind: "new", payload, recordedBy: recorder.identity },
       });
-      if (
-        reportedHarness(payload.decider.harness) === null ||
-        reportedModelId(payload.decider.agent) === null
-      ) {
-        refuseDecision(
-          "decider-identity-missing",
-          `the decider must report its harness and the model ID it ran. ${MODEL_ID_REQUIRED}`
-        );
-      }
-      assertDeciderIndependent(
-        payload.decider,
-        coverage,
-        controllerIdentities(commonGitDirectory, recorder.identity)
-      );
-      assertWithinRubric(payload, round, decisions);
       const decision: CapDecisionRecord = {
         ...payload,
         decisionId,
@@ -5283,10 +5474,7 @@ export const recordCapDecision = (
       return {
         currentValidity: { reason: null, valid: true },
         decision,
-        disclosure:
-          payload.decider.harness === decider.harness
-            ? null
-            : `Configured ${decider.model} in ${decider.harness}; the decider reported ${payload.decider.agent} in ${payload.decider.harness}.`,
+        disclosure: deciderDisclosure(decision),
         ledgerPath,
         next: decisionNext(decision),
         status: "recorded" as const,

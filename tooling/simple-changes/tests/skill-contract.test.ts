@@ -866,7 +866,11 @@ describe("Simple Changes skill contract", () => {
       "File issues only under the authority the run already has to open proposals on that provider; otherwise list them in the report.",
       "It never grants push, merge, deploy, migration, or install authority, never skips or waives a review, and never counts as approval.",
       "Independence is per instance, as for a reviewer: a fresh child in the controller's session qualifies when the controller records from that session with `--instance` and the decider names a different instance.",
-      "A retry with the same `--decision-id` and receipt records nothing new, and those checks run again: while the decision still applies the retry repeats its step, and once the setting, a newer head or round, coverage, or the rubric rules it out, `currentValidity` says why and `next` says not to carry it out.",
+      "A retry with the same `--decision-id` and receipt records nothing new, and those checks run again: while the decision still applies the retry repeats its step, and once the setting, a newer head or round, coverage, independence, or the rubric rules it out, `currentValidity` says why and `next` says not to carry it out.",
+      "when the latest round read an older head (`stale-round`), as a delayed review does: it still counts as a round, but its grades never decide a newer head;",
+      "`initialize --proposal <id> --head <sha>` runs the same checks, against that head, before `reviewer.loop` gives a decision's step, and reports the verdict as `reviewer.currentCapDecision`.",
+      "A decision they rule out stays recorded as history and is never carried out",
+      "The result's `disclosure` names a decider that ran in another harness, or in the configured harness a model ID other than the configured one, compared canonically; a sentinel is the decider's to resolve.",
     ]) {
       expect(reviewAndMerge).toContain(rule);
     }

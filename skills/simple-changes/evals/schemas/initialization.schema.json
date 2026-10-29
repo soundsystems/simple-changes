@@ -796,6 +796,7 @@
         "capDecider",
         "capDecision",
         "capDecisions",
+        "currentCapDecision",
         "effort",
         "effortSource",
         "harness",
@@ -846,6 +847,24 @@
           "description": "The proposal's recorded round-cap decisions, oldest first (review-ledger.schema.json $defs.capDecision); empty before a proposal is named.",
           "type": "array",
           "items": { "type": "object" }
+        },
+        "currentCapDecision": {
+          "description": "The verdict now, by the gate proposal record-decision applies, on the decision recorded for the proposal's latest round; null when that round has none or the setting is ask. Only a valid one is carried out; capDecisions is history.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["decisionId", "reason", "valid"],
+              "properties": {
+                "decisionId": { "type": "string", "minLength": 1 },
+                "reason": {
+                  "anyOf": [{ "type": "null" }, { "type": "string" }]
+                },
+                "valid": { "type": "boolean" }
+              }
+            }
+          ]
         },
         "effort": {
           "anyOf": [

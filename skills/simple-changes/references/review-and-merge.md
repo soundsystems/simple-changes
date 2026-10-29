@@ -241,7 +241,9 @@ Run review as a loop at the exact head, rounds counted per proposal:
   the `roundCap` (`reached` at `reviewLoop.roundCap`, default 4), with a
   `message`. Beside it, `reviewer.capDecision` (`ask` or `decide`),
   `reviewer.capDecider`, and `reviewer.capDecisions` (the decisions recorded
-  for the proposal) say who decides at the cap. A round is a review with
+  for the proposal, kept as history) say who decides at the cap, and
+  `reviewer.currentCapDecision` whether the latest round's decision applies
+  now. A round is a review with
   findings, accepted or not, or an accepted clean review, which starts the
   loop over; failed reviews and clean reviews the gate rejected are no round.
   When the check is due and those findings sit in one area, stop patching:
@@ -305,12 +307,22 @@ session names no instance); when it reports no harness or model ID
 (`decider-identity-missing`); when `ask` is in force (`cap-decision-ask`) or
 no decider resolves (`decider-unresolved`); when the cap is not reached, the
 head is stale, its coverage is incomplete, or the round is already decided;
+when the latest round read an older head (`stale-round`), as a delayed review
+does: it still counts as a round, but its grades never decide a newer head;
 when it would ship past a blocking or ungraded finding (`blocking-open`); and
 for a second redesign (`redesign-already-chosen`). A retry with the same
 `--decision-id` and receipt records nothing new, and those checks run again:
 while the decision still applies the retry repeats its step, and once the
-setting, a newer head or round, coverage, or the rubric rules it out,
-`currentValidity` says why and `next` says not to carry it out. The ledger
+setting, a newer head or round, coverage, independence, or the rubric rules
+it out, `currentValidity` says why and `next` says not to carry it out.
+`initialize --proposal <id> --head <sha>` runs the same checks, against that
+head, before `reviewer.loop` gives a decision's step, and reports the verdict
+as `reviewer.currentCapDecision`. A decision they rule out stays recorded as
+history and is never carried out: when a newer head or round is the reason,
+review or decide that first; otherwise its round gets no second decision, so
+ask the user. The result's `disclosure` names a decider that ran in another
+harness, or in the configured harness a model ID other than the configured
+one, compared canonically; a sentinel is the decider's to resolve. The ledger
 keeps it under its root `extensions.capDecisions`, which 0.32.0 and 0.33.0
 keep unread, so they ask the user at the cap as before.
 

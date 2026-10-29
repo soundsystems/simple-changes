@@ -208,10 +208,12 @@ const findingsReceipt = (severities: typeof SHOULD_FIX) => ({
 });
 
 interface CapRun {
+  // Commits, attests, and records the authors of a newer head, unreviewed.
+  advance: () => string;
   author: string;
   commit: string;
   root: string;
-  round: (severities?: typeof SHOULD_FIX) => string;
+  round: (severities?: typeof SHOULD_FIX, head?: string) => string;
 }
 
 // A proposal whose author is A and whose reviewer B has reported findings in
@@ -242,12 +244,12 @@ const capRun = (rounds: number, last = SHOULD_FIX): CapRun => {
     proposalId: PROPOSAL,
     repositoryPath: prepared.path,
   });
-  const round = (severities = SHOULD_FIX): string => {
+  const round = (severities = SHOULD_FIX, head = commit): string => {
     const attemptId = randomUUID();
     recordReviewAttempt({
       attemptId,
       authoring: stubAuthoring(),
-      head: commit,
+      head,
       proposalId: PROPOSAL,
       receipt: findingsReceipt(severities),
       repositoryPath: prepared.path,
@@ -257,7 +259,34 @@ const capRun = (rounds: number, last = SHOULD_FIX): CapRun => {
   for (let index = 0; index < rounds; index += 1) {
     round(index === rounds - 1 ? last : SHOULD_FIX);
   }
-  return { author: prepared.path, commit, root: fixture.root, round };
+  let heads = 0;
+  const advance = (): string => {
+    heads += 1;
+    const next = commitFile(prepared.path, "a.txt", `a${heads}\n`);
+    attestCommits({
+      agent: "model-alpha",
+      commits: [next],
+      environment: ENV_A,
+      instance: "instance-a",
+      logicalId: "author-a",
+      repositoryPath: prepared.path,
+    });
+    recordProposalAuthors({
+      base,
+      environment: ENV_A,
+      head: next,
+      proposalId: PROPOSAL,
+      repositoryPath: prepared.path,
+    });
+    return next;
+  };
+  return {
+    advance,
+    author: prepared.path,
+    commit,
+    root: fixture.root,
+    round,
+  };
 };
 
 const decisionReceipt = (overrides: Record<string, unknown> = {}) => ({
@@ -277,6 +306,7 @@ const decideAt = (
     authoring?: RepositoryAuthoring;
     decisionId?: string;
     environment?: Record<string, string>;
+    head?: string;
     instance?: string;
   } = {}
 ) =>
@@ -285,7 +315,7 @@ const decideAt = (
     decisionId: options.decisionId ?? randomUUID(),
     environment: options.environment ?? CONTROLLER_ENV,
     ...(options.instance === undefined ? {} : { instance: options.instance }),
-    head: run.commit,
+    head: options.head ?? run.commit,
     proposalId: PROPOSAL,
     receipt: decisionReceipt(overrides),
     repositoryPath: run.author,
@@ -585,7 +615,9 @@ describe("round-cap decisions in the ledger", () => {
       decider: DECIDE.decider,
       decision: null,
       problem: null,
+      rejected: null,
       setting: "decide",
+      waiting: null,
     });
     expect(decided.message).not.toContain("stop and ask the user");
     for (const requirement of [
@@ -608,7 +640,9 @@ describe("round-cap decisions in the ledger", () => {
         } as never,
         decision: null,
         problem: "no decider agent can be resolved",
+        rejected: null,
         setting: "decide",
+        waiting: null,
       }).message
     ).toContain(
       "The round-cap decision is decide, but no decider agent can be resolved: stop and ask the user"
@@ -754,6 +788,216 @@ describe("round-cap decisions in the ledger", () => {
       "file the open findings as issues"
     );
     expect(readFileSync(laterPath, "utf8")).toBe(laterStored);
+  });
+
+  test("initialize gives a decision's step only when the gate passes it: a newer head or a decider later attested as an author leave it history", () => {
+    const reviewerAt = (capped: CapRun, head: string) =>
+      resolveReviewer({
+        authoring: stubAuthoring(),
+        head,
+        proposalId: PROPOSAL,
+        repositoryRoot: capped.author,
+      });
+    const ship = { clause: "outside-goal", outcome: "ship-with-issues" };
+    const run = capRun(5);
+    const shipped = randomUUID();
+    decideAt(run, ship, { decisionId: shipped });
+    const applies = reviewerAt(run, run.commit);
+    expect(applies.currentCapDecision).toEqual({
+      decisionId: shipped,
+      reason: null,
+      valid: true,
+    });
+    expect(applies.loop?.message).toContain("Carry it out in this turn");
+    // A newer head, recorded but not reviewed: the decision answers the old
+    // head's round, so it is not carried out at either head.
+    const newer = run.advance();
+    for (const head of [newer, run.commit]) {
+      const stale = reviewerAt(run, head);
+      expect(stale.capDecisions.map((entry) => entry.decisionId)).toEqual([
+        shipped,
+      ]);
+      expect(stale.currentCapDecision).toMatchObject({
+        decisionId: shipped,
+        valid: false,
+      });
+      expect(stale.currentCapDecision?.reason).toStartWith("stale-head:");
+      expect(stale.loop?.roundCap).toBe("reached");
+      expect(stale.loop?.message).toContain(
+        `Decision ${shipped} is recorded but no longer applies, so do not carry it out: stale-head:`
+      );
+      expect(stale.loop?.message).not.toContain("Carry it out");
+      expect(stale.loop?.message).not.toContain("file the open findings");
+    }
+    // The retry reports the same verdict initialize does.
+    expect(
+      decideAt(run, ship, { decisionId: shipped }).currentValidity.reason
+    ).toStartWith("stale-head:");
+    // An attestation names the decider an author after it decided.
+    const later = capRun(5);
+    const fixed = randomUUID();
+    decideAt(later, {}, { decisionId: fixed });
+    attestCommits({
+      agent: DECIDER_C.agent as string,
+      commits: [later.commit],
+      environment: { CODEX_THREAD_ID: DECIDER_C.session as string },
+      instance: DECIDER_C.instance as string,
+      // The worktree's registered agent id, which is never compared.
+      logicalId: "author-a",
+      repositoryPath: later.author,
+    });
+    const retried = decideAt(later, {}, { decisionId: fixed });
+    expect(retried.currentValidity.valid).toBe(false);
+    expect(retried.currentValidity.reason).toStartWith("decider-is-author:");
+    const asked = `Decision ${fixed} is recorded but no longer applies, so do not carry it out (decider-is-author); its round keeps that decision and gets no other, so ask the user whether to ship`;
+    expect(retried.next).toStartWith(asked);
+    const reviewer = reviewerAt(later, later.commit);
+    expect(reviewer.currentCapDecision).toMatchObject({
+      decisionId: fixed,
+      valid: false,
+    });
+    expect(reviewer.loop?.message).toContain(asked);
+    expect(reviewer.loop?.message).not.toContain("Carry it out");
+    expect(reviewer.loop?.message).not.toContain("fix the open findings");
+  });
+
+  test("a delayed review of an older head never supplies the grades: record-decision refuses it, and initialize gives no step from it", () => {
+    const run = capRun(5);
+    // A newer head whose review reports a blocking finding.
+    const newer = run.advance();
+    run.round(BLOCKING, newer);
+    // A delayed review of the older head arrives with a should-fix finding:
+    // it is recorded, not accepted, and still counts as a round.
+    const delayed = run.round(SHOULD_FIX, run.commit);
+    const { ledger } = readReviewLedger(commonDirectory(run.root));
+    expect(
+      ledger.proposals[PROPOSAL]?.attempts.find(
+        (attempt) => attempt.attemptId === delayed
+      )
+    ).toMatchObject({ acceptanceReason: "stale-head", accepted: false });
+    const ship = { clause: "outside-goal", outcome: "ship-with-issues" };
+    for (const overrides of [ship, {}]) {
+      expect(() => decideAt(run, overrides, { head: newer })).toThrow(
+        `stale-round: the latest review round, ${delayed}, read ${run.commit}, not ${newer}`
+      );
+    }
+    expect(
+      readCapDecisions(readReviewLedger(commonDirectory(run.root)).ledger)
+    ).toEqual({ decisions: {}, errors: [] });
+    const reviewerAt = () =>
+      resolveReviewer({
+        authoring: stubAuthoring(),
+        head: newer,
+        proposalId: PROPOSAL,
+        repositoryRoot: run.author,
+      });
+    const waiting = reviewerAt();
+    expect(waiting.currentCapDecision).toBeNull();
+    expect(waiting.loop?.message).toContain(
+      `The round-cap decision is decide, but the latest round cannot be decided yet: stale-round: the latest review round, ${delayed}`
+    );
+    expect(waiting.loop?.message).not.toContain("start a fresh agent instance");
+    // A decision an earlier runtime recorded for that round is history: its
+    // retry and initialize both refuse to carry it out.
+    const shipped = randomUUID();
+    const common = commonDirectory(run.root);
+    withLoopStateLock(common, "test", () => {
+      const current = readReviewLedger(common).ledger;
+      current.extensions = {
+        ...current.extensions,
+        capDecisions: {
+          [PROPOSAL]: [
+            {
+              ...decisionReceipt(ship),
+              decisionId: shipped,
+              headRevision: newer,
+              recordedAt: new Date().toISOString(),
+              recordedBy: {
+                agent: null,
+                harness: "codex",
+                instance: null,
+                session: "controller-thread",
+              },
+              requested: {
+                effort: "medium",
+                harness: "codex",
+                model: FAST_CAPABLE,
+              },
+              roundAttemptId: delayed,
+            },
+          ],
+        },
+      };
+      writeReviewLedger(heldLoopLock(common, "test"), current);
+    });
+    const retried = decideAt(run, ship, { decisionId: shipped, head: newer });
+    expect(retried.status).toBe("unchanged");
+    expect(retried.currentValidity.valid).toBe(false);
+    expect(retried.currentValidity.reason).toStartWith("stale-round:");
+    expect(retried.next).toStartWith(
+      `Decision ${shipped} is recorded but no longer applies, so do not carry it out: stale-round:`
+    );
+    const history = reviewerAt();
+    expect(history.capDecisions.map((entry) => entry.decisionId)).toEqual([
+      shipped,
+    ]);
+    expect(history.currentCapDecision).toMatchObject({
+      decisionId: shipped,
+      valid: false,
+    });
+    expect(history.loop?.message).not.toContain("Carry it out");
+    expect(history.loop?.message).not.toContain("file the open findings");
+    // Reviewing the newer head again gives a round its grades can decide:
+    // the blocking finding sends shipping to the user.
+    run.round(BLOCKING, newer);
+    expect(() => decideAt(run, ship, { head: newer })).toThrow("blocking-open");
+    expect(decideAt(run, {}, { head: newer }).status).toBe("recorded");
+  });
+
+  test("a decider that ran another model in the configured harness is disclosed; a sentinel or the same model ID is not", () => {
+    const run = capRun(5);
+    const configured = (harness: string, model: string) =>
+      stubAuthoring({
+        ...DECIDE,
+        decider: { ...DECIDE.decider, harness, model, status: "resolved" },
+      } as ResolvedCapDecision);
+    const decisionId = randomUUID();
+    const substituted = decideAt(
+      run,
+      {},
+      { authoring: configured("codex", "model-delta"), decisionId }
+    );
+    expect(substituted.disclosure).toBe(
+      "Configured model-delta in codex; the decider reported model-gamma in codex."
+    );
+    // A retry repeats the disclosure from the stored decision.
+    expect(
+      decideAt(
+        run,
+        {},
+        { authoring: configured("codex", "model-delta"), decisionId }
+      ).disclosure
+    ).toBe(substituted.disclosure);
+    // The same model ID, spelled with a provider prefix and other case.
+    run.round();
+    expect(
+      decideAt(
+        run,
+        {},
+        { authoring: configured("codex", "provider/Model-Gamma") }
+      ).disclosure
+    ).toBeNull();
+    // Another harness is disclosed whatever the model.
+    run.round();
+    expect(
+      decideAt(run, {}, { authoring: configured("claude-code", FAST_CAPABLE) })
+        .disclosure
+    ).toBe(
+      `Configured ${FAST_CAPABLE} in claude-code; the decider reported model-gamma in codex.`
+    );
+    // A sentinel is the decider's to resolve.
+    run.round();
+    expect(decideAt(run).disclosure).toBeNull();
   });
 
   test("allows one automatic redesign per proposal, and each round past the cap gets its own decision", () => {
@@ -1072,6 +1316,7 @@ describe("round-cap decisions in the ledger", () => {
         capDecider: unknown;
         capDecision: string;
         capDecisions: { decisionId: string }[];
+        currentCapDecision: unknown;
         loop: { message: string; roundCap: string };
       };
     };
@@ -1085,6 +1330,11 @@ describe("round-cap decisions in the ledger", () => {
     expect(
       parsed.reviewer.capDecisions.map((entry) => entry.decisionId)
     ).toEqual([decisionId]);
+    expect(parsed.reviewer.currentCapDecision).toEqual({
+      decisionId,
+      reason: null,
+      valid: true,
+    });
     expect(parsed.reviewer.loop.roundCap).toBe("reached");
     expect(parsed.reviewer.loop.message).toContain(`Decision ${decisionId}`);
     // An existing sidecar that keeps a round cap and records no capDecision

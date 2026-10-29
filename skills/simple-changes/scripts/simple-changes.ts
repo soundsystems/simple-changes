@@ -2718,10 +2718,18 @@ const describeCapDecision = (status: InitializationStatus): string => {
   const setting = decider
     ? `decide, by ${decider.model} in ${decider.harness} at ${decider.effort} (${decider.origin}${decider.status === "unresolved" ? ", unresolved" : ""})`
     : "ask the user";
-  const decisions = reviewer.capDecisions.map(
-    (decision) =>
-      `\nRound-cap decision ${decision.decisionId}: ${decision.outcome} (${decision.clause}) by ${decision.decider.agent} in ${decision.decider.harness}, at ${decision.headRevision}: ${decision.reason}`
-  );
+  // Only the latest round's decision, while the gate passes it, applies;
+  // every other recorded one is history.
+  const current = reviewer.currentCapDecision;
+  const decisions = reviewer.capDecisions.map((decision) => {
+    let verdict = "";
+    if (current?.decisionId === decision.decisionId) {
+      verdict = current.valid
+        ? " (applies now)"
+        : ` (history, not carried out: ${current.reason})`;
+    }
+    return `\nRound-cap decision ${decision.decisionId}: ${decision.outcome} (${decision.clause}) by ${decision.decider.agent} in ${decision.decider.harness}, at ${decision.headRevision}: ${decision.reason}${verdict}`;
+  });
   return `Round cap: ${setting}.${decisions.join("")}`;
 };
 

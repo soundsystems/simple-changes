@@ -4772,30 +4772,62 @@ export interface ReviewedProposalHead {
   proposalId: string;
 }
 
+export interface ReviewedProposalHeads {
+  /** Heads an accepted clean attempt still covers under the run's gate. */
+  heads: ReviewedProposalHead[];
+  /**
+   * Heads covered only under the saved settings, set aside because no
+   * request was given and the saved gate is not adversarial, so the run's
+   * request may have made it adversarial at resume.
+   */
+  needRequest: ReviewedProposalHead[];
+}
+
 /**
  * Each proposal whose latest recorded head an accepted clean attempt still
- * covers, revalidated exactly as `loop start --mode resume` revalidates it.
+ * covers, revalidated exactly as `loop start --mode resume` revalidates it:
+ * the saved settings combined with the run's `--authoring-request` by the
+ * stricter value, with nothing persisted. Without a request, finalize cannot
+ * tell what resume enforced; a request only ever makes the gate
+ * adversarial, so a non-adversarial saved gate is judged adversarially and
+ * an attempt that passes only the saved gate is set aside in `needRequest`.
  * `loop finalize` reads it under the loop lock it holds. An absent or
  * malformed ledger, or unreadable preferences, cover nothing.
  */
 export const reviewedProposalHeads = (
   lock: HeldLoopLock,
-  primaryCheckout: string
-): ReviewedProposalHead[] => {
+  primaryCheckout: string,
+  options: { request?: AuthoringSidecar } = {}
+): ReviewedProposalHeads => {
   heldLoopLock(lock.commonGitDirectory, lock.operation);
   const current = readReviewLedger(lock.commonGitDirectory);
   if (current.state !== "valid") {
-    return [];
+    return { heads: [], needRequest: [] };
   }
-  const settings = authoringSettings(primaryCheckout, undefined);
-  return Object.entries(current.ledger.proposals).flatMap(
-    ([proposalId, proposal]): ReviewedProposalHead[] => {
-      const head = latestRecordedHead(proposal);
-      const record = head ? ownValue(proposal.heads, head) : undefined;
-      if (!(head && record)) {
-        return [];
-      }
-      const reviewed = [...proposal.attempts]
+  // The gate resume applies: the saved settings, combined with the request
+  // when one is given, exactly as `loadReviewLedgerForResume` resolves them.
+  const resumeGate = authoringSettings(
+    primaryCheckout,
+    undefined,
+    options.request
+  );
+  const requestUnknown =
+    options.request === undefined && !resumeGate.adversarial;
+  const gate = requestUnknown
+    ? { ...resumeGate, adversarial: true }
+    : resumeGate;
+  const heads: ReviewedProposalHead[] = [];
+  const needRequest: ReviewedProposalHead[] = [];
+  for (const [proposalId, proposal] of Object.entries(
+    current.ledger.proposals
+  )) {
+    const head = latestRecordedHead(proposal);
+    const record = head ? ownValue(proposal.heads, head) : undefined;
+    if (!(head && record)) {
+      continue;
+    }
+    const reviewedUnder = (settings: typeof gate) =>
+      [...proposal.attempts]
         .reverse()
         .find(
           (attempt) =>
@@ -4809,18 +4841,23 @@ export const reviewedProposalHeads = (
               settings
             ).revalidated
         );
-      return reviewed
-        ? [
-            {
-              attemptId: reviewed.attemptId,
-              base: record.base,
-              head,
-              proposalId,
-            },
-          ]
-        : [];
+    const covered = (attempt: ReviewAttempt): ReviewedProposalHead => ({
+      attemptId: attempt.attemptId,
+      base: record.base,
+      head,
+      proposalId,
+    });
+    const reviewed = reviewedUnder(gate);
+    if (reviewed) {
+      heads.push(covered(reviewed));
+      continue;
     }
-  );
+    const savedOnly = requestUnknown ? reviewedUnder(resumeGate) : undefined;
+    if (savedOnly) {
+      needRequest.push(covered(savedOnly));
+    }
+  }
+  return { heads, needRequest };
 };
 
 export type ReviewAttemptSummary = Pick<

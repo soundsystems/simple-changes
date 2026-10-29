@@ -1,4 +1,5 @@
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { LostGitAnswerError } from "./git-complete.ts";
 import { readHeldUnits } from "./held-units.ts";
 import {
   LS_TREE_ENTRY_PATTERN,
@@ -29,6 +30,8 @@ import type {
 const COMMIT_CONTEXT_LIMIT = 6;
 const MISMATCH_PATH_LIMIT = 5;
 const LS_TREE_DIRECTORY_PATTERN = /^\d+\s+tree\s/u;
+// A whole `ls-tree` entry is one line ending with a line break.
+const ONE_LINE = /^[^\n]*\n$/u;
 
 /**
  * A draft receipt: the outcome plus a `draftReview` field that no runtime's
@@ -110,39 +113,58 @@ const commitContext = (
 /**
  * The final-target entry for a path, as `mode:type:object` in the form
  * `loop record-outcome` compares. It is null only when `git ls-tree` succeeds
- * and names no blob or gitlink there (nothing, or a directory, which the
- * recorder also reads as null). A failed read throws: an unreadable tree must
- * never turn a file that still exists into a drafted deletion.
+ * and names no blob or gitlink there (a directory, which the recorder also
+ * reads as null, or nothing, which a direct tree lookup's exit code, which a
+ * lost answer cannot fake, must confirm). A failed read throws: an
+ * unreadable tree must never turn a file that still exists into a drafted
+ * deletion. An entry lost or cut short is asked once more and then refused.
  */
 const finalTreeEntry = (
   repositoryPath: string,
   targetRevision: string,
   path: string
 ): string | null => {
-  const result = runGit(
-    repositoryPath,
-    // A literal pathspec, so a file named like pathspec magic (`:README.md`)
-    // reads its own entry, as the recorder does.
-    ["--literal-pathspecs", "ls-tree", targetRevision, "--", path],
-    true
-  );
-  if (result.exitCode !== 0) {
-    throw new SimpleChangesError(
-      `Cannot read ${path} at ${targetRevision}: ${result.stderr.trim() || `git ls-tree exited ${result.exitCode}`}. Restore the missing objects (fetch or repair the repository), then draft again.`,
-      EXIT_CODES.unsafe
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = runGit(
+      repositoryPath,
+      // A literal pathspec, so a file named like pathspec magic (`:README.md`)
+      // reads its own entry, as the recorder does.
+      ["--literal-pathspecs", "ls-tree", targetRevision, "--", path],
+      true
     );
+    if (result.exitCode !== 0) {
+      throw new SimpleChangesError(
+        `Cannot read ${path} at ${targetRevision}: ${result.stderr.trim() || `git ls-tree exited ${result.exitCode}`}. Restore the missing objects (fetch or repair the repository), then draft again.`,
+        EXIT_CODES.unsafe
+      );
+    }
+    if (result.stdout === "") {
+      const lookup = runGit(
+        repositoryPath,
+        ["rev-parse", "--verify", "--quiet", `${targetRevision}:${path}`],
+        true
+      );
+      if (lookup.exitCode !== 0) {
+        return null;
+      }
+      continue;
+    }
+    if (ONE_LINE.test(result.stdout)) {
+      const match = LS_TREE_ENTRY_PATTERN.exec(result.stdout);
+      if (match) {
+        return `${match[1]}:${match[2]}:${match[3]}`;
+      }
+      if (LS_TREE_DIRECTORY_PATTERN.test(result.stdout)) {
+        return null;
+      }
+      throw new SimpleChangesError(
+        `Cannot read ${path} at ${targetRevision}: unexpected git ls-tree output.`,
+        EXIT_CODES.unsafe
+      );
+    }
   }
-  const output = result.stdout.trim();
-  const match = LS_TREE_ENTRY_PATTERN.exec(output);
-  if (match) {
-    return `${match[1]}:${match[2]}:${match[3]}`;
-  }
-  if (output === "" || LS_TREE_DIRECTORY_PATTERN.test(output)) {
-    return null;
-  }
-  throw new SimpleChangesError(
-    `Cannot read ${path} at ${targetRevision}: unexpected git ls-tree output.`,
-    EXIT_CODES.unsafe
+  throw new LostGitAnswerError(
+    `git ls-tree twice gave no whole entry for ${path} at ${targetRevision}, but the path is there, so its answer was lost or cut short.`
   );
 };
 
@@ -293,7 +315,12 @@ export const shipmentOutcomeEvidence = (
   const opening = lease.targetRevision;
   const delta = targetDiffPaths(root, opening, targetRevision);
   const deltaSet = new Set(delta);
-  const renameOriginals = targetRenameOriginals(root, opening, targetRevision);
+  const renameOriginals = targetRenameOriginals(
+    root,
+    opening,
+    targetRevision,
+    delta
+  );
   const entry = (path: string) => finalTreeEntry(root, targetRevision, path);
   const commits = commitsByPath(root, opening, targetRevision);
   const context = (paths: readonly string[]) => commitContext(commits, paths);

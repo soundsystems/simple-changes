@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { completeObjectId } from "./git-complete.ts";
 import {
   ensureStateDirectory,
   ensureStateDirectoryOf,
@@ -1312,17 +1313,19 @@ const targetFullRefs = (
     : [`refs/heads/${targetRef}`];
 };
 
+/**
+ * The commit the run's target names now, or null when no candidate ref
+ * resolves. Each candidate is read whole (`completeObjectId`): only Git's
+ * exit code, which a lost answer cannot fake, moves on to the next one, so
+ * an answer lost or cut short is asked again and then refused, never read
+ * as another ref's commit or a shortened ID.
+ */
 export const resolvedCurrentTargetRevision = (
   lease: LoopLease
 ): string | null => {
   for (const ref of targetFullRefs(lease)) {
-    const result = runGit(
-      lease.primaryCheckout,
-      ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-      true
-    );
-    const revision = result.stdout.trim();
-    if (result.exitCode === 0 && revision) {
+    const revision = completeObjectId(lease.primaryCheckout, `${ref}^{commit}`);
+    if (revision) {
       return revision;
     }
   }

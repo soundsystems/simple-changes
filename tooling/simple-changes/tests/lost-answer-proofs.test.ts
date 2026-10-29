@@ -341,6 +341,63 @@ try {
   });
 });
 
+describe("target rename originals with a listing lost or cut short", () => {
+  // The target renames old.txt to new.txt and adds a.txt. A listing lost,
+  // or cut inside or after an entry, drops the original, which would let
+  // a deletion pass as an ordinary target change, so it is asked again and
+  // then refused.
+  const originals = (lost: number, mode: FakeGitLoss = "empty") => {
+    const { root } = repository();
+    writeFixture(root, "old.txt", "moved bytes\n");
+    git(root, ["add", "old.txt"]);
+    git(root, ["commit", "--quiet", "-m", "Track old"]);
+    const opening = git(root, ["rev-parse", "HEAD"]);
+    git(root, ["mv", "old.txt", "new.txt"]);
+    writeFixture(root, "a.txt", "added\n");
+    git(root, ["add", "a.txt"]);
+    git(root, ["commit", "--quiet", "-m", "Rename old"]);
+    const final = git(root, ["rev-parse", "HEAD"]);
+    return runInChild(
+      `import { targetRenameOriginals } from ${JSON.stringify(libraryPath("loop-lease-shipment.ts"))};
+try {
+  console.log(JSON.stringify({ originals: [...targetRenameOriginals(${JSON.stringify(root)}, ${JSON.stringify(opening)}, ${JSON.stringify(final)})] }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.message }));
+}
+`,
+      "--name-status",
+      lost,
+      "",
+      mode
+    );
+  };
+  const whole = { originals: [["new.txt", "old.txt"]] };
+
+  test("with every answer kept, the rename names its original (control)", () => {
+    const { remaining, reply } = originals(0);
+    expect(remaining).toBe(0);
+    expect(reply).toEqual(whole);
+  });
+
+  test("a listing lost or cut short once is asked again", () => {
+    for (const mode of ["empty", "nul:1", "nul:2"] as const) {
+      const { remaining, reply } = originals(1, mode);
+      expect(remaining).toBe(0);
+      expect(reply).toEqual(whole);
+    }
+  });
+
+  test("a listing lost or cut short twice refuses instead of dropping the original", () => {
+    for (const mode of ["empty", "nul:1", "nul:2"] as const) {
+      const { remaining, reply } = originals(2, mode);
+      expect(remaining).toBe(0);
+      expect((reply as { error?: string }).error).toContain(
+        "retry the command"
+      );
+    }
+  });
+});
+
 // The remote branch holds and the cleanup report read Git answers that are
 // never empty when Git succeeds (a merge base, a branch's upstream line). A
 // lost one is asked again, and a second refuses, so a branch in use is never

@@ -99,14 +99,18 @@
 - Finalization records a missing shipment outcome itself only when Git proves
   it: every scoped unit's final target entries are exactly the opening source
   result its frozen scope recorded, rename originals included only when the
-  source renamed them; every other target change has exactly its entry at a
-  head of an author the run prepared that the target contains, that the
-  review ledger shows reviewed clean, and whose reviewed range changed it
-  (recorded as an ordinary `additionalPaths` entry naming that review);
+  frozen scope recorded the source deleting each as a scoped change of its
+  own (a rename or copy pairing alone never counts); every other target
+  change has exactly its entry at a head of an author the run prepared that
+  the target contains, that the review ledger shows reviewed clean under the
+  gate resume applies with the run's `--authoring-request` (adversarial when
+  finalize is given none), and whose reviewed range changed it (recorded as
+  an ordinary `additionalPaths` entry naming that review);
   something was delivered; and with that outcome each source shows its
   shipped head in the target and verification passes as finalization judges
   it. It uses the evidence of
-  `loop draft-outcome` and the checks of `loop record-outcome`, writes facts
+  `loop draft-outcome` and the checks of `loop record-outcome`, reads every
+  Git answer whole and records nothing on a lost one, writes facts
   rather than placeholders, never replaces a recorded outcome, never records
   while the run pauses for the user, and never records for a run that holds
   a unit. Otherwise it records nothing and the receipt's `outcomeRecording`

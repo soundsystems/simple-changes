@@ -471,7 +471,8 @@ Usage:
   simple-changes loop end --run-id ID --agent-id ID [--reason TEXT]
     [--json] [--repo PATH]
   simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT
-    [--awaiting-user TEXT ...] [--json] [--repo PATH]
+    [--awaiting-user TEXT ...] [--authoring-request JSON|@FILE] [--json]
+    [--repo PATH]
   simple-changes loop turn-check [--hook] [--harness ID] [--json]
   simple-changes harness stop-hook [--harness claude-code|codex] [--write]
     [--json]
@@ -2277,7 +2278,7 @@ const shellQuoted = (value: string): string =>
 
 const renderRunOnlyRequest = (request: RunOnlyRequest | null): string =>
   request
-    ? `\nNothing was saved. Pass this to every later initialize and loop start in this run:\n--policy-request ${shellQuoted(request.policyRequest)}\n${request.authoringRequest ? `Pass this to every later initialize, proposal record-review, and loop start --mode resume in this run:\n--authoring-request ${shellQuoted(request.authoringRequest)}\n` : ""}`
+    ? `\nNothing was saved. Pass this to every later initialize and loop start in this run:\n--policy-request ${shellQuoted(request.policyRequest)}\n${request.authoringRequest ? `Pass this to every later initialize, proposal record-review, loop start --mode resume, and loop finalize in this run:\n--authoring-request ${shellQuoted(request.authoringRequest)}\n` : ""}`
     : "";
 
 interface SetupRun {
@@ -4193,6 +4194,15 @@ export const renderExpiredExternalDeletionPins = (
     ...(expired?.errors ?? []).map((error) => `Pin expiry: ${error}\n`),
   ].join("");
 
+// `loop finalize --authoring-request`: the run's request layer, which
+// finalization applies to review revalidation as a resume does.
+const finalizationRequest = (
+  options: CliOptions
+): { authoringRequest?: AuthoringSidecar } =>
+  options.authoringRequest === undefined
+    ? {}
+    : { authoringRequest: parseAuthoringRequest(options.authoringRequest) };
+
 const runLoopFinalizationAction = (
   action: string,
   options: CliOptions,
@@ -4257,6 +4267,9 @@ const runLoopFinalizationAction = (
     return true;
   }
   if (action === "finalize") {
+    // The run's request layer, validated before anything else is read: an
+    // invalid request is a usage error that changes nothing.
+    const request = finalizationRequest(options);
     const workRepository = locateWorkDirectoryRepository(options.repo);
     let removedWorkDirectories: string[] = [];
     const result = finalizeLoop(
@@ -4265,6 +4278,7 @@ const runLoopFinalizationAction = (
       agentId,
       requireCliOption(options.reason, "--reason"),
       {
+        ...request,
         awaitingUser: options.awaitingUser,
         onClosed: () => {
           removedWorkDirectories = removeClosedRunWorkDirectories(() =>

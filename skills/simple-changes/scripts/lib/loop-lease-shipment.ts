@@ -3,6 +3,7 @@ import { lstatSync, readlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { targetContainsRevision } from "./cleanup-core.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { completeChangedPaths, LostGitAnswerError } from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
 import { readHeldUnits } from "./held-units.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
@@ -663,60 +664,133 @@ export interface ShipmentOutcomeRecord {
   summary: string;
 }
 
+// How the target delta is read: every path whose entry changed, a changed
+// gitlink included even where configuration or .gitmodules says to ignore
+// submodules.
+const TARGET_DIFF_OPTIONS = [
+  "--no-renames",
+  "--no-ext-diff",
+  "--ignore-submodules=none",
+] as const;
+
+/**
+ * Every path that changed between the opening and final target, checked
+ * whole (`completeChangedPaths`): a listing lost or cut short is asked once
+ * more and then refused, so it never hides a path from an outcome.
+ */
 export const targetDiffPaths = (
   repositoryPath: string,
   openingRevision: string,
   finalRevision: string
 ): string[] =>
-  runGit(repositoryPath, [
-    "diff",
-    "--no-renames",
-    "--name-only",
-    "-z",
-    // A changed gitlink is a final-target change even where configuration
-    // or .gitmodules says to ignore submodules.
-    "--ignore-submodules=none",
+  completeChangedPaths(repositoryPath, "diff", TARGET_DIFF_OPTIONS, [
     openingRevision,
     finalRevision,
     "--",
-  ])
-    .stdout.split("\0")
-    .filter(Boolean)
-    .sort((left, right) => left.localeCompare(right));
+  ]).sort((left, right) => left.localeCompare(right));
 
+// One `--name-status -z` status: a letter, with a score for a rename or copy.
+const NAME_STATUS = /^[ACDMRTUX][0-9]{0,3}$/u;
+
+// The whole entries of a NUL-terminated `--name-status -z` listing, or null
+// when one is cut: a status, its path, and for a rename or copy the new path.
+const nameStatusEntries = (
+  output: string
+): { path: string; source: string; status: string }[] | null => {
+  if (output === "") {
+    return [];
+  }
+  if (!output.endsWith("\0")) {
+    return null;
+  }
+  const fields = output.slice(0, -1).split("\0");
+  const entries: { path: string; source: string; status: string }[] = [];
+  for (let index = 0; index < fields.length; ) {
+    const status = fields[index] ?? "";
+    const paired = status.startsWith("R") || status.startsWith("C");
+    const source = fields[index + 1] ?? "";
+    const path = paired ? (fields[index + 2] ?? "") : source;
+    index += paired ? 3 : 2;
+    if (!(NAME_STATUS.test(status) && source && path)) {
+      return null;
+    }
+    entries.push({ path, source, status });
+  }
+  return entries;
+};
+
+// The originals a whole `--name-status -z -M` listing pairs with each added
+// path, or null when the listing is not whole: it must end with a NUL, hold
+// only whole entries, and name exactly the paths the target delta changed
+// (a rename both its paths, a copy its new path), so a listing cut at an
+// entry's end leaves a changed path unnamed and is not whole either.
+const wholeRenameOriginals = (
+  output: string,
+  changed: ReadonlySet<string>
+): Map<string, string> | null => {
+  const entries = nameStatusEntries(output);
+  if (!entries) {
+    return null;
+  }
+  const named = new Set(
+    entries.flatMap(({ path, source, status }) =>
+      status.startsWith("R") ? [source, path] : [path]
+    )
+  );
+  if (
+    !(
+      named.size === changed.size &&
+      [...named].every((path) => changed.has(path))
+    )
+  ) {
+    return null;
+  }
+  return new Map(
+    entries
+      .filter(({ path, source }) => path !== source)
+      .map(({ path, source }) => [path, source])
+  );
+};
+
+/**
+ * The original Git pairs with each added path between the opening and final
+ * target, as a rename or a copy. The listing is checked against the whole
+ * target delta (`delta`, read when not given), asked once more when it does
+ * not name exactly those paths, and then refused, so a lost or cut answer
+ * never drops an original.
+ */
 export const targetRenameOriginals = (
   repositoryPath: string,
   openingRevision: string,
-  finalRevision: string
-): Map<string, string> => {
-  const fields = runGit(repositoryPath, [
-    "diff",
-    "--name-status",
-    "-z",
-    "-M",
-    "--ignore-submodules=none",
+  finalRevision: string,
+  delta: readonly string[] = targetDiffPaths(
+    repositoryPath,
     openingRevision,
-    finalRevision,
-    "--",
-  ]).stdout.split("\0");
-  const originals = new Map<string, string>();
-  for (let index = 0; index < fields.length; ) {
-    const status = fields[index] ?? "";
-    index += 1;
-    if (!status) {
-      continue;
-    }
-    const firstPath = fields[index] ?? "";
-    index += 1;
-    if (status.startsWith("R") || status.startsWith("C")) {
-      const destinationPath = fields[index] ?? "";
-      index += 1;
-      if (firstPath && destinationPath) {
-        originals.set(destinationPath, firstPath);
-      }
+    finalRevision
+  )
+): Map<string, string> => {
+  const changed = new Set(delta);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const originals = wholeRenameOriginals(
+      runGit(repositoryPath, [
+        "diff",
+        "--name-status",
+        "-z",
+        "-M",
+        "--ignore-submodules=none",
+        openingRevision,
+        finalRevision,
+        "--",
+      ]).stdout,
+      changed
+    );
+    if (originals) {
+      return originals;
     }
   }
-  return originals;
+  throw new LostGitAnswerError(
+    `git diff -M ${openingRevision} ${finalRevision} twice listed renames that did not name exactly the changed paths, so its answer was lost or cut short on its way to this process (seen under heavy load).`
+  );
 };
 
 const assertShipmentOutcomeEntry = (
@@ -1494,17 +1568,17 @@ export const recordCheckedShipmentOutcomeUnderLocks = (
       EXIT_CODES.unsafe
     );
   }
-  const targetDeltaPaths = new Set(
-    targetDiffPaths(
-      lease.primaryCheckout,
-      lease.targetRevision,
-      receipt.targetRevision
-    )
-  );
-  const renameOriginals = targetRenameOriginals(
+  const targetDelta = targetDiffPaths(
     lease.primaryCheckout,
     lease.targetRevision,
     receipt.targetRevision
+  );
+  const targetDeltaPaths = new Set(targetDelta);
+  const renameOriginals = targetRenameOriginals(
+    lease.primaryCheckout,
+    lease.targetRevision,
+    receipt.targetRevision,
+    targetDelta
   );
   const recordedAt = new Date().toISOString();
   const holds = readHeldUnits(lease);

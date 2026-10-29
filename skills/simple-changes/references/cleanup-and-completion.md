@@ -624,18 +624,26 @@ When a run has a frozen shipment scope and no recorded outcome, `loop
 finalize` records the outcome itself if Git proves it, before any cleanup.
 It reads the same evidence as `loop draft-outcome` and records through the
 same checks as `loop record-outcome`, with no placeholder and no
-`draftReview`. The outcome is proven only when all of these hold:
+`draftReview`. Every Git answer it rests on is read whole, and one lost or
+cut short leaves the outcome for you. The outcome is proven only when all of
+these hold:
 
 - every scoped unit's final target entries, including deletions, are
   exactly the opening source result its frozen scope recorded, and each
-  rename original Git pairs with a scoped path is a scoped path itself or
-  one the frozen scope recorded the source renaming;
+  rename original Git pairs with a scoped path is gone from the target and
+  is itself one of the unit's scoped paths that the frozen scope recorded
+  its source deleting, as a change of its own. A rename or copy pairing in
+  the frozen scope is never evidence on its own;
 - every other path that changed on the target since loop start has exactly
   its entry at the head of an author this run prepared, whose reviewed range
   changed that path. The target contains that head and the opening target
   did not, and the review ledger holds an accepted clean review of it, as
-  its proposal's latest recorded head, that still passes the ledger's gate
-  as a resume revalidates it. One such head explains the path, not two;
+  its proposal's latest recorded head, that still passes the gate `loop
+  start --mode resume` applies: the saved settings combined with the run's
+  `--authoring-request`, which you pass to `loop finalize` too and which is
+  never saved. Without it, finalize cannot tell whether the run's request
+  made the gate adversarial, so it counts only a review that passes the
+  adversarial gate. One such head explains the path, not two;
 - something was delivered: a scoped unit or such a path;
 - with that outcome, each unit's source shows its shipped head in the
   target, as [verified delivery](#complete-and-finalize) requires, and the
@@ -651,12 +659,15 @@ names the author, its head, and the review attempt.
 Finalization leaves the outcome for you, and says why in `outcomeRecording`,
 when the run holds any [held unit](focused-units.md#held-unit), when it is
 pausing for the user's answer, when nothing was delivered, when a unit's
-target bytes differ from its scope (such as a review-driven change), when the
-target removed a file Git pairs with a scoped path as a rename that the source
-did not make, when another path changed on the target that no reviewed head of
-the run's own authors brought in exactly (release preparation, another
-person's merge, or work outside the run), or when a source has work the target
-lacks. Draft it with `loop draft-outcome`, review it, and record it with `loop
+target bytes differ from its scope (such as a review-driven change), when Git
+pairs a scoped path with an original the frozen scope does not record the
+source deleting (a copy, or a rename staged with `git mv`, which the scope
+records only as a pairing), when another path changed on the target that no
+reviewed head of the run's own authors brought in exactly under the run's
+gate (release preparation, another person's merge, work outside the run, or
+a review that passes only the saved gate when finalize was given no
+`--authoring-request`), or when a source has work the target lacks. Draft it
+with `loop draft-outcome`, review it, and record it with `loop
 record-outcome`. An outcome you recorded is never replaced. Like any
 recorded outcome, the one finalization records ends `loop replan` and `loop
 hold-unit` for the run, and it stays in the lease when another blocker keeps

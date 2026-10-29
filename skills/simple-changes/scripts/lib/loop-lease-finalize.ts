@@ -1,5 +1,6 @@
 import { existsSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
+import type { AuthoringSidecar } from "./authoring.ts";
 import {
   deleteTargetContainedBranches,
   type TargetContainmentMethod,
@@ -2980,7 +2981,8 @@ const finalizeOwnedLoop = (
   openingLease: LoopLease,
   inventory: RepositoryInventory,
   reason: string,
-  awaitingUser: string[] | null
+  awaitingUser: string[] | null,
+  authoringRequest: AuthoringSidecar | undefined
 ): LoopFinalizationResult => {
   let lease = reconcileAbsentRetainedWorktrees(openingLease, inventory);
   lease = reconcilePrimarySynchronization(lease, inventory);
@@ -2988,6 +2990,7 @@ const finalizeOwnedLoop = (
   // Record the outcome Git proves before cleanup, as the agent would have,
   // so cleanup and the decision below judge the run with it.
   const proven = recordProvenShipmentOutcome(repositoryPath, lease, inventory, {
+    authoringRequest,
     awaitingUser: awaitingUser !== null,
     deliveryVerified: (candidate) => hasVerifiedDelivery(candidate, inventory),
     verificationOk: (candidate) =>
@@ -3089,6 +3092,12 @@ const relinquishAfterFinalizationError = (
 
 export interface LoopFinalizationOptions {
   /**
+   * The run's `--authoring-request`: a missing outcome's review evidence is
+   * revalidated under it exactly as `loop start --mode resume` revalidates
+   * it. It is never persisted.
+   */
+  authoringRequest?: AuthoringSidecar;
+  /**
    * Decisions the controller is about to ask the user for. The run pauses:
    * it relinquishes even when nothing else blocks closure, records the
    * questions, and resumes with `loop start --mode resume` after the answer.
@@ -3133,7 +3142,8 @@ const finalizeRun = (
   lease: LoopLease,
   inventory: RepositoryInventory,
   reason: string,
-  awaitingUser: string[] | null
+  awaitingUser: string[] | null,
+  authoringRequest: AuthoringSidecar | undefined
 ): LoopFinalizationResult => {
   const untouched = finalizeUnmutatedRun(
     lease,
@@ -3150,7 +3160,8 @@ const finalizeRun = (
       lease,
       inventory,
       reason,
-      awaitingUser
+      awaitingUser,
+      authoringRequest
     );
   } catch (error) {
     return relinquishAfterFinalizationError(lease, error, awaitingUser);
@@ -3224,7 +3235,8 @@ export const finalizeLoop = (
             lease,
             inventory,
             reason,
-            awaitingUser
+            awaitingUser,
+            options.authoringRequest
           );
           if (result.outcome !== "relinquished") {
             options.onClosed?.();

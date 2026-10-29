@@ -26,7 +26,7 @@ import {
   USAGE_GUARD,
   type UsageGuard,
 } from "./refusal-guards.ts";
-import { RUN_ID_PATTERN } from "./run-id.ts";
+import { MINTED_RUN_ID_PATTERN, RUN_ID_PATTERN } from "./run-id.ts";
 
 // ---------------------------------------------------------------------------
 // The local refusal log
@@ -387,15 +387,18 @@ const activeRunId = (commonGitDirectory: string): string | null => {
 };
 
 /**
- * The run ID the log keeps: one in the run-ID grammar that `redactArgv`
- * keeps whole as an argument, since it keeps only what is plainly safe, and
- * otherwise none. Both `--run-id` and the active loop's lease pass through
- * it, so a run ID shaped like a credential is never kept.
+ * The run ID the log keeps: one in the exact shape `loop start` mints, whose
+ * random hex `redactArgv` would often refuse; otherwise one in the run-ID
+ * grammar that `redactArgv` keeps whole as an argument, since it keeps only
+ * what is plainly safe; and otherwise none. Both `--run-id` and the active
+ * loop's lease pass through it, so a run ID shaped like a credential is
+ * never kept.
  */
 const keptRunId = (runId: string | null): string | null =>
   runId !== null &&
-  RUN_ID_PATTERN.test(runId) &&
-  redactArgv(["refusal-log", runId])[1] === runId
+  (MINTED_RUN_ID_PATTERN.test(runId) ||
+    (RUN_ID_PATTERN.test(runId) &&
+      redactArgv(["refusal-log", runId])[1] === runId))
     ? runId
     : null;
 

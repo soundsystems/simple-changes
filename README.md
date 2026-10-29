@@ -787,7 +787,7 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   `refusals.<n+1>.jsonl` and removes `refusals.<n-1>.jsonl`, so the two
   newest stay near 1 MiB; it never renames a file. A line holds the command
   and subcommand words, the guard ID, the time, the exit code, the run ID
-  when it is plainly safe, the runtime version, and the paths
+  when `loop start` minted it or it is plainly safe, the runtime version, and the paths
   the command named that lie inside its checkout, made repository-relative.
   It never records message text, file contents, environment values, or
   absolute paths. It reads the primary checkout's `.simple-changes.json` and

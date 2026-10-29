@@ -386,9 +386,11 @@ refusal: after it prints the refusal, it appends one JSON line to the newest
 generation of the log, `.git/simple-changes/refusals.<n>.jsonl` in the
 common Git directory. The line holds `schemaVersion` 1, the time `at`, the
 `command` and subcommand words, the `guard` ID, the `exitCode`, the `runId`
-(`--run-id`, or else the active loop's; null unless it is plainly safe by
-the rule that redacts command lines, so a run ID shaped like a credential
-is never kept), the runtime `version`, the `paths` the command named that lie
+(`--run-id`, or else the active loop's; kept when it has exactly the shape
+`loop start` mints, `run-`, eight lowercase base-36 characters, `-`, and
+eight lowercase hex digits, and otherwise null unless it is plainly safe by
+the rule that redacts command lines, so a run ID shaped like a credential is
+never kept), the runtime `version`, the `paths` the command named that lie
 inside its checkout, made repository-relative, and, for an unfinished
 `loop finalize` or `loop end`, the `blockers` kinds that stood. It never
 holds message text, file contents, environment values, credentials, or

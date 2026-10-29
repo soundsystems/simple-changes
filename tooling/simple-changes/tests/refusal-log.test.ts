@@ -58,6 +58,7 @@ import {
   refusalLogGenerations,
   refusalLogSetting,
 } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
+import { MINTED_RUN_ID_PATTERN } from "../../../skills/simple-changes/scripts/lib/run-id.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import { parseCommandLine } from "../../../skills/simple-changes/scripts/simple-changes.ts";
 import {
@@ -137,10 +138,9 @@ const entries = (state: string): RefusalEntry[] =>
 const policyText = (extra: Record<string, unknown>): string =>
   `${JSON.stringify({ ...DEFAULT_POLICY, ...extra }, null, 2)}\n`;
 
-// The run ID an entry keeps: a minted one only when, like any argument,
-// it is plainly safe (`redactArgv`); random hex often is not.
-const keptRunId = (runId: string): string | null =>
-  redactArgv(["refusal-log", runId])[1] === runId ? runId : null;
+// Whether the command-line filter keeps a value whole as an argument.
+const argvKeeps = (value: string): boolean =>
+  redactArgv(["refusal-log", value])[1] === value;
 
 // A refusal naming a registered guard, built in this file.
 const named = (
@@ -250,6 +250,10 @@ describe("refusal log entries", () => {
     const repository = usedRepository();
     const lease = join(repository.state, "active-loop.json");
     const shaped = `run-glrt-${"a".repeat(24)}`;
+    // Minted by loop start, and random enough that the argument rule
+    // refuses it; its exact minted shape is what keeps it.
+    const minted = "run-mvtfnvkg-f5fdc679";
+    expect(argvKeeps(minted)).toBe(false);
     const finalize = (runId: string) =>
       cli(["loop", "finalize", "--run-id", runId, "--repo", repository.root])
         .exitCode;
@@ -258,27 +262,34 @@ describe("refusal log entries", () => {
       return cli(["NOT A COMMAND", "--repo", repository.root]).exitCode;
     };
     // No loop is active, so finalize refuses the run as a mismatch; a
-    // plainly safe run ID is kept from either source.
+    // minted or plainly safe run ID is kept from either source.
     expect(finalize(shaped)).toBe(EXIT_CODES.unsafe);
+    expect(finalize(minted)).toBe(EXIT_CODES.unsafe);
     expect(finalize("run-abc-123")).toBe(EXIT_CODES.unsafe);
     expect(unknown(shaped)).toBe(EXIT_CODES.usage);
+    expect(unknown(minted)).toBe(EXIT_CODES.usage);
     expect(unknown("run-active-1")).toBe(EXIT_CODES.usage);
     expect(
       entries(repository.state).map((entry) => [entry.command, entry.runId])
     ).toEqual([
       ["loop finalize", null],
+      ["loop finalize", minted],
       ["loop finalize", "run-abc-123"],
       ["unknown", null],
+      ["unknown", minted],
       ["unknown", "run-active-1"],
     ]);
     expect(logText(repository.state)).not.toContain("glrt");
-    // Every form the argument rule refuses is refused here too.
+    // Near misses of the minted shape get no exemption: wrong segment
+    // lengths, uppercase, or a known credential prefix.
     for (const runId of [
+      "run-mvtfnvkga1-f5fdc679",
+      "run-mvtfnvkg-f5fdc679d3",
+      "run-MVTFNVKG-F5FDC679",
       "run-glpat-abcdefghijklmnopqrst",
       `run-${"0123456789abcdef".repeat(2)}`,
       "run-a1b2c3d4e5",
     ]) {
-      expect(keptRunId(runId)).toBeNull();
       expect(
         recordRefusal({
           command: "loop guard",
@@ -555,8 +566,21 @@ describe("real refusal paths", () => {
     const { lease } = JSON.parse(started.stdout) as {
       lease: { runId: string };
     };
+    expect(lease.runId).toMatch(MINTED_RUN_ID_PATTERN);
     return { environment, runId: lease.runId };
   };
+
+  test("a run ID loop start minted is kept from the active loop", () => {
+    const repository = createTestRepository();
+    repositories.push(repository);
+    const { environment, runId } = ship(repository);
+    const state = join(repository.root, ".git", "simple-changes");
+    const refused = cli(["NOT A COMMAND", "--repo", repository.root], {
+      env: environment,
+    });
+    expect(refused.exitCode).toBe(EXIT_CODES.usage);
+    expect(entries(state).at(-1)).toMatchObject({ command: "unknown", runId });
+  });
 
   test("an unfinished loop end and finalize count under their blocker, with every blocker kind", () => {
     const repository = createTestRepository();
@@ -606,13 +630,13 @@ describe("real refusal paths", () => {
         command: "loop end",
         exitCode: EXIT_CODES.unsafe,
         guard: "outcome-missing",
-        runId: keptRunId(runId),
+        runId,
       }),
       expect.objectContaining({
         blockers: ["outcome-missing"],
         command: "loop finalize",
         guard: "outcome-missing",
-        runId: keptRunId(runId),
+        runId,
       }),
     ]);
   });
@@ -641,7 +665,7 @@ describe("real refusal paths", () => {
     expect(entries(state).at(-1)).toMatchObject({
       command: "loop guard",
       guard: "state-lock-busy",
-      runId: keptRunId(runId),
+      runId,
     });
   });
 });

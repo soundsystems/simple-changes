@@ -1380,7 +1380,7 @@ console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outc
         expect(
           result.blockers.some((blocker) =>
             blocker.startsWith(
-              `Manually approved preserved source ${fixture.author} is not shown to be independently reviewed: `
+              `Manually approved preserved source ${JSON.stringify(fixture.author)} is not shown to be independently reviewed: `
             )
           )
         ).toBe(true);
@@ -1391,6 +1391,39 @@ console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outc
         expectPreserved(fixture);
       }
     );
+
+    // A source path can hold the very text an unproven reviewer's line
+    // carries after its path; a changed source must still be a changed source.
+    test("a source path holding the independence text keeps a changed source's next step", () => {
+      const fixture = equivalentFixture({
+        authorDirectory:
+          "author\u2028 is not shown to be independently reviewed: checkout",
+        authorSession: S_A,
+        source: (author) => {
+          git(author, ["config", "core.quotePath", "false"]);
+        },
+      });
+      record(fixture);
+      writeFixture(fixture.author, "feature.ts", "export const value = 2;\n");
+      const result = finalizeLoop(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        "Source moved after approval."
+      );
+      expect(result.outcome).toBe("relinquished");
+      expect(result.receipt.nextStep).toMatchObject({
+        command: expect.stringContaining("simple-changes inventory --json"),
+        kind: "preserved-source-changed",
+      });
+      expect(
+        result.blockers.some((blocker) =>
+          blocker.startsWith(
+            `Manually approved preserved source ${JSON.stringify(fixture.author)} changed after recording: `
+          )
+        )
+      ).toBe(true);
+    });
 
     test("an identical retry writes nothing new; another identity for the outcome refuses", () => {
       const fixture = equivalentFixture({ authorSession: S_A });

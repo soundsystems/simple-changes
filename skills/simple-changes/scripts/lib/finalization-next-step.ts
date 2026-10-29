@@ -52,10 +52,12 @@ export const FINALIZATION_BLOCKER_PATTERNS: ReadonlyArray<
     /^Shipment outcome (?:targets|entry changed after review|reports held unit|omits scoped unit)/su,
   ],
   ["held-target-moved", /^Every scoped unit of \S+ is held/su],
-  // Before a changed preserved source, whose line starts the same way.
+  // Before a changed preserved source, whose line starts the same way. Both
+  // lines quote the source path as JSON, so the text after it, never the
+  // path's own text, tells them apart.
   [
     "independence-unproven",
-    /^(?:independence-unproven: |Manually approved preserved source .+ is not shown to be independently reviewed: )/su,
+    /^(?:independence-unproven: |Manually approved preserved source "(?:[^"\\]|\\.)*" is not shown to be independently reviewed: )/su,
   ],
   ["preserved-source-changed", /^Manually approved preserved source/su],
   ["delivery-unverified", /^Reconcile delivered source worktrees/su],

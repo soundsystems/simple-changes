@@ -2120,7 +2120,7 @@ const preservedSourceInstanceBlockers = (
     );
     return issue
       ? [
-          `Manually approved preserved source ${source.entry.sourceWorktree} is not shown to be independently reviewed: ${issue}`,
+          `Manually approved preserved source ${JSON.stringify(source.entry.sourceWorktree)} is not shown to be independently reviewed: ${issue}`,
         ]
       : [];
   });
@@ -2205,7 +2205,7 @@ const shipmentOutcomeCompletionBlockers = (
       : null;
     return issue
       ? [
-          `Manually approved preserved source ${expected.sourceWorktree} changed after recording: ${issue}`,
+          `Manually approved preserved source ${JSON.stringify(expected.sourceWorktree)} changed after recording: ${issue}`,
         ]
       : [];
   });

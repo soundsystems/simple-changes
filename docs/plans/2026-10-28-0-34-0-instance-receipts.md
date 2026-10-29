@@ -10,6 +10,22 @@ the unchanged lease and override sidecar against 0.33.0's readers and exact
 shapes instead of a stubbed recording; and the shared comparison's matrix
 test drives `instanceIndependence`, which all three paths call.
 
+**Round-1 review (GPT-6.1 Sol).** Two findings changed the design:
+
+- The attach remedy for outcomes recorded before 0.34.0 is withdrawn (open
+  question 1 now fails closed with a fresh re-record). It assumed that no
+  recorded handoff means the recording controller's instance is still
+  identifiable. A restarted harness session refreshes the controller binding
+  under the same agent ID without any handoff, so a second session could
+  attach the first session's identity as the reviewer and finish. Nothing
+  0.33.0 writes binds an outcome to the session that recorded it: the
+  binding is advisory and replaced, the session index is a pointer that is
+  removed, and handoffs record agent IDs only. See "No attach for a legacy
+  outcome" below.
+- The instance record is published create-only by linking it into place,
+  and only a missing file counts as absent. JSON `null`, or anything else
+  at the path, is a present record that must validate.
+
 **Scope:** Issue #24 (0.34.0, wave 3, branch `fix/0-34-0-instance-receipts`):
 the reviewed replacement-lineage receipt, the preserved-source override
 receipt and the preserved-source handoff receipt. The review ledger is read,
@@ -447,20 +463,28 @@ schema is `evals/schemas/preserved-source-instances.schema.json`:
 ```
 
 - **Fields.** `boundSession` is `{ "harness", "sessionId" }` or `null`.
-  `recording` is `with-outcome`, or `attached-later` for the legacy remedy
-  below. `units` holds exactly one entry for each override and each handoff
-  in the outcome, sorted by `unitId`.
+  `recording` is always `with-outcome`: the record is written with the
+  outcome, by the controller that records it, and evidence is never attached
+  later (below). A future runtime that adds another way would write another
+  value, which 0.34.0 refuses. `units` holds exactly one entry for each
+  override and each handoff in the outcome, sorted by `unitId`.
 - **Binding.** The record is bound to the outcome by `runId`, by
   `outcomeDigest` (in the path and in the content), and per unit by
   `evidenceDigest`. Replacing, editing or adding an override or handoff
   therefore never matches.
-- **Immutability.** The record is created once and never rewritten. When a
-  record already exists for that digest, identical content is a no-op (a
-  retry after a lost answer), and any difference refuses with exit 5 and
-  writes nothing. A re-recorded outcome with different content has a new
+- **Immutability.** The record is created once and never rewritten. It is
+  written to a temporary file and linked into place, as the lineage instance
+  record is, so it never replaces anything at its path. Only a missing
+  directory entry counts as no record. Anything else, JSON `null` and links
+  included, is a stored record and is validated strictly: one that is not a
+  valid record for this outcome refuses with exit 5. A valid one with
+  identical content is a no-op (a retry after a lost answer), and any
+  difference refuses with exit 5. Neither writes anything. A re-recorded outcome with different content has a new
   digest and gets its own file. The old file stays as inert audit evidence,
   as the override sidecar does. Expiry belongs to #21.
-- **Reading.** O_NOFOLLOW regular file (`readImmutableRecoveryEvent`), then
+- **Reading.** Absent only when no directory entry exists
+  (`readStoredReceiptSidecar`, which tells absence apart from any content).
+  Otherwise an O_NOFOLLOW regular file (`readImmutableRecoveryEvent`), then
   strict schema validation, then the binding checks above.
 
 ### Where each check runs
@@ -534,15 +558,22 @@ them, then the parties, what matched or what is missing, and the next step.
 - **Approver is the reviewer (override and handoff, new).**
   "approver-is-reviewer: the approver `<name>` is the reviewer; the approval
   must come from the user."
-- **Missing instance evidence at completion.** The message says the outcome
-  was recorded without agent-instance evidence, as a runtime before 0.34.0
-  records it, and gives the attach command below.
+- **Missing instance evidence at completion.** "independence-unproven: the
+  shipment outcome of `<run>` was recorded without agent-instance evidence,
+  as a runtime before 0.34.0 records it, …" It says that nothing shows which
+  controller session recorded it, so the evidence cannot be attached, and
+  that the next step is a new review and approval, then recording the
+  outcome again.
+- **Attach attempted on a legacy outcome.** `loop record-outcome` with the
+  identical receipt refuses with the same code and next step (exit 5), and
+  writes nothing.
 - **Instance evidence does not match at completion.** The message says the
-  record does not match the recorded outcome, then gives the attach or
+  record does not match the recorded outcome, then gives the restore or
   re-record next step.
 - **Instance record conflict at write.** The message says an instance record
-  for this outcome already exists with other reviewers, that a recorded one
-  never changes, and that nothing was written.
+  for this outcome already exists with other reviewers, or is not a valid
+  record for it, that a recorded one is never replaced, and that nothing was
+  written.
 
 ## Compatibility
 
@@ -600,26 +631,53 @@ them, then the parties, what matched or what is missing, and the next step.
 |---|---|---|
 | Lineage receipt without `--reviewer-instance` | Refuse, `independence-unproven`; nothing written | Self-review is in scope, and refusing keeps the checkout. The cost is relaying the reviewer's identity: the receipt and its approval stay valid, so the user is not asked again. |
 | `record-outcome` with an override or handoff and no `reviewerInstance` | Refuse (exit 3) | Same reasoning. The approval window (one hour) is the controller's to meet. |
-| Outcome with an override or handoff, recorded by ≤0.33.0, finalized or ended by 0.34.0 | Completion blocker, `independence-unproven`, with the attach remedy | Same rule as the ledger: since 0.33.0 a review an older copy accepted is revalidated under the new rule on resume, and records that show neither are refused. The source is kept either way. |
+| Outcome with an override or handoff, recorded by ≤0.33.0, finalized or ended by 0.34.0 | Completion blocker, `independence-unproven`: get a new review and approval, then record the outcome again | Same rule as the ledger: since 0.33.0 a review an older copy accepted is revalidated under the new rule on resume, and records that show neither are refused. The recording controller's instance was never recorded, so it cannot be compared. The source is kept either way. |
+| `record-outcome` with the identical receipt of such an outcome | Refuse, `independence-unproven` (exit 5); nothing written | No attach (below). |
 | Outcome without overrides or handoffs | Unchanged | No instance evidence is involved. |
 | `loop archive-recorded` of a legacy run | Unchanged | Archival never counts as delivery. |
 
-**Attach remedy for a legacy outcome.** Run `loop record-outcome` again with
-the byte-identical receipt and a `reviewerInstance` on each override or
-handoff unit. The attach applies when all of these hold:
+**No attach for a legacy outcome.** The first version of this design let
+`loop record-outcome`, given the byte-identical receipt and a
+`reviewerInstance` per unit, attach an instance record to a legacy outcome
+when no controller handoff had happened since it was recorded. It then
+compared the reviewers with the executing controller and kept the original
+recording time and approval. The round-1 review showed this is unsound.
+Ordinary owner commands refresh the controller binding whenever the session
+changes (`refreshControllerSession`), without a handoff. So session A records
+the outcome as `controller`, session B repeats `loop start` as `controller`,
+and session B attaches session A's identity as the reviewer under another
+agent ID. The attach compares the reviewer with B, never with A, and the run
+finishes.
 
-- the lease has an outcome;
-- the submitted receipt recomposes to exactly its recorded digest;
-- no instance record exists for that digest;
-- no controller handoff happened after the outcome's `recordedAt` (otherwise
-  the recording controller's instance cannot be shown, and the outcome must
-  be recorded again).
+Attaching would need durable evidence, written when the outcome was
+recorded, of the controller session or instance that recorded that exact
+outcome. 0.33.0 writes none:
 
-0.34.0 then reruns every record-time check, judging the approval window
-against the outcome's original `recordedAt`, so no new approval is needed. It
-writes only the instance record (`recording: "attached-later"`). The lease,
-its digest and `recordedAt`, and the override and handoff sidecars stay
-untouched. Open question 1 offers the alternatives.
+- the controller binding is advisory, best effort, and replaced on every
+  refresh;
+- the per-session index (`recordControllerSession`) is a pointer for
+  turn-end hooks, removed when the session stops controlling the run, and
+  never bound to an outcome;
+- `controller.handoffs` records agent IDs only;
+- the lease's `shipmentOutcome` holds the receipt, digest and time.
+
+A matching logical ID and the absence of handoffs are not evidence. So 0.34.0
+never attaches. When the lease's outcome has exactly the submitted digest,
+carries an override or handoff, and has no instance record, `loop
+record-outcome` refuses with `independence-unproven` (exit 5) before the unit
+checks and writes nothing. Completion blocks with the same code. The next step
+is a new review and approval, then recording the outcome again. The new
+approval changes the receipt, so it is a new outcome with a new digest,
+recorded with its own instance record, its recording time and its approval
+window judged now. This asks the user again, which is the cost of failing
+toward keeping. A legacy run is rare, its source is never touched, and 0.33.0
+can still finish it under its own rules.
+
+An outcome 0.34.0 records carries the recording controller's executing
+identity in its instance record. Completion compares the reviewers with that
+recorded identity, not with whoever finalizes, so a later restart or rebind
+changes nothing. A retry of the same outcome from another session fails the
+identity comparison (another controller identity) and refuses.
 
 ## Interplay
 
@@ -687,13 +745,13 @@ need that function, and an executing identity, outside their usual reach:
 |---|---|
 | `scripts/lib/review-ledger.ts` | Export `executorIndependence` and `executingIdentity`; nothing else. |
 | `scripts/lib/worktree-coordination.ts` | Export `claimSessionMarks(document, claimIds)` (every mark on those claims' events) and `sessionMatchesMark(session, mark)` (tries both session harnesses). |
-| `scripts/lib/receipt-instances.ts` (new) | Parse and validate a reported identity; `instanceIndependence`; read and write both sidecars; legacy and attach detection. |
+| `scripts/lib/receipt-instances.ts` (new) | Parse and validate a reported identity; `instanceIndependence`; read and write both sidecars. |
 | `scripts/lib/replacement-lineage.ts` | `ReplacementLineageContext` gains `reviewerInstance` and `controllerIdentity`; check after `assertIndependence`; `VerifiedReplacementLineage` carries both; `removeReviewedReplacement` writes the instance record; outcome `instances` summary. |
 | `scripts/lib/worktree-maintenance.ts` | Prune and cleanup options take the reviewer instance and the executing identity, resolved before the locks; pass them to `verifiedLineage`. |
 | `scripts/lib/preserved-source-override.ts` | `splitShipmentOutcomeInput` takes `reviewerInstance` off units; override approval refuses approver = reviewer. |
 | `scripts/lib/preserved-source-handoff.ts` | Approver = reviewer refused; copy-commit attested authors join the ID and instance checks (open question 6). |
-| `scripts/lib/loop-lease-shipment.ts` | Resolve the controller identity; per-unit instance check; write the instance sidecar; attach path. |
-| `scripts/lib/loop-lease-core.ts` | `PRESERVED_SOURCE_INSTANCES_DIRECTORY` in `ReceiptSidecarDirectory`. |
+| `scripts/lib/loop-lease-shipment.ts` | Resolve the controller identity; per-unit instance check; write the instance sidecar create-only; refuse a legacy outcome's identical receipt. |
+| `scripts/lib/loop-lease-core.ts` | `PRESERVED_SOURCE_INSTANCES_DIRECTORY` in `ReceiptSidecarDirectory`; `readStoredReceiptSidecar` (absence told apart from any content) and `createReceiptSidecar` (published by link, never replacing). |
 | `scripts/lib/loop-lease-finalize.ts` | Read the record in `shipmentOutcomeCompletionBlockers`; the instance issue in `preservedSourceIssue`. |
 | `scripts/lib/schema.ts`, `evals/schemas/` | Register the two new schemas; no existing schema changes. |
 | `scripts/simple-changes.ts` | `--reviewer-instance` (prune and worktree cleanup, only with `--lineage-receipt`); pass `--instance`, `--agent`, `--harness`, `--identity-receipt` and `--session` to those commands and to `loop record-outcome`; help text, including the paragraph that lists commands which record or check the executing session. |
@@ -776,12 +834,17 @@ made in `S_A`, controller in `S_K`.
   the same digest refuses with exit 5.
 - **Legacy.** Record, then delete the instance sidecar; this is on-disk
   identical to 0.33.0's output.
-  - Finalize blocks with `independence-unproven`.
-  - Attach with the identical receipt, more than one hour after the approval
-    but within one hour of the original `recordedAt` (clock seam): the
-    sidecar is written with `attached-later`, the lease is byte-identical,
-    and finalize completes.
-  - Attach after a `loop takeover` that followed the recording is refused.
+  - Finalize and end block with `independence-unproven`.
+  - The identical receipt refuses (exit 5) from the same session, after a
+    `loop takeover`, and after a restart: session A records, session B
+    repeats `loop start` under the same agent ID (no handoff), and B relays
+    A's identity as the reviewer. The lease is byte-identical and no instance
+    record is written.
+  - A new approval records a new outcome with `with-outcome` evidence, and
+    finalize completes.
+- **Create-only.** A file holding JSON `null` at the record's path, before
+  the outcome or after it, refuses (exit 5) and is left byte-identical; it
+  is never replaced with a record or a different reviewer.
 - **Older-runtime readability.**
   - The stored lease and sidecars validate against the unchanged
     `loop-lease` and `preserved-source-override` schemas.
@@ -798,7 +861,7 @@ Codex thread `T_C`.
 
 - **Same instance under two agent IDs.** A reviewer in `S_O` (owner), in
   `T_C` (copy author) or in the controller's session is refused.
-- **Accepted, finalize, legacy, attach, immutability.** As in fixture B.
+- **Accepted, finalize, legacy (no attach), immutability.** As in fixture B.
 - **Unbound owner claim.** The owner's claim was made with no session
   variable. It is accepted on instances (only the agent-ID rules apply).
   Pin this behaviour (open question 2).
@@ -824,7 +887,9 @@ Codex thread `T_C`.
 | 0.33.0 used for a whole lineage removal or outcome | Older runtimes | Issue (documented) | 0.33.0's own guarantees, no regression. The new flag and field make 0.33.0 refuse 0.34.0-shaped input. |
 | An author with no identity record (unmarked claim, session-less harness, unattested lineage commit) | Self-review (in scope), residual | Issue (accepted) | The agent-ID rule still applies. Lineage removal is archived and restorable, and override and handoff remove nothing. Refusing would strand handoffs (open questions 2 and 3). |
 | Same-session subagents and instance-only reviewers are refused | Not a safety failure | Friction | Fails toward keeping, and matches the ledger. |
-| A legacy override or handoff run blocks at completion after an upgrade | Leaving a mess (minor) | Friction | Rare. Attach fixes it without asking the user again. |
+| A legacy override or handoff run blocks at completion after an upgrade | Leaving a mess (minor) | Friction | Rare. A new review and approval records it again; the source is kept meanwhile, and 0.33.0 can still finish it. |
+| A later controller session attaches an earlier one's identity as the reviewer | Self-review (in scope) | Fixed (round-1 review) | Evidence is never attached to an outcome recorded without it. |
+| An instance record path holds `null` or other content and is replaced | Simple Changes' own state files (trusted) | Fixed (round-1 review) | Only a missing entry is absent; publication links create-only. |
 | An agent is entered as the approver under a fresh name | Self-review by approval | Out of reach of identity rules | No identity can show that a name belongs to a human. Mitigated by restated flags, the reference and the freshness windows, as today. |
 | Instance sidecar edited or removed | Simple Changes' own state files (trusted) | Nit | Validated strictly to catch bugs and older runtimes; mismatch blocks completion. |
 | #24 and #29 both export from `review-ledger.ts` | Engineering | n/a | Same-line, same-resolution merge. |
@@ -832,14 +897,15 @@ Codex thread `T_C`.
 ## Open questions for the owner
 
 1. **Legacy override and handoff outcomes at completion.** 0.34.0 refuses to
-   finish them until the instance evidence is attached by re-running
-   `record-outcome` with the identical receipt, which keeps the recorded
-   time and needs no new approval.
-   - **Recommended.** Fail closed with attach.
-   - The alternatives are legacy acceptance with a disclosed warning, which
-     does not catch an older runtime's self-review, and failing closed with
-     a fresh re-record, which asks the user a question the run already
-     holds.
+   finish them.
+   - **Decided after the round-1 review.** Fail closed with a fresh
+     re-record: a new review and approval, then `record-outcome` again. The
+     owner had first chosen attach (re-running `record-outcome` with the
+     identical receipt, keeping the recorded time and approval). That
+     depended on identifying the recording controller, which nothing 0.33.0
+     writes can do (see "No attach for a legacy outcome").
+   - The remaining alternative is legacy acceptance with a disclosed
+     warning, which does not catch an older runtime's self-review.
 2. **Claims with no session mark.** Should an override or handoff refuse when
    the principal author's claim carries no session mark?
    - **Recommended.** No. Treat it as having no identity record, under the

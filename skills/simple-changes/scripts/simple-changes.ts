@@ -484,7 +484,8 @@ Usage:
   simple-changes loop end --run-id ID --agent-id ID [--reason TEXT]
     [--json] [--repo PATH]
   simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT
-    [--awaiting-user TEXT ...] [--json] [--repo PATH]
+    [--awaiting-user TEXT ...] [--authoring-request JSON|@FILE] [--json]
+    [--repo PATH]
   simple-changes loop turn-check [--hook] [--harness ID] [--json]
   simple-changes harness stop-hook [--harness claude-code|codex] [--write]
     [--json]
@@ -2338,7 +2339,7 @@ const shellQuoted = (value: string): string =>
 
 const renderRunOnlyRequest = (request: RunOnlyRequest | null): string =>
   request
-    ? `\nNothing was saved. Pass this to every later initialize and loop start in this run:\n--policy-request ${shellQuoted(request.policyRequest)}\n${request.authoringRequest ? `Pass this to every later initialize, proposal record-review, and loop start --mode resume in this run:\n--authoring-request ${shellQuoted(request.authoringRequest)}\n` : ""}`
+    ? `\nNothing was saved. Pass this to every later initialize and loop start in this run:\n--policy-request ${shellQuoted(request.policyRequest)}\n${request.authoringRequest ? `Pass this to every later initialize, proposal record-review, loop start --mode resume, and loop finalize in this run:\n--authoring-request ${shellQuoted(request.authoringRequest)}\n` : ""}`
     : "";
 
 interface SetupRun {
@@ -4394,6 +4395,27 @@ export const renderRemoteBranchCleanup = (
   return lines.join("");
 };
 
+// What finalization did about a missing shipment outcome, as one sentence
+// followed by a space, or nothing when no outcome was owed.
+export const renderOutcomeRecording = (
+  recording: LoopFinalizationResult["receipt"]["outcomeRecording"]
+): string => {
+  if (!recording) {
+    return "";
+  }
+  return recording.status === "recorded"
+    ? `Recorded the shipment outcome Git proves for ${recording.units.length} unit(s) (${recording.units.join(", ")}). `
+    : `Left the shipment outcome for you: ${recording.reasons.join("; ")}. `;
+};
+
+// The one step that comes next, after the remaining blockers.
+export const renderNextStep = (
+  step: LoopFinalizationResult["receipt"]["nextStep"]
+): string =>
+  step
+    ? ` Next: ${step.summary}${step.command ? ` Run: ${step.command}` : ""}`
+    : "";
+
 // Pins of branches deleted outside earlier runs that this close removed.
 export const renderExpiredExternalDeletionPins = (
   expired: LoopFinalizationResult["expiredExternalDeletionPins"]
@@ -4405,6 +4427,15 @@ export const renderExpiredExternalDeletionPins = (
     ),
     ...(expired?.errors ?? []).map((error) => `Pin expiry: ${error}\n`),
   ].join("");
+
+// `loop finalize --authoring-request`: the run's request layer, which
+// finalization applies to review revalidation as a resume does.
+const finalizationRequest = (
+  options: CliOptions
+): { authoringRequest?: AuthoringSidecar } =>
+  options.authoringRequest === undefined
+    ? {}
+    : { authoringRequest: parseAuthoringRequest(options.authoringRequest) };
 
 const runLoopFinalizationAction = (
   action: string,
@@ -4470,6 +4501,9 @@ const runLoopFinalizationAction = (
     return true;
   }
   if (action === "finalize") {
+    // The run's request layer, validated before anything else is read: an
+    // invalid request is a usage error that changes nothing.
+    const request = finalizationRequest(options);
     const workRepository = locateWorkDirectoryRepository(options.repo);
     let removedWorkDirectories: string[] = [];
     const result = finalizeLoop(
@@ -4478,6 +4512,7 @@ const runLoopFinalizationAction = (
       agentId,
       requireCliOption(options.reason, "--reason"),
       {
+        ...request,
         awaitingUser: options.awaitingUser,
         onClosed: () => {
           removedWorkDirectories = removeClosedRunWorkDirectories(() =>
@@ -4501,7 +4536,7 @@ const runLoopFinalizationAction = (
     }
     if (result.outcome === "relinquished") {
       throw new SimpleChangesError(
-        `Relinquished ${runId} with durable state; the shipment is incomplete. Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}`,
+        `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}`,
         EXIT_CODES.unsafe
       );
     }
@@ -4520,7 +4555,7 @@ const runLoopFinalizationAction = (
         removedWorkDirectories,
       },
       options.json,
-      `Completed and released ${runId}. Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderReleaseInstallDelivery(result.receipt.releaseInstall)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
+      `Completed and released ${runId}. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderReleaseInstallDelivery(result.receipt.releaseInstall)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
     );
     return true;
   }

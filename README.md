@@ -354,7 +354,8 @@ simple-changes loop archive-recorded --run-id ID --agent-id ID
 simple-changes loop end --run-id ID --agent-id ID [--reason TEXT]
   [--json] [--repo PATH]
 simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT
-  [--json] [--repo PATH]
+  [--awaiting-user TEXT ...] [--authoring-request JSON|@FILE] [--json]
+  [--repo PATH]
 simple-changes worktree status [--json] [--repo PATH]
 simple-changes worktree observe [--json] [--repo PATH]
 simple-changes worktree request --claim-id ID --run-id ID
@@ -854,6 +855,17 @@ bun run behavior --adapter tooling/simple-changes/adapters/grok-eval.ts
 
 See [tooling/simple-changes/EVAL.md](tooling/simple-changes/EVAL.md) for
 isolation, authentication, model selection, and case-filtering details.
+
+Measure how often runs finish with the read-only run scan. It finds
+repositories under the same roots as `simple-changes status --all`, reads
+only the recorded state under each Git directory's `simple-changes/` folder
+(no Git command, lock, or write), and reports finalized and complete runs,
+repeated finalizations, and blockers by kind:
+
+```sh
+bun tooling/simple-changes/run-scan.ts [--root DIR ...] [--since 2026-08-15] \
+  [--until 2026-10-21] [--json]
+```
 
 This repository is the production, open-source Simple Changes package. The
 portable skill, CLI, schemas, and references are tracked under

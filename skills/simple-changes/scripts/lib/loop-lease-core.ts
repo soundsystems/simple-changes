@@ -19,6 +19,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
+  completeObjectId,
+  LostGitAnswerError,
+  remoteIsConfigured,
+} from "./git-complete.ts";
+import {
   ensureStateDirectory,
   ensureStateDirectoryOf,
 } from "./git-location.ts";
@@ -1318,17 +1323,19 @@ const targetFullRefs = (
     : [`refs/heads/${targetRef}`];
 };
 
+/**
+ * The commit the run's target names now, or null when no candidate ref
+ * resolves. Each candidate is read whole (`completeObjectId`): only Git's
+ * exit code, which a lost answer cannot fake, moves on to the next one, so
+ * an answer lost or cut short is asked again and then refused, never read
+ * as another ref's commit or a shortened ID.
+ */
 export const resolvedCurrentTargetRevision = (
   lease: LoopLease
 ): string | null => {
   for (const ref of targetFullRefs(lease)) {
-    const result = runGit(
-      lease.primaryCheckout,
-      ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-      true
-    );
-    const revision = result.stdout.trim();
-    if (result.exitCode === 0 && revision) {
+    const revision = completeObjectId(lease.primaryCheckout, `${ref}^{commit}`);
+    if (revision) {
       return revision;
     }
   }
@@ -1361,6 +1368,8 @@ const retirementForRegistration = (
       retirement.baselineHeadSha === registered.baselineHeadSha
   );
 
+const ONE_LINE_ANSWER = /^[^\n]*\n$/u;
+
 // Nothing at all may sit at the path: a dangling symlink is not absence.
 const nothingAtPath = (path: string): boolean => {
   try {
@@ -1374,33 +1383,71 @@ const nothingAtPath = (path: string): boolean => {
   }
 };
 
+// The full ref name `targetRef` stands for, "" when Git twice names none,
+// or null when Git fails. A whole name is one line; one cut short, or an
+// empty answer, which may be a name lost on its way, is asked once more,
+// and a name cut short twice is refused.
+const symbolicFullName = (
+  repositoryPath: string,
+  targetRef: string
+): string | null => {
+  let cut = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const resolved = runGit(
+      repositoryPath,
+      ["rev-parse", "--symbolic-full-name", targetRef],
+      true
+    );
+    if (resolved.exitCode !== 0) {
+      return null;
+    }
+    if (ONE_LINE_ANSWER.test(resolved.stdout)) {
+      return resolved.stdout.slice(0, -1);
+    }
+    cut = resolved.stdout !== "";
+  }
+  if (cut) {
+    throw new LostGitAnswerError(
+      `git rev-parse --symbolic-full-name ${targetRef} twice gave a name that is not one whole line, so it was cut short on its way to this process.`
+    );
+  }
+  return "";
+};
+
+// The branch part of a full `refs/heads/` or `refs/remotes/` name, or
+// undefined for any other name.
+const branchOfFullRef = (ref: string): string | null | undefined => {
+  if (ref.startsWith("refs/heads/")) {
+    return ref.slice("refs/heads/".length);
+  }
+  if (ref.startsWith("refs/remotes/")) {
+    const remoteAndBranch = ref.slice("refs/remotes/".length);
+    const separator = remoteAndBranch.indexOf("/");
+    return separator === -1 ? null : remoteAndBranch.slice(separator + 1);
+  }
+};
+
+// An empty name may be one lost twice, so a full `targetRef` is then read
+// as itself. Whether the part before a slash is a remote is answered by
+// Git's exit code, never a listing of remotes that a cut answer could leave
+// it out of.
 const targetBranchForRef = (
   repositoryPath: string,
   targetRef: string
 ): string | null => {
-  const resolved = runGit(
-    repositoryPath,
-    ["rev-parse", "--symbolic-full-name", targetRef],
-    true
-  );
-  const symbolicRef = resolved.exitCode === 0 ? resolved.stdout.trim() : "";
-  if (symbolicRef.startsWith("refs/heads/")) {
-    return symbolicRef.slice("refs/heads/".length);
-  }
-  if (symbolicRef.startsWith("refs/remotes/")) {
-    const remoteAndBranch = symbolicRef.slice("refs/remotes/".length);
-    const separator = remoteAndBranch.indexOf("/");
-    return separator === -1 ? null : remoteAndBranch.slice(separator + 1);
+  const symbolic = symbolicFullName(repositoryPath, targetRef);
+  const named =
+    branchOfFullRef(symbolic ?? "") ??
+    (symbolic === "" ? branchOfFullRef(targetRef) : undefined);
+  if (named !== undefined) {
+    return named;
   }
   const separator = targetRef.indexOf("/");
-  if (separator !== -1) {
-    const remote = targetRef.slice(0, separator);
-    const remotes = runGit(repositoryPath, ["remote"], true)
-      .stdout.split("\n")
-      .filter(Boolean);
-    if (remotes.includes(remote)) {
-      return targetRef.slice(separator + 1) || null;
-    }
+  if (
+    separator > 0 &&
+    remoteIsConfigured(repositoryPath, targetRef.slice(0, separator))
+  ) {
+    return targetRef.slice(separator + 1) || null;
   }
   return targetRef || null;
 };

@@ -3,6 +3,11 @@ import { lstatSync, readlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { targetContainsRevision } from "./cleanup-core.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  completeChangedPaths,
+  completeLine,
+  LostGitAnswerError,
+} from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
 import { readHeldUnits } from "./held-units.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
@@ -687,60 +692,133 @@ export interface ShipmentOutcomeRecord {
   summary: string;
 }
 
+// How the target delta is read: every path whose entry changed, a changed
+// gitlink included even where configuration or .gitmodules says to ignore
+// submodules.
+const TARGET_DIFF_OPTIONS = [
+  "--no-renames",
+  "--no-ext-diff",
+  "--ignore-submodules=none",
+] as const;
+
+/**
+ * Every path that changed between the opening and final target, checked
+ * whole (`completeChangedPaths`): a listing lost or cut short is asked once
+ * more and then refused, so it never hides a path from an outcome.
+ */
 export const targetDiffPaths = (
   repositoryPath: string,
   openingRevision: string,
   finalRevision: string
 ): string[] =>
-  runGit(repositoryPath, [
-    "diff",
-    "--no-renames",
-    "--name-only",
-    "-z",
-    // A changed gitlink is a final-target change even where configuration
-    // or .gitmodules says to ignore submodules.
-    "--ignore-submodules=none",
+  completeChangedPaths(repositoryPath, "diff", TARGET_DIFF_OPTIONS, [
     openingRevision,
     finalRevision,
     "--",
-  ])
-    .stdout.split("\0")
-    .filter(Boolean)
-    .sort((left, right) => left.localeCompare(right));
+  ]).sort((left, right) => left.localeCompare(right));
 
+// One `--name-status -z` status: a letter, with a score for a rename or copy.
+const NAME_STATUS = /^[ACDMRTUX][0-9]{0,3}$/u;
+
+// The whole entries of a NUL-terminated `--name-status -z` listing, or null
+// when one is cut: a status, its path, and for a rename or copy the new path.
+const nameStatusEntries = (
+  output: string
+): { path: string; source: string; status: string }[] | null => {
+  if (output === "") {
+    return [];
+  }
+  if (!output.endsWith("\0")) {
+    return null;
+  }
+  const fields = output.slice(0, -1).split("\0");
+  const entries: { path: string; source: string; status: string }[] = [];
+  for (let index = 0; index < fields.length; ) {
+    const status = fields[index] ?? "";
+    const paired = status.startsWith("R") || status.startsWith("C");
+    const source = fields[index + 1] ?? "";
+    const path = paired ? (fields[index + 2] ?? "") : source;
+    index += paired ? 3 : 2;
+    if (!(NAME_STATUS.test(status) && source && path)) {
+      return null;
+    }
+    entries.push({ path, source, status });
+  }
+  return entries;
+};
+
+// The originals a whole `--name-status -z -M` listing pairs with each added
+// path, or null when the listing is not whole: it must end with a NUL, hold
+// only whole entries, and name exactly the paths the target delta changed
+// (a rename both its paths, a copy its new path), so a listing cut at an
+// entry's end leaves a changed path unnamed and is not whole either.
+const wholeRenameOriginals = (
+  output: string,
+  changed: ReadonlySet<string>
+): Map<string, string> | null => {
+  const entries = nameStatusEntries(output);
+  if (!entries) {
+    return null;
+  }
+  const named = new Set(
+    entries.flatMap(({ path, source, status }) =>
+      status.startsWith("R") ? [source, path] : [path]
+    )
+  );
+  if (
+    !(
+      named.size === changed.size &&
+      [...named].every((path) => changed.has(path))
+    )
+  ) {
+    return null;
+  }
+  return new Map(
+    entries
+      .filter(({ path, source }) => path !== source)
+      .map(({ path, source }) => [path, source])
+  );
+};
+
+/**
+ * The original Git pairs with each added path between the opening and final
+ * target, as a rename or a copy. The listing is checked against the whole
+ * target delta (`delta`, read when not given), asked once more when it does
+ * not name exactly those paths, and then refused, so a lost or cut answer
+ * never drops an original.
+ */
 export const targetRenameOriginals = (
   repositoryPath: string,
   openingRevision: string,
-  finalRevision: string
-): Map<string, string> => {
-  const fields = runGit(repositoryPath, [
-    "diff",
-    "--name-status",
-    "-z",
-    "-M",
-    "--ignore-submodules=none",
+  finalRevision: string,
+  delta: readonly string[] = targetDiffPaths(
+    repositoryPath,
     openingRevision,
-    finalRevision,
-    "--",
-  ]).stdout.split("\0");
-  const originals = new Map<string, string>();
-  for (let index = 0; index < fields.length; ) {
-    const status = fields[index] ?? "";
-    index += 1;
-    if (!status) {
-      continue;
-    }
-    const firstPath = fields[index] ?? "";
-    index += 1;
-    if (status.startsWith("R") || status.startsWith("C")) {
-      const destinationPath = fields[index] ?? "";
-      index += 1;
-      if (firstPath && destinationPath) {
-        originals.set(destinationPath, firstPath);
-      }
+    finalRevision
+  )
+): Map<string, string> => {
+  const changed = new Set(delta);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const originals = wholeRenameOriginals(
+      runGit(repositoryPath, [
+        "diff",
+        "--name-status",
+        "-z",
+        "-M",
+        "--ignore-submodules=none",
+        openingRevision,
+        finalRevision,
+        "--",
+      ]).stdout,
+      changed
+    );
+    if (originals) {
+      return originals;
     }
   }
-  return originals;
+  throw new LostGitAnswerError(
+    `git diff -M ${openingRevision} ${finalRevision} twice listed renames that did not name exactly the changed paths, so its answer was lost or cut short on its way to this process (seen under heavy load).`
+  );
 };
 
 const assertShipmentOutcomeEntry = (
@@ -952,6 +1030,44 @@ const preservedSourceOverrideIssue = (
   );
 };
 
+// A commit's ID followed by its parents' IDs, as `rev-list --parents` lists it.
+const COMMIT_AND_PARENTS = /^[0-9a-f]{40,64}(?: [0-9a-f]{40,64})*$/u;
+
+/**
+ * The paths a single-parent commit changed against its parent, or null when
+ * `revision` is not such a commit or Git cannot read it. Both answers are
+ * read whole, a listing checked against Git's own count (see
+ * `completeChangedPaths`), so a listing cut short never reads as a copy that
+ * changed only some paths; one lost twice is refused.
+ */
+export const singleParentCommitPaths = (
+  repositoryPath: string,
+  revision: string
+): string[] | null => {
+  const parents = completeLine(
+    repositoryPath,
+    ["rev-list", "--parents", "--max-count=1", `${revision}^{commit}`],
+    COMMIT_AND_PARENTS
+  );
+  const [commit, parent, ...others] = parents.line?.split(" ") ?? [];
+  if (commit !== revision || !parent || others.length > 0) {
+    return null;
+  }
+  try {
+    return completeChangedPaths(
+      repositoryPath,
+      "diff-tree",
+      ["-r", "--no-renames", "--ignore-submodules=none"],
+      [parent, revision, "--"]
+    );
+  } catch (error) {
+    if (error instanceof LostGitAnswerError) {
+      throw error;
+    }
+    return null;
+  }
+};
+
 // The copy commit a handoff names, read lazily from the primary's Git.
 const handoffCopy = (
   lease: LoopLease,
@@ -969,38 +1085,8 @@ const handoffCopy = (
             attestation.logicalId ? [attestation.logicalId] : []
         );
   },
-  changedPaths: () => {
-    const parents = runGit(
-      lease.primaryCheckout,
-      ["rev-list", "--parents", "--max-count=1", `${copyRevision}^{commit}`],
-      true
-    );
-    const [commit, parent, ...others] = parents.stdout.trim().split(" ");
-    if (
-      parents.exitCode !== 0 ||
-      commit !== copyRevision ||
-      !parent ||
-      others.length > 0
-    ) {
-      return null;
-    }
-    const diff = runGit(
-      lease.primaryCheckout,
-      [
-        "diff-tree",
-        "-r",
-        "--no-renames",
-        "--name-only",
-        "-z",
-        "--ignore-submodules=none",
-        parent,
-        copyRevision,
-        "--",
-      ],
-      true
-    );
-    return diff.exitCode === 0 ? diff.stdout.split("\0").filter(Boolean) : null;
-  },
+  changedPaths: () =>
+    singleParentCommitPaths(lease.primaryCheckout, copyRevision),
   containedInOpeningTarget: () =>
     targetContainsRevision(
       lease.primaryCheckout,
@@ -1686,16 +1772,29 @@ const writeInstanceRecord = (
   }
 };
 
-export const recordShipmentOutcome = (
-  repositoryPath: string,
-  runIdInput: string,
-  agentIdInput: string,
+/**
+ * A `loop record-outcome` receipt that passed every check that reads only
+ * the receipt and the approval flags: no draft field or placeholder, a valid
+ * shape, and approval flags that restate every override and handoff. With
+ * an override or handoff it also carries the controller's executing
+ * identity, which `loop record-outcome` resolves here before any lock, and
+ * each unit's reviewer instance, which recording compares with it.
+ */
+export interface CheckedShipmentOutcomeInput {
+  controllerIdentity: RuntimeIdentity | null;
+  entries: PreservedSourceEntry[];
+  handoffs: PreservedSourceHandoffReceipt[];
+  overrides: PreservedSourceOverrideReceipt[];
+  receipt: ShipmentOutcomeReceipt;
+  receiptDigest: string;
+  reviewerInstances: ReadonlyMap<string, RuntimeIdentity>;
+}
+
+export const checkShipmentOutcomeInput = (
+  agentId: string,
   receiptInput: unknown,
-  approval?: PreservedSourceApproval,
-  lockWait?: LoopLockWait
-): ShipmentOutcomeRecord => {
-  const runId = requiredRunId(runIdInput);
-  const agentId = requiredText(agentIdInput, "agent ID");
+  approval?: PreservedSourceApproval
+): CheckedShipmentOutcomeInput => {
   if (
     typeof receiptInput === "object" &&
     receiptInput !== null &&
@@ -1724,6 +1823,162 @@ export const recordShipmentOutcome = (
           { ...approval?.controller, logicalId: agentId },
           "loop record-outcome with a preserved-source override or handoff"
         ).identity;
+  return {
+    controllerIdentity,
+    entries,
+    handoffs,
+    overrides,
+    receipt,
+    receiptDigest,
+    reviewerInstances,
+  };
+};
+
+/**
+ * Validates a checked outcome against the active loop, its frozen scope, and
+ * the exact current target, then writes it into the lease. The caller holds
+ * the loop and worktree-coordination locks; `loop record-outcome` and
+ * `loop finalize` both record through here, so both apply the same checks.
+ */
+export const recordCheckedShipmentOutcomeUnderLocks = (
+  repositoryPath: string,
+  runId: string,
+  agentId: string,
+  {
+    controllerIdentity,
+    entries,
+    handoffs,
+    overrides,
+    receipt,
+    receiptDigest,
+    reviewerInstances,
+  }: CheckedShipmentOutcomeInput
+): ShipmentOutcomeRecord & { lease: LoopLease } => {
+  const inventory = captureInventory(repositoryPath);
+  const lease = requireLease(inventory);
+  assertControllerActive(lease);
+  if (
+    lease.runId !== runId ||
+    receipt.runId !== runId ||
+    lease.ownerAgentId !== agentId
+  ) {
+    throw new SimpleChangesError(
+      `Only ${lease.ownerAgentId} may reconcile the exact outcome for ${lease.runId}.`,
+      EXIT_CODES.unsafe
+    );
+  }
+  const finalTargetRevision = currentTargetRevision(lease);
+  if (receipt.targetRevision !== finalTargetRevision) {
+    throw new SimpleChangesError(
+      `Shipment outcome must bind current target ${finalTargetRevision}.`,
+      EXIT_CODES.unsafe
+    );
+  }
+  const targetDelta = targetDiffPaths(
+    lease.primaryCheckout,
+    lease.targetRevision,
+    receipt.targetRevision
+  );
+  const targetDeltaPaths = new Set(targetDelta);
+  const renameOriginals = targetRenameOriginals(
+    lease.primaryCheckout,
+    lease.targetRevision,
+    receipt.targetRevision,
+    targetDelta
+  );
+  const recordedAt = new Date().toISOString();
+  const holds = readHeldUnits(lease);
+  // The recorded digest also binds every held unit, so a runtime that does
+  // not know held units refuses this outcome, and a hold added, removed, or
+  // changed later no longer matches it.
+  const outcomeDigest = boundOutcomeDigest(
+    receiptDigest,
+    holds.map((hold) => hold.holdDigest)
+  );
+  const recording = instanceRecording(lease, {
+    agentId,
+    controllerIdentity,
+    entries,
+    outcomeDigest,
+    reviewers: reviewerInstances,
+  });
+  const { accountedPaths, scopedPaths } = validateShipmentOutcomeUnits(
+    lease,
+    inventory,
+    receipt,
+    targetDeltaPaths,
+    renameOriginals,
+    { handoffs, instances: recording.instances, overrides },
+    recordedAt,
+    holds
+  );
+  validateAdditionalShipmentPaths(
+    lease,
+    receipt,
+    accountedPaths,
+    scopedPaths,
+    targetDeltaPaths
+  );
+  assertCompleteTargetDelta(lease, receipt, accountedPaths);
+  writeInstanceRecord(lease, recording, recordedAt);
+  // A null record removes a sidecar left by an earlier outcome.
+  writeReceiptSidecar(
+    lease,
+    PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
+    overrides.length === 0
+      ? null
+      : {
+          overrides,
+          receiptDigest: outcomeDigest,
+          runId: lease.runId,
+          schemaVersion: 1,
+        }
+  );
+  writeReceiptSidecar(
+    lease,
+    PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+    handoffs.length === 0
+      ? null
+      : {
+          handoffs,
+          receiptDigest: outcomeDigest,
+          runId: lease.runId,
+          schemaVersion: 1,
+        }
+  );
+  const written = writeLease({
+    ...withMutationEvidence(lease, recordedAt),
+    ownerProcess: ownerProcessEvidence(recordedAt),
+    shipmentOutcome: {
+      receipt,
+      receiptDigest: outcomeDigest,
+      recordedAt,
+    },
+    updatedAt: recordedAt,
+  });
+  return {
+    lease: written,
+    receiptDigest: outcomeDigest,
+    recordedAt,
+    summary: `Reviewed shipment outcome: ${receipt.units.length} scoped work item(s) and ${receipt.additionalPaths.length} additional final-target path(s) accounted at ${receipt.targetRevision}.${
+      holds.length > 0
+        ? ` ${holds.length} held unit(s) stay preserved and are not reported as delivered: ${holds.map((hold) => hold.unit.id).join(", ")}.`
+        : ""
+    }`,
+  };
+};
+
+export const recordShipmentOutcome = (
+  repositoryPath: string,
+  runIdInput: string,
+  agentIdInput: string,
+  receiptInput: unknown,
+  approval?: PreservedSourceApproval,
+  lockWait?: LoopLockWait
+): ShipmentOutcomeRecord => {
+  const runId = requiredRunId(runIdInput);
+  const agentId = requiredText(agentIdInput, "agent ID");
+  const checked = checkShipmentOutcomeInput(agentId, receiptInput, approval);
   const opening = locateRepository(repositoryPath);
   // The coordination lock keeps the claim a preserved-source override binds
   // from changing between validation and the lease write.
@@ -1735,117 +1990,14 @@ export const recordShipmentOutcome = (
         opening.repository.commonGitDirectory,
         "record shipment outcome",
         () => {
-          const inventory = captureInventory(repositoryPath);
-          const lease = requireLease(inventory);
-          assertControllerActive(lease);
-          if (
-            lease.runId !== runId ||
-            receipt.runId !== runId ||
-            lease.ownerAgentId !== agentId
-          ) {
-            throw new SimpleChangesError(
-              `Only ${lease.ownerAgentId} may reconcile the exact outcome for ${lease.runId}.`,
-              EXIT_CODES.unsafe
+          const { lease: _lease, ...record } =
+            recordCheckedShipmentOutcomeUnderLocks(
+              repositoryPath,
+              runId,
+              agentId,
+              checked
             );
-          }
-          const finalTargetRevision = currentTargetRevision(lease);
-          if (receipt.targetRevision !== finalTargetRevision) {
-            throw new SimpleChangesError(
-              `Shipment outcome must bind current target ${finalTargetRevision}.`,
-              EXIT_CODES.unsafe
-            );
-          }
-          const targetDeltaPaths = new Set(
-            targetDiffPaths(
-              lease.primaryCheckout,
-              lease.targetRevision,
-              receipt.targetRevision
-            )
-          );
-          const renameOriginals = targetRenameOriginals(
-            lease.primaryCheckout,
-            lease.targetRevision,
-            receipt.targetRevision
-          );
-          const recordedAt = new Date().toISOString();
-          const holds = readHeldUnits(lease);
-          // The recorded digest also binds every held unit, so a runtime
-          // that does not know held units refuses this outcome, and a hold
-          // added, removed, or changed later no longer matches it.
-          const outcomeDigest = boundOutcomeDigest(
-            receiptDigest,
-            holds.map((hold) => hold.holdDigest)
-          );
-          const recording = instanceRecording(lease, {
-            agentId,
-            controllerIdentity,
-            entries,
-            outcomeDigest,
-            reviewers: reviewerInstances,
-          });
-          const { accountedPaths, scopedPaths } = validateShipmentOutcomeUnits(
-            lease,
-            inventory,
-            receipt,
-            targetDeltaPaths,
-            renameOriginals,
-            { handoffs, instances: recording.instances, overrides },
-            recordedAt,
-            holds
-          );
-          validateAdditionalShipmentPaths(
-            lease,
-            receipt,
-            accountedPaths,
-            scopedPaths,
-            targetDeltaPaths
-          );
-          assertCompleteTargetDelta(lease, receipt, accountedPaths);
-          writeInstanceRecord(lease, recording, recordedAt);
-          // A null record removes a sidecar left by an earlier outcome.
-          writeReceiptSidecar(
-            lease,
-            PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
-            overrides.length === 0
-              ? null
-              : {
-                  overrides,
-                  receiptDigest: outcomeDigest,
-                  runId: lease.runId,
-                  schemaVersion: 1,
-                }
-          );
-          writeReceiptSidecar(
-            lease,
-            PRESERVED_SOURCE_HANDOFF_DIRECTORY,
-            handoffs.length === 0
-              ? null
-              : {
-                  handoffs,
-                  receiptDigest: outcomeDigest,
-                  runId: lease.runId,
-                  schemaVersion: 1,
-                }
-          );
-          writeLease({
-            ...withMutationEvidence(lease, recordedAt),
-            ownerProcess: ownerProcessEvidence(recordedAt),
-            shipmentOutcome: {
-              receipt,
-              receiptDigest: outcomeDigest,
-              recordedAt,
-            },
-            updatedAt: recordedAt,
-          });
-          return {
-            receiptDigest: outcomeDigest,
-            recordedAt,
-            summary: `Reviewed shipment outcome: ${receipt.units.length} scoped work item(s) and ${receipt.additionalPaths.length} additional final-target path(s) accounted at ${receipt.targetRevision}.${
-              holds.length > 0
-                ? ` ${holds.length} held unit(s) stay preserved and are not reported as delivered: ${holds.map((hold) => hold.unit.id).join(", ")}.`
-                : ""
-            }`,
-          };
+          return record;
         }
       ),
     lockWait

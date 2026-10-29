@@ -69,13 +69,15 @@ export const parseReleaseHistory = (
     throw SimpleChangesError.withCause(
       `${basename(source)} is not valid JSON`,
       EXIT_CODES.validation,
-      error
+      error,
+      { guard: "release-history-invalid" }
     );
   }
   if (!Array.isArray(value) || value.length === 0) {
     throw new SimpleChangesError(
       `${basename(source)} must be a nonempty array of releases`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "release-history-invalid" }
     );
   }
   const records: ReleaseRecord[] = [];
@@ -93,20 +95,23 @@ export const parseReleaseHistory = (
     ) {
       throw new SimpleChangesError(
         `${basename(source)} entry ${records.length + 1} must be exactly { date, guidance, version }`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "release-history-invalid" }
       );
     }
     const previous = records.at(-1);
     if (previous && (entry.guidance as number) > previous.guidance) {
       throw new SimpleChangesError(
         `${basename(source)} gives ${entry.version} a newer guidance version than ${previous.version}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "release-history-invalid" }
       );
     }
     if (records.some((record) => record.version === entry.version)) {
       throw new SimpleChangesError(
         `${basename(source)} lists ${entry.version} twice`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "release-history-invalid" }
       );
     }
     records.push({

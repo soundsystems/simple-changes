@@ -60,6 +60,7 @@ import {
   withLoopStateLockBounded,
 } from "./loop-lease-core.ts";
 import { gitExecutable, runGit, runGitWithInput } from "./process.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import type {
   LoopControllerSession,
   LoopLease,
@@ -1617,7 +1618,8 @@ const assertReplaceable = (previous: LedgerFile, next: ReviewLedger): void => {
   if (state.state === "malformed") {
     throw new SimpleChangesError(
       `Refusing to replace the malformed review ledger at ${state.path} (${state.reason}): ${state.errors.join("; ")}. Repair or remove it; it is never repaired silently.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-malformed" }
     );
   }
   if (!holdsExtensions(state.ledger)) {
@@ -1626,7 +1628,8 @@ const assertReplaceable = (previous: LedgerFile, next: ReviewLedger): void => {
   if (previous.text !== serializeLedger(state.ledger)) {
     throw new SimpleChangesError(
       `The review ledger at ${state.path} holds extensions but is not exactly the text Simple Changes writes (its spacing differs), so rewriting it could change them. Nothing was written. Restore the file exactly as a Simple Changes runtime wrote it.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-extensions-unsafe" }
     );
   }
   const kept = extensionsByRecord(next);
@@ -1636,7 +1639,8 @@ const assertReplaceable = (previous: LedgerFile, next: ReviewLedger): void => {
   if (lost.length > 0) {
     throw new SimpleChangesError(
       `Refusing to write a review ledger that drops or changes ${lost.join(", ")}; a write keeps every extensions object exactly as it was read. Nothing was written.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-extensions-unsafe" }
     );
   }
 };
@@ -1670,7 +1674,8 @@ export const heldLoopLock = (
   if (!(owner?.pid === process.pid && owner.hostname === hostname())) {
     throw new SimpleChangesError(
       `The review ledger is written only while this process holds the loop lock at ${loopLockPath(commonGitDirectory)}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ledger-lock-not-held" }
     );
   }
   return { commonGitDirectory, operation };
@@ -1692,7 +1697,8 @@ const writeLedger = (
   if (validation.reason) {
     throw new SimpleChangesError(
       `Refusing to write an invalid review ledger (${validation.reason}): ${validation.errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-invalid-write" }
     );
   }
   assertReplaceable(previous, ledger);
@@ -1711,7 +1717,8 @@ const writeLedger = (
     throw SimpleChangesError.withCause(
       `Could not write the review ledger at ${path}; the previous ledger is unchanged.`,
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "ledger-write-failed" }
     );
   }
 };
@@ -1733,7 +1740,8 @@ const assertOutsideLoopExec = (commonGitDirectory: string): void => {
   if (lockOwner(commonGitDirectory)?.operation === "loop exec") {
     throw new SimpleChangesError(
       "The review ledger cannot be written while loop exec holds the loop lock. Run this command after loop exec returns; it takes the loop lock itself and is never nested inside an exec.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ledger-inside-loop-exec" }
     );
   }
 };
@@ -1774,7 +1782,8 @@ const withLedgerTransaction = <T>(
       if (current.state === "malformed") {
         throw new SimpleChangesError(
           `The review ledger at ${current.path} is malformed (${current.reason}): ${current.errors.join("; ")}. Repair or remove it; it is never repaired silently.`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "ledger-malformed" }
         );
       }
       const before = JSON.stringify(current.ledger);
@@ -2078,7 +2087,8 @@ const createResolver = (ledger: ReviewLedger): LedgerResolver => {
   const cycle = (commit: string): SimpleChangesError =>
     new SimpleChangesError(
       `ledger-cycle: replay records loop through ${commit}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-cycle" }
     );
   const resolveNode = (start: string): ResolvedNode => {
     const known = memo.get(start);
@@ -2991,7 +3001,8 @@ const resolveCommit = (cwd: string, value: string, option: string): string => {
   if (result.exitCode !== 0 || !isCommitSha(sha)) {
     throw new SimpleChangesError(
       `${option} ${value} is not a commit object in this repository.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "commit-not-found" }
     );
   }
   return sha;
@@ -3374,7 +3385,8 @@ const executingSession = (
   if (resolution.status === "mismatch") {
     throw new SimpleChangesError(
       mismatchedSessionMessage(requested ?? "", resolution.present),
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "session-mismatch" }
     );
   }
   return resolution.session;
@@ -3413,7 +3425,8 @@ export const executingIdentity = (
   if (input.session !== undefined && input.session.trim() !== sessionId) {
     throw new SimpleChangesError(
       `--session ${input.session} disagrees with the executing session (${sessionId ?? "none reported"}); the session is read from the executing process only.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "session-mismatch" }
     );
   }
   const logical = (input.logicalId ?? environment.AGENT_ID)?.trim() || null;
@@ -3531,7 +3544,8 @@ const controllerReplayWorktree = (
   ) {
     throw new SimpleChangesError(
       "--worktree is accepted only from the active loop's own controller, refreshing delegated work it holds the loop for.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-not-controller" }
     );
   }
   const path = canonicalPath(worktreePath);
@@ -3539,7 +3553,8 @@ const controllerReplayWorktree = (
   if (!registration || registration.role === "controller") {
     throw new SimpleChangesError(
       `${path} is not a delegated worktree registered in run ${lease.runId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-unregistered" }
     );
   }
   const claims = coordination.claims.filter((claim) => claim.path === path);
@@ -3547,7 +3562,8 @@ const controllerReplayWorktree = (
   if (live) {
     throw new SimpleChangesError(
       `${path} is still claimed by ${live.owner.agentId}; refresh and attest it only after that claim is released or handed off.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-still-claimed" }
     );
   }
   const handedBack = claims.some(
@@ -3562,14 +3578,16 @@ const controllerReplayWorktree = (
   if (!(handedBack || registration.role === "author")) {
     throw new SimpleChangesError(
       `${path} has no released or handed-off claim; a controller replay needs one.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-unregistered" }
     );
   }
   const tip = worktreeTip(inventory, path, registration.branch);
   if (!tip) {
     throw new SimpleChangesError(
       `${path} has no branch or commit to check the replay against.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-unregistered" }
     );
   }
   return { basis: "controller-replay", path, tip };
@@ -3641,13 +3659,15 @@ const authorWorktrees = (
         claimTakeoverState(inventory, held),
         session
       )}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-session-mismatch" }
     );
   }
   if (eligible.length === 0) {
     throw new SimpleChangesError(
       `Agent ${logicalId} holds no live worktree claim and is not the registered agent of a prepared worktree, so it cannot attest commits. Claim the worktree it works in, or use the agent id prepare-agent registered.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-agent-unclaimed" }
     );
   }
   return eligible;
@@ -3668,7 +3688,8 @@ const isAncestor = (
   }
   throw new SimpleChangesError(
     `Could not compare ${ancestor} with ${descendant}: ${result.stderr.trim()}`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-command-failed" }
   );
 };
 
@@ -3711,7 +3732,8 @@ const eligibleWorktreeFor = (
   if (contained) {
     throw new SimpleChangesError(
       `${commit} is already contained in the pinned baseline target ${contained}; only new commits can be attested.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-commit-in-baseline" }
     );
   }
   const owner = candidates.find((candidate) =>
@@ -3720,7 +3742,8 @@ const eligibleWorktreeFor = (
   if (!owner) {
     throw new SimpleChangesError(
       `${commit} is not reachable from any worktree this agent may attest for (${candidates.map((candidate) => candidate.path).join(", ")}).`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-commit-unreachable" }
     );
   }
   return owner;
@@ -3972,7 +3995,8 @@ const replaySources = (
     if (source === destination || replayReaches(ledger, source, destination)) {
       throw new SimpleChangesError(
         `replay-cycle: ${destination} is already reachable from ${source} through recorded replays (a commit cannot replay itself); link two commits in one direction only.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "replay-cycle" }
       );
     }
   }
@@ -4018,7 +4042,8 @@ const completionTargets = (
   if (anchor === null) {
     throw new SimpleChangesError(
       "identity-completion-unanchored: --complete-identity needs the executing session and harness, read from the executing process, and an agent id; this session reports none to bind the completion to.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "identity-completion-unanchored" }
     );
   }
   const own = ownValue(ledger.attestations, commit) ?? [];
@@ -4026,7 +4051,8 @@ const completionTargets = (
   if (conflicting.length > 0) {
     throw new SimpleChangesError(
       `identity-completion-conflict: ${commit} has attestations from this session and agent id that disagree on instance or model (${conflicting.map((entry) => `${entry.instance ?? "no instance"}, ${entry.agent ?? "no model"}`).join("; ")}), so more than one executor used them and the incomplete record cannot be shown to be yours. Ask the owner; nothing was recorded.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "identity-completion-conflict" }
     );
   }
   const targets = own
@@ -4035,7 +4061,8 @@ const completionTargets = (
   if (targets.length === 0) {
     throw new SimpleChangesError(
       `identity-completion-unmatched: ${commit} has no attestation from this session, harness and agent id that lacks the instance or model reported now. Attest normally; nothing was recorded.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "identity-completion-unmatched" }
     );
   }
   return targets;
@@ -4087,7 +4114,8 @@ const assertKeepsSources = (
   if (dropped.length > 0) {
     throw new SimpleChangesError(
       `replay-correction-drops-source: ${destination} already replays ${dropped.join(", ")}; a corrected mapping may add sources but never drop one, because dropping it would remove its authors from every later replay. Name every earlier source again.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "replay-correction-drops-source" }
     );
   }
 };
@@ -4335,7 +4363,8 @@ const receiptIdentityValue = (
   if (!valid) {
     throw new SimpleChangesError(
       `${path}.${key} is not valid.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "copy-authors-invalid" }
     );
   }
   return value as string;
@@ -4350,7 +4379,8 @@ const parseCopyAuthor = (
   if (!isRecord(entry)) {
     throw new SimpleChangesError(
       `${path} must be an object.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "copy-authors-invalid" }
     );
   }
   const unknown = Object.keys(entry).filter(
@@ -4362,7 +4392,8 @@ const parseCopyAuthor = (
   ) {
     throw new SimpleChangesError(
       `${path} must hold source (direct or delegated) and only instance, session, harness and agent.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "copy-authors-invalid" }
     );
   }
   const reported = Object.fromEntries(
@@ -4376,7 +4407,8 @@ const parseCopyAuthor = (
     if (Object.hasOwn(entry, key) && reported[key] !== executing[key]) {
       throw new SimpleChangesError(
         `${path}.${key} disagrees with the executing session; a direct copy author is the executing session itself.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "session-mismatch" }
       );
     }
   }
@@ -4400,7 +4432,8 @@ const parseCopyAuthors = (
   ) {
     throw new SimpleChangesError(
       'The record-authors receipt must be { "copyAuthors": [...] }; it may add copy authors only.',
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "copy-authors-invalid" }
     );
   }
   return receipt.copyAuthors.map((entry, index) =>
@@ -4436,7 +4469,8 @@ const rangeCommits = (cwd: string, base: string, head: string): string[] => {
   if (!isAncestor(cwd, base, head)) {
     throw new SimpleChangesError(
       `--base ${base} is not an ancestor of --head ${head}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "range-base-not-ancestor" }
     );
   }
   const commits = runGit(cwd, [
@@ -4450,7 +4484,8 @@ const rangeCommits = (cwd: string, base: string, head: string): string[] => {
   if (commits.length > MAX_RANGE_COMMITS) {
     throw new SimpleChangesError(
       `The range holds ${commits.length} commits, more than ${MAX_RANGE_COMMITS}; check --base.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "range-too-long" }
     );
   }
   return commits;
@@ -4597,7 +4632,8 @@ const parseAttemptReceipt = (receipt: unknown): AttemptPayload => {
   if (!checker.object(receipt, "receipt")) {
     throw new SimpleChangesError(
       "The record-review receipt must be a JSON object.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "review-receipt-invalid" }
     );
   }
   checker.keys(
@@ -4633,7 +4669,8 @@ const parseAttemptReceipt = (receipt: unknown): AttemptPayload => {
   if (checker.errors.length > 0) {
     throw new SimpleChangesError(
       `Invalid record-review receipt: ${checker.errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "review-receipt-invalid" }
     );
   }
   const verified = receipt.verified as Record<string, unknown>;
@@ -4789,7 +4826,8 @@ export const recordReviewAttempt = (
         ) {
           throw new SimpleChangesError(
             `Attempt ${attemptId} is already recorded with a different payload; use a new attempt id for a new review.`,
-            EXIT_CODES.validation
+            EXIT_CODES.validation,
+            { guard: "attempt-conflict" }
           );
         }
         const proposalRecord = ownValue(ledger.proposals, prior.proposalId);
@@ -4817,7 +4855,8 @@ export const recordReviewAttempt = (
       if (!(proposal && ownValue(proposal.heads, head))) {
         throw new SimpleChangesError(
           `authors-not-recorded: run proposal record-authors for ${proposalId} at ${head} before recording a review of it.`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "authors-not-recorded" }
         );
       }
       const decision = evaluateReviewAcceptance({
@@ -4913,7 +4952,8 @@ const parseCapDecisionReceipt = (receipt: unknown): CapDecisionPayload => {
   if (!checker.object(receipt, "receipt")) {
     throw new SimpleChangesError(
       "The record-decision receipt must be a JSON object.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "decision-receipt-invalid" }
     );
   }
   checker.keys(receipt, CAP_DECISION_RECEIPT_KEYS, "receipt");
@@ -4930,7 +4970,8 @@ const parseCapDecisionReceipt = (receipt: unknown): CapDecisionPayload => {
   if (checker.errors.length > 0) {
     throw new SimpleChangesError(
       `Invalid record-decision receipt: ${checker.errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "decision-receipt-invalid" }
     );
   }
   const decider = receipt.decider as Record<string, unknown>;
@@ -4962,8 +5003,10 @@ const capDecisionKey = (
     IDENTITY_KEYS.map((key) => record.decider[key]),
   ]);
 
-const refuseDecision = (code: string, message: string): never => {
-  throw new SimpleChangesError(`${code}: ${message}`, EXIT_CODES.validation);
+const refuseDecision = (code: RefusalGuardId, message: string): never => {
+  throw new SimpleChangesError(`${code}: ${message}`, EXIT_CODES.validation, {
+    guard: code,
+  });
 };
 
 /**
@@ -5532,7 +5575,8 @@ const parseWaiverReceipt = (
   if (checker.errors.length > 0 || !isRecord(receipt)) {
     throw new SimpleChangesError(
       `Invalid waive-coverage receipt: ${checker.errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "waiver-receipt-invalid" }
     );
   }
   const gaps = receipt.gaps as Record<string, CommitGaps>;
@@ -5579,7 +5623,8 @@ const assertWaiverNamesOutstanding = (
       stray.length > 0
         ? `The waiver names items that are not outstanding on this head: ${stray.join(", ")}. Name exactly the outstanding unattributed commits and gaps.`
         : "The waiver names nothing; list the outstanding unattributed commits and gaps it covers.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "waiver-receipt-invalid" }
     );
   }
 };
@@ -5615,14 +5660,16 @@ export const waiveProposalCoverage = (
       if (!record) {
         throw new SimpleChangesError(
           `authors-not-recorded: run proposal record-authors for ${proposalId} at ${head} first.`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "authors-not-recorded" }
         );
       }
       const coverage = headCoverage(ledger, record.commits);
       if (input.authorsDigest !== coverage.authorsDigest) {
         throw new SimpleChangesError(
           `--authors-digest is not the head's current digest (${coverage.authorsDigest}); the coverage changed, so review the outstanding items again.`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "authors-digest-stale" }
         );
       }
       assertWaiverNamesOutstanding(named, coverage);

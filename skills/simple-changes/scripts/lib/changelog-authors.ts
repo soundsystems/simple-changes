@@ -48,7 +48,8 @@ export const readChangelogAuthors = (
   if (record.runId !== lease.runId) {
     throw new SimpleChangesError(
       `The changelog author record for ${lease.runId} names run ${record.runId}. Restore the record this run wrote; do not copy another run's.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "changelog-author-record-foreign" }
     );
   }
   return record.authors;
@@ -70,7 +71,8 @@ export const assertNotChangelogAuthorCheckout = (
   if (binding) {
     throw new SimpleChangesError(
       `${checkout} is the checkout of changelog author ${binding.agentId} for unit ${binding.unitId}, which may change only ${binding.releaseSurfaces.join(", ")}, so it cannot become the controller's checkout. Resume or take over ${lease.runId} from the controller's own checkout instead.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "changelog-author-scope" }
     );
   }
 };

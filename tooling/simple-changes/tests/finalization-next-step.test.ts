@@ -7,6 +7,11 @@ import {
   finalizationBlockerKind,
   finalizationNextStep,
   type NextStepContext,
+  REMOTE_ATTEMPT_MARKERS,
+  type RemoteAttemptBlockerKind,
+  type RemoteAttemptFailureKind,
+  remoteAttemptBlockerKind,
+  remoteAttemptSentence,
 } from "../../../skills/simple-changes/scripts/lib/finalization-next-step.ts";
 import {
   captureInventory,
@@ -108,7 +113,7 @@ const BLOCKERS: Record<
     "Emergency Shipping remains incomplete: record the deployment.",
   "held-target-moved": `Every scoped unit of ${RUN} is held, so it delivered nothing, but the target moved from a to b.`,
   "independence-unproven":
-    "Manually approved preserved source /work/author is not shown to be independently reviewed: reviewer independent-reviewer is the controller's own instance",
+    'Manually approved preserved source "/work/author" is not shown to be independently reviewed: reviewer independent-reviewer is the controller\'s own instance',
   "legacy-remote-inventory":
     "Cannot end a legacy GitLab loop without its opening remote inventory; only approved post-cleanup recovery may close it.",
   "manifest-violations":
@@ -117,7 +122,7 @@ const BLOCKERS: Record<
     "Record the exact reviewed shipment outcome before completion; every scoped unit and final target delta must be accounted for.",
   "outcome-stale": `Shipment outcome targets ${REVISION}, but the current target is b. Reconcile the exact final target again.`,
   "preserved-source-changed":
-    "Manually approved preserved source /work/author changed after recording: the claim changed",
+    'Manually approved preserved source "/work/author" changed after recording: the claim changed',
   "primary-dirty":
     "Clean primary checkout /work/repo before ending the loop; preserve uncertain changes instead of discarding them.",
   "primary-off-target":
@@ -177,11 +182,108 @@ describe("finalization blocker kinds", () => {
         `independence-unproven: the shipment outcome of ${RUN} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it, so the reviewers of its preserved-source overrides and handoffs cannot be shown to be other agent instances than the controller that recorded it and the authors.`
       )
     ).toBe("independence-unproven");
+    // Runtimes before 0.34.0 name the path unquoted.
     expect(
       finalizationBlockerKind(
         "Manually approved preserved source /work/author tree changed after recording: the claim changed"
       )
     ).toBe("preserved-source-changed");
+  });
+
+  // A source path is printed as Git and the filesystem give it, so it may
+  // hold a line terminator, which a plain `.` does not match.
+  test.each([
+    ["U+2028", "\u2028"],
+    ["U+2029", "\u2029"],
+    ["a line feed", "\n"],
+    ["a carriage return", "\r"],
+  ])("a source path holding %s keeps its kind", (_case, separator) => {
+    const source = JSON.stringify(`/work/author${separator}checkout`);
+    expect(
+      finalizationBlockerKind(
+        `Manually approved preserved source ${source} is not shown to be independently reviewed: reviewer independent-reviewer is the controller's own instance`
+      )
+    ).toBe("independence-unproven");
+    expect(
+      finalizationBlockerKind(
+        `Manually approved preserved source ${source} changed after recording: the claim changed`
+      )
+    ).toBe("preserved-source-changed");
+  });
+
+  // A source path may itself hold the text that tells the two kinds apart,
+  // and quotes and backslashes; finalization quotes it, so only the text
+  // after the quoted path decides the kind.
+  test.each([
+    [
+      "the independence text",
+      "/work/author is not shown to be independently reviewed: checkout",
+    ],
+    [
+      "the independence text after U+2028",
+      "/work/author\u2028 is not shown to be independently reviewed: checkout",
+    ],
+    [
+      "quotes and backslashes",
+      '/work/au"thor\\" is not shown to be independently reviewed: \\',
+    ],
+  ])("a source path holding %s keeps its kind", (_case, path) => {
+    const source = JSON.stringify(path);
+    expect(
+      finalizationBlockerKind(
+        `Manually approved preserved source ${source} changed after recording: the claim changed`
+      )
+    ).toBe("preserved-source-changed");
+    expect(
+      finalizationBlockerKind(
+        `Manually approved preserved source ${source} is not shown to be independently reviewed: reviewer independent-reviewer is the controller's own instance`
+      )
+    ).toBe("independence-unproven");
+  });
+
+  test("every pattern's `.` matches a line terminator", () => {
+    for (const [, pattern] of FINALIZATION_BLOCKER_PATTERNS) {
+      expect(pattern.dotAll).toBe(true);
+    }
+  });
+
+  // Finalize appends why it could not refresh right after the whole gate
+  // line, and the detail can hold any text GitLab, Git, or a path gives:
+  // every marker, a gate line, quotes, and line terminators. Only the marker
+  // right after the gate line decides the kind, which is also the guard
+  // `loop reconcile-remote-branches --fetch` refuses under.
+  const detail = `branch "topic\u2028x\ny" ${Object.values(
+    REMOTE_ATTEMPT_MARKERS
+  ).join(":\r\n ")}: ${BLOCKERS["remote-reconciliation-missing"]}`;
+  test.each([
+    ["provider-unavailable", "remote-reconciliation-unreadable"],
+    ["incomplete-listing", "remote-reconciliation-unreadable"],
+    ["target-mismatch", "remote-reconciliation-target-moved"],
+    ["carry-forward-incomplete", "remote-reconciliation-decisions"],
+    ["build-refused", "remote-reconciliation-refused"],
+    ["record-refused", "remote-reconciliation-refused"],
+    ["stale-snapshot", "remote-reconciliation-refused"],
+  ] satisfies [RemoteAttemptFailureKind, RemoteAttemptBlockerKind][])(
+    "a refresh that failed as %s keeps its kind whatever its detail holds",
+    (failure, kind) => {
+      expect(remoteAttemptBlockerKind(failure)).toBe(kind);
+      for (const gate of [
+        BLOCKERS["remote-reconciliation-missing"],
+        BLOCKERS["remote-reconciliation-stale"],
+      ]) {
+        const line = `${gate} ${remoteAttemptSentence(failure, detail)}`;
+        expect(finalizationBlockerKind(line)).toBe(kind);
+        expect(finalizationNextStep(lease, [line], context())?.kind).toBe(kind);
+      }
+    }
+  );
+
+  test("a marker that does not follow a whole gate line names no failed refresh", () => {
+    expect(
+      finalizationBlockerKind(
+        `Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt ${REMOTE_ATTEMPT_MARKERS.unreadable}: 401.`
+      )
+    ).toBe("remote-reconciliation-stale");
   });
 });
 

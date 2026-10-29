@@ -135,7 +135,8 @@ const finalTreeEntry = (
     if (result.exitCode !== 0) {
       throw new SimpleChangesError(
         `Cannot read ${path} at ${targetRevision}: ${result.stderr.trim() || `git ls-tree exited ${result.exitCode}`}. Restore the missing objects (fetch or repair the repository), then draft again.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "target-tree-unreadable" }
       );
     }
     if (result.stdout === "") {
@@ -159,7 +160,8 @@ const finalTreeEntry = (
       }
       throw new SimpleChangesError(
         `Cannot read ${path} at ${targetRevision}: unexpected git ls-tree output.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "target-tree-unreadable" }
       );
     }
   }
@@ -309,7 +311,8 @@ export const shipmentOutcomeEvidence = (
   if (!targetRevision) {
     throw new SimpleChangesError(
       `Cannot resolve current target ${lease.targetRef}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "target-unresolved" }
     );
   }
   const opening = lease.targetRevision;
@@ -411,7 +414,8 @@ const buildDraft = (
   if (!lease || lease.runId !== runId) {
     throw new SimpleChangesError(
       `Active loop does not match ${runId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "run-mismatch" }
     );
   }
   const evidence = shipmentOutcomeEvidence(lease, options);

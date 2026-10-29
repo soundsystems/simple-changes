@@ -78,7 +78,9 @@ export class RemoteInventoryFetchError extends SimpleChangesError {
   readonly kind: RemoteInventoryFetchFailureKind;
 
   constructor(kind: RemoteInventoryFetchFailureKind, message: string) {
-    super(redactSecrets(message), EXIT_CODES.inventory);
+    super(redactSecrets(message), EXIT_CODES.inventory, {
+      guard: "gitlab-inventory-failed",
+    });
     this.name = "RemoteInventoryFetchError";
     this.kind = kind;
   }

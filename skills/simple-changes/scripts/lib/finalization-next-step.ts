@@ -51,87 +51,90 @@ export const REMOTE_ATTEMPT_MARKERS = {
   unreadable: "Finalize could not read a complete listing from GitLab",
 } as const;
 
-// Either gate line: no receipt, or a stale or mismatched one.
+// Either whole gate line: no receipt, or a stale or mismatched one. Finalize
+// appends its sentence right after the line, so the marker that follows it
+// names the kind, never a marker in the sentence's own detail.
 const REMOTE_GATE_LINES =
-  "Cannot end (?:a GitLab integration loop before recording a complete remote-branch reconciliation receipt|the loop with a stale or mismatched remote-branch reconciliation receipt)";
+  "Cannot end (?:a GitLab integration loop before recording a complete remote-branch reconciliation receipt\\.|the loop with a stale or mismatched remote-branch reconciliation receipt; refresh every GitLab branch and record the final accounted inventory again\\.)";
 
 /**
  * Each kind with the start of the blocker line finalization writes for it.
- * Order matters only where two could match; the first match wins.
+ * Order matters only where two could match; the first match wins. A line
+ * can name a path or branch that holds a line terminator, U+2028 or U+2029
+ * among them, so every pattern is dotAll (`s`): its `.` matches those too.
  */
 export const FINALIZATION_BLOCKER_PATTERNS: ReadonlyArray<
   readonly [FinalizationBlockerKind, RegExp]
 > = [
-  ["awaiting-user", /^Paused for the user's answer/u],
-  ["scope-missing", /^Record the comprehensive shipment scope/u],
-  ["manifest-violations", /^manifest violations:/u],
-  ["outcome-missing", /^Record the exact reviewed shipment outcome/u],
+  ["awaiting-user", /^Paused for the user's answer/su],
+  ["scope-missing", /^Record the comprehensive shipment scope/su],
+  ["manifest-violations", /^manifest violations:/su],
+  ["outcome-missing", /^Record the exact reviewed shipment outcome/su],
   [
     "outcome-stale",
-    /^Shipment outcome (?:targets|entry changed after review|reports held unit|omits scoped unit)/u,
+    /^Shipment outcome (?:targets|entry changed after review|reports held unit|omits scoped unit)/su,
   ],
-  ["held-target-moved", /^Every scoped unit of \S+ is held/u],
-  // Before a changed preserved source, whose line starts the same way.
+  ["held-target-moved", /^Every scoped unit of \S+ is held/su],
+  // Before a changed preserved source, whose line starts the same way. Both
+  // lines quote the source path as JSON, so the text after it, never the
+  // path's own text, tells them apart.
   [
     "independence-unproven",
-    /^(?:independence-unproven: |Manually approved preserved source .+ is not shown to be independently reviewed: )/u,
+    /^(?:independence-unproven: |Manually approved preserved source "(?:[^"\\]|\\.)*" is not shown to be independently reviewed: )/su,
   ],
-  ["preserved-source-changed", /^Manually approved preserved source/u],
-  ["delivery-unverified", /^Reconcile delivered source worktrees/u],
-  ["emergency-shipping", /^Emergency Shipping remains incomplete/u],
-  ["target-unresolved", /^Refresh unresolved target ref/u],
-  ["legacy-remote-inventory", /^Cannot end a legacy GitLab loop/u],
-  ["run-created-worktrees", /^Remove run-created worktrees/u],
-  ["primary-off-target", /^Restore primary checkout/u],
-  ["primary-dirty", /^Clean primary checkout/u],
-  ["target-missing", /^Create local target branch/u],
-  ["target-behind", /^Update local target branch/u],
+  ["preserved-source-changed", /^Manually approved preserved source/su],
+  ["delivery-unverified", /^Reconcile delivered source worktrees/su],
+  ["emergency-shipping", /^Emergency Shipping remains incomplete/su],
+  ["target-unresolved", /^Refresh unresolved target ref/su],
+  ["legacy-remote-inventory", /^Cannot end a legacy GitLab loop/su],
+  ["run-created-worktrees", /^Remove run-created worktrees/su],
+  ["primary-off-target", /^Restore primary checkout/su],
+  ["primary-dirty", /^Clean primary checkout/su],
+  ["target-missing", /^Create local target branch/su],
+  ["target-behind", /^Update local target branch/su],
   [
     "contained-worktrees",
-    /^Remove clean worktrees whose branches are contained/u,
+    /^Remove clean worktrees whose branches are contained/su,
   ],
-  ["contained-branches", /^Delete local branches contained in/u],
+  ["contained-branches", /^Delete local branches contained in/su],
   // Before the two generic remote entries: finalize appends why it could
   // not refresh the reconciliation to either gate line.
   [
     "remote-reconciliation-unreadable",
     new RegExp(
-      `^${REMOTE_GATE_LINES}.* ${REMOTE_ATTEMPT_MARKERS.unreadable}`,
+      `^${REMOTE_GATE_LINES} ${REMOTE_ATTEMPT_MARKERS.unreadable}`,
       "su"
     ),
   ],
   [
     "remote-reconciliation-target-moved",
     new RegExp(
-      `^${REMOTE_GATE_LINES}.* ${REMOTE_ATTEMPT_MARKERS.targetMoved}`,
+      `^${REMOTE_GATE_LINES} ${REMOTE_ATTEMPT_MARKERS.targetMoved}`,
       "su"
     ),
   ],
   [
     "remote-reconciliation-refused",
-    new RegExp(
-      `^${REMOTE_GATE_LINES}.* ${REMOTE_ATTEMPT_MARKERS.refused}`,
-      "su"
-    ),
+    new RegExp(`^${REMOTE_GATE_LINES} ${REMOTE_ATTEMPT_MARKERS.refused}`, "su"),
   ],
   [
     "remote-reconciliation-decisions",
     new RegExp(
-      `^${REMOTE_GATE_LINES}.* ${REMOTE_ATTEMPT_MARKERS.decisions}`,
+      `^${REMOTE_GATE_LINES} ${REMOTE_ATTEMPT_MARKERS.decisions}`,
       "su"
     ),
   ],
   [
     "remote-reconciliation-invalid",
-    /^Cannot end the loop with a remote-branch reconciliation receipt that no longer validates:/u,
+    /^Cannot end the loop with a remote-branch reconciliation receipt that no longer validates:/su,
   ],
   [
     "remote-reconciliation-missing",
-    /^Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt/u,
+    /^Cannot end a GitLab integration loop before recording a complete remote-branch reconciliation receipt/su,
   ],
   [
     "remote-reconciliation-stale",
-    /^Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt/u,
+    /^Cannot end the loop with a stale or mismatched remote-branch reconciliation receipt/su,
   ],
 ];
 
@@ -189,6 +192,42 @@ const PRIORITY: readonly FinalizationBlockerKind[] = [
   "remote-reconciliation-stale",
   "other",
 ];
+
+/**
+ * The guard the refusal log records for an unfinished finalization or
+ * `loop end` when no blocker kind names the rule that stopped it.
+ */
+export const FINALIZE_INCOMPLETE_GUARD = "finalize-incomplete";
+
+// Each blocker with its kind; a line automatic cleanup reported as one of
+// its errors is a cleanup error, whatever its text.
+const classifiedBlockers = (
+  blockers: readonly string[],
+  cleanupErrors: readonly string[]
+): Array<{ blocker: string; kind: FinalizationBlockerKind }> => {
+  const errors = new Set(cleanupErrors);
+  return blockers.map((blocker) => ({
+    blocker,
+    kind: errors.has(blocker)
+      ? ("cleanup-error" as const)
+      : finalizationBlockerKind(blocker),
+  }));
+};
+
+/**
+ * The kinds of `blockers`, each once, in the order the next step takes them,
+ * classified as `finalizationNextStep` classifies them; the refusal log
+ * records them for an unfinished finalization or `loop end`.
+ */
+export const blockerKindsByPriority = (
+  blockers: readonly string[],
+  cleanupErrors: readonly string[] = []
+): FinalizationBlockerKind[] => {
+  const kinds = new Set(
+    classifiedBlockers(blockers, cleanupErrors).map(({ kind }) => kind)
+  );
+  return PRIORITY.filter((kind) => kinds.has(kind));
+};
 
 /**
  * The one step that comes next for a run finalization left open: the
@@ -334,19 +373,46 @@ export type RemoteAttemptFailureKind =
   | "stale-snapshot"
   | "target-mismatch";
 
+/** The blocker kinds of a failed refresh, each its own refusal guard. */
+export type RemoteAttemptBlockerKind =
+  | "remote-reconciliation-decisions"
+  | "remote-reconciliation-refused"
+  | "remote-reconciliation-target-moved"
+  | "remote-reconciliation-unreadable";
+
+/**
+ * The blocker kind a failed refresh gives the gate's line, by why it
+ * failed; `loop reconcile-remote-branches --fetch` refuses under the same
+ * guard.
+ */
+export const remoteAttemptBlockerKind = (
+  kind: RemoteAttemptFailureKind
+): RemoteAttemptBlockerKind => {
+  switch (kind) {
+    case "provider-unavailable":
+    case "incomplete-listing":
+      return "remote-reconciliation-unreadable";
+    case "target-mismatch":
+      return "remote-reconciliation-target-moved";
+    case "carry-forward-incomplete":
+      return "remote-reconciliation-decisions";
+    default:
+      return "remote-reconciliation-refused";
+  }
+};
+
 /** The sentence finalize appends to the gate's line for a failed refresh. */
 export const remoteAttemptSentence = (
   kind: RemoteAttemptFailureKind,
   detail: string
 ): string => {
   const words = detail.replace(TRAILING_STOP, "");
-  switch (kind) {
-    case "provider-unavailable":
-    case "incomplete-listing":
+  switch (remoteAttemptBlockerKind(kind)) {
+    case "remote-reconciliation-unreadable":
       return `${REMOTE_ATTEMPT_MARKERS.unreadable}: ${words}.`;
-    case "target-mismatch":
+    case "remote-reconciliation-target-moved":
       return `${REMOTE_ATTEMPT_MARKERS.targetMoved} ${words}.`;
-    case "carry-forward-incomplete":
+    case "remote-reconciliation-decisions":
       return `${REMOTE_ATTEMPT_MARKERS.decisions}: ${words}.`;
     default:
       return `${REMOTE_ATTEMPT_MARKERS.refused}: ${words}.`;
@@ -591,13 +657,7 @@ export const finalizationNextStep = (
   blockers: readonly string[],
   context: NextStepContext
 ): FinalizationNextStep | null => {
-  const cleanupErrors = new Set(context.cleanupErrors);
-  const classified = blockers.map((blocker) => ({
-    blocker,
-    kind: cleanupErrors.has(blocker)
-      ? ("cleanup-error" as const)
-      : finalizationBlockerKind(blocker),
-  }));
+  const classified = classifiedBlockers(blockers, context.cleanupErrors);
   const [first] = PRIORITY.flatMap((kind) =>
     classified.filter((item) => item.kind === kind)
   );

@@ -23,7 +23,11 @@ import {
   writeSync,
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  EXIT_CODES,
+  type RefusalArguments,
+  SimpleChangesError,
+} from "./errors.ts";
 import {
   completeListing,
   completeObjectId,
@@ -159,8 +163,8 @@ export interface ArchivePruneRecord {
 
 const refusal = (
   message: string,
-  exitCode: number = EXIT_CODES.unsafe
-): SimpleChangesError => new SimpleChangesError(message, exitCode);
+  ...refusalArguments: RefusalArguments
+): SimpleChangesError => new SimpleChangesError(message, ...refusalArguments);
 
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -177,7 +181,8 @@ const guarded = <T>(action: string, operation: () => T): T => {
     throw SimpleChangesError.withCause(
       `Could not ${action}: ${errorText(error)}`,
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "archive-io-failed" }
     );
   }
 };
@@ -289,22 +294,30 @@ const entryType = (path: string, stats: Stats): ArchiveEntryType => {
     return "file";
   }
   throw refusal(
-    `${path} is ${describeSpecial(stats)}, which an archive cannot hold: an archive keeps only files, folders and symbolic links. Move it out of the checkout and run the command again.`
+    `${path} is ${describeSpecial(stats)}, which an archive cannot hold: an archive keeps only files, folders and symbolic links. Move it out of the checkout and run the command again.`,
+    EXIT_CODES.unsafe,
+    { guard: "archive-special-file" }
   );
 };
 
 const assertRealDirectory = (path: string): Stats => {
   const stats = lstatOrNull(path);
   if (!stats) {
-    throw refusal(`${path} does not exist.`);
+    throw refusal(`${path} does not exist.`, EXIT_CODES.unsafe, {
+      guard: "archive-source-invalid",
+    });
   }
   if (stats.isSymbolicLink()) {
     throw refusal(
-      `${path} is a symbolic link. Simple Changes never follows a symbolic link when it archives, verifies or restores a checkout, so it will not read or write through this one.`
+      `${path} is a symbolic link. Simple Changes never follows a symbolic link when it archives, verifies or restores a checkout, so it will not read or write through this one.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-source-invalid" }
     );
   }
   if (!stats.isDirectory()) {
-    throw refusal(`${path} is not a folder.`);
+    throw refusal(`${path} is not a folder.`, EXIT_CODES.unsafe, {
+      guard: "archive-source-invalid",
+    });
   }
   return stats;
 };
@@ -314,7 +327,9 @@ const directoryNames = (path: string): string[] => {
   const lossy = names.find((name) => name.includes(REPLACEMENT_CHARACTER));
   if (lossy !== undefined) {
     throw refusal(
-      `${join(path, lossy)} has a name that is not valid UTF-8, so Simple Changes cannot copy it exactly. Rename or move it and run the command again.`
+      `${join(path, lossy)} has a name that is not valid UTF-8, so Simple Changes cannot copy it exactly. Rename or move it and run the command again.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-source-invalid" }
     );
   }
   return names.sort(compareCodePoints);
@@ -326,7 +341,9 @@ const readLinkTarget = (path: string): string => {
   );
   if (target.includes(REPLACEMENT_CHARACTER)) {
     throw refusal(
-      `The symbolic link ${path} points at a name that is not valid UTF-8, so Simple Changes cannot copy it exactly. Replace the link and run the command again.`
+      `The symbolic link ${path} points at a name that is not valid UTF-8, so Simple Changes cannot copy it exactly. Replace the link and run the command again.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-source-invalid" }
     );
   }
   return target;
@@ -378,7 +395,9 @@ const openRegularFile = (path: string): number => {
   if (!fstatSync(descriptor).isFile()) {
     closeSync(descriptor);
     throw refusal(
-      `${path} stopped being a regular file while Simple Changes read it. Run the command again.`
+      `${path} stopped being a regular file while Simple Changes read it. Run the command again.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-source-invalid" }
     );
   }
   return descriptor;
@@ -518,10 +537,10 @@ const discardPartial = (path: string, error: unknown): never => {
   try {
     removeTree(path);
   } catch (cleanupError) {
-    throw SimpleChangesError.withCause(
+    throw SimpleChangesError.wrapping(
       `${errorText(error)} The partial copy at ${path} could not be removed (${errorText(cleanupError)}); remove it by hand.`,
-      error instanceof SimpleChangesError ? error.exitCode : EXIT_CODES.unsafe,
-      error
+      error,
+      "archive-io-failed"
     );
   }
   throw error;
@@ -605,13 +624,17 @@ export const copyTree = (source: string, destination: string): ArchiveTree => {
   const to = resolve(destination);
   if (lstatOrNull(to)) {
     throw refusal(
-      `Cannot copy ${from} to ${to}: something already exists at ${to}. Nothing was copied.`
+      `Cannot copy ${from} to ${to}: something already exists at ${to}. Nothing was copied.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-copy-target-invalid" }
     );
   }
   const realSource = guarded(`resolve ${from}`, () => realpathSync(from));
   if (isInside(comparablePath(to), realSource)) {
     throw refusal(
-      `Cannot copy ${from} into ${to}, a path inside it. Nothing was copied.`
+      `Cannot copy ${from} into ${to}, a path inside it. Nothing was copied.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-copy-target-invalid" }
     );
   }
   guarded(`create ${to}`, () => mkdirSync(to, { mode: 0o700 }));
@@ -793,7 +816,9 @@ export const assertArchiveCapacity = (input: {
   }
   if (input.bytes > input.maxArchiveBytes) {
     throw refusal(
-      `The archive would hold ${input.bytes} bytes, more than the ${input.maxArchiveBytes}-byte limit for one archive. Nothing was copied. Raise the limit with --max-archive-bytes, or move large untracked files out of the checkout first.`
+      `The archive would hold ${input.bytes} bytes, more than the ${input.maxArchiveBytes}-byte limit for one archive. Nothing was copied. Raise the limit with --max-archive-bytes, or move large untracked files out of the checkout first.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-too-large" }
     );
   }
   const existing = nearestExistingPath(input.root);
@@ -804,7 +829,9 @@ export const assertArchiveCapacity = (input: {
   const needed = input.bytes + ARCHIVE_FREE_SPACE_MARGIN_BYTES;
   if (free < needed) {
     throw refusal(
-      `The filesystem holding ${input.root} has ${free} bytes free, and the archive needs ${input.bytes} bytes plus a ${ARCHIVE_FREE_SPACE_MARGIN_BYTES}-byte margin (${needed} bytes). Nothing was copied. Free some space and run the command again.`
+      `The filesystem holding ${input.root} has ${free} bytes free, and the archive needs ${input.bytes} bytes plus a ${ARCHIVE_FREE_SPACE_MARGIN_BYTES}-byte margin (${needed} bytes). Nothing was copied. Free some space and run the command again.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-too-large" }
     );
   }
 };
@@ -844,7 +871,9 @@ const assertSeparateFromArchive = (
     const real = comparablePath(source);
     if (isInside(archive, real) || isInside(real, archives)) {
       throw refusal(
-        `Cannot archive ${source} into ${directory}: one contains the other. Nothing was copied.`
+        `Cannot archive ${source} into ${directory}: one contains the other. Nothing was copied.`,
+        EXIT_CODES.unsafe,
+        { guard: "archive-copy-target-invalid" }
       );
     }
   }
@@ -870,7 +899,9 @@ export const copyWorktreeIntoArchive = (
   ]);
   if (lstatOrNull(directory)) {
     throw refusal(
-      `Archive ${input.archiveId} already exists at ${directory}. Nothing was copied; make a new archive ID and run the command again.`
+      `Archive ${input.archiveId} already exists at ${directory}. Nothing was copied; make a new archive ID and run the command again.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-exists" }
     );
   }
   guarded(`create ${directory}`, () => mkdirSync(directory, { mode: 0o700 }));
@@ -885,7 +916,9 @@ export const copyWorktreeIntoArchive = (
     ];
     if (differences.length > 0) {
       throw refusal(
-        `The archive copy does not match what was read (${summarize(differences)}). The partial archive was removed and nothing else changed; run the command again.`
+        `The archive copy does not match what was read (${summarize(differences)}). The partial archive was removed and nothing else changed; run the command again.`,
+        EXIT_CODES.unsafe,
+        { guard: "archive-copy-mismatch" }
       );
     }
     // The object scan reads this copy, so a state file that grew past the
@@ -894,7 +927,9 @@ export const copyWorktreeIntoArchive = (
     const oversized = oversizedScanFiles(gitCopy);
     if (oversized.length > 0) {
       throw refusal(
-        `The copied private Git directory holds ${oversized.join(", ")}, larger than the ${OBJECT_SCAN_LIMIT_BYTES} bytes the object scan reads, so the objects they name could not all be pinned. The partial archive was removed and nothing else changed; shrink or remove those files (for FETCH_HEAD, run \`git fetch\` without --append) and run the command again.`
+        `The copied private Git directory holds ${oversized.join(", ")}, larger than the ${OBJECT_SCAN_LIMIT_BYTES} bytes the object scan reads, so the objects they name could not all be pinned. The partial archive was removed and nothing else changed; shrink or remove those files (for FETCH_HEAD, run \`git fetch\` without --append) and run the command again.`,
+        EXIT_CODES.unsafe,
+        { guard: "archive-object-scan-limit" }
       );
     }
     return {
@@ -951,7 +986,8 @@ const assertManifestConsistent = (
   if (problems.length > 0) {
     throw refusal(
       `The manifest of archive ${basename(directory)} is inconsistent: ${problems.join("; ")}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "archive-manifest-invalid" }
     );
   }
 };
@@ -964,7 +1000,9 @@ const readStateFile = (path: string): string | null => {
     return null;
   }
   if (!stats.isFile()) {
-    throw refusal(`${path} is not a regular file.`, EXIT_CODES.validation);
+    throw refusal(`${path} is not a regular file.`, EXIT_CODES.validation, {
+      guard: "archive-record-invalid",
+    });
   }
   const descriptor = openRegularFile(path);
   return withDescriptor(descriptor, () =>
@@ -979,7 +1017,8 @@ const parseJson = (text: string, path: string): unknown => {
     throw SimpleChangesError.withCause(
       `${path} is not valid JSON: ${errorText(error)}`,
       EXIT_CODES.validation,
-      error
+      error,
+      { guard: "archive-record-invalid" }
     );
   }
 };
@@ -1000,7 +1039,8 @@ const writeJsonAtomically = (path: string, value: unknown): void => {
     throw SimpleChangesError.withCause(
       `Could not write ${path}: ${errorText(error)}`,
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "archive-io-failed" }
     );
   }
 };
@@ -1013,7 +1053,9 @@ export const readWorktreeArchiveManifest = (
   const text = readStateFile(path);
   if (text === null) {
     throw refusal(
-      `Archive ${basename(directory)} has no ${MANIFEST_FILENAME}, so Simple Changes cannot verify, restore or automatically prune it. Inspect ${directory}; remove it with \`simple-changes worktree prune-archives --archive ${basename(directory)}\` when it is not needed.`
+      `Archive ${basename(directory)} has no ${MANIFEST_FILENAME}, so Simple Changes cannot verify, restore or automatically prune it. Inspect ${directory}; remove it with \`simple-changes worktree prune-archives --archive ${basename(directory)}\` when it is not needed.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-manifest-invalid" }
     );
   }
   const manifest = validateSchema<WorktreeArchiveManifest>(
@@ -1122,7 +1164,8 @@ export const readRestoringMarker = (
   if (!isRestoringMarker(value)) {
     throw refusal(
       `${path} is not a restore marker ({ pid, startedAt }). A restore of this archive may have stopped half way; restore it again or prune it by ID.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "archive-manifest-invalid" }
     );
   }
   return { pid: value.pid, startedAt: value.startedAt };
@@ -1213,7 +1256,9 @@ const archiveMismatch = (
   outcome: string
 ): SimpleChangesError =>
   refusal(
-    `Archive ${archiveId} does not match its manifest (${summarize(differences)}), so it is damaged. ${outcome} Copy out what is there with \`simple-changes worktree restore-archive --archive ${archiveId} --extract-to <folder>\`.`
+    `Archive ${archiveId} does not match its manifest (${summarize(differences)}), so it is damaged. ${outcome} Copy out what is there with \`simple-changes worktree restore-archive --archive ${archiveId} --extract-to <folder>\`.`,
+    EXIT_CODES.unsafe,
+    { guard: "archive-damaged" }
   );
 
 export interface RestoreWorktreeArchiveInput {
@@ -1262,7 +1307,9 @@ const listedWorktrees = (context: RestoreContext): ListedWorktree[] => {
   );
   if (result.exitCode !== 0) {
     throw refusal(
-      `Could not list the checkouts Git knows (git worktree list): ${result.stderr.trim() || result.stdout.trim()}`
+      `Could not list the checkouts Git knows (git worktree list): ${result.stderr.trim() || result.stdout.trim()}`,
+      EXIT_CODES.unsafe,
+      { guard: "git-command-failed" }
     );
   }
   return parseWorktreeList(result.stdout).map((worktree) => ({
@@ -1282,24 +1329,32 @@ const assertRestoreTargetsFree = (
   const nothingChanged = `Nothing was changed. Move it aside and run the restore again, or ${extractHint(archiveId)}.`;
   if (lstatOrNull(path)) {
     throw refusal(
-      `${path} already exists, so archive ${archiveId} cannot be restored there without overwriting it. ${nothingChanged}`
+      `${path} already exists, so archive ${archiveId} cannot be restored there without overwriting it. ${nothingChanged}`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
   const parentStats = lstatOrNull(parent);
   if (!parentStats?.isDirectory()) {
     throw refusal(
-      `The folder ${parent} that held the checkout ${parentStats ? "is now a symbolic link or a file" : "no longer exists"}, and restore neither creates it nor writes through a link. Nothing was changed. Create the folder and run the restore again, or ${extractHint(archiveId)}.`
+      `The folder ${parent} that held the checkout ${parentStats ? "is now a symbolic link or a file" : "no longer exists"}, and restore neither creates it nor writes through a link. Nothing was changed. Create the folder and run the restore again, or ${extractHint(archiveId)}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
   if (lstatOrNull(manifest.privateGitDirectory)) {
     throw refusal(
-      `Git's folder for this checkout, ${manifest.privateGitDirectory}, already exists, so another checkout may be using its name. ${nothingChanged}`
+      `Git's folder for this checkout, ${manifest.privateGitDirectory}, already exists, so another checkout may be using its name. ${nothingChanged}`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
   const target = comparablePath(path);
   if (worktrees.some((worktree) => comparablePath(worktree.path) === target)) {
     throw refusal(
-      `Git still lists a checkout at ${path} (git worktree list). Nothing was changed. Run \`git worktree prune\` when that checkout is gone, then run the restore again.`
+      `Git still lists a checkout at ${path} (git worktree list). Nothing was changed. Run \`git worktree prune\` when that checkout is gone, then run the restore again.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
 };
@@ -1309,7 +1364,9 @@ const assertManifestPlacement = (context: RestoreContext): void => {
   const worktreesFolder = resolve(manifest.commonGitDirectory, "worktrees");
   if (dirname(resolve(manifest.privateGitDirectory)) !== worktreesFolder) {
     throw refusal(
-      `The manifest of archive ${archiveId} places Git's folder for the checkout at ${manifest.privateGitDirectory}, outside ${worktreesFolder}, so restore will not write it. Nothing was changed; ${extractHint(archiveId)}.`
+      `The manifest of archive ${archiveId} places Git's folder for the checkout at ${manifest.privateGitDirectory}, outside ${worktreesFolder}, so restore will not write it. Nothing was changed; ${extractHint(archiveId)}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
   const { branch } = manifest.source;
@@ -1318,7 +1375,9 @@ const assertManifestPlacement = (context: RestoreContext): void => {
   );
   if (outside) {
     throw refusal(
-      `The manifest of archive ${archiveId} records configuration ${outside.key}, outside the checkout's branch section, so restore will not write it. Nothing was changed; ${extractHint(archiveId)}.`
+      `The manifest of archive ${archiveId} records configuration ${outside.key}, outside the checkout's branch section, so restore will not write it. Nothing was changed; ${extractHint(archiveId)}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
 };
@@ -1332,7 +1391,9 @@ const assertHeadPresent = (context: RestoreContext): void => {
   );
   if (result.exitCode !== 0) {
     throw refusal(
-      `The archived head commit ${headSha} is no longer in this repository, so the checkout cannot be restored at it. Nothing was changed; ${extractHint(context.archiveId)}.`
+      `The archived head commit ${headSha} is no longer in this repository, so the checkout cannot be restored at it. Nothing was changed; ${extractHint(context.archiveId)}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
 };
@@ -1360,7 +1421,9 @@ const branchCommit = (
     return null;
   }
   throw refusal(
-    `Could not read branch ${branch}: ${result.stderr.trim() || result.stdout.trim()}`
+    `Could not read branch ${branch}: ${result.stderr.trim() || result.stdout.trim()}`,
+    EXIT_CODES.unsafe,
+    { guard: "git-command-failed" }
   );
 };
 
@@ -1377,13 +1440,17 @@ const planBranch = (
   const holder = worktrees.find((worktree) => worktree.branch === branch);
   if (holder) {
     throw refusal(
-      `Branch ${branch} is checked out at ${holder.path}, and Git allows a branch in only one checkout. Nothing was changed. Switch that checkout to another branch and run the restore again, or ${extractHint(context.archiveId)}.`
+      `Branch ${branch} is checked out at ${holder.path}, and Git allows a branch in only one checkout. Nothing was changed. Switch that checkout to another branch and run the restore again, or ${extractHint(context.archiveId)}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
   const current = branchCommit(context, branch);
   if (current !== null && current !== headSha) {
     throw refusal(
-      `Branch ${branch} now points at ${current}, not the archived head ${headSha}, so restoring the checkout on it could hide newer work. Nothing was changed. Rename the branch and run the restore again, or ${extractHint(context.archiveId)}.`
+      `Branch ${branch} now points at ${current}, not the archived head ${headSha}, so restoring the checkout on it could hide newer work. Nothing was changed. Rename the branch and run the restore again, or ${extractHint(context.archiveId)}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-blocked" }
     );
   }
   return current === null ? "absent" : "at-head";
@@ -1406,7 +1473,9 @@ const createBranch = (context: RestoreContext, branch: string): void => {
   );
   if (result.exitCode !== 0) {
     throw refusal(
-      `Could not create branch ${branch} at ${headSha}: ${result.stderr.trim() || result.stdout.trim()}. Nothing was changed.`
+      `Could not create branch ${branch} at ${headSha}: ${result.stderr.trim() || result.stdout.trim()}. Nothing was changed.`,
+      EXIT_CODES.unsafe,
+      { guard: "git-command-failed" }
     );
   }
 };
@@ -1433,7 +1502,9 @@ const restoreBranchConfig = (context: RestoreContext, branch: string): void => {
   }
   if (existing.exitCode !== 1) {
     throw refusal(
-      `Could not read the configuration of branch ${branch}: ${existing.stderr.trim()}`
+      `Could not read the configuration of branch ${branch}: ${existing.stderr.trim()}`,
+      EXIT_CODES.unsafe,
+      { guard: "git-command-failed" }
     );
   }
   for (const entry of context.manifest.branchConfig) {
@@ -1450,7 +1521,11 @@ const restoreBranchConfig = (context: RestoreContext, branch: string): void => {
       true
     );
     if (written.exitCode !== 0) {
-      throw refusal(`Could not restore ${entry.key}: ${written.stderr.trim()}`);
+      throw refusal(
+        `Could not restore ${entry.key}: ${written.stderr.trim()}`,
+        EXIT_CODES.unsafe,
+        { guard: "git-command-failed" }
+      );
     }
   }
 };
@@ -1466,7 +1541,8 @@ const incompleteRestore = (
   return SimpleChangesError.withCause(
     `The restore of archive ${context.archiveId} is incomplete: ${errorText(error)} The archive itself is unchanged, and what was restored so far is left in place. Inspect ${manifest.source.path}, ${manifest.privateGitDirectory}${branch}, move aside what is there, and run the restore again, or ${extractHint(context.archiveId)}. The restore marker stays, so automatic pruning keeps this archive until a restore succeeds or it is pruned by ID.`,
     EXIT_CODES.unsafe,
-    error
+    error,
+    { guard: "archive-restore-incomplete" }
   );
 };
 
@@ -1477,11 +1553,17 @@ const verifyRestoredCheckout = (context: RestoreContext): void => {
     (worktree) => comparablePath(worktree.path) === target
   );
   if (!listed) {
-    throw refusal(`Git does not list the restored checkout at ${path}.`);
+    throw refusal(
+      `Git does not list the restored checkout at ${path}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-unverified" }
+    );
   }
   if (listed.headSha !== headSha || listed.branch !== branch) {
     throw refusal(
-      `Git lists the restored checkout at ${listed.headSha ?? "no commit"} on ${listed.branch ?? "no branch"}, not ${headSha} on ${branch ?? "no branch"}.`
+      `Git lists the restored checkout at ${listed.headSha ?? "no commit"} on ${listed.branch ?? "no branch"}, not ${headSha} on ${branch ?? "no branch"}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-unverified" }
     );
   }
   const status = runGit(
@@ -1491,7 +1573,9 @@ const verifyRestoredCheckout = (context: RestoreContext): void => {
   );
   if (status.exitCode !== 0 || status.stdout.trim() !== "") {
     throw refusal(
-      `The restored checkout at ${path} is not clean: ${(status.stdout.trim() || status.stderr.trim()).split("\n").slice(0, SUMMARY_LIMIT).join("; ")}.`
+      `The restored checkout at ${path} is not clean: ${(status.stdout.trim() || status.stderr.trim()).split("\n").slice(0, SUMMARY_LIMIT).join("; ")}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-restore-unverified" }
     );
   }
 };
@@ -1552,7 +1636,9 @@ export const restoreWorktreeArchive = (
     comparablePath(input.commonGitDirectory)
   ) {
     throw refusal(
-      `Archive ${input.archiveId} belongs to the repository at ${manifest.commonGitDirectory}, not ${input.commonGitDirectory}. Nothing was changed; ${extractHint(input.archiveId)}.`
+      `Archive ${input.archiveId} belongs to the repository at ${manifest.commonGitDirectory}, not ${input.commonGitDirectory}. Nothing was changed; ${extractHint(input.archiveId)}.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-foreign-repository" }
     );
   }
   const context: RestoreContext = {
@@ -1660,7 +1746,9 @@ export const extractWorktreeArchive = (input: {
   const differences = verifyWorktreeArchive(directory, manifest);
   if (differences.length > 0) {
     throw refusal(
-      `Archive ${input.archiveId} does not match its manifest (${summarize(differences)}), so it is damaged. Nothing was copied. Inspect ${directory} by hand to salvage what is there.`
+      `Archive ${input.archiveId} does not match its manifest (${summarize(differences)}), so it is damaged. Nothing was copied. Inspect ${directory} by hand to salvage what is there.`,
+      EXIT_CODES.unsafe,
+      { guard: "archive-damaged" }
     );
   }
   const destination = resolve(input.destination);
@@ -1685,7 +1773,9 @@ export const extractWorktreeArchive = (input: {
     ];
     if (changed.length > 0) {
       throw refusal(
-        `Archive ${input.archiveId} changed while it was copied (${summarize(changed)}). The partial copy was removed; run the command again.`
+        `Archive ${input.archiveId} changed while it was copied (${summarize(changed)}). The partial copy was removed; run the command again.`,
+        EXIT_CODES.unsafe,
+        { guard: "archive-copy-mismatch" }
       );
     }
     return {
@@ -2268,7 +2358,8 @@ export const readArchivePruneLog = (
   if (!Array.isArray(records)) {
     throw refusal(
       "The worktree archive prune log is not an append-only record list.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "history-not-append-only" }
     );
   }
   return records.map((record) =>

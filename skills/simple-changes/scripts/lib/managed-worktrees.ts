@@ -53,7 +53,8 @@ export const preparedWorktreePath = (
   ) {
     throw new SimpleChangesError(
       `Refusing to prepare an agent worktree named ${JSON.stringify(name)} beside ${primaryCheckout}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "agent-worktree-name-unsafe" }
     );
   }
   return path;

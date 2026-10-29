@@ -210,7 +210,8 @@ const resolveCleanupTarget = (
   if (!targetRevision) {
     throw new SimpleChangesError(
       `Cannot resolve cleanup target ${targetRef}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "target-unresolved" }
     );
   }
   return { targetRef, targetRevision };
@@ -227,7 +228,8 @@ export const readWorktreeCleanups = (
   if (!Array.isArray(records)) {
     throw new SimpleChangesError(
       "Worktree cleanup history is not an append-only record list.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "history-not-append-only" }
     );
   }
   return records.map((record) =>
@@ -256,7 +258,8 @@ const assertNoLoopLease = (repositoryPath: string): void => {
   if (lease) {
     throw new SimpleChangesError(
       `A Simple Changes loop record exists for ${lease.runId}; standalone cleanup is refused while any loop record exists, because cleanup then belongs to that loop's audited lifecycle. Next: run \`simple-changes loop status --json\` and follow its guidance (finalize, close-equivalent, takeover, or \`loop recover --stale-lease\` when it reports a stale lease), or run \`simple-changes prune --approved-by <user> --reason <why>\` to clean only what that loop does not register.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "cleanup-loop-record-exists" }
     );
   }
 };
@@ -510,7 +513,8 @@ const removeLineageFirst = (
   if (!outcome.worktreeRemoved) {
     throw new SimpleChangesError(
       `Stopped before any other removal: the reviewed replacement checkout ${lineage.worktree.path} was not removed. ${lineageErrors.join(" ")} Its lineage records are in ${outcome.recordPaths.join(", ") || "no file"}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lineage-removal-stopped" }
     );
   }
   errors.push(...lineageErrors);
@@ -1496,7 +1500,8 @@ export const refreshWorktreeIndex = (
       if (result.exitCode !== 0) {
         throw new SimpleChangesError(
           `Could not prune stale worktree metadata: ${result.stderr.trim() || result.stdout.trim()}`,
-          EXIT_CODES.inventory
+          EXIT_CODES.inventory,
+          { guard: "git-command-failed" }
         );
       }
     }

@@ -101,7 +101,8 @@ const rawGit = (
     );
     throw new SimpleChangesError(
       `git ${args[0] ?? ""} failed${detail ? `: ${detail}` : ""}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   }
   return { exitCode: result.exitCode, stdout: new Uint8Array(result.stdout) };
@@ -289,7 +290,8 @@ const classifyDirtyPath = (
   if (safe.symlink) {
     throw new SimpleChangesError(
       `Refusing equivalence evidence for symlinked path: ${JSON.stringify(path)}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "equivalence-symlink" }
     );
   }
   const targetEntry = treeEntry(worktreeRoot, targetRevision, path);
@@ -463,7 +465,8 @@ const worktreeEvidence = (
   if (!current?.headSha) {
     throw new SimpleChangesError(
       "Equivalence evidence could not bind the current worktree inventory.",
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "worktree-changed-during-read" }
     );
   }
   return { changeDigest: current.changeDigest, headSha: current.headSha };
@@ -491,7 +494,8 @@ export const auditWorktreeEquivalence = (
   if (head !== openingEvidence.headSha) {
     throw new SimpleChangesError(
       "The worktree changed while equivalence evidence was opening; retry the read-only audit.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "worktree-changed-during-read" }
     );
   }
   const targetRevision = runGit(worktreeRoot, [
@@ -507,7 +511,8 @@ export const auditWorktreeEquivalence = (
   if (equivalence.mergeBase === null) {
     throw new SimpleChangesError(
       `No common history between HEAD and ${targetRef}; equivalence evidence needs a merge base.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "no-merge-base" }
     );
   }
   const { mergeBase } = equivalence;
@@ -564,7 +569,8 @@ export const auditWorktreeEquivalence = (
   ) {
     throw new SimpleChangesError(
       "The worktree changed while equivalence evidence was being computed; retry the read-only audit.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "worktree-changed-during-read" }
     );
   }
   return validateSchema<WorktreeEquivalenceReport>("worktree-equivalence", {

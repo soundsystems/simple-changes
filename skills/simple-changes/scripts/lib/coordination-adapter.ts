@@ -235,7 +235,8 @@ export const buildCoordinationRequest = (
       lease
         ? `Run ${runId} is not the active loop (the recorded lease is ${lease.runId}, controller ${lease.controller?.status ?? "active"}); a coordination request must name the active run that will accept the owner's receipt.`
         : `No loop lease is recorded, so run ${runId} is not active; a coordination request must name the active run that will accept the owner's receipt.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "run-mismatch" }
     );
   }
   if (
@@ -244,7 +245,8 @@ export const buildCoordinationRequest = (
   ) {
     throw new SimpleChangesError(
       `Cannot request coordination for a ${claim.state} claim; the owner must refresh the claim first.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "coordination-claim-state" }
     );
   }
   let actionText =
@@ -257,7 +259,8 @@ export const buildCoordinationRequest = (
     ) {
       throw new SimpleChangesError(
         "Resume notification requires a resume-ready claim for this exact run.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "coordination-claim-state" }
       );
     }
     actionText = `The controller verified ${claim.resumeTarget.targetRef} at exact SHA ${claim.resumeTarget.targetSha}. Your worktree remains owner-controlled and preserved; refresh your claim before resuming.`;

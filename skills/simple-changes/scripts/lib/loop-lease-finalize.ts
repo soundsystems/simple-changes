@@ -14,7 +14,9 @@ import {
 } from "./emergency-shipping.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
+  blockerKindsByPriority,
   DELIVERY_UNVERIFIED_BLOCKER,
+  FINALIZE_INCOMPLETE_GUARD,
   type FinalizationNextStep,
   finalizationBlockerKind,
   finalizationNextStep,
@@ -114,6 +116,7 @@ import {
   controllerParties,
   preservedSourceEntries,
 } from "./receipt-instances.ts";
+import { isFinalizationGuard } from "./refusal-guards.ts";
 import {
   type ReleaseInstallDelivery,
   releaseInstallDelivery,
@@ -463,7 +466,8 @@ const automaticRemovalDisposition = (
   if (!worktree.headSha) {
     throw new SimpleChangesError(
       `Cannot record automatic cleanup without a commit identity for ${worktree.path}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "cleanup-evidence-missing" }
     );
   }
   assertExactBranch(
@@ -478,7 +482,8 @@ const automaticRemovalDisposition = (
   if (!containment.method) {
     throw new SimpleChangesError(
       `Cannot record automatic cleanup without target containment evidence for ${worktree.path}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "cleanup-evidence-missing" }
     );
   }
   return {
@@ -1577,7 +1582,8 @@ const reconcilePrimarySynchronization = (
   if (sha256Json(recorded) !== sha256Json(intent.record)) {
     throw new SimpleChangesError(
       "Primary synchronization intent does not match this run and target.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "primary-sync-intent-mismatch" }
     );
   }
   const expected = intent.record.after;
@@ -1643,7 +1649,8 @@ const preparePrimarySynchronization = (
   if (sha256Json(recorded) !== sha256Json(intent.record)) {
     throw new SimpleChangesError(
       "Primary synchronization intent does not match this run and target.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "primary-sync-intent-mismatch" }
     );
   }
   return true;
@@ -1862,7 +1869,8 @@ const automaticFinalizationCleanup = (
     ) {
       throw new SimpleChangesError(
         "Injected failure after primary synchronization.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "test-injected-failure" }
       );
     }
     inventory = captureInventory(repositoryPath);
@@ -2140,7 +2148,7 @@ const preservedSourceInstanceBlockers = (
     );
     return issue
       ? [
-          `Manually approved preserved source ${source.entry.sourceWorktree} is not shown to be independently reviewed: ${issue}`,
+          `Manually approved preserved source ${JSON.stringify(source.entry.sourceWorktree)} is not shown to be independently reviewed: ${issue}`,
         ]
       : [];
   });
@@ -2225,7 +2233,7 @@ const shipmentOutcomeCompletionBlockers = (
       : null;
     return issue
       ? [
-          `Manually approved preserved source ${expected.sourceWorktree} changed after recording: ${issue}`,
+          `Manually approved preserved source ${JSON.stringify(expected.sourceWorktree)} changed after recording: ${issue}`,
         ]
       : [];
   });
@@ -3794,7 +3802,8 @@ export const finalizeLoop = (
           if (lease.ownerAgentId !== ownerAgentId) {
             throw new SimpleChangesError(
               `Only loop owner ${lease.ownerAgentId} may finalize this loop.`,
-              EXIT_CODES.unsafe
+              EXIT_CODES.unsafe,
+              { guard: "not-loop-owner" }
             );
           }
           assertControllerActive(lease);
@@ -3888,7 +3897,11 @@ export const endLoop = (
         }
         const blockers = loopCompletionBlockers(lease, inventory, verification);
         if (blockers.length > 0) {
-          throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe);
+          const kinds = blockerKindsByPriority(blockers);
+          throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe, {
+            blockers: kinds,
+            guard: kinds.find(isFinalizationGuard) ?? FINALIZE_INCOMPLETE_GUARD,
+          });
         }
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
         removeIdentityBaselines(lease);

@@ -1,5 +1,6 @@
 import { verifyDeploymentReceipt } from "../adapters/deployment.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import { validateChangelogRequest } from "./release-gate.ts";
 import { validateSchema } from "./schema.ts";
 import type {
@@ -15,10 +16,11 @@ export interface ReleaseDeliveryInput {
   request?: unknown;
 }
 
-const invalid = (message: string): never => {
+const invalid = (message: string, guard: RefusalGuardId): never => {
   throw new SimpleChangesError(
     `Cannot build a release delivery receipt: ${message}`,
-    EXIT_CODES.validation
+    EXIT_CODES.validation,
+    { guard }
   );
 };
 
@@ -35,17 +37,20 @@ const verifiedChangelogReceipt = (input: unknown): VerifiedChangelogReceipt => {
   const receipt = validateSchema<ChangelogReceipt>("changelog-receipt", input);
   if (receipt.schemaVersion === 1) {
     return invalid(
-      "the changelog receipt must be schema version 2 or later; legacy receipts carry no revision lineage"
+      "the changelog receipt must be schema version 2 or later; legacy receipts carry no revision lineage",
+      "release-delivery-receipt-invalid"
     );
   }
   if (receipt.status !== "verified" || !receipt.release) {
     return invalid(
-      `the changelog receipt must be a verified release, not ${receipt.status}`
+      `the changelog receipt must be a verified release, not ${receipt.status}`,
+      "release-delivery-receipt-invalid"
     );
   }
   if (receipt.release.targetContainedUnreleased !== "integrated") {
     return invalid(
-      "the verified receipt must report the reconciliation as integrated"
+      "the verified receipt must report the reconciliation as integrated",
+      "release-delivery-receipt-invalid"
     );
   }
   const { finalizedTargetRevision, inputTargetRevision } =
@@ -53,7 +58,8 @@ const verifiedChangelogReceipt = (input: unknown): VerifiedChangelogReceipt => {
   const { reconciliationHeadRevision } = receipt.revisionLineage;
   if (!(finalizedTargetRevision && reconciliationHeadRevision)) {
     return invalid(
-      "the verified receipt must name the reconciliation head and finalized target revisions"
+      "the verified receipt must name the reconciliation head and finalized target revisions",
+      "release-delivery-receipt-invalid"
     );
   }
   // Checked above: a verified release record and a complete lineage. The
@@ -78,7 +84,8 @@ const releaseTrainFor = (
     const request = validateChangelogRequest(requestInput);
     if (request.transactionId !== receipt.transactionId) {
       return invalid(
-        `the request transaction ${request.transactionId} does not match receipt transaction ${receipt.transactionId}`
+        `the request transaction ${request.transactionId} does not match receipt transaction ${receipt.transactionId}`,
+        "release-delivery-receipt-invalid"
       );
     }
     if (
@@ -86,7 +93,8 @@ const releaseTrainFor = (
       receipt.versionDecision.releaseTrain !== request.releaseTrain
     ) {
       return invalid(
-        "the request release train does not match the receipt version decision"
+        "the request release train does not match the receipt version decision",
+        "release-delivery-receipt-invalid"
       );
     }
     return request.releaseTrain;
@@ -95,18 +103,23 @@ const releaseTrainFor = (
     return receipt.versionDecision.releaseTrain;
   }
   return invalid(
-    "the release train is unknown; pass the delegated request or a receipt with a version decision"
+    "the release train is unknown; pass the delegated request or a receipt with a version decision",
+    "release-delivery-receipt-invalid"
   );
 };
 
 const productionDeploymentReceipt = (input: unknown): ProviderReceipt => {
   const receipt = validateSchema<ProviderReceipt>("provider-receipt", input);
   if (receipt.kind !== "deployment") {
-    return invalid("the provider receipt must describe a deployment");
+    return invalid(
+      "the provider receipt must describe a deployment",
+      "release-delivery-receipt-invalid"
+    );
   }
   if (receipt.environment !== "production") {
     return invalid(
-      `the deployment must be production, not ${receipt.environment ?? "an unknown environment"}`
+      `the deployment must be production, not ${receipt.environment ?? "an unknown environment"}`,
+      "release-delivery-receipt-invalid"
     );
   }
   return receipt;

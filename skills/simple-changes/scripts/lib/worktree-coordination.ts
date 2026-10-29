@@ -115,7 +115,8 @@ const requiredText = (
   if (redactSecrets(trimmed) !== trimmed) {
     throw new SimpleChangesError(
       `${name} must not contain credentials or secrets.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-secret" }
     );
   }
   return trimmed;
@@ -147,7 +148,8 @@ const permissionDeniedLockError = (
   return SimpleChangesError.withCause(
     `${label} could not write its local coordination state at ${lockPath} because the harness or filesystem denied permission (${code}). This is not lock contention: do not pause other authors or recover/delete controller state. Fix the exact local permission and retry.`,
     EXIT_CODES.unsafe,
-    error
+    error,
+    { guard: "state-permission-denied" }
   );
 };
 
@@ -178,26 +180,30 @@ export const recoverStaleWorktreeCoordinationLock = (
     throw SimpleChangesError.withCause(
       `Cannot recover ${lockPath}: ownership metadata is missing or invalid.`,
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "coordination-lock-recovery-refused" }
     );
   }
   if (owner.hostname !== hostname() || owner.pid !== expectedPid) {
     throw new SimpleChangesError(
       `Cannot recover worktree coordination owned by ${owner.hostname} PID ${owner.pid}; expected ${hostname()} PID ${expectedPid}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "coordination-lock-recovery-refused" }
     );
   }
   const age = Date.now() - Date.parse(owner.createdAt);
   if (!(Number.isFinite(age) && age >= STALE_LOCK_MINIMUM_AGE_MS)) {
     throw new SimpleChangesError(
       `Cannot recover worktree coordination younger than ${STALE_LOCK_MINIMUM_AGE_MS}ms.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "coordination-lock-recovery-refused" }
     );
   }
   if (processIsAlive(owner.pid)) {
     throw new SimpleChangesError(
       `Cannot recover active worktree coordination owner PID ${owner.pid}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "coordination-lock-recovery-refused" }
     );
   }
   const recoveryPath = `${lockPath}.recovery-${randomUUID()}`;
@@ -221,7 +227,8 @@ const acquireNamedLock = (
       throw SimpleChangesError.withCause(
         `${label} is busy at ${lockPath}. Retry after the current operation finishes.`,
         EXIT_CODES.unsafe,
-        error
+        error,
+        { guard: "coordination-lock-busy" }
       );
     }
     const permissionError = permissionDeniedLockError(label, lockPath, error);
@@ -264,7 +271,8 @@ const acquireNamedLock = (
       throw SimpleChangesError.withCause(
         `${label} lock ownership changed during the operation.`,
         EXIT_CODES.unsafe,
-        error
+        error,
+        { guard: "coordination-lock-ownership-changed" }
       );
     }
   };
@@ -342,7 +350,8 @@ export const readCoordinationDocumentFromCommonDirectory = (
   if (document.repositoryId !== repositoryIdFor(commonGitDirectory)) {
     throw new SimpleChangesError(
       "Worktree coordination state belongs to a different repository identity.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "coordination-foreign-repository" }
     );
   }
   return document;
@@ -654,7 +663,8 @@ export const assertClaimSession = (
   if (claimHeldByAnotherSession(document, claim, executing)) {
     throw new SimpleChangesError(
       claimSessionRefusal(claim, current, executing),
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-session-mismatch" }
     );
   }
 };
@@ -718,7 +728,8 @@ const assertAgentSessionFree = (
         claimTakeoverState(inventory, live),
         session
       )} Otherwise claim this checkout under an agent ID of your own.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-session-mismatch" }
     );
   }
   // Only the latest earlier claim on this checkout decides: a later approved
@@ -729,7 +740,8 @@ const assertAgentSessionFree = (
   if (earlier && claimHeldByAnotherSession(document, earlier, session)) {
     throw new SimpleChangesError(
       `Agent ${agentId}'s earlier claim ${earlier.claimId} on ${path} (released: ${earlier.releaseReason ?? "unrecorded"}) belongs to another harness session, so this session cannot claim the checkout under that agent ID. A new session records the checkout under its own agent ID, with its own claim and pause.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-session-mismatch" }
     );
   }
 };
@@ -743,7 +755,8 @@ const worktreeAt = (
   if (!worktree) {
     throw new SimpleChangesError(
       `Path is not a current worktree in this repository: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-path-not-worktree" }
     );
   }
   return worktree;
@@ -836,7 +849,8 @@ export const assertNoGitOperation = (worktreePath: string): void => {
   if (markers.some((marker) => existsSync(resolve(gitDirectory, marker)))) {
     throw new SimpleChangesError(
       `Worktree ${worktreePath} has an active Git operation.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "worktree-git-operation" }
     );
   }
 };
@@ -885,7 +899,8 @@ const assertCurrentEvidence = (
   ) {
     throw new SimpleChangesError(
       "Pause receipt no longer matches the exact claim and current Git evidence.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "pause-receipt-mismatch" }
     );
   }
 };
@@ -901,7 +916,8 @@ const assertDetachableWorktree = (current: WorktreeInventory): void => {
   ) {
     throw new SimpleChangesError(
       "Detach requires a clean, non-primary worktree attached to a local branch.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "detach-not-clean" }
     );
   }
 };
@@ -966,7 +982,8 @@ export const claimWorktree = (
   if (ownerRef && redactSecrets(ownerRef) !== ownerRef) {
     throw new SimpleChangesError(
       "owner reference must not contain credentials or secrets.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-secret" }
     );
   }
   const opening = locateRepository(repositoryPath);
@@ -985,7 +1002,8 @@ export const claimWorktree = (
         ) {
           throw new SimpleChangesError(
             "The primary checkout may be claimed only by its active loop controller.",
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "primary-claim-not-controller" }
           );
         }
       }
@@ -999,7 +1017,8 @@ export const claimWorktree = (
       if (existing && existing.owner.agentId !== agentId) {
         throw new SimpleChangesError(
           `Worktree ${worktree.path} is already claimed by ${existing.owner.agentId}.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-already-claimed" }
         );
       }
       const session = executingClaimSession(process.env, "worktree claim");
@@ -1018,7 +1037,8 @@ export const claimWorktree = (
       ) {
         throw new SimpleChangesError(
           `Worktree ${worktree.path} is already claimed with a different adapter or owner reference; repeat the exact owner identity or release the claim first.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-already-claimed" }
         );
       }
       // A claim records the branch, and a re-claim affirms that the claim
@@ -1113,7 +1133,16 @@ export const pauseClaimedWorktree = (
             conflicts: `Worktree ${current.path} has unresolved conflicts.`,
             "git-operation": `Worktree ${current.path} has an active Git operation.`,
           }[blocker],
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          {
+            guard: (
+              {
+                absent: "worktree-absent",
+                conflicts: "worktree-conflicts",
+                "git-operation": "worktree-git-operation",
+              } as const
+            )[blocker],
+          }
         );
       }
       if (
@@ -1122,7 +1151,8 @@ export const pauseClaimedWorktree = (
       ) {
         throw new SimpleChangesError(
           "detach-clean-checkout requires a completely clean worktree.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "detach-not-clean" }
         );
       }
       let document = readCoordinationDocumentFromCommonDirectory(
@@ -1134,7 +1164,8 @@ export const pauseClaimedWorktree = (
       if (!claim || claim.owner.agentId !== agentId) {
         throw new SimpleChangesError(
           `Only the current claim owner may pause ${current.path}.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "claim-not-owner" }
         );
       }
       assertClaimSession(document, claim, current);
@@ -1162,7 +1193,8 @@ export const pauseClaimedWorktree = (
         );
         throw new SimpleChangesError(
           "The claim is stale; refresh it before acknowledging a pause.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "claim-stale" }
         );
       }
       // A claim recorded before 0.32.0 may name a lossy branch, which the
@@ -1229,7 +1261,8 @@ export const coordinationEvidence = (
   if (!(claim && receipt)) {
     throw new SimpleChangesError(
       `Unknown pause receipt: ${receiptId}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "pause-receipt-unknown" }
     );
   }
   return { claim, document, receipt };
@@ -1253,13 +1286,15 @@ const transitionClaim = (
     if (!claim) {
       throw new SimpleChangesError(
         `Unknown worktree claim: ${claimId}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "claim-unknown" }
       );
     }
     if (allowedStates && !allowedStates.includes(claim.state)) {
       throw new SimpleChangesError(
         `Claim ${claimId} cannot transition from ${claim.state} to ${state}.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "claim-transition-invalid" }
       );
     }
     const updatedAt = new Date().toISOString();
@@ -1293,7 +1328,8 @@ export const markCoordinationAdopted = (
   ) {
     throw new SimpleChangesError(
       "Only an exact paused claim can be adopted.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "adopt-not-paused" }
     );
   }
   if (claim.state === "adopted-preserved") {
@@ -1343,7 +1379,8 @@ export const markCoordinationResumeReady = (
       ) {
         throw new SimpleChangesError(
           resumeReadyRefusal(document, claimId, runId),
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "resume-ready-unproven" }
         );
       }
     }
@@ -1480,7 +1517,8 @@ export const detachClaimedWorktree = (
       if (!(claim && receipt) || claim.owner.agentId !== agentId) {
         throw new SimpleChangesError(
           "Only the exact claim owner may detach this pause receipt.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "claim-not-owner" }
         );
       }
       assertClaimSession(document, claim, current);
@@ -1490,7 +1528,8 @@ export const detachClaimedWorktree = (
       ) {
         throw new SimpleChangesError(
           "Detach requires a current detach-clean-checkout pause receipt.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "detach-not-clean" }
         );
       }
       assertCurrentEvidence(claim, receipt, current);
@@ -1504,7 +1543,8 @@ export const detachClaimedWorktree = (
       if (branchSha !== current.headSha) {
         throw new SimpleChangesError(
           "The worktree branch does not resolve to its exact HEAD.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-head-mismatch" }
         );
       }
       if (
@@ -1515,7 +1555,8 @@ export const detachClaimedWorktree = (
       ) {
         throw new SimpleChangesError(
           "An active loop still requires this worktree path.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-needed-by-loop" }
         );
       }
       const otherWorktrees = inventory.worktrees
@@ -1555,7 +1596,8 @@ export const detachClaimedWorktree = (
       ) {
         throw new SimpleChangesError(
           "Detach verification failed; inspect the preserved branch and worktree registry.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "detach-verify-failed" }
         );
       }
       const now = new Date().toISOString();
@@ -1603,7 +1645,8 @@ export const attachClaimedWorktree = (
       if (!claim || claim.owner.agentId !== agentId) {
         throw new SimpleChangesError(
           "Only the exact claim owner may attach this worktree.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "claim-not-owner" }
         );
       }
       assertClaimSession(document, claim, claimTakeoverState(inventory, claim));
@@ -1618,20 +1661,23 @@ export const attachClaimedWorktree = (
       ) {
         throw new SimpleChangesError(
           "Attach requires an absent detached path, a preserved branch, and no active loop.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "attach-not-allowed" }
         );
       }
       const parent = dirname(claim.path);
       if (!existsSync(parent)) {
         throw new SimpleChangesError(
           `Attach parent directory no longer exists: ${parent}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "attach-not-allowed" }
         );
       }
       if (realpathSync(parent) !== parent) {
         throw new SimpleChangesError(
           "Attach path has a symlinked or non-canonical parent.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "attach-not-allowed" }
         );
       }
       const branchSha = runGit(inventory.repository.primaryCheckout, [
@@ -1642,7 +1688,8 @@ export const attachClaimedWorktree = (
       if (branchSha !== claim.headSha) {
         throw new SimpleChangesError(
           "The preserved branch moved after detach; refresh the claim explicitly.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "attach-not-allowed" }
         );
       }
       runGit(inventory.repository.primaryCheckout, [
@@ -1660,7 +1707,8 @@ export const attachClaimedWorktree = (
       ) {
         throw new SimpleChangesError(
           "Attached worktree does not match the preserved branch and HEAD.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "attach-verify-failed" }
         );
       }
       const now = new Date().toISOString();
@@ -1731,14 +1779,16 @@ export const releaseWorktreeClaim = (
     if (!claim || claim.owner.agentId !== agentId) {
       throw new SimpleChangesError(
         "Only the exact claim owner may release this worktree claim.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "claim-not-owner" }
       );
     }
     assertClaimSession(document, claim, claimTakeoverState(inventory, claim));
     if (!LIVE_STATES.has(claim.state)) {
       throw new SimpleChangesError(
         `Claim ${claimId} cannot transition from ${claim.state} to released.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "claim-transition-invalid" }
       );
     }
     return releaseClaimUnderLock(
@@ -1835,7 +1885,8 @@ export const releaseClaimUnderLock = (
   if (!(claim && LIVE_STATES.has(claim.state))) {
     throw new SimpleChangesError(
       `Claim ${claimId} is not a live worktree claim.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-not-live" }
     );
   }
   const now = new Date().toISOString();
@@ -1956,7 +2007,8 @@ export const retireAbsentWorktreeClaimsUnderLock = (
   if (currentDigest !== plan.beforeDigest) {
     throw new SimpleChangesError(
       "Worktree claims no longer match the approved post-cleanup retirement plan.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-claims-changed" }
     );
   }
   const retirement = projectAbsentWorktreeClaimRetirement(
@@ -1972,7 +2024,8 @@ export const retireAbsentWorktreeClaimsUnderLock = (
   ) {
     throw new SimpleChangesError(
       "Worktree claim retirement no longer matches its immutable recovery intent.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-claims-changed" }
     );
   }
   if (retirement.afterDigest !== currentDigest) {
@@ -2006,7 +2059,8 @@ const projectAbsentWorktreeClaimRetirement = (
     if (claim.state === "active") {
       throw new SimpleChangesError(
         `Active claim ${claim.claimId} still owns ${claim.path}; post-cleanup recovery cannot retire it.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "post-cleanup-claims-changed" }
       );
     }
     if (claim.state === "released") {
@@ -2186,7 +2240,8 @@ export const readWorktreeTakeovers = (
   if (!Array.isArray(records)) {
     throw new SimpleChangesError(
       "Worktree takeover history is not an append-only record list.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "history-not-append-only" }
     );
   }
   return records.map((record) =>
@@ -2292,7 +2347,8 @@ const persistTakeoverIntent = (
   ) {
     throw new SimpleChangesError(
       "Simulated failure after durable takeover intent.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "test-injected-failure" }
     );
   }
 };
@@ -2322,7 +2378,8 @@ const approvedTakeoverState = (
       `Claim ${claim.claimId}'s checkout ${claim.path} is gone and its recorded state can no longer be reattached, so it can only be released: ask the user to approve \`${takeoverCommand(
         { agentId: newAgentId, claimId: claim.claimId, current, release: true }
       )}\`.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "takeover-checkout-gone" }
     );
   }
   // A lossy branch name cannot be shown to be the approved one, so a
@@ -2345,7 +2402,8 @@ const approvedTakeoverState = (
   ) {
     throw new SimpleChangesError(
       `The worktree changed since it was observed: it is now ${current.branch ? `on branch ${current.branch}` : "detached"} at ${current.headSha ?? "no commit"} with status digest ${current.changeDigest}. The approval names one exact branch, HEAD, and status digest, so re-observe the worktree, confirm the current state with the approver, and retry the takeover with fresh evidence.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "worktree-changed-since-observed" }
     );
   }
   return current;
@@ -2378,7 +2436,8 @@ const exactEvidence = (
   if (redactSecrets(value) !== value) {
     throw new SimpleChangesError(
       `${name} must not contain credentials or secrets.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-secret" }
     );
   }
   return value;
@@ -2435,7 +2494,8 @@ export const takeoverWorktreeClaim = (
       if (!claim) {
         throw new SimpleChangesError(
           `Unknown worktree claim: ${claimId}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "claim-unknown" }
         );
       }
       const takeoverHistory = readWorktreeTakeovers(commonGitDirectory);
@@ -2459,7 +2519,8 @@ export const takeoverWorktreeClaim = (
       if (!TAKEOVER_STATES.has(claim.state)) {
         throw new SimpleChangesError(
           `Claim ${claimId} is ${claim.state}; only a live claim can be taken over.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "claim-transition-invalid" }
         );
       }
       const current = approvedTakeoverState(
@@ -2476,7 +2537,9 @@ export const takeoverWorktreeClaim = (
         newAgentId
       );
       if (loopRefusal) {
-        throw new SimpleChangesError(loopRefusal, EXIT_CODES.unsafe);
+        throw new SimpleChangesError(loopRefusal, EXIT_CODES.unsafe, {
+          guard: "takeover-loop-owned",
+        });
       }
       const takenOverAt = new Date().toISOString();
       const receipt =

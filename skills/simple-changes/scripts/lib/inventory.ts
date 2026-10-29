@@ -99,7 +99,9 @@ export const assertExactBranch = (
 ): void => {
   const refusal = exactBranchRefusal(branch, what, next);
   if (refusal) {
-    throw new SimpleChangesError(refusal, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(refusal, EXIT_CODES.unsafe, {
+      guard: "branch-name-inexact",
+    });
   }
 };
 

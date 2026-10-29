@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import {
   holdReasons,
   mergedHeadDeletionCandidate,
@@ -392,10 +393,11 @@ interface Snapshot {
   target: RemoteInventoryBranchItem;
 }
 
-const fail = (message: string): never => {
+const fail = (message: string, guard: RefusalGuardId): never => {
   throw new SimpleChangesError(
     `Cannot build the remote inventory: ${message}`,
-    EXIT_CODES.validation
+    EXIT_CODES.validation,
+    { guard }
   );
 };
 
@@ -408,7 +410,8 @@ export class RemoteInventoryListingError extends SimpleChangesError {
   constructor(message: string) {
     super(
       `Cannot build the remote inventory: ${message}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-pages-incomplete" }
     );
     this.name = "RemoteInventoryListingError";
   }
@@ -434,14 +437,16 @@ const assertCursorChain = (
 ): void => {
   if (pages[0]?.cursorIn !== null || pages.at(-1)?.cursorOut !== null) {
     fail(
-      `${kind} pages must start at the first page (cursorIn null) and end at the last (cursorOut null)`
+      `${kind} pages must start at the first page (cursorIn null) and end at the last (cursorOut null)`,
+      "remote-pages-incomplete"
     );
   }
   for (let index = 1; index < pages.length; index += 1) {
     const cursor = pages[index]?.cursorIn;
     if (cursor === null || cursor !== pages[index - 1]?.cursorOut) {
       fail(
-        `${kind} page ${index + 1} does not continue from the cursor page ${index} returned; only the first page starts and only the last page ends`
+        `${kind} page ${index + 1} does not continue from the cursor page ${index} returned; only the first page starts and only the last page ends`,
+        "remote-pages-incomplete"
       );
     }
   }
@@ -465,7 +470,8 @@ const readOpenTargets = (
     for (const target of listed) {
       if (seen.has(target.objectId)) {
         fail(
-          `open proposal ${target.objectId} is listed twice in openProposalTargets; the provider listing shifted during pagination, so fetch it again`
+          `open proposal ${target.objectId} is listed twice in openProposalTargets; the provider listing shifted during pagination, so fetch it again`,
+          "remote-pages-incomplete"
         );
       }
       seen.add(target.objectId);
@@ -480,7 +486,8 @@ const readOpenTargets = (
         !listed.some((target) => target.objectId === proposal.objectId)
       ) {
         fail(
-          `open proposal ${proposal.objectId} on proposal page ${index + 1} is missing from that page's openProposalTargets`
+          `open proposal ${proposal.objectId} on proposal page ${index + 1} is missing from that page's openProposalTargets`,
+          "remote-pages-incomplete"
         );
       }
     }
@@ -664,21 +671,26 @@ const readSnapshot = (value: unknown): Snapshot => {
   for (const item of input.branchPages.flatMap((page) => page.branches)) {
     if (branches.has(item.name)) {
       fail(
-        `branch ${item.name} appears on two pages; the provider listing shifted during pagination, so fetch it again`
+        `branch ${item.name} appears on two pages; the provider listing shifted during pagination, so fetch it again`,
+        "remote-pages-incomplete"
       );
     }
     branches.set(item.name, item);
   }
   const target = branches.get(input.targetBranch);
   if (!target) {
-    fail(`target branch ${input.targetBranch} is not in the branch pages`);
+    fail(
+      `target branch ${input.targetBranch} is not in the branch pages`,
+      "remote-pages-incomplete"
+    );
   }
   const seenProposals = new Set<string>();
   const proposalsByBranch = new Map<string, ProposalRecord[]>();
   for (const item of input.proposalPages.flatMap((page) => page.proposals)) {
     if (seenProposals.has(item.objectId)) {
       fail(
-        `proposal ${item.objectId} appears twice; the provider listing shifted during pagination, so fetch it again`
+        `proposal ${item.objectId} appears twice; the provider listing shifted during pagination, so fetch it again`,
+        "remote-pages-incomplete"
       );
     }
     seenProposals.add(item.objectId);
@@ -828,7 +840,8 @@ const branchlessSources = (
       const open = proposals.find((proposal) => proposal.state === "open");
       if (!absence) {
         return fail(
-          `proposal ${open?.objectId} is open on ${branch}, which no inventory lists, and these pages do not confirm with a direct read that the branch is gone; restore or close it, or fetch the pages with this runtime's fetcher`
+          `proposal ${open?.objectId} is open on ${branch}, which no inventory lists, and these pages do not confirm with a direct read that the branch is gone; restore or close it, or fetch the pages with this runtime's fetcher`,
+          "remote-open-proposal-unlisted"
         );
       }
       return { absence, branch, proposals };
@@ -1153,13 +1166,15 @@ const deletedWithDependents = (
   const named = dependents.map((item) => `!${item.objectId}`).join(", ");
   if (decision && !context.decisions?.carried) {
     fail(
-      `the decision for ${opening.name} cannot record its deletion: merge request ${named} is open from or into it; remove the decision, and the branch is recorded as deleted with an open merge request and kept pending, or restore the branch`
+      `the decision for ${opening.name} cannot record its deletion: merge request ${named} is open from or into it; remove the decision, and the branch is recorded as deleted with an open merge request and kept pending, or restore the branch`,
+      "remote-deletion-decision-invalid"
     );
   }
   const source = dependents.filter((item) => item.relation === "source");
   if (source.length > 0 && !context.absence) {
     fail(
-      `branch ${opening.name} was deleted while a proposal on it is still open, and these pages do not confirm with a direct read that it is gone; report the branch, its opening head ${initialHead}, and the open proposal to the user, or fetch the pages with this runtime's fetcher`
+      `branch ${opening.name} was deleted while a proposal on it is still open, and these pages do not confirm with a direct read that it is gone; report the branch, its opening head ${initialHead}, and the open proposal to the user, or fetch the pages with this runtime's fetcher`,
+      "remote-deletion-decision-invalid"
     );
   }
   const merged = base.proposals.find(
@@ -1216,12 +1231,14 @@ const auditedEntry = (
     classification = "closed-unmerged";
   } else {
     return fail(
-      `branch ${opening.name} has a merged proposal record that does not prove its deletion, so no decision can record it; report it to the user`
+      `branch ${opening.name} has a merged proposal record that does not prove its deletion, so no decision can record it; report it to the user`,
+      "remote-deletion-decision-invalid"
     );
   }
   if (Boolean(decision.obsoleteProof) === Boolean(decision.supersession)) {
     fail(
-      `the decision for ${opening.name} must name exactly one of obsoleteProof or supersession`
+      `the decision for ${opening.name} must name exactly one of obsoleteProof or supersession`,
+      "remote-deletion-decision-invalid"
     );
   }
   return {
@@ -1267,7 +1284,8 @@ const deletedEntry = (
   const merged = mergedProof(initialHead, proposals);
   if (merged && decision && !carried) {
     fail(
-      `branch ${opening.name} is already proven obsolete by its merged proposal; remove its decision`
+      `branch ${opening.name} is already proven obsolete by its merged proposal; remove its decision`,
+      "remote-deletion-decision-invalid"
     );
   }
   if (merged) {
@@ -1345,12 +1363,16 @@ const assertDecisionsUsed = (
     (decision) => decision.name
   );
   if (new Set(names).size !== names.length) {
-    fail("each deleted branch may have only one decision");
+    fail(
+      "each deleted branch may have only one decision",
+      "remote-deletion-decision-invalid"
+    );
   }
   const unused = names.filter((name) => !used.has(name));
   if (unused.length > 0) {
     fail(
-      `decisions name branches that were neither deleted during the run nor present in both inventories: ${unused.join(", ")}`
+      `decisions name branches that were neither deleted during the run nor present in both inventories: ${unused.join(", ")}`,
+      "remote-deletion-decision-invalid"
     );
   }
 };
@@ -1416,7 +1438,10 @@ const presentDecisionProposal = (
   const { name } = current;
   const head = current.headRevision;
   const refuse = (why: string): never =>
-    fail(`the decision for ${name} cannot approve deleting it: ${why}`);
+    fail(
+      `the decision for ${name} cannot approve deleting it: ${why}`,
+      "remote-deletion-decision-invalid"
+    );
   const reason = (error: unknown): string =>
     (error instanceof Error ? error.message : String(error)).replace(
       "Cannot build the remote inventory: ",
@@ -1559,7 +1584,8 @@ const deletedOpeningEntry = (
   const { input } = snapshot;
   if (openingBranch.name === input.targetBranch || openingBranch.protected) {
     fail(
-      `${openingBranch.protected ? "protected branch" : "the canonical target"} ${openingBranch.name} is missing from the final inventory`
+      `${openingBranch.protected ? "protected branch" : "the canonical target"} ${openingBranch.name} is missing from the final inventory`,
+      "remote-branch-changed"
     );
   }
   const absence = snapshot.absence.get(openingBranch.name);
@@ -1592,7 +1618,8 @@ const buildFinal = (
     opening.targetBranch !== input.targetBranch
   ) {
     fail(
-      `the final pages describe ${input.provider} ${input.project} ${input.targetBranch}, but the opening inventory describes ${opening.provider} ${opening.project} ${opening.targetBranch}`
+      `the final pages describe ${input.provider} ${input.project} ${input.targetBranch}, but the opening inventory describes ${opening.provider} ${opening.project} ${opening.targetBranch}`,
+      "remote-reconciliation-mismatch"
     );
   }
   assertRequirements(snapshot, requirements);
@@ -1620,7 +1647,8 @@ const buildFinal = (
       }
       if (current.protected !== openingBranch.protected) {
         fail(
-          `branch ${current.name} changed protection during the run; a receipt cannot record both states, so report it and take a fresh opening inventory on the next run`
+          `branch ${current.name} changed protection during the run; a receipt cannot record both states, so report it and take a fresh opening inventory on the next run`,
+          "remote-branch-changed"
         );
       }
       if (
@@ -1730,7 +1758,10 @@ const buildFinal = (
     remoteInventoryDigest(opening, "final") !==
     remoteInventoryDigest(validated, "initial")
   ) {
-    fail("the final receipt does not begin from the exact opening inventory");
+    fail(
+      "the final receipt does not begin from the exact opening inventory",
+      "remote-reconciliation-mismatch"
+    );
   }
   const merged = mergedHeadProposals(
     branches,
@@ -1870,7 +1901,10 @@ export const buildRemoteInventory = (
   const snapshot = readSnapshot(pages);
   if (options.opening === undefined) {
     if (options.decisions !== undefined) {
-      fail("deletion decisions apply only to a final inventory");
+      fail(
+        "deletion decisions apply only to a final inventory",
+        "remote-deletion-decision-invalid"
+      );
     }
     return buildOpening(snapshot);
   }

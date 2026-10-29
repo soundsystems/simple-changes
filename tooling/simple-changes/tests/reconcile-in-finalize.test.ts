@@ -24,6 +24,7 @@ import {
   reconciliationFailure,
   sameReconciliation,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease-remote.ts";
+import { readRefusalLog } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import {
   lastHeadRoutes,
   remoteBranchCleanupReport,
@@ -1054,6 +1055,63 @@ describe("when finalize reads GitLab, and when it does not", () => {
     expect(record.value.receipt.nextStep?.kind).toBe(
       "remote-reconciliation-unreadable"
     );
+    // The refusal log counts it under the kind its next step addresses.
+    const logged = readRefusalLog(commonDirectory(run.root));
+    expect(logged.entries.at(-1)).toMatchObject({
+      blockers: expect.arrayContaining(["remote-reconciliation-unreadable"]),
+      command: "loop finalize",
+      exitCode: 5,
+      guard: "remote-reconciliation-unreadable",
+      runId: run.runId,
+    });
+    expect(JSON.stringify(logged)).not.toContain(token);
+  });
+
+  test("19b. a refused --fetch keeps its message and exit code, and the refusal log counts it by rule", async () => {
+    const run = await shipRun();
+    const fake = installFakeGlab(run.base, {
+      ...run.finalState(),
+      fail: { exitCode: 1, stderr: "401 Unauthorized" },
+    });
+    const fetch = (runId: string) =>
+      runCli(
+        run.root,
+        [
+          "loop",
+          "reconcile-remote-branches",
+          "--run-id",
+          runId,
+          "--agent-id",
+          "controller",
+          "--fetch",
+        ],
+        { PATH: `${fake.bin}:${process.env.PATH}` }
+      );
+    const unread = fetch(run.runId);
+    expect(unread.exitCode).toBe(4);
+    expect(unread.stderr).toContain(
+      "Could not record the remote-branch reconciliation (provider-unavailable): glab api"
+    );
+    const other = "run-mvsabcde-87654321";
+    const elsewhere = fetch(other);
+    expect(elsewhere.exitCode).toBe(5);
+    expect(elsewhere.stderr).toContain(`Active loop does not match ${other}.`);
+    expect(
+      readRefusalLog(commonDirectory(run.root)).entries.slice(-2)
+    ).toMatchObject([
+      {
+        command: "loop reconcile-remote-branches",
+        exitCode: 4,
+        guard: "remote-reconciliation-unreadable",
+        runId: run.runId,
+      },
+      {
+        command: "loop reconcile-remote-branches",
+        exitCode: 5,
+        guard: "run-mismatch",
+        runId: other,
+      },
+    ]);
   });
 
   test("22. a glab that never answers is cut off: relinquished without a receipt, closed with one", async () => {

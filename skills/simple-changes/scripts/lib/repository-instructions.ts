@@ -79,7 +79,8 @@ const assertExistingInstructionFile = (path: string): void => {
   if (metadata.isSymbolicLink()) {
     throw new SimpleChangesError(
       `Refusing to update an instruction symlink: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "instruction-path-unsafe" }
     );
   }
   if (!metadata.isFile()) {
@@ -103,13 +104,15 @@ const assertRepositoryTarget = (
   ) {
     throw new SimpleChangesError(
       `Instruction file escapes the primary checkout: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "instruction-path-unsafe" }
     );
   }
   if (realpathSync(path) !== resolve(path)) {
     throw new SimpleChangesError(
       `Refusing an instruction path that traverses a symlink: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "instruction-path-unsafe" }
     );
   }
 };
@@ -138,7 +141,8 @@ export const discoverInstructionTargets = (
       if (realpathSync(path) !== resolve(path)) {
         throw new SimpleChangesError(
           `Refusing an instruction path that traverses a symlink: ${path}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "instruction-path-unsafe" }
         );
       }
     }
@@ -340,7 +344,8 @@ const managedBlockSpans = (
   const invalid = () =>
     new SimpleChangesError(
       `Instruction file has an invalid Simple Changes managed block: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "instruction-block-invalid" }
     );
   const spans = new Map<ManagedBlockMarkers, { end: number; start: number }>();
   for (const markers of [
@@ -444,7 +449,8 @@ const writeManagedBlock = (
   if (readFileSync(target.path, "utf8") !== plan.contents) {
     throw new SimpleChangesError(
       `Instruction file verification failed after writing: ${target.path}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "instruction-verify-failed" }
     );
   }
   return {

@@ -54,14 +54,41 @@ bun skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts \
 `--hostname` and `--project` are the host and project path from the target
 remote URL, gitlab.com included, not a local path or numeric ID. `--hostname`
 is required, so glab never picks a host from the directory it runs in or from
-`GITLAB_HOST`. `--raw-dir` keeps each raw body; its `responseDigest` is the
-SHA-256 of those saved bytes. `--opening-remote-inventory FILE` also confirms
-each opening branch the listing lacks. `loop finalize` and `loop
-reconcile-remote-branches --fetch` run the same fetcher in-process, before any
-loop lock. They take the host and project from the target remote's one URL
-(the remote the target ref tracks, else the only GitLab remote) and run glab in
-the target's own checkout. When the remote, its host, or its project cannot be
-named exactly, they make no call and record `provider-unavailable`.
+`GITLAB_HOST`, and the pages record it as `hostname`. `--raw-dir` keeps each
+raw body; its `responseDigest` is the SHA-256 of those saved bytes.
+`--opening-remote-inventory FILE` also confirms each opening branch the
+listing lacks. `loop finalize` and `loop reconcile-remote-branches --fetch`
+run the same fetcher in-process, before any loop lock, with glab in the
+target's own checkout.
+
+### Remotes finalize reads
+
+Finalize reads GitLab only for a target remote with one endpoint. That
+remote is the one the target ref tracks, else the only GitLab remote. It
+must have exactly one `url`, and the URL Git fetches from (`git remote
+get-url`, after any `insteadOf` rewrite) must have one of these shapes, with
+or without `.git`:
+
+- `https://HOST/GROUP/PROJECT`, with no port or `:443`, and no user or
+  credentials;
+- `git@HOST:GROUP/PROJECT`;
+- `ssh://git@HOST/GROUP/PROJECT`, with no port or `:22`.
+
+Every call names that host and project. Pages, supplied ones included, are
+used only when their `hostname` and `project` are the same. A `pushurl` does
+not matter, because nothing here pushes, so keep extra push destinations
+there rather than as a second `url`.
+
+Any other remote gets no automatic call. That includes a second `url` in
+either order, another port, credentials or another user in the URL, and
+another scheme. Finalize records `provider-unavailable` naming the shape,
+and a receipt still binds the project of the URL Git fetches from. Either
+give the remote one supported URL (an `insteadOf` rewrite counts), or record
+each run's reconciliation by hand: build the receipt from pages read from
+that remote's own endpoint, record it with `loop reconcile-remote-branches
+--receipt`, and finalize with `--no-remote-fetch`. The standalone fetcher
+cannot name a port, so for an https URL with one, fetch those pages another
+way.
 
 Every call is `glab api --hostname H --include ENDPOINT`, a GET from a fixed
 argument array, with stdin closed, a 30-second limit, and a 180-second

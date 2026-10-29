@@ -19,7 +19,12 @@ check. Building it, build review round 1 (the same reviewer and level) found
 three should-fix problems and one nit, which `48554a5` and `339b0c6`
 resolved. Build review round 2 confirmed them resolved and found two
 should-fix problems and one nit; "Changes since build review round 2"
-records their resolutions.
+records their resolutions. Build review round 3 confirmed S4 and P3
+resolved. It found two more should-fix problems in S3's area, working out
+which GitLab endpoint the target remote names, and one nit. That area had
+now failed twice, so the convergence check replaced the approach with a
+strict identity that refuses anything unusual; "Changes since build review
+round 3" records it.
 
 **Scope:** #22 item 2 (finalize builds and records the final remote-branch
 reconciliation) and #25 items 2 to 5: an open merge request that lost a
@@ -44,6 +49,65 @@ Opus 5.5 at xhigh effort (agent `d2b-reconcile-design`).
 Paths are relative to `skills/simple-changes/` unless they start with a
 repository-level folder such as `tooling/` or `docs/`. GitLab merge requests
 are written `!12`, as GitLab does.
+
+## Changes since build review round 3
+
+| Finding | Resolution | Where |
+|---|---|---|
+| R3-S1, should-fix: with gitlab.com first and a self-managed mirror second in `remote.origin.url`, finalize read the mirror. The listing kept the last value, but Git fetches from the first. The mirror had deleted `release/1`, which gitlab.com kept, and cleanup read complete | The target remote needs exactly one `url` value, counted in the whole configuration listing. Several refuse whatever their order: Git fetches from the first and pushes to every one, and an empty value resets the list, so no single endpoint stands for the remote. The URL used is the one `git remote get-url` names, with `url.<base>.insteadOf` applied, read as one whole line. `ls-remote --get-url` is not used, because it prints an unknown name back as a URL. `pushurl` is never read, because nothing here pushes | "Step by step" Phase A, "Identity of the target remote" below, "Failure modes", tests 23e and 23j |
+| R3-S2, should-fix: `https://gitlab.example.com:8443/group/project.git` lost its port, so every call named `gitlab.example.com` and read the default port's GitLab, whose matching project and head bound as complete | Only three URL shapes name an endpoint, and none carries a port other than the default. Anything else refuses as `provider-unavailable` before any call, naming the shape and never repeating the URL | "Identity of the target remote", "Failure modes", tests 23f, 23g, 23i, and 23j |
+| R3-P1, nit: a finalize that closed the run printed, for each deletion proposal, `loop guard`, the deletion, `loop verify`, and "finalize again". Each needs the lease the close had removed, and the guard exited 5 | A closed run prints its proposals as facts, then one paragraph that leads to a fresh Reconcile run and its refreshed proposals. The sweep of every closing path found two more such steps, both in the cleanup report: the external-deletion note's `loop finalize --decisions`, and "fetch the branch and finalize again" for a head this clone lacks. Both keep their wording on a run left open, and say what a closed run leaves possible. `loop end`, `close-equivalent`, post-cleanup recovery, and the untouched-run close print only what expired. The closed run's `remoteReconciliation.next` was already lifecycle-aware; for a remote that names no endpoint it now gives no command, and the manual path | "Recovery instructions follow the lifecycle", tests 2b and 4b |
+
+### Identity of the target remote
+
+This replaces modelling Git URL features with one strict rule, which fails
+toward keeping. The target remote is the remote the target ref tracks, or
+else the only remote with a URL that names GitLab, as before. Its identity,
+host plus project path, comes from the one URL Git fetches it from, and only
+these shapes have one:
+
+| Shape | Accepted | Refused |
+|---|---|---|
+| `https://HOST/GROUP/PROJECT[.git]` | no port, or port 443 written out | another port; any user info, credentials included |
+| `git@HOST:GROUP/PROJECT[.git]` (scp-like) | user `git` | no user, another user, or credentials |
+| `ssh://git@HOST/GROUP/PROJECT[.git]` | no port, or port 22 | another port; no user, another user, or credentials |
+| Anything else | | another scheme (`http`, `git`, `file`, and so on), a remote helper's `name::address`, a local path |
+
+`HOST` must be a plain DNS host name, which is lowercased. The path needs a
+group and a project, as segments of letters, digits, `_`, `.`, and `-`,
+with an optional `.git` at the end. A query, a fragment, a trailing slash,
+percent-encoding, or a single segment refuses. Refusals name the shape, such
+as "an https URL with port 8443", and end with one fixed sentence. The next
+step reads that sentence to give the manual path rather than a retry that
+would refuse the same way.
+
+The same identity is used for every automatic step:
+
+- every `glab api --hostname HOST` call, on `projects/<project>`;
+- the pages: the fetcher now records `hostname`, and under the locks the
+  pages must name exactly the identity's host and project before anything
+  is built. So supplied pages from another host, pages without a host, and
+  a remote changed since the fetch build nothing (`build-refused`);
+- the recovery command on a closed run, which names no host at all when
+  the remote has no identity, so that none is filled in by hand.
+
+The receipt binding is the project of the URL Git fetches from. For a
+remote with an identity, that is the identity's project. A remote without
+one, such as one with a port, credentials, or a second URL, still binds that
+URL's path, so a receipt recorded by hand keeps the manual path open:
+`loop reconcile-remote-branches --receipt`, then `loop finalize
+--no-remote-fetch`. A remote with one URL and no rewrite binds exactly as
+0.33.0 did. Otherwise 0.34.0 binds the first, rewritten URL where 0.33.0
+read the last raw value, which can only refuse a receipt 0.33.0 accepted,
+never accept one it refused.
+
+Receipts keep their 0.33.0 shape, which names a project path and no host
+("Compatibility": no receipt schema changes). So the host is checked where
+it is known: on every automatic read, and on the pages under the locks. A
+receipt recorded by hand still binds only its project, as in 0.33.0, and
+must be built from pages fetched with the target's own host.
+
+Everything else is unchanged from `cf3d4aa`.
 
 ## Changes since build review round 2
 
@@ -447,13 +511,14 @@ A run is eligible when all of these hold:
    eligible, skip and remember why.
 2. Get pages. With `--final-remote-pages <file>`, read that file; no provider
    call is made. Otherwise call the adapter in-process with:
-   - the host and the project from `gitLabRemoteForTargetRef(primaryCheckout,
-     lease.targetRef)`: both from the one URL of the remote that
-     `gitLabProjectForTargetRef`, which binds the receipt, reads, and read
-     as whole answers. Every call passes `--hostname`, gitlab.com included.
-     When the remote, its host, or its project cannot be named exactly, no
-     call is made, and the failure is `provider-unavailable` (build review
-     round 2, S3);
+   - the target remote's identity from
+     `gitLabRemoteForTargetRef(primaryCheckout, lease.targetRef)`: host and
+     project from the one URL Git fetches the remote from, in a shape that
+     "Identity of the target remote" accepts, read as whole answers.
+     `gitLabProjectForTargetRef`, which binds the receipt, reads the same
+     URL. Every call passes `--hostname`, gitlab.com included. When the
+     remote has no identity, no call is made, and the failure is
+     `provider-unavailable`, saying why (S3, R3-S1, R3-S2);
    - the target's primary checkout as glab's working directory, with the
      variables that select a host, a project, or another checkout removed;
    - the target branch from `targetBranchForRef`;
@@ -492,7 +557,10 @@ takes the final inventory, and before `finalizationDecision`:
    nothing is recorded over a broken manifest. Recording changes neither
    worktrees nor the manifest, so the decision's own call returns the same
    answer.
-3. If Phase A failed, stop here with that failure.
+3. If Phase A failed, stop here with that failure. Otherwise resolve the
+   identity again and check the pages against it: pages that name another
+   host or project, or no host, are `build-refused`, and a remote with no
+   identity is `provider-unavailable`. Nothing is built from them (R3-S1).
 4. Build with `buildRemoteInventory(pages, { opening:
    lease.openingRemoteInventory, decisions, resolveHolds,
    requireAbsenceChecks: true, requireListingChecks: true,
@@ -756,7 +824,12 @@ then picks `next`:
   - `provider-unavailable`, `incomplete-listing`: "Finalize could not read a
     complete listing from GitLab: DETAIL. Resume the run and finalize again
     once GitLab answers; finalize reads it itself." Command: `simple-changes
-    loop start --mode resume --agent-id A --repo R`.
+    loop start --mode resume --agent-id A --repo R`. When DETAIL is a target
+    remote with no identity, a retry would refuse the same way, so the step
+    is the manual path: "Resume the run, then give the target remote one
+    supported URL and finalize again, or record the reconciliation yourself
+    with `loop reconcile-remote-branches --receipt` and finalize with
+    `--no-remote-fetch`." Command: resume.
   - `target-mismatch`: "GitLab's BRANCH is at X, but the run's target ref is
     at Y. Fetch the target, then resume the run and finalize again; finalize
     checks the shipment outcome against the new target." Command: `git -C
@@ -775,7 +848,27 @@ then picks `next`:
   inventory and start a Reconcile run: `remote-inventory build`, then `loop
   start --mode reconcile --opening-remote-inventory <file>`." Command: `bun
   SKILL_DIR/scripts/adapters/gitlab-remote-inventory.ts --hostname H
-  --project P --target-branch B --output <opening-pages.json>`.
+  --project P --target-branch B --output <opening-pages.json>`, with the
+  identity's host and project. When the target remote has no identity, the
+  command is null, because a host filled in by hand could be another
+  endpoint's. The summary then says that automatic reconciliation reads
+  nothing for that remote until it has one supported URL, so each run
+  records its reconciliation with `loop reconcile-remote-branches --receipt`
+  and finalizes with `--no-remote-fetch`.
+- **Deletion proposals on a closed run (R3-P1).** The text finalize prints
+  lists each proposal as a fact. It then leads to a fresh Reconcile run:
+  fetch and build an opening inventory, `loop start --mode reconcile
+  --opening-remote-inventory <file>`, then `loop reconcile-remote-branches
+  --fetch` for refreshed proposals. Only a branch that run proposes is
+  deleted, at the head it names, with `loop guard`, that exact deletion, and
+  `loop verify`, and then that run finalizes. A decision-basis proposal
+  needs its decision again there. The cleanup report follows the same rule,
+  because finalize builds it once the lifecycle is known. On a closed run,
+  the external-deletion note says the run closed without the decisions
+  file, instead of naming `loop finalize --decisions`. The error for a head
+  this clone lacks says the next run's finalize checks it again, instead of
+  "finalize again". No closing path names a step that needs the lease it
+  removed.
 
 On a relinquished run, 2a-i's `nextStep` comes from the blocker lines. When
 finalize tried and failed, 2b appends one sentence to the gate's blocker
@@ -1093,7 +1186,11 @@ accepts them, as 0.33.0 did.
 - The standalone command gains `--opening-remote-inventory <file>` to confirm
   the opening branches the same way, and requires `--hostname`: the host from
   the target remote URL, gitlab.com included, letters, digits, dots, and
-  hyphens only.
+  hyphens only. Its pages record that host as `hostname`. Finalize and
+  `--fetch` use supplied pages only when it is the target remote's own host
+  and the project is its own (R3-S1). For a remote with no identity, the
+  fetcher cannot name the endpoint, so such pages are never used
+  automatically.
 
 ## #25 item 2: open merge requests that lost a branch
 
@@ -1610,7 +1707,8 @@ follows "Recovery instructions follow the lifecycle".
 |---|---|---|---|
 | GitLab unreachable, a call timeout, or the 180-second deadline | No pages. `provider-unavailable`, redacted. | Kept (`kept-after-failure`); closes with cleanup pending; next: the next GitLab run, or a Reconcile run now | `failed`; relinquishes; next: resume and finalize |
 | `glab` missing or not signed in for the host | Same, with "install or sign in to `glab` for HOST yourself; Simple Changes never handles credentials". | Same | Same |
-| The target remote's host or project cannot be named exactly: a URL without a host, two GitLab remotes for a target that tracks neither, or a Git answer about the remote lost twice | No call. `provider-unavailable`, saying which (S3). | Same | Same |
+| The target remote has no identity: more than one `url` value, a URL of a shape not read (another scheme, port, or user, credentials, a remote helper, a local path, or a path that is not a group and project), two GitLab remotes for a target that tracks neither, or a Git answer about the remote lost twice | No call. `provider-unavailable`, naming the shape and never the URL (S3, R3-S1, R3-S2). | Kept; closes with cleanup pending; next: no command, the manual path | `failed`; relinquishes; next: resume, then a supported URL or the manual path |
+| Pages that name another host or project, or no host: supplied pages from another GitLab, or a remote changed since the fetch | Checked under the locks before any build. `build-refused`, naming both hosts or projects. | Kept | Relinquishes |
 | A page or listing check fails on every read: a short page with a next page, totals that disagree with the rows, a missing or repeated header, a truncated body, or bad JSON | `incomplete-listing` after four reads. | Same | Same |
 | GitLab omits the branch total (over 10,000 branches) | `incomplete-listing`; nothing to check a short last page against. | Same | Same |
 | The open MR count does not match the listing | `incomplete-listing` after four reads. | Same | Same |
@@ -1650,8 +1748,8 @@ follows "Recovery instructions follow the lifecycle".
 - **New state goes in new places only.**
   - The orphaned-proposals record is a new folder that older runtimes never
     open.
-  - `absenceChecks`, `listing`, `rawItemCount`, and `setAside` are new
-    optional pages fields.
+  - `absenceChecks`, `hostname`, `listing`, `rawItemCount`, and `setAside`
+    are new optional pages fields.
   - The finalization receipt's new fields go into immutable history, which no
     runtime reads back strictly.
   - There are no policy keys and nothing new in the lease schema.
@@ -1675,6 +1773,13 @@ follows "Recovery instructions follow the lifecycle".
   live.
 - **Flags.** A 0.33.0 CLI refuses the new finalize flags as unknown options,
   which fails before anything runs.
+- **Binding across versions.** A target remote with one URL and no
+  `insteadOf` rewrite binds the same project in both runtimes. Otherwise
+  0.34.0 binds the project of the first, rewritten URL, where 0.33.0 read the
+  last raw value. That can only refuse a receipt 0.33.0 accepted, never
+  accept one it refused. A 0.33.0 run on a remote with no identity, such as
+  one with two URLs, gets no automatic reconciliation when 0.34.0 finalizes
+  it: no call is made, and it relinquishes or closes with cleanup pending.
 
 ## Interplay
 
@@ -1755,7 +1860,8 @@ has not moved since. That removes one resume cycle from that recovery path.
   - errors: `RemoteInventoryFetchError` kinds and redaction;
   - the fixed GET argument array, always with `--hostname`, glab's working
     directory and environment (`GLAB_SELECTION_VARIABLES`), and the
-    standalone `--opening-remote-inventory` flag and required `--hostname`.
+    standalone `--opening-remote-inventory` flag and required `--hostname`;
+  - `hostname` in the pages (R3-S1).
 - `scripts/lib/remote-inventory.ts`:
   - the new pages types and `readSnapshot` re-checks, including the
     set-aside accounting;
@@ -1764,7 +1870,10 @@ has not moved since. That removes one resume cycle from that recovery path.
   - open dependents in `deletedEntry`;
   - `branchlessEntries`, replacing `assertOpenProposalsAccounted`;
   - the `orphanedProposals` split key and the summary lists;
-  - the carry-forward set builder.
+  - the carry-forward set builder;
+  - `gitLabIdentityFromRemoteUrl`, the three shapes with their refusals, and
+    `UNSUPPORTED_GITLAB_REMOTE`, the sentence every refusal ends with
+    (R3-S1, R3-S2).
 - `scripts/lib/remote-branch-reconciliation.ts`:
   - the `orphanedProposals` split in `splitRemoteBranchReconciliationInput`;
   - the validator's context argument, `isBranchlessShape`, and rules 1 to 5;
@@ -1776,10 +1885,15 @@ has not moved since. That removes one resume cycle from that recovery path.
   - `remoteReconciliationCurrent` and its wrapped message;
   - `reconcileRemoteBranchesAtFinalize`, `sameReconciliation`, and
     carry-forward;
+  - `pagesIdentityFailure`, the locked check of the pages' host and
+    project;
   - `pruneExpiredRemoteBranchEvidence`.
 - `scripts/lib/loop-lease-core.ts`: `REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY`
-  in `ReceiptSidecarDirectory`, and `gitLabRemoteForTargetRef` with the whole
-  read of the target remote's URL it shares with `gitLabProjectForTargetRef`.
+  in `ReceiptSidecarDirectory`, and the target remote's identity:
+  `targetRemoteUrls` (every `url` value, from the whole configuration
+  listing), `targetRemoteFetchUrl` (`git remote get-url` as one whole line),
+  `gitLabRemoteForTargetRef` (exactly one URL, of a shape read), and
+  `gitLabProjectForTargetRef` (the binding, from the same URL).
 - `scripts/lib/git-complete.ts`: `refUnderPrefixExists`, the count that
   confirms an empty ref listing.
 - `scripts/lib/loop-lease-finalize.ts`:
@@ -1789,10 +1903,13 @@ has not moved since. That removes one resume cycle from that recovery path.
   - `remoteReconciliationField` after the lifecycle, and the appended blocker
     sentence;
   - the new lists in `cleanupPending`;
+  - `closedRunRemoteNext` with the identity, and no command without one;
+  - `runCloses` for the cleanup report (R3-P1);
   - pruning through the shared helper with policy retention in finalize and
     after both of `endLoop`'s closes.
 - `scripts/lib/finalization-next-step.ts`: five kinds, their patterns,
-  `PRIORITY` places, and `STEPS`, plus the reworded generic remote steps.
+  `PRIORITY` places, and `STEPS`, plus the reworded generic remote steps, and
+  the manual-path step for a remote with no identity.
 - `scripts/lib/remote-branch-prune.ts`:
   - the `orphaned` input with its three values, the two report lists, and
     the unknown-targets error;
@@ -1805,12 +1922,15 @@ has not moved since. That removes one resume cycle from that recovery path.
   - the relation-specific notes;
   - retention as a parameter for `pinExpiresAt`;
   - the whole pin listing behind `listExternalDeletionPins` and
-    `runPinsRemain`.
+    `runPinsRemain`;
+  - `runCloses`, which words the external-deletion note and the error for a
+    head this clone lacks for a closed run (R3-P1).
 - `scripts/lib/loop-lease-recovery.ts`: pruning in `closeLoopTargetEquivalent`
   on a fresh close and in `recoverPostCleanupLoop`.
 - `scripts/simple-changes.ts`: Phase A (`finalRemoteInventoryForFinalize`),
   the new finalize flags, `reconcile-remote-branches --fetch`, usage text, and
-  rendering.
+  rendering, with a closed run's proposals leading to a fresh Reconcile run
+  (R3-P1).
 - `evals/schemas/`: the pages additions, and the new
   `remote-branch-orphaned-proposals.schema.json`, registered in
   `scripts/lib/schema.ts`.
@@ -1873,6 +1993,11 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
    and closes with cleanup complete. The call log has GETs only.
 2. A merged MR whose branch survived: recorded, reported pending with
    `merged-proposal-head`, closes. No deletion is attempted.
+   - 2b. **The printed steps of that close (R3-P1).** With a preserved branch
+     whose head this clone lacks as well, the text lists the proposal as a
+     fact and leads to a fresh Reconcile run. It never says "finalize
+     again", the error names the next run's finalize, and the `loop guard`
+     the old text named exits 5 because the lease is gone.
 3. A current manual receipt, nothing changed: `unchanged`, and no new sidecar
    file appears.
 4. Decisions:
@@ -1882,8 +2007,10 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
      `deleted-proven-obsolete` with the decision, re-checked with Git, and
      the run closes.
    - 4b. The same, but finalize without the file: the branch is recorded as
-     deleted outside the run, pinned, and pending. The note names
-     `--decisions`, and no decision is carried.
+     deleted outside the run, pinned, and pending, and no decision is
+     carried. The run closes, so the note says it closed without the file
+     and names no `loop finalize` (R3-P1). On a run another blocker keeps
+     open, the same note names `loop finalize --decisions`.
    - 4c. The deletion is already recorded with the file. Finalize without the
      file carries the proof: `unchanged`. With the target moved, the receipt
      is re-recorded with the carried proof re-checked by Git. Separately, a
@@ -1980,7 +2107,36 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
       only GitLab remote; two GitLab remotes for a target that tracks
       neither, and a configuration answer lost twice, refuse.
     - 23d. The standalone fetcher refuses a missing or malformed
-      `--hostname` with no call, and passes the one given on every call.
+      `--hostname` with no call, passes the one given on every call, and
+      records it as the pages' `hostname`.
+    - 23e. **Two URLs (R3-S1).** gitlab.com first and a self-managed mirror
+      second, then the other order. The mirror has deleted `release/1`,
+      which gitlab.com keeps. Finalize makes no call, relinquishes with
+      `provider-unavailable` naming "2 URLs", and both next steps give the
+      manual path. At `cf3d4aa` the first order read the mirror and
+      reported cleanup complete.
+    - 23f. **A port (R3-S2).** `https://gitlab.example.com:8443/...`, with
+      the default port's GitLab at the same project and head: no call, and
+      `provider-unavailable` naming the port. At `cf3d4aa` it read the
+      default port and reported cleanup complete.
+    - 23g. **The manual path.** On that remote, a receipt recorded with
+      `loop reconcile-remote-branches --receipt` binds. Finalize then makes
+      no call and closes with `kept-after-failure`, and its `next` has no
+      command and names `--no-remote-fetch`. With `--no-remote-fetch`, the
+      same run closes with cleanup complete.
+    - 23h. **Pages under the locks.** Pages from another host, without a
+      host, or for another project refuse with nothing recorded; the
+      matching pages record.
+    - 23i. **`insteadOf`.** A rewrite to `git@gitlab.example.com:` makes
+      every call name that host; a rewrite to a URL with port 8443 makes
+      none.
+    - 23j. **The shapes.** Each accepted shape, port 443 and 22 written out,
+      a nested group, and a host in capitals resolve to the same identity.
+      Port 2222 for ssh, port 8443, user info and credentials, another
+      user, no user, `http`, `git`, a local path, a remote helper, a single
+      segment, a query, a trailing slash, and a host that is not a DNS name
+      each refuse with their shape, and no refusal prints a credential. A
+      port and two URLs still bind the project of the URL Git fetches from.
 24. `loop reconcile-remote-branches --fetch`: it records, prints proposals
     with the decisions reminder, and a later finalize reports `unchanged`.
 25. **Mixed runtimes, under 0.33.0.**
@@ -2160,7 +2316,8 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
 | The report names a pin or a recovery ref that does not exist, or a ref that holds another revision | In scope: truthful reporting | Live pin check per item, `pinRef` null and no expiry without a pin, recovery by relation, never the dependent MR's head for a `target`. A merge request head ref only from that MR's final observation at exactly the head: likely while open, availability unknown once merged or closed, never "kept". Every route says to restore only if the fetched commit is exactly that head | Low |
 | A deletion the run approved but never recorded is reported as external | In scope: truthful reporting | The decisions file is required again, with reminders, carry-forward for proven deletions, and honest wording; fails toward keeping | Low; issue-level |
 | Finalize hangs on the network and the run never relinquishes | In scope: unreliable tools | Per-call timeout, overall deadline, no lock held, no stdin | Low |
-| A recovery instruction names a command that cannot work | In scope: hide Git, not its safety | `next` is chosen after the lifecycle decision | Low |
+| A recovery instruction names a command that cannot work | In scope: hide Git, not its safety | `next` is chosen after the lifecycle decision, and a closed run's printed proposals and report notes name only a fresh Reconcile run or the next run | Low |
+| Automatic reconciliation reads another endpoint than the one the target remote names: another URL of the same remote, another port, or a host glab chooses | In scope: unreliable tools, misread state | One identity from the one URL Git fetches from; only three shapes; refusal before any call; pages checked against it under the locks | Low. Receipts name no host, so a receipt recorded by hand binds only its project, as in 0.33.0 |
 | Credentials leak into receipts | In scope: redaction | `redactSecrets` on all glab output | Low |
 | A provider-supplied branch name changes the request | In scope: untrusted text | Git's name rules, encoding with `.` as `%2E`, argument arrays, fixed GET shape | Low |
 | An untouched run starts to look touched | In scope: truthful closing | Untouched runs never fetch or record | None |
@@ -2193,13 +2350,18 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
     refs/merge-requests/<iid>/head`) and restore the branch only if `git
     rev-parse FETCH_HEAD` prints exactly the head the note names;
   - "Complete and finalize": the new report lists, `remoteReconciliation`,
-    and how the next step differs for closed and relinquished runs.
+    and how the next step differs for closed and relinquished runs;
+  - which remotes finalize reads, and that a run finalize closed deletes its
+    remaining proposals from a fresh Reconcile run.
 - `references/providers/gitlab.md`: the fetcher's header and totals rules,
   the project read and raw row checks, set-aside rows, the open count,
   absence checks, time limits, the 10,000-item limit, and in-process use.
-  Every call names its host, the standalone fetcher requires `--hostname`,
-  and a run's fetch takes host and project from the target remote and runs
-  glab in its checkout without the host-selecting variables.
+  Every call names its host, the standalone fetcher requires `--hostname`
+  and records it in the pages, and a run's fetch takes host and project
+  from the target remote and runs glab in its checkout without the
+  host-selecting variables. The three URL shapes automatic reconciliation
+  reads, that the remote needs exactly one `url` (a `pushurl` does not
+  matter for reads), and the manual path for every other remote.
   Also that merge request head refs follow the merge request's head and are
   deleted 14 days after a merge or close, so the fetcher never reads them
   and the report never promises one.

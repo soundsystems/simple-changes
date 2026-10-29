@@ -4797,6 +4797,12 @@ export interface RecordCapDecisionInput extends ExecutingIdentityInput {
 }
 
 export interface RecordCapDecisionResult {
+  /**
+   * Whether the decision applies now, against the setting in force and the
+   * proposal's latest head, round, coverage and rubric. A retry of one that
+   * no longer applies reports why; the stored decision never changes.
+   */
+  currentValidity: { reason: string | null; valid: boolean };
   decision: CapDecisionRecord;
   // Set when the decider ran somewhere other than the configured target.
   disclosure: string | null;
@@ -5040,7 +5046,7 @@ const decidableRound = (
   if (latestRecordedHead(proposal) !== input.head) {
     refuseDecision(
       "stale-head",
-      `${input.head} is not the latest head recorded for ${input.proposalId}.`
+      `${input.head} is not the latest head recorded for ${input.proposalId}; review the latest head, whose rounds get their own decisions.`
     );
   }
   const round = latestReviewRound(proposal.attempts);
@@ -5066,7 +5072,7 @@ const decidableRound = (
   if (!coverageDecision(head, coverage).covered) {
     refuseDecision(
       "coverage-incomplete",
-      "the head's authors are not fully recorded or waived, so the decider's independence cannot be checked."
+      "the head's authors are not fully recorded or waived, so the decider's independence cannot be checked; record or waive them first."
     );
   }
   return { coverage, round };
@@ -5097,6 +5103,51 @@ const assertWithinRubric = (
       "redesign-already-chosen",
       "this proposal already had its one automatic redesign; ask the user."
     );
+  }
+};
+
+/**
+ * Why a recorded decision no longer applies, or null: the checks a new one
+ * passes, run again now. The setting may have turned to ask, a newer head or
+ * round may have come, or the head's coverage or the rubric may no longer
+ * allow it; its storage never changes, but its step is not carried out.
+ */
+const decisionProblem = (
+  ledger: ReviewLedger,
+  prior: CapDecisionRecord,
+  input: {
+    authoring: Pick<RepositoryAuthoring, "capDecision" | "repairRequired">;
+    commonGitDirectory: string;
+    decisions: readonly CapDecisionRecord[];
+    loop: ResolvedReviewLoop;
+    proposalId: string;
+  }
+): string | null => {
+  try {
+    requireDecider(input.authoring);
+    const others = input.decisions.filter(
+      (entry) => entry.decisionId !== prior.decisionId
+    );
+    const { coverage, round } = decidableRound(ledger, others, {
+      head: prior.headRevision,
+      loop: input.loop,
+      proposalId: input.proposalId,
+    });
+    if (round.attemptId !== prior.roundAttemptId) {
+      return `round-superseded: round ${round.attemptId} came after the round it answers and needs its own decision; start a fresh decider as initialize's reviewer.loop says, and record its answer under a new decision id.`;
+    }
+    assertDeciderIndependent(
+      prior.decider,
+      coverage,
+      controllerIdentities(input.commonGitDirectory, prior.recordedBy)
+    );
+    assertWithinRubric(prior, round, others);
+    return null;
+  } catch (error) {
+    if (error instanceof SimpleChangesError) {
+      return error.message;
+    }
+    throw error;
   }
 };
 
@@ -5166,11 +5217,24 @@ export const recordCapDecision = (
         capDecisionKey({ ...payload, headRevision: head }, proposalId)
       );
       if (prior) {
+        // Like a review retry, storage stays as recorded, but the step is
+        // given only when the decision still applies now.
+        const reason = decisionProblem(ledger, prior, {
+          authoring,
+          commonGitDirectory,
+          decisions: ownValue(state.decisions, proposalId) ?? [],
+          loop: authoring.effective.review.reviewLoop,
+          proposalId,
+        });
         return {
+          currentValidity: { reason, valid: reason === null },
           decision: prior,
           disclosure: null,
           ledgerPath,
-          next: decisionNext(prior),
+          next:
+            reason === null
+              ? decisionNext(prior)
+              : `Decision ${prior.decisionId} is recorded but no longer applies, so do not carry it out: ${reason}`,
           status: "unchanged" as const,
         };
       }
@@ -5211,6 +5275,7 @@ export const recordCapDecision = (
       };
       appendDecision(ledger, proposalId, decision);
       return {
+        currentValidity: { reason: null, valid: true },
         decision,
         disclosure:
           payload.decider.harness === decider.harness

@@ -865,6 +865,8 @@ describe("Simple Changes skill contract", () => {
       "**Ship with the findings filed as issues** (`ship-with-issues`) only for findings outside the goal (`outside-goal`): out-of-scope edge cases, nits, defects already on the target, or a fix larger than the change itself.",
       "File issues only under the authority the run already has to open proposals on that provider; otherwise list them in the report.",
       "It never grants push, merge, deploy, migration, or install authority, never skips or waives a review, and never counts as approval.",
+      "Independence is per instance, as for a reviewer: a fresh child in the controller's session qualifies when the controller records from that session with `--instance` and the decider names a different instance.",
+      "A retry with the same `--decision-id` and receipt records nothing new, and those checks run again: while the decision still applies the retry repeats its step, and once the setting, a newer head or round, coverage, or the rubric rules it out, `currentValidity` says why and `next` says not to carry it out.",
     ]) {
       expect(reviewAndMerge).toContain(rule);
     }

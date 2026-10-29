@@ -707,6 +707,55 @@ describe("round-cap decisions in the ledger", () => {
     ).not.toThrow();
   });
 
+  test("a retry stays unchanged in storage, but its next step follows a fresh check of the setting and the latest round", () => {
+    const run = capRun(5);
+    const decisionId = randomUUID();
+    decideAt(run, {}, { decisionId });
+    const path = reviewLedgerPath(commonDirectory(run.root));
+    const stored = readFileSync(path, "utf8");
+    expect(decideAt(run, {}, { decisionId })).toMatchObject({
+      currentValidity: { reason: null, valid: true },
+      status: "unchanged",
+    });
+    // The setting turned to ask since: the old decision is not carried out.
+    const asked = decideAt(
+      run,
+      {},
+      { authoring: stubAuthoring(ASK_CAP_DECISION), decisionId }
+    );
+    expect(asked.status).toBe("unchanged");
+    expect(asked.currentValidity.valid).toBe(false);
+    expect(asked.currentValidity.reason).toStartWith("cap-decision-ask");
+    expect(asked.next).toStartWith(
+      `Decision ${decisionId} is recorded but no longer applies, so do not carry it out: cap-decision-ask:`
+    );
+    expect(asked.next).toContain("ask the user whether to ship");
+    expect(asked.next.toLowerCase()).not.toContain("fix the open findings");
+    expect(readFileSync(path, "utf8")).toBe(stored);
+    // A later round reports a blocking finding: shipping with issues is not
+    // carried out, and the new round gets its own decision.
+    const shipped = randomUUID();
+    const later = capRun(5);
+    const ship = { clause: "outside-goal", outcome: "ship-with-issues" };
+    decideAt(later, ship, { decisionId: shipped });
+    const blocking = later.round(BLOCKING);
+    const laterPath = reviewLedgerPath(commonDirectory(later.root));
+    const laterStored = readFileSync(laterPath, "utf8");
+    const retried = decideAt(later, ship, { decisionId: shipped });
+    expect(retried.status).toBe("unchanged");
+    expect(retried.currentValidity).toEqual({
+      reason: `round-superseded: round ${blocking} came after the round it answers and needs its own decision; start a fresh decider as initialize's reviewer.loop says, and record its answer under a new decision id.`,
+      valid: false,
+    });
+    expect(retried.next).toStartWith(
+      `Decision ${shipped} is recorded but no longer applies, so do not carry it out: round-superseded:`
+    );
+    expect(retried.next.toLowerCase()).not.toContain(
+      "file the open findings as issues"
+    );
+    expect(readFileSync(laterPath, "utf8")).toBe(laterStored);
+  });
+
   test("allows one automatic redesign per proposal, and each round past the cap gets its own decision", () => {
     const run = capRun(5);
     decideAt(run, { clause: "root-cause", outcome: "redesign" });

@@ -305,9 +305,13 @@ session names no instance); when it reports no harness or model ID
 no decider resolves (`decider-unresolved`); when the cap is not reached, the
 head is stale, its coverage is incomplete, or the round is already decided;
 when it would ship past a blocking or ungraded finding (`blocking-open`); and
-for a second redesign (`redesign-already-chosen`). The ledger keeps it under
-its root `extensions.capDecisions`, which 0.32.0 and 0.33.0 keep unread, so
-they ask the user at the cap as before.
+for a second redesign (`redesign-already-chosen`). A retry with the same
+`--decision-id` and receipt records nothing new, and those checks run again:
+while the decision still applies the retry repeats its step, and once the
+setting, a newer head or round, coverage, or the rubric rules it out,
+`currentValidity` says why and `next` says not to carry it out. The ledger
+keeps it under its root `extensions.capDecisions`, which 0.32.0 and 0.33.0
+keep unread, so they ask the user at the cap as before.
 
 A decision only answers "which direction?". It never grants push, merge,
 deploy, migration, or install authority, never skips or waives a review, and

@@ -2,14 +2,16 @@
 
 **Date:** 2026-10-28
 
-**Status:** Design, revised after review round 2. No code yet. Round 1, an
+**Status:** Design, revised after review round 3. No code yet. Round 1, an
 independent review by GPT-6.1 Sol at xhigh, found two blocking and three
 should-fix problems in the first draft (`01104a1`); `6586c64` resolved them.
 Round 2, at the same level, confirmed all five resolved and agreed with the
 recommendations on owner questions A and B. It found one blocking problem,
-one should-fix, and one nit. This revision resolves all three (see "Changes
-since review round 2"). It needs another review at xhigh before anyone
-builds 2b, because it touches deletion safety.
+one should-fix, and one nit, which `501c62c` resolved. Round 3, at the same
+level, confirmed all three resolved. It found one should-fix, in the recovery
+fallback that `501c62c` added, and no other defect. This revision resolves it
+(see "Changes since review round 3"). The fix needs a re-check at xhigh
+before anyone builds 2b, because it touches deletion safety.
 
 **Scope:** #22 item 2 (finalize builds and records the final remote-branch
 reconciliation) and #25 items 2 to 5: an open merge request that lost a
@@ -34,6 +36,20 @@ Opus 5.5 at xhigh effort (agent `d2b-reconcile-design`).
 Paths are relative to `skills/simple-changes/` unless they start with a
 repository-level folder such as `tooling/` or `docs/`. GitLab merge requests
 are written `!12`, as GitLab does.
+
+## Changes since review round 3
+
+| Finding | Resolution | Where |
+|---|---|---|
+| R3-1, should-fix: the recovery fallback could promise an expired ref or the wrong revision. It named `refs/merge-requests/IID/head` whenever the receipt recorded a merge request from the branch at the last head X. GitLab deletes that ref 14 days after the merge request merges or closes. A record at X can also be history, marked `observedFinally: false`, while the ref now holds a later head Y | The report picks a merge request for X only from that merge request's final observation in this run, at exactly X. A record marked `observedFinally: false` never qualifies. A merge request that was open in that observation is named as a likely route. One that was merged or closed is named as a possible route whose availability is unknown, because finalize never reads the ref. Every route, including the `source` and branchless recoveries, tells the agent to fetch the ref and restore the branch only if the fetched commit is exactly the expected head. No note says GitLab "keeps" or "pins" a merge request ref. A probe against the pinned 0.33.0 builder confirmed both record shapes. GitLab's documentation confirms the 14 days. Test 30b gains expired-ref and changed-head cases | "Provider deletion stays a guarded step" item 3, "Report" (the branchless note, the last-head table, "Merge request head refs are routes to check", and the recovery per relation), "Pins", invariant 14, "Failure modes", "Implementation map", the risk table, "Docs and guidance", test 30b |
+
+This also replaces "which GitLab keeps" in the resolution of R2-2 below,
+whose table is kept as `501c62c` wrote it. The reviewer's build note is now
+under "Notes for the builder" in "Implementation map". Everything else is
+unchanged from `501c62c`, including the round-1 and round-2 resolutions, the
+ten recorded decisions, and owner questions A and B. The approach is
+unchanged too: R3-1 needs only a stricter selection, honest wording, and a
+check of the fetched commit.
 
 ## Changes since review round 2
 
@@ -618,8 +634,9 @@ itself as safely as the guarded step. It cannot yet:
    against GitLab), but that is a separate command design.
 3. **Squash and rebase merges.** `merged-proposal-head` proves GitLab merged
    that head, not that the target contains it. Deleting the branch leaves
-   only `refs/merge-requests/<iid>/head`. That is recoverable, but removing
-   the last branch ref deserves an explicit step.
+   only `refs/merge-requests/<iid>/head`. That is recoverable only until
+   GitLab deletes that ref, 14 days after the merge, so removing the last
+   branch ref deserves an explicit step.
 4. **No dogfooding.** 0.34.0 ships under 0.33.0, so this release could not
    exercise an automatic deletion on its own branches.
 
@@ -1246,11 +1263,15 @@ The two lists:
   - A proven deletion named by recorded open targets also goes here, with an
     error: that can only be a receipt recorded before 2b.
 - **`branchlessProposals[]`**: `{ objectId, sourceBranch, headRevision, note
-  }`, one per open MR of each branchless entry. The note: "Merge request !21
-  is open, but its source branch feature/x no longer exists. GitLab keeps its
-  head at refs/merge-requests/21/head. Restore the branch at that head or
-  close the merge request." When the merge request records no head, the
-  second sentence becomes "GitLab records no head for it."
+  }`, one per open MR of each branchless entry. `headRevision` comes from the
+  merge request's final observation, which rule 1 requires. The note: "Merge
+  request !21 is open, but its source branch feature/x no longer exists. It
+  was open at Y when this run last read it, so GitLab likely still has that
+  head at refs/merge-requests/21/head. Fetch that ref, and restore the branch
+  only if the fetched commit is exactly Y. Or close the merge request." When
+  the merge request records no head, everything after the first sentence
+  becomes "GitLab records no head for it, so close it, or restore the branch
+  from a clone that has its work."
 
 **The last head is checked live, never assumed (review finding R2-2).** The
 unchanged `pinExternallyDeletedHeads` pins a last head only when this clone
@@ -1270,7 +1291,7 @@ four states:
 |---|---|---|---|
 | Pinned | the live pin | the pin's time plus the policy retention | "Its last head this run observed, X, is pinned at REF until TIME." |
 | In this clone, unpinned | null | absent | "Its last head this run observed, X, is in this clone, but nothing pins it, so Git may remove it; create a branch or tag at X now if the work is still needed." |
-| Not in this clone | null | absent | "Its last head this run observed, X, is not in this clone, so nothing pins it." Then, only when the receipt records a merge request *from this branch* at exactly X: "GitLab keeps that head at refs/merge-requests/IID/head." Otherwise: "No merge request in the receipt records that head; fetch it from a clone that has it if the work is still needed." |
+| Not in this clone | null | absent | "Its last head this run observed, X, is not in this clone, so nothing pins it." Then one route sentence for each merge request *from this branch* whose final observation in this run is at exactly X (see "Merge request head refs are routes to check" below). Without one: "No merge request from this branch was at that head when this run last read it; fetch it from a clone that has it if the work is still needed." |
 | Unchecked: the pin listing failed | null | absent | "Whether a pin keeps its last head, X, could not be checked." `errors` gains "Whether a pin keeps the last head of NAME could not be checked: REASON." |
 
 - **An unchecked pin keeps the item.** It stays listed, and it keeps cleanup
@@ -1279,6 +1300,55 @@ four states:
 - **What "last head" means.** It is the opening head, the last head this run
   observed. A branch that moved before it was deleted may have had a later
   head, which only a `source` merge request's own head can show.
+
+**Merge request head refs are routes to check, never kept copies (review
+finding R3-1).** GitLab's `refs/merge-requests/IID/head` follows the merge
+request's current head, so it moves when its source branch is pushed again.
+GitLab also deletes it 14 days after the merge request merges or closes
+([GitLab: check out merge requests through the head
+ref](https://docs.gitlab.com/user/project/merge_requests/merge_request_troubleshooting/#check-out-merge-requests-locally-through-the-head-ref)).
+Finalize never reads that ref, so a receipt can show only what the merge
+request's head was when this run last read it. So the report names such a
+ref only as a route, and never says GitLab keeps or pins it.
+
+`lastHeadRoutes(proposals, head)`, a new pure helper beside `lastHeadKeep`,
+picks the routes for a last head X. Both lists use it in the "Not in this
+clone" state:
+
+- **Only a final observation at exactly X qualifies.** The candidates are
+  the entry's own `proposals`, which are merge requests from this branch. A
+  record qualifies only when its `headRevision` is exactly X and it is not
+  marked `observedFinally: false`. So the record is that merge request's
+  final observation in this run, whether it is unchanged since the opening
+  or marked `observedInitially: false`.
+- **A record kept only as history never qualifies.** When a merge request
+  changed during the run, the ledger keeps its opening record, marked
+  `observedFinally: false`, and adds its final record (`mergedProposalRecords`
+  in `scripts/lib/remote-inventory.ts`). A merge request open at X at the
+  opening and at Y when the branch disappeared therefore has a record at X,
+  while its head ref holds Y. That X record names no route. A `target`
+  relation's merge request is never a candidate, because it comes from
+  another branch.
+- **Open in its final observation: a likely route.** "Merge request !IID from
+  this branch was open at X when this run last read it, so GitLab likely
+  still has that head at refs/merge-requests/IID/head. Fetch that ref, and
+  restore the branch only if the fetched commit is exactly X."
+- **Merged or closed in its final observation: a possible route, with
+  unknown availability.** "Merge request !IID from this branch was STATE at X
+  when this run last read it. GitLab deletes a merge request's head ref 14
+  days after it merges or closes, and this run did not check whether
+  refs/merge-requests/IID/head still exists. If it does, fetch it, and
+  restore the branch only if the fetched commit is exactly X; otherwise
+  fetch X from a clone that has it if the work is still needed." STATE is
+  "merged" or "closed". The sentence is the same however long ago the merge
+  request merged or closed, because the receipt records no such time. A
+  closed merge request can also be reopened and pushed, which moves its ref.
+- **Order.** Open routes come first, then merged or closed ones, each by
+  ascending IID.
+- **The check is not optional.** Each route names the exact expected head,
+  so a ref that has moved cannot restore the wrong commit. Fetching the ref
+  and restoring the branch are steps for the agent. Finalize and the report
+  make neither, and make no call to read the ref.
 
 The note for `deletedWithOpenProposal` has three parts, in order:
 
@@ -1290,11 +1360,17 @@ The note for `deletedWithOpenProposal` has three parts, in order:
 2. **The last-head sentence** from the table.
 3. **The recovery, per relation.**
    - `source`, with a head Y: "To let !12 merge, restore the branch at its
-     head Y, which GitLab keeps at refs/merge-requests/12/head, or close
-     !12." That ref lives on GitLab, so this recovery works even when
-     nothing local is pinned. When Y equals the last head X, the
-     recovery says "restore the branch at that head" and names the ref
-     once.
+     head Y. !12 was open at Y when this run last read it, so GitLab likely
+     still has that head at refs/merge-requests/12/head. Fetch that ref, and
+     restore the branch only if the fetched commit is exactly Y. Or close
+     !12." Y comes from !12's final observation, because a `source`
+     dependent is an open merge request in the final snapshot. That ref
+     lives on GitLab, so this recovery can work even when nothing local is
+     pinned. It is still a route to check, because the ref moves if the
+     source branch is pushed again, and GitLab deletes it 14 days after !12
+     merges or closes. When Y equals the last head X, the recovery says
+     "restore the branch at that head" and names the ref and its check only
+     once in the note.
    - `source`, when the merge request records no head: "!12 records no head,
      so restore the branch from its last head above, or close !12."
    - `target`: "To give !15 its target again, restore the branch from its
@@ -1331,7 +1407,8 @@ It pins the last head when this clone has that commit and no pin of this run
 already keeps it. Otherwise it skips the head without stopping the record.
 Finalize never fetches a head to pin it. The report checks each pin live
 through `lastHeadKeep`, and names no pin it has not found. A branchless MR has
-nothing local to pin; its note points at GitLab's merge request head ref.
+nothing local to pin; its note names GitLab's merge request head ref as a
+likely route, with the check of the fetched commit.
 
 ### How each runtime reads these receipts
 
@@ -1461,7 +1538,7 @@ From "Remote-branch reconciliation gate" in
 | 11 | Complete cursor chains and response digests for every page and proposal state | Same builder and validator. Each listing's end and size now come from GitLab's headers and totals, checked against raw rows, plus an independent open-MR count, and the builder re-checks them. Every raw row's fields are checked against the project's own ID before any filter, and every set-aside row is named with its reason. So no row leaves `proposals` unnamed or as the wrong kind while the counts match (R2-1). |
 | 12 | The builder calls no provider and refuses duplicates, broken chains, a missing target, and protection changes | Unchanged. The open-MR refusal now yields a recorded disposition, only with a confirmed absence. |
 | 13 | Holds keep a branch from being proposed; a shallow clone or unreadable state holds all | Unchanged, with 1A's holds. `resolveHolds` reads under the coordination lock. |
-| 14 | External deletions never count as delivered, merged, or obsolete, are pinned, stay pending, and never block closing | Unchanged. The same holds for deletions with an open MR. A head is pinned when this clone has it and is never fetched for a pin. The report checks every pin live before it names one, and says when a head is unpinned or missing from this clone (R2-2). Pin retention follows policy. |
+| 14 | External deletions never count as delivered, merged, or obsolete, are pinned, stay pending, and never block closing | Unchanged. The same holds for deletions with an open MR. A head is pinned when this clone has it and is never fetched for a pin. The report checks every pin live before it names one, and says when a head is unpinned or missing from this clone (R2-2). It names a merge request head ref only from that merge request's final observation at exactly the head, never as kept, and always with a check of the fetched commit (R3-1). Pin retention follows policy. |
 | 15 | The report keeps pending and held apart, never deletes contained branches automatically, and never reads unknown evidence as clean | Unchanged. A failed refresh keeps cleanup pending. A missing required record, or unknown open targets with any deletion, is an error, so pending. |
 | 16 | `loop end` refuses a missing, unsafe, or stale receipt, except an untouched Ship run | Unchanged. Finalize never records for an untouched run, so it stays untouched. |
 | 17 | Never recreate a deleted branch to make the ledger fit | Finalize creates no provider object. |
@@ -1488,6 +1565,7 @@ follows "Recovery instructions follow the lifecycle".
 | A branch moved or arrived during the run | Preserved as ambiguous; reported with `movedDuringRun` when finished. | Normal | Normal |
 | An open MR on a present branch | `preserved-open-proposal`; never reportable. | Normal | Normal |
 | A branch deleted while an MR from or into it is open, or a branchless open MR | Recorded with a confirmed absence; reported as pending. The last head is pinned only when this clone has it, and the report says which of the four last-head states applies. | Never blocks closing | Never blocks closing |
+| A merge request head ref is gone (GitLab deletes it 14 days after a merge or close) or holds a later head | Finalize never reads it. The report names it only from that merge request's final observation at exactly the expected head: as likely while open, as of unknown availability once merged or closed. Every route says to restore only if the fetched commit is exactly that head. | Never blocks closing | Never blocks closing |
 | A shallow clone | A plain receipt records. Holds and patch audits fail closed into `errors`. A carried `target-contains-head` that Git cannot prove is refused. | Closes with cleanup pending | Relinquishes when no current receipt can be recorded |
 | A decision refused (a present branch held by a claim, or a deleted branch an open MR needs) | `build-refused`, with the builder's own message. | Kept | Relinquishes |
 | A Git proof fails while recording (missing head, target lacks it) | `record-refused`, with the recorder's own message. Pins already made stay and expire. | Kept, if it still validates | Relinquishes |
@@ -1661,6 +1739,9 @@ has not moved since. That removes one resume cycle from that recovery path.
   - `lastHeadKeep`, which takes over `keepNote` and the live pin check from
     `externallyDeletedItems`, serves both lists, and catches a failed pin
     listing per item;
+  - `lastHeadRoutes`, which picks merge request head refs only from final
+    observations at exactly the last head, and the route sentences with
+    their check (R3-1);
   - the relation-specific notes;
   - retention as a parameter for `pinExpiresAt`.
 - `scripts/lib/loop-lease-recovery.ts`: pruning in `closeLoopTargetEquivalent`
@@ -1671,6 +1752,22 @@ has not moved since. That removes one resume cycle from that recovery path.
 - `evals/schemas/`: the pages additions, and the new
   `remote-branch-orphaned-proposals.schema.json`, registered in
   `scripts/lib/schema.ts`.
+
+### Notes for the builder
+
+From the round-3 reviewer:
+
+- **Apply the `closureVerification` extraction against the revised 2a-i
+  implementation when it lands,** not against the 2a-i head this design
+  inspected (`665571e`). "Step by step", Phase B step 2, lists what it must
+  cover. `finalizationDecision` must keep calling the same function.
+- **Preserve the shared recorder's remaining checks.**
+  `recordReconciliationUnderLock` replaces only the strict manifest check
+  with finalize's closure verification (decision 8). Every other check in
+  the list under Phase B step 6 stays the same code for both callers.
+- **Run the planned mixed-runtime CLI tests** (tests 25 and 26). Test 25
+  runs the real 0.33.0 CLI from `git archive 7062734`, never a stand-in, and
+  test 26 runs the 0.34.0 CLI on the same state.
 
 ## Test plan
 
@@ -1903,7 +2000,7 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
       - an open target that names no row;
       - `listing` present while a proposal page lacks `setAside`;
       - `listing.projectId` missing.
-30. **Last heads and pins in the report (R2-2).** Use the `source` and
+30. **Last heads and pins in the report (R2-2, R3-1).** Use the `source` and
     `target` fixtures of tests 14 and 15.
     - 30a. **Pinned.** This clone has the last head when the receipt is
       recorded. `pinRef` names the live pin, and `pinExpiresAt` is the pin's
@@ -1912,12 +2009,53 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
       was pushed from another clone, then deleted. Recording succeeds and
       makes no pin. `pinRef` is null, there is no `pinExpiresAt`, and the
       note says the head is not in this clone.
-      - The `source` recovery names !12's head and
-        `refs/merge-requests/12/head`.
-      - For `target`, when `topic`'s own !1 merged at exactly the last head,
-        the note names `refs/merge-requests/1/head`. Without such an MR, it
-        says no merge request records the head.
+      - **`source`.** The recovery names !12's final head Y and
+        `refs/merge-requests/12/head` as a likely route, and says to restore
+        the branch only if the fetched commit is exactly Y. When Y equals X,
+        the ref and its check appear once in the note.
+      - **`target`, own merge request merged at X.** In test 15's fixture,
+        `topic`'s !1 merged at exactly X, unchanged since the opening. The
+        note names `refs/merge-requests/1/head` as a possible route of
+        unknown availability. It says GitLab deletes the ref 14 days after a
+        merge or close, that this run did not check it, and to restore only
+        if the fetched commit is exactly X. A closed !3 at X gives the same
+        sentence with "closed".
+      - **Expired ref (R3-1).** The same fixture, in the reviewer's case:
+        `topic` outlived !1's merge by more than 14 days, so !1's row
+        carries `merged_at` 30 days before the run, and GitLab would no
+        longer have `refs/merge-requests/1/head`. `topic` is then deleted
+        during the run while !15 targets it. The note matches the previous
+        case word for word, because the receipt records no merge time. It
+        never says GitLab keeps or has the ref. Finalize makes no request
+        for the ref: the fake `glab` call log has GETs for the listing and
+        the absence checks only.
+      - **Changed head (R3-1).** At the opening, `topic` is at X and !1 is
+        open from it at X. `topic` then moves to Y, so !1's head is Y, and
+        `topic` is deleted while !1 is still open. The receipt holds !1 at X
+        marked `observedFinally: false` and !1 at Y marked
+        `observedInitially: false`, as a probe of the pinned 0.33.0
+        builder shows. The last-head sentence names no route for X and
+        says no merge request from this branch was at that head when this
+        run last read it. The `source` recovery names Y and
+        `refs/merge-requests/1/head`, with the check against Y. No sentence
+        pairs that ref with X. In a variant, !1 merges at Y instead, and !15
+        from `sub` targets `topic`. Then the note never names
+        `refs/merge-requests/1/head` at all.
+      - **No merge request at X.** Without a qualifying record, the note
+        says no merge request from this branch was at that head when this
+        run last read it.
+      - **`lastHeadRoutes` unit cases.** An unchanged record at X qualifies,
+        and so does one marked `observedInitially: false`. One marked
+        `observedFinally: false` at X never does, and neither does a record
+        at another head. Open routes come before merged or closed ones, each
+        by ascending IID.
+      - **Branchless.** In test 16's fixture, the note names !21's head and
+        `refs/merge-requests/21/head` as a likely route, with the check
+        against that head. With a null head, it names no ref.
       - The `target` note never names !15's head or ref.
+      - **No note promises a merge request ref.** In every case of tests 16
+        and 30, no note says GitLab keeps or pins one. Every note that names
+        one also names the exact expected head and the check.
     - 30c. **Pin removed after recording** (`git update-ref -d`, with the
       object kept). The next report has `pinRef` null and no expiry, and the
       note says the head is in this clone but unpinned.
@@ -1934,7 +2072,7 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
 | A partial listing reads as complete, so a remaining branch reads as deleted and clean, or a branch with an omitted open MR is proposed | In scope: unreliable tools | Page headers, totals checked against raw rows, an independent open count, two matching reads, a direct read per absent branch, and the builder's re-checks | Low |
 | A same-project open MR misread as a fork hides the branch it needs while every count matches | In scope: unreliable tools | Raw identity fields checked against the project's own ID before any filter; refusal at once; set-aside rows named and accounted by the builder | Low |
 | A deleted branch that an open MR still targets reads as finished | In scope: truthful reporting, agents' mistakes | The dependents check before any proof, validator rule 4, and the report's pending rules | Low |
-| The report names a pin or a recovery ref that does not exist | In scope: truthful reporting | Live pin check per item, `pinRef` null and no expiry without a pin, recovery by relation, never the dependent MR's head for a `target` | Low |
+| The report names a pin or a recovery ref that does not exist, or a ref that holds another revision | In scope: truthful reporting | Live pin check per item, `pinRef` null and no expiry without a pin, recovery by relation, never the dependent MR's head for a `target`. A merge request head ref only from that MR's final observation at exactly the head: likely while open, availability unknown once merged or closed, never "kept". Every route says to restore only if the fetched commit is exactly that head | Low |
 | A deletion the run approved but never recorded is reported as external | In scope: truthful reporting | The decisions file is required again, with reminders, carry-forward for proven deletions, and honest wording; fails toward keeping | Low; issue-level |
 | Finalize hangs on the network and the run never relinquishes | In scope: unreliable tools | Per-call timeout, overall deadline, no lock held, no stdin | Low |
 | A recovery instruction names a command that cannot work | In scope: hide Git, not its safety | `next` is chosen after the lifecycle decision | Low |
@@ -1963,12 +2101,19 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
   - "Branches deleted outside the run": deletions with an open MR from or
     into the branch, branchless MRs, and retention from policy. Also the
     four last-head states: a head is pinned only when this clone has it, and
-    recovery depends on the relation;
+    recovery depends on the relation. A merge request head ref is only a
+    route: GitLab moves it with the merge request's head and deletes it 14
+    days after a merge or close. So fetch it (`git fetch <remote>
+    refs/merge-requests/<iid>/head`) and restore the branch only if `git
+    rev-parse FETCH_HEAD` prints exactly the head the note names;
   - "Complete and finalize": the new report lists, `remoteReconciliation`,
     and how the next step differs for closed and relinquished runs.
 - `references/providers/gitlab.md`: the fetcher's header and totals rules,
   the project read and raw row checks, set-aside rows, the open count,
   absence checks, time limits, the 10,000-item limit, and in-process use.
+  Also that merge request head refs follow the merge request's head and are
+  deleted 14 days after a merge or close, so the fetcher never reads them
+  and the report never promises one.
 - `references/recovery.md`: `close-equivalent`, `loop end`, and
   `recover-post-cleanup` prune expired pins and records.
 - `README.md`, Security model, "Git and `glab` with the user's existing

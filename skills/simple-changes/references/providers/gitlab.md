@@ -47,23 +47,31 @@ normalized pages the builder reads:
 
 ```sh
 bun skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts \
-  --project group/project --target-branch main \
+  --hostname gitlab.com --project group/project --target-branch main \
   --raw-dir "$WORK_DIR/opening-raw" --output "$WORK_DIR/opening-pages.json"
 ```
 
-`--project` is the project path from the target remote URL, not a local path or
-numeric ID. `--raw-dir` keeps each raw body; its `responseDigest` is the SHA-256
-of those saved bytes. `--opening-remote-inventory FILE` also confirms each
-opening branch the listing lacks. Pass `--hostname` for a self-managed
-instance. `loop finalize` and `loop reconcile-remote-branches --fetch` run the
-same fetcher in-process, before any loop lock, with the host from the target
-remote.
+`--hostname` and `--project` are the host and project path from the target
+remote URL, gitlab.com included, not a local path or numeric ID. `--hostname`
+is required, so glab never picks a host from the directory it runs in or from
+`GITLAB_HOST`. `--raw-dir` keeps each raw body; its `responseDigest` is the
+SHA-256 of those saved bytes. `--opening-remote-inventory FILE` also confirms
+each opening branch the listing lacks. `loop finalize` and `loop
+reconcile-remote-branches --fetch` run the same fetcher in-process, before any
+loop lock. They take the host and project from the target remote's one URL
+(the remote the target ref tracks, else the only GitLab remote) and run glab in
+the target's own checkout. When the remote, its host, or its project cannot be
+named exactly, they make no call and record `provider-unavailable`.
 
-Every call is `glab api [--hostname H] --include ENDPOINT`, a GET from a fixed
+Every call is `glab api --hostname H --include ENDPOINT`, a GET from a fixed
 argument array, with stdin closed, a 30-second limit, and a 180-second
-deadline for the whole fetch. glab's stderr and any failing body are redacted
-before they reach a message or receipt. Completeness comes from GitLab's own
-counts, not from page length:
+deadline for the whole fetch. glab gets the user's environment without the
+variables that would choose a host, an API host, a project, or another
+checkout (`GITLAB_HOST`, `GL_HOST`, `GITLAB_URI`, `GITLAB_API_HOST`,
+`GITLAB_REPO`, `REMOTE_ALIAS`, `GIT_REMOTE_URL_VAR`, `GIT_DIR`, and Git's other
+redirecting variables); its credentials stay the user's. glab's stderr and any
+failing body are redacted before they reach a message or receipt. Completeness
+comes from GitLab's own counts, not from page length:
 
 - **Each read** starts with `GET projects/<project>` for the project's own
   ID, then lists every branch and every merge request, then asks GitLab to

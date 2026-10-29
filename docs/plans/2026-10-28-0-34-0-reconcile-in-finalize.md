@@ -15,7 +15,11 @@ added, which `6201e18` resolved (see "Changes since review round 3"). Round
 nit (R4-1: the round-2 summary still promised a merge request ref GitLab
 "keeps"), and judged the design sufficiently complete to build. The round-2
 summary now uses the conditional route wording and the exact fetched-commit
-check.
+check. Building it, build review round 1 (the same reviewer and level) found
+three should-fix problems and one nit, which `48554a5` and `339b0c6`
+resolved. Build review round 2 confirmed them resolved and found two
+should-fix problems and one nit; "Changes since build review round 2"
+records their resolutions.
 
 **Scope:** #22 item 2 (finalize builds and records the final remote-branch
 reconciliation) and #25 items 2 to 5: an open merge request that lost a
@@ -40,6 +44,18 @@ Opus 5.5 at xhigh effort (agent `d2b-reconcile-design`).
 Paths are relative to `skills/simple-changes/` unless they start with a
 repository-level folder such as `tooling/` or `docs/`. GitLab merge requests
 are written `!12`, as GitLab does.
+
+## Changes since build review round 2
+
+| Finding | Resolution | Where |
+|---|---|---|
+| S3, should-fix: automatic reads could use another repository's GitLab host. A gitlab.com target passed no `--hostname`, so `glab api` took its host from the checkout it ran in or from `GITLAB_HOST`. Finalize run with `--repo` from a self-managed GitLab's checkout read that GitLab, whose matching project path and target head let its evidence bind | Every call names its host, gitlab.com included: `glab api --hostname H --include ENDPOINT`, and the endpoint names the project. Finalize and `--fetch` take both from the target remote's one URL, read as whole answers: the target's full name, and the configuration as one self-checking listing. They run glab in the target's own checkout, without the variables that select a host, an API host, a project, or another checkout (`GITLAB_HOST`, `GL_HOST`, `GITLAB_URI`, `GITLAB_API_HOST`, `GITLAB_REPO`, `REMOTE_ALIAS`, `GIT_REMOTE_URL_VAR`, and Git's redirecting variables). When the remote, its host, or its project cannot be named exactly, no call is made and the failure is `provider-unavailable`: two GitLab remotes for a target that tracks neither, a URL without a host, or an answer lost twice. The standalone fetcher requires `--hostname`, and the closed-run recovery command always names it. The sweep found no other `glab` call; the fetcher is the only one | "Step by step" Phase A, "Recovery instructions follow the lifecycle", "Reading one response", "Redaction, GET only, and the standalone command", "Failure modes", "Implementation map", "Docs and guidance", tests 23a to 23d |
+| S4, should-fix: a lost pin listing let an audit record go while its pin remained. A `for-each-ref` that answered empty at exit 0 read as "no pin of this run", so the run's records were removed with no error | Pin listings are whole answers (`lib/git-complete.ts`). A listing cut inside a line is asked once more and then refused. An empty one counts only when Git's own count of the commits that refs under that prefix name (`rev-list --count --max-count=1 --glob=<prefix>*`, a number that ends with its line break) is 0; otherwise it is asked once more and then refused. A refusal keeps the records and is reported. Records stay while any ref remains under the run's pin prefix, a pin of this module's shape or not. The sweep: pin expiry removes only listed pins, by exact value, so a short listing keeps pins; the live-pin check that decides pinning and the report's last-head state get the same whole answer; the recorder's Git proofs are exit codes or fail closed; 1A's upstream read was already whole; and the read of the target remote that binds a receipt now shares S3's whole read | "#25 items 3 to 5" (Records), "Failure modes", test 17a |
+| P3, nit: `loop end` closing an untouched Ship run returned before expiry, so old pins and records stayed and went unreported | That close prunes too. "Callers" now lists every closing path and the transitions that are not closes, each closing path has a test, and every closing command's text reports what expired | "#25 items 3 to 5" (Callers), tests 17 and 17b |
+
+Everything else is unchanged from `339b0c6`. The approach is unchanged too:
+S3 needs the host named and resolved strictly, S4 needs the pin listing
+read whole, and P3 needs one more call.
 
 ## Changes since review round 3
 
@@ -431,10 +447,15 @@ A run is eligible when all of these hold:
    eligible, skip and remember why.
 2. Get pages. With `--final-remote-pages <file>`, read that file; no provider
    call is made. Otherwise call the adapter in-process with:
-   - the project from `gitLabProjectForTargetRef(primaryCheckout,
-     lease.targetRef)`, the same function that binds the receipt;
-   - the host from the target remote URL, passed as `--hostname` when it is
-     not `gitlab.com`;
+   - the host and the project from `gitLabRemoteForTargetRef(primaryCheckout,
+     lease.targetRef)`: both from the one URL of the remote that
+     `gitLabProjectForTargetRef`, which binds the receipt, reads, and read
+     as whole answers. Every call passes `--hostname`, gitlab.com included.
+     When the remote, its host, or its project cannot be named exactly, no
+     call is made, and the failure is `provider-unavailable` (build review
+     round 2, S3);
+   - the target's primary checkout as glab's working directory, with the
+     variables that select a host, a project, or another checkout removed;
    - the target branch from `targetBranchForRef`;
    - `confirmAbsent`: every branch name in the opening inventory.
 3. Check the pages' shape against the pages schema, then compare the
@@ -753,9 +774,8 @@ then picks `next`:
   reconciliation when it finalizes. To check sooner, fetch an opening
   inventory and start a Reconcile run: `remote-inventory build`, then `loop
   start --mode reconcile --opening-remote-inventory <file>`." Command: `bun
-  SKILL_DIR/scripts/adapters/gitlab-remote-inventory.ts --project P
-  --target-branch B --output <opening-pages.json>` (with `--hostname` when
-  needed).
+  SKILL_DIR/scripts/adapters/gitlab-remote-inventory.ts --hostname H
+  --project P --target-branch B --output <opening-pages.json>`.
 
 On a relinquished run, 2a-i's `nextStep` comes from the blocker lines. When
 finalize tried and failed, 2b appends one sentence to the gate's blocker
@@ -797,8 +817,10 @@ All in `scripts/adapters/gitlab-remote-inventory.ts`.
 
 ### Reading one response
 
-- **The call.** The argument array is fixed: `glab api [--hostname H]
-  --include <endpoint>`.
+- **The call.** The argument array is fixed: `glab api --hostname H
+  --include <endpoint>`. The host is always named, gitlab.com included, and
+  the endpoint names the project, so glab never picks either from the
+  checkout it runs in or from its environment (S3).
 - **Parsing.** The output is a status line `HTTP/<version> <code> <reason>`,
   header lines, a blank line (CRLF or LF), then the body. Header names are
   compared without regard to case. A header that appears twice, or that
@@ -1069,7 +1091,9 @@ accepts them, as 0.33.0 did.
 - Tests assert that `-X`, `--method`, `-f`, `-F`, `--input`, and
   `--paginate` never appear in the argument array.
 - The standalone command gains `--opening-remote-inventory <file>` to confirm
-  the opening branches the same way.
+  the opening branches the same way, and requires `--hostname`: the host from
+  the target remote URL, gitlab.com included, letters, digits, dots, and
+  hyphens only.
 
 ## #25 item 2: open merge requests that lost a branch
 
@@ -1506,8 +1530,13 @@ remove a file only when all of these hold:
   not the run of the lease file present now. The lease is read under the
   state lock, which every caller holds. A relinquished run keeps its lease, so
   its records stay;
-- no pin of that run remains under `refs/simple-changes/external/<run-id>/`.
-  A listing that fails keeps everything;
+- no ref of that run remains under `refs/simple-changes/external/<run-id>/`,
+  a pin of this module's shape or not, by a whole listing. Git gives no
+  count of refs, so an empty listing counts only when `rev-list --count
+  --max-count=1 --glob=<prefix>*` prints `0`; a listing that disagrees with
+  that count, or is cut inside a line, is asked once more and then refused.
+  A listing that fails or is refused keeps the run's records and is reported
+  (build review round 2, S4);
 - the file is a regular file named `<64 hex>.json` (checked with `lstat`; no
   symbolic link), and its modification time is older than the retention.
 
@@ -1522,13 +1551,24 @@ expires. For a run that finalize closed, the history event
 by `close-equivalent` or `loop end` keep no lease copy, so their records go
 with their pins, which is the expiry the owner asked for.
 
-**Callers (item 3, decision 6).**
+**Callers (item 3, decision 6).** Every path that closes a run prunes after
+it closes, and its text output reports what expired (build review round 2,
+P3):
 
 - Finalize's closed paths, completed and closed-without-mutation, as today.
 - `closeLoopTargetEquivalent`, after a fresh close only. The idempotent
   replay of an earlier close (`priorTargetEquivalentClose`) returns the earlier
   result and prunes nothing again.
-- `endLoop` and `recoverPostCleanupLoop`, after they close.
+- `endLoop`, after both of its closes: the early close of an untouched Ship
+  run (`closedWithoutMutation`) and the ordinary end.
+- `recoverPostCleanupLoop`, after it closes. Its replay of a completed
+  recovery returns the earlier result, as `close-equivalent`'s does.
+
+A relinquished finalize is not a close. Neither are `loop replan` and `loop
+archive-recorded`, which archive a lease for a fresh loop and say they ship
+and clean nothing, or stale-lease recovery, which clears only the bookkeeping
+of a run whose owner stopped. The fresh loop each leads to prunes when it
+closes.
 
 Results go into the command's result only, never into an already persisted
 receipt. A failure is a note and never undoes a close.
@@ -1570,6 +1610,7 @@ follows "Recovery instructions follow the lifecycle".
 |---|---|---|---|
 | GitLab unreachable, a call timeout, or the 180-second deadline | No pages. `provider-unavailable`, redacted. | Kept (`kept-after-failure`); closes with cleanup pending; next: the next GitLab run, or a Reconcile run now | `failed`; relinquishes; next: resume and finalize |
 | `glab` missing or not signed in for the host | Same, with "install or sign in to `glab` for HOST yourself; Simple Changes never handles credentials". | Same | Same |
+| The target remote's host or project cannot be named exactly: a URL without a host, two GitLab remotes for a target that tracks neither, or a Git answer about the remote lost twice | No call. `provider-unavailable`, saying which (S3). | Same | Same |
 | A page or listing check fails on every read: a short page with a next page, totals that disagree with the rows, a missing or repeated header, a truncated body, or bad JSON | `incomplete-listing` after four reads. | Same | Same |
 | GitLab omits the branch total (over 10,000 branches) | `incomplete-listing`; nothing to check a short last page against. | Same | Same |
 | The open MR count does not match the listing | `incomplete-listing` after four reads. | Same | Same |
@@ -1712,8 +1753,9 @@ has not moved since. That removes one resume cycle from that recovery path.
   - output: `rawItemCount`, `setAside`, `listing` with `projectId`, and
     `absenceChecks`;
   - errors: `RemoteInventoryFetchError` kinds and redaction;
-  - the fixed GET argument array and the standalone
-    `--opening-remote-inventory` flag.
+  - the fixed GET argument array, always with `--hostname`, glab's working
+    directory and environment (`GLAB_SELECTION_VARIABLES`), and the
+    standalone `--opening-remote-inventory` flag and required `--hostname`.
 - `scripts/lib/remote-inventory.ts`:
   - the new pages types and `readSnapshot` re-checks, including the
     set-aside accounting;
@@ -1736,7 +1778,10 @@ has not moved since. That removes one resume cycle from that recovery path.
     carry-forward;
   - `pruneExpiredRemoteBranchEvidence`.
 - `scripts/lib/loop-lease-core.ts`: `REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY`
-  in `ReceiptSidecarDirectory`.
+  in `ReceiptSidecarDirectory`, and `gitLabRemoteForTargetRef` with the whole
+  read of the target remote's URL it shares with `gitLabProjectForTargetRef`.
+- `scripts/lib/git-complete.ts`: `refUnderPrefixExists`, the count that
+  confirms an empty ref listing.
 - `scripts/lib/loop-lease-finalize.ts`:
   - the `remoteInventory` option and the call in `finalizeOwnedLoop` (keep
     using the lease it returns);
@@ -1745,7 +1790,7 @@ has not moved since. That removes one resume cycle from that recovery path.
     sentence;
   - the new lists in `cleanupPending`;
   - pruning through the shared helper with policy retention in finalize and
-    `endLoop`.
+    after both of `endLoop`'s closes.
 - `scripts/lib/finalization-next-step.ts`: five kinds, their patterns,
   `PRIORITY` places, and `STEPS`, plus the reworded generic remote steps.
 - `scripts/lib/remote-branch-prune.ts`:
@@ -1758,7 +1803,9 @@ has not moved since. That removes one resume cycle from that recovery path.
     observations at exactly the last head, and the route sentences with
     their check (R3-1);
   - the relation-specific notes;
-  - retention as a parameter for `pinExpiresAt`.
+  - retention as a parameter for `pinExpiresAt`;
+  - the whole pin listing behind `listExternalDeletionPins` and
+    `runPinsRemain`.
 - `scripts/lib/loop-lease-recovery.ts`: pruning in `closeLoopTargetEquivalent`
   on a fresh close and in `recoverPostCleanupLoop`.
 - `scripts/simple-changes.ts`: Phase A (`finalRemoteInventoryForFinalize`),
@@ -1892,13 +1939,22 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
     writes the record, and reports it pending.
 17. Pruning: with `archiveRetention.days: 3`, finalize, `close-equivalent`,
     `loop end`, and `recover-post-cleanup` each remove other runs' pins older
-    than 3 days and keep younger ones.
+    than 3 days and keep younger ones. So do finalize's and `loop end`'s
+    closes of an untouched Ship run (P3).
     - Records go only when the run is not live, no pin remains, and the file
       is old enough.
     - A link, an unexpected name, and a live relinquished run's records are
       kept and reported.
     - A `close-equivalent` replay returns the first result and prunes nothing
       again.
+    - 17a. **A pin listing lost or cut short (S4).** With a 3-day retention, a
+      30-day-old record and a 1-day-old pin of the same run, the fake Git
+      loses two, then four, `for-each-ref` answers, empty at exit 0 and cut
+      after 20 bytes. The record and the pin stay, the pin expiry reports the
+      refused answer, and four losses also report the kept records.
+    - 17b. **What an untouched close pruned (P3).** `loop end` and `loop
+      finalize` on an untouched Ship run print the expired pin and record
+      they removed.
 18. An invalid `archiveRetention.days`: 14 days and a note.
 19. Redaction: a token-shaped string in glab's stderr or a failing body never
     reaches the blocker, receipt, or output.
@@ -1911,6 +1967,20 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
     receipt) or close with `kept-after-failure` (current receipt) within the
     deadline plus a margin.
 23. A self-managed host: `--hostname` comes from the target remote.
+    - 23a. **Another GitLab's checkout or `GITLAB_HOST` (S3).** The fake
+      `glab` picks a host as glab does: the flag, then `GITLAB_HOST` or
+      `GL_HOST`, then the current checkout's `origin`. A self-managed GitLab
+      with the same project path and target head has already deleted the
+      branch that gitlab.com still has. Finalize, run with `--repo` from that
+      GitLab's checkout and again with `GITLAB_HOST` set, asks gitlab.com
+      with `--hostname gitlab.com` on every call, from the target's checkout
+      and without the variable, and reports the branch pending.
+    - 23b. A target remote URL without a host refuses with no call.
+    - 23c. Host and project come from the remote the target tracks, else the
+      only GitLab remote; two GitLab remotes for a target that tracks
+      neither, and a configuration answer lost twice, refuse.
+    - 23d. The standalone fetcher refuses a missing or malformed
+      `--hostname` with no call, and passes the one given on every call.
 24. `loop reconcile-remote-branches --fetch`: it records, prints proposals
     with the decisions reminder, and a later finalize reports `unchanged`.
 25. **Mixed runtimes, under 0.33.0.**
@@ -2114,7 +2184,8 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
       run;
     - the pages file's `listing`, `rawItemCount`, and `absenceChecks`;
   - "Branches deleted outside the run": deletions with an open MR from or
-    into the branch, branchless MRs, and retention from policy. Also the
+    into the branch, branchless MRs, and retention from policy, with records
+    kept while a whole pin listing shows a ref under the run's prefix. Also the
     four last-head states: a head is pinned only when this clone has it, and
     recovery depends on the relation. A merge request head ref is only a
     route: GitLab moves it with the merge request's head and deletes it 14
@@ -2126,6 +2197,9 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
 - `references/providers/gitlab.md`: the fetcher's header and totals rules,
   the project read and raw row checks, set-aside rows, the open count,
   absence checks, time limits, the 10,000-item limit, and in-process use.
+  Every call names its host, the standalone fetcher requires `--hostname`,
+  and a run's fetch takes host and project from the target remote and runs
+  glab in its checkout without the host-selecting variables.
   Also that merge request head refs follow the merge request's head and are
   deleted 14 days after a merge or close, so the fetcher never reads them
   and the report never promises one.
@@ -2134,7 +2208,7 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
 - `README.md`, Security model, "Git and `glab` with the user's existing
   credentials":
   - `loop finalize` and `reconcile-remote-branches --fetch` make read-only
-    `glab api` GET calls;
+    `glab api` GET calls, each naming the target remote's host;
   - opt out with `--no-remote-fetch` or `--final-remote-pages`;
   - this is enforced by the adapter's fixed argument array and its tests.
 - `SKILL.md`: no change; it has 102 bytes left, and step 10 stays true.

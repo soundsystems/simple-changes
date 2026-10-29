@@ -187,7 +187,9 @@ over the lease's exact opening and records it through the same checks as
 provider, project, branch, and target binding, the opening digest, the Git
 proofs, pins, and sidecars. Only the manifest check differs: it uses the
 verification the run closes under. It never deletes, creates, restores, or
-moves a provider branch, runs no `git fetch`, and writes no decision.
+moves a provider branch, runs no `git fetch`, and writes no decision. Every
+call names the target remote's own host and project; when they cannot be
+named exactly, finalize makes no call and records `provider-unavailable`.
 
 It skips an untouched Ship run, a legacy run, `--awaiting-user`, a run whose
 closing verification fails, and `--no-remote-fetch`. `--final-remote-pages
@@ -365,10 +367,14 @@ Pins and these records expire after the policy's `archiveRetention.days`
 close-equivalent`, `loop end`, or `loop recover-post-cleanup`, it removes
 each pin of another run older than that by the time in its name, by exact
 value, then each record of a run that is over (not the run closing, not the
-lease present now) once no pin of that run remains and the file is older than
-that. It reports them under `expiredExternalDeletionPins` and
-`expiredExternalDeletionRecords`, in the command's result only. Anything
-unexpected in those folders is kept and reported.
+lease present now) once no ref of that run remains under its pin prefix and
+the file is older than that. `loop end` and `loop finalize` do this after an
+untouched Ship run's close too. The command reports what it removed under
+`expiredExternalDeletionPins` and `expiredExternalDeletionRecords` in its
+result, and its text names each one. The pin listing is a whole answer: an
+empty one counts only when Git's count of the commits under that prefix
+agrees, and one lost or cut short twice keeps the run's records and is
+reported. Anything unexpected in those folders is kept and reported.
 
 ### Open merge requests that lost a branch
 

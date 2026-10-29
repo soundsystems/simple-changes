@@ -210,7 +210,8 @@ claim digest check through closure, archives the old lease plus both snapshots,
 retires only already-absent non-active claims, and removes the active ledger
 without authorizing any Git or provider mutation. Once closed, it prunes the
 expired pins and records of earlier runs, as `loop close-equivalent` (a fresh
-close, never a replay of an earlier one) and `loop end` also do (see
+close, never a replay of an earlier one) and both of `loop end`'s closes also
+do (see
 [Branches deleted outside the run](cleanup-and-completion.md#branches-deleted-outside-the-run)).
 Beyond that, it cannot push, merge, deploy, move refs, or remove anything.
 Afterward say: **Cleanup was already complete; Simple Changes repaired and

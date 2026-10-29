@@ -810,10 +810,11 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   pushes it runs (both pass `--no-follow-tags`, so `push.followTags` never
   adds another tag), and its reference GitLab inventory
   adapter (`skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts`)
-  makes only read-only `glab api` GET calls. `loop finalize` and `loop
-  reconcile-remote-branches --fetch` run that adapter themselves for a GitLab
-  run, before taking any loop lock, to record the final remote-branch
-  reconciliation; they never delete, create, or move a provider branch.
+  makes only read-only `glab api` GET calls, each naming its host with
+  `--hostname`. `loop finalize` and `loop reconcile-remote-branches --fetch`
+  run that adapter themselves for a GitLab run, before taking any loop lock,
+  to record the final remote-branch reconciliation; they never delete,
+  create, or move a provider branch.
 - Can touch: every remote and project the user's Git credentials, SSH keys, and
   `glab` login can reach.
 - Opt out: with `gitPushAuthorization` set to `never`, agents stop with local
@@ -825,9 +826,9 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   prompts, runs SSH in batch mode unless the user configured their own SSH
   command, and stops after a bounded time; `redactSecrets` removes likely
   credentials from the Git failure details the CLI reports; the GitLab adapter
-  runs `glab api` only from a fixed GET argument array with stdin closed and a
-  time limit, redacts glab's output, and its tests check that no write flag
-  ever appears; and
+  runs `glab api` only from a fixed GET argument array that names the target
+  remote's host, with stdin closed and a time limit, redacts glab's output, and
+  its tests check that no write flag ever appears; and
   `configure-harness` asks the harness only for its narrowest push rule for one
   verified remote, never for credentials or force-push (see
   [push authorization](skills/simple-changes/references/harness-push-authorization.md)).

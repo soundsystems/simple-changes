@@ -216,6 +216,19 @@ describe("repository kind guidance", () => {
     }
   });
 
+  test("CONTRIBUTING states that a release ships under the previous version", () => {
+    const contributing = normalized("CONTRIBUTING.md");
+    for (const rule of [
+      "## A release ships under the previous version",
+      "The run that releases a version uses the installed previous version, so:",
+      "A change to the loop cannot be used by the run that releases it.",
+      "A release that changes a state format must stay readable by the previous CLI, which runs the release and every fork still pinned to it.",
+      "Add it to this repository's `.simple-changes.json` only after every copy that reads the repository, including downstream forks, runs a release that accepts it. `repositoryKind` waits for that reason.",
+    ]) {
+      expect(contributing).toContain(rule);
+    }
+  });
+
   test("cleanup and completion reports the install in the finalization receipt", () => {
     const cleanup = normalized(
       "skills/simple-changes/references/cleanup-and-completion.md"

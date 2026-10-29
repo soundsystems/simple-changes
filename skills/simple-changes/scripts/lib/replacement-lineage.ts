@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   realpathSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -31,11 +33,22 @@ import {
   archiveRetentionPolicy,
 } from "./policy.ts";
 import { runGit, runGitBytes } from "./process.ts";
-import { headCoverage, readReviewLedger } from "./review-ledger.ts";
+import {
+  type CommitAttestations,
+  commitAttestations,
+  type InstanceParties,
+  type InstanceSummary,
+  instanceIndependence,
+  instanceSummary,
+  REVIEWER_INSTANCE_OPTION,
+  replacementLineageInstancesRecord,
+} from "./receipt-instances.ts";
+import type { RuntimeIdentity } from "./review-ledger.ts";
 import { validateSchema } from "./schema.ts";
 import type {
   RepositoryInventory,
   WorktreeClaim,
+  WorktreeCoordinationEvent,
   WorktreeInventory,
 } from "./types.ts";
 import {
@@ -58,6 +71,7 @@ import {
   writeWorktreeArchiveManifest,
 } from "./worktree-archive.ts";
 import {
+  claimSessionMarks,
   readWorktreeTakeovers,
   repositoryIdFor,
 } from "./worktree-coordination.ts";
@@ -162,6 +176,12 @@ export interface VerifiedReplacementLineage {
   archive: ReplacementLineageArchivePlan;
   byteProof: ReplacementLineageByteProof;
   commonGitDirectory: string;
+  /** The identities the instance check compared, and what it read. */
+  instances: {
+    controller: RuntimeIdentity;
+    reviewer: RuntimeIdentity;
+    summary: InstanceSummary;
+  };
   now: Date;
   /** The primary checkout every removal Git command runs from. */
   primaryCheckout: string;
@@ -192,6 +212,11 @@ export interface ReplacementLineageOutcome {
   branchDeleted: boolean;
   byteProof: ReplacementLineageByteProof;
   headSha: string;
+  /**
+   * The agent instances the reviewer was compared with. Output only: the
+   * cleanup history, which older runtimes validate strictly, never holds it.
+   */
+  instances: InstanceSummary;
   method: typeof REVIEWED_REPLACEMENT_METHOD;
   path: string;
   /** The refs that keep the head and every object the checkout named. */
@@ -245,9 +270,13 @@ export const parseReplacementLineageReceipt = (
 
 export interface ReplacementLineageContext {
   approvedBy: string;
+  /** Every event in the coordination document, for its claim session marks. */
+  claimEvents: readonly WorktreeCoordinationEvent[];
   /** Every claim in the coordination document, released ones included. */
   claims: readonly WorktreeClaim[];
   controllerAgentId: string;
+  /** The controller's executing identity, resolved at command entry. */
+  controllerIdentity: RuntimeIdentity;
   inventory: RepositoryInventory;
   leaseBranches: ReadonlySet<string>;
   leasePaths: ReadonlyMap<string, string>;
@@ -255,6 +284,8 @@ export interface ReplacementLineageContext {
   maxArchiveBytes?: number | undefined;
   now: Date;
   receipt: ReplacementLineageReceipt;
+  /** The reviewer's identity as the controller relayed it, or null. */
+  reviewerInstance: RuntimeIdentity | null;
   targetRef: string;
   targetRevision: string;
 }
@@ -528,7 +559,7 @@ const claimsOnCheckout = (
 const claimOwners = (
   context: ReplacementLineageContext,
   refuse: Refuse
-): Set<string> => {
+): { claimIds: Set<string>; owners: Set<string> } => {
   const owners = new Set<string>();
   const claims = claimsOnCheckout(context);
   const claimIds = new Set(claims.map((claim) => claim.claimId));
@@ -546,6 +577,7 @@ const claimOwners = (
     if (takeover.action === "reassign") {
       owners.add(takeover.previousOwner.agentId.trim());
       owners.add(takeover.newAgentId.trim());
+      claimIds.add(takeover.claimId);
     }
   }
   for (const claim of claims) {
@@ -568,49 +600,82 @@ const claimOwners = (
       );
     }
   }
-  return owners;
+  return { claimIds, owners };
 };
 
-// Every agent the review ledger attests for a unique commit, directly,
+// Every attestation the review ledger holds for a unique commit, directly,
 // through a replay record's sources, or in a completion's records.
-const attestedAuthors = (
+const uniqueCommitAttestations = (
   context: ReplacementLineageContext,
   unique: readonly string[],
   refuse: Refuse
-): Set<string> => {
-  const ledger = readReviewLedger(
-    context.inventory.repository.commonGitDirectory
+): CommitAttestations => {
+  const attestations = commitAttestations(
+    context.inventory.repository.commonGitDirectory,
+    unique
   );
-  if (ledger.state === "malformed") {
-    refuse(
+  if (attestations === null) {
+    return refuse(
       "the review ledger is malformed, so the source commits' attested authors cannot be read."
     );
   }
+  return attestations;
+};
+
+// Every agent the review ledger attests for a unique commit.
+const attestedAuthors = (attestations: CommitAttestations): Set<string> => {
   const authors = new Set<string>();
-  const coverage = headCoverage(ledger.ledger, unique);
-  for (const commit of unique) {
-    for (const attestation of [
-      ...(coverage.authors[commit] ?? []),
-      ...(coverage.recordedAuthors[commit] ?? []),
-    ]) {
-      if (attestation.logicalId) {
-        authors.add(attestation.logicalId.trim());
-      }
+  for (const { attestation } of [
+    ...attestations.effective,
+    ...attestations.recorded,
+  ]) {
+    if (attestation.logicalId) {
+      authors.add(attestation.logicalId.trim());
     }
   }
   return authors;
 };
 
+// After every agent-ID rule, the reviewer must be shown to be another agent
+// instance than the controller, every attested author of a unique commit,
+// and every session that held a claim on the checkout. The declared author,
+// an unattested commit, and an unmarked claim carry no identity record and
+// stay under the agent-ID rule alone.
+const instanceParties = (
+  context: ReplacementLineageContext,
+  attestations: CommitAttestations,
+  claimIds: ReadonlySet<string>
+): InstanceParties => ({
+  attestations,
+  claimMarks: claimSessionMarks({ events: context.claimEvents }, claimIds),
+  controllers: [
+    {
+      agentId: context.controllerAgentId,
+      identity: context.controllerIdentity,
+      source: "executing",
+    },
+  ],
+  reviewer: {
+    agentId: context.receipt.review.reviewerAgentId,
+    identity: context.reviewerInstance,
+  },
+  reviewerInput: REVIEWER_INSTANCE_OPTION,
+  unshownAuthorStep:
+    "Ask that author to run `simple-changes author attest --commit <sha> --complete-identity` from its own session, or keep the checkout and remove it by hand once its work is safe.",
+});
+
 const assertIndependence = (
   context: ReplacementLineageContext,
   unique: readonly string[],
   refuse: Refuse
-): void => {
+): VerifiedReplacementLineage["instances"] => {
   const { approval, review, source } = context.receipt;
+  const claimed = claimOwners(context, refuse);
+  const attestations = uniqueCommitAttestations(context, unique, refuse);
   const authors = new Set<string>([
     source.authorAgentId.trim(),
-    ...claimOwners(context, refuse),
-    ...attestedAuthors(context, unique, refuse),
+    ...claimed.owners,
+    ...attestedAuthors(attestations),
   ]);
   const reviewer = review.reviewerAgentId;
   if (sameAgent(reviewer, context.controllerAgentId)) {
@@ -632,6 +697,20 @@ const assertIndependence = (
       `approver ${approval.approvedBy} is the reviewer, the controller, or an author; the approval must come from the user.`
     );
   }
+  const parties = instanceParties(context, attestations, claimed.claimIds);
+  const failure = instanceIndependence(parties);
+  const reported = context.reviewerInstance;
+  if (failure || reported === null) {
+    return refuse(failure?.message ?? "independence-unproven.");
+  }
+  return {
+    controller: context.controllerIdentity,
+    reviewer: reported,
+    summary: instanceSummary({
+      ...parties,
+      reviewer: { ...parties.reviewer, identity: reported },
+    }),
+  };
 };
 
 const isInside = (child: string, parent: string): boolean =>
@@ -718,8 +797,9 @@ const archivePlan = (
  * once, each to replacement commits the reviewed target contains and the
  * source head does not, and the current target must still contain the
  * reviewed target. The reviewer must be neither an author nor the
- * controller, and the user's approval must follow the review, name the
- * approver this command runs for, and be fresh.
+ * controller, by agent ID and then by agent instance, and the user's
+ * approval must follow the review, name the approver this command runs for,
+ * and be fresh.
  *
  * Byte identity is recorded, not required: when the replacement kept the
  * source's bytes, the exact-byte proof says so; when review changed them,
@@ -761,7 +841,7 @@ export const verifyReplacementLineage = (
   const worktree = reviewedCheckout(context, refuse);
   const unique = uniqueSourceCommits(context, refuse);
   assertMapping(context, unique, refuse);
-  assertIndependence(context, unique, refuse);
+  const instances = assertIndependence(context, unique, refuse);
   const proof = proveExactByteTargetContainment(primary, {
     sourceHead: receipt.source.headRevision,
     targetRevision: receipt.targetRevision,
@@ -784,6 +864,7 @@ export const verifyReplacementLineage = (
     archive: archivePlan(context, worktree.path, refuse),
     byteProof,
     commonGitDirectory,
+    instances,
     now: context.now,
     primaryCheckout: primary,
     receipt,
@@ -814,6 +895,7 @@ export const plannedReplacementLineage = (
   branchDeleted: false,
   byteProof: verified.byteProof,
   headSha: verified.worktree.headSha,
+  instances: verified.instances.summary,
   method: REVIEWED_REPLACEMENT_METHOD,
   path: verified.worktree.path,
   pinRefs: [],
@@ -847,6 +929,40 @@ const writeRecord = (
     mode: 0o600,
   });
   renameSync(temporaryPath, path);
+  return path;
+};
+
+// The instance record, beside the intent record and written just before it:
+// created once, never replaced, read by no runtime.
+const writeInstancesRecord = (
+  commonGitDirectory: string,
+  verified: VerifiedReplacementLineage,
+  controllerAgentId: string,
+  removalId: string
+): string => {
+  const record = replacementLineageInstancesRecord({
+    controllerAgentId,
+    controllerIdentity: verified.instances.controller,
+    receiptDigest: verified.receiptDigest,
+    recordedAt: new Date().toISOString(),
+    removalId,
+    reviewerAgentId: verified.receipt.review.reviewerAgentId,
+    reviewerIdentity: verified.instances.reviewer,
+  });
+  const directory = replacementLineageDirectory(commonGitDirectory);
+  mkdirSync(directory, { mode: 0o700, recursive: true });
+  const path = resolve(directory, `${removalId}-instances.json`);
+  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporaryPath, `${JSON.stringify(record, null, 2)}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  try {
+    linkSync(temporaryPath, path);
+  } finally {
+    rmSync(temporaryPath, { force: true });
+  }
   return path;
 };
 
@@ -2234,6 +2350,14 @@ export const removeReviewedReplacement = (
     uniqueCommits: verified.uniqueCommits,
   };
   outcome.removalId = removalId;
+  outcome.recordPaths.push(
+    writeInstancesRecord(
+      options.commonGitDirectory,
+      verified,
+      options.controllerAgentId,
+      removalId
+    )
+  );
   outcome.recordPaths.push(
     writeRecord(options.commonGitDirectory, {
       ...base,

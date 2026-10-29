@@ -447,7 +447,8 @@ says nothing was written means no state changed.
   each number, and an append never creates one, so a removed generation is
   never brought back with entries in it. A line in either of the two newest
   generations stays until two newer ones exist. `report refusals` skips any
-  line that is not a valid entry.
+  line that is not a valid entry and any generation removed before it opens
+  it, and still reads one removed after it opened it.
 - **Opt-out:** `"refusalLog": "off"` in the repository's
   `.simple-changes.json` stops the log; absent or `"on"` keeps it. Only the
   primary checkout's own file decides: personal preferences never do, and a

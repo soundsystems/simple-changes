@@ -967,6 +967,109 @@ describe("generations", () => {
     }
   });
 
+  test("report refusals reads a generation a rotation removes once it is open, and skips one removed before", () => {
+    const repository = usedRepository();
+    const { state } = repository;
+    const facts = join(repository.base, "facts.json");
+    const script = join(repository.base, "report.ts");
+    // The first call on generation 1's path, from the report, runs a writer
+    // just before or just after it, which creates generation 3 and removes
+    // generation 1.
+    writeFileSync(
+      script,
+      `import { mock } from "bun:test";
+import * as fs from "node:fs";
+import { join } from "node:path";
+const [repository, when, facts] = process.argv.slice(2);
+const real = { ...fs };
+const state = join(repository, ".git", "simple-changes");
+const first = join(state, "refusals.1.jsonl");
+let armed = false;
+let rotate = () => undefined;
+const onFirst = (name) => (...args) => {
+  if (!armed || args[0] !== first) {
+    return real[name](...args);
+  }
+  armed = false;
+  if (when === "before") {
+    rotate();
+  }
+  const result = real[name](...args);
+  if (when === "after") {
+    rotate();
+  }
+  return result;
+};
+mock.module("node:fs", () => ({
+  ...real,
+  ...Object.fromEntries(
+    ["accessSync", "existsSync", "lstatSync", "openSync", "readFileSync", "statSync"]
+      .map((name) => [name, onFirst(name)])
+  ),
+}));
+const { recordRefusal } = await import(${JSON.stringify(refusalLogModule)});
+const { runCli } = await import(${JSON.stringify(cliPath)});
+let rotation = "not run";
+rotate = () => {
+  rotation = recordRefusal({
+    command: "loop guard",
+    paths: [],
+    refusal: { blockers: [], exitCode: 5, guard: "state-lock-busy" },
+    repository,
+    runId: "run-rotator",
+    version: "0.0.0",
+  });
+};
+armed = true;
+process.exitCode = await runCli(["report", "refusals", "--json", "--repo", repository]);
+real.writeFileSync(facts, JSON.stringify({ kept: real.readdirSync(state).sort(), rotation }));
+`
+    );
+    const retained = filler(1000, "retained");
+    const full = filler(REFUSAL_LOG_ROTATE_BYTES, "full");
+    const count = (text: string): number => text.split("\n").length - 1;
+    for (const [when, read] of [
+      ["after", [1, 2]],
+      ["before", [2]],
+    ] as const) {
+      for (const name of readdirSync(state)) {
+        rmSync(join(state, name));
+      }
+      writeFileSync(generationPath(state, 1), retained);
+      writeFileSync(generationPath(state, 2), full);
+      const result = spawnSync(
+        [process.execPath, script, repository.root, when, facts],
+        {
+          env: { ...process.env, SIMPLE_CHANGES_SKILL_ROOTS: "" },
+          stderr: "pipe",
+          stdout: "pipe",
+        }
+      );
+      expect({
+        exitCode: result.exitCode,
+        stderr: decoder.decode(result.stderr),
+      }).toEqual({ exitCode: 0, stderr: "" });
+      expect(JSON.parse(readFileSync(facts, "utf8"))).toEqual({
+        kept: [refusalLogGeneration(2), refusalLogGeneration(3)],
+        rotation: "recorded",
+      });
+      const report = JSON.parse(decoder.decode(result.stdout)) as {
+        entries: number;
+        generations: number[];
+        guards: Array<{ count: number; guard: string }>;
+        skipped: number;
+      };
+      expect(report).toMatchObject({
+        entries: (when === "after" ? count(retained) : 0) + count(full),
+        generations: read,
+        skipped: 0,
+      });
+      expect(report.guards.map(({ guard }) => guard)).toEqual(
+        when === "after" ? ["full", "retained"] : ["full"]
+      );
+    }
+  });
+
   // Every point a writer can be held at, to run other writers there.
   const POINTS = [
     "afterScan",
@@ -1899,6 +2002,32 @@ describe("report refusals", () => {
     expect(text.stdout).toContain("By command:\n");
     expect(readdirSync(repository.state).sort()).toEqual(before);
     expect(readFileSync(path, "utf8")).toBe(beforeText);
+  });
+
+  test("skips a generation that is a symbolic link, a directory, or a FIFO, without waiting on it", () => {
+    const repository = usedRepository();
+    recordRefusal({
+      command: "loop guard",
+      paths: [],
+      refusal: named("state-lock-busy"),
+      repository: repository.root,
+      runId: null,
+      version: "0.0.0",
+    });
+    const first = join(repository.state, refusalLogGeneration(1));
+    const target = join(repository.base, "target.jsonl");
+    writeFileSync(target, readFileSync(first, "utf8"));
+    symlinkSync(target, join(repository.state, refusalLogGeneration(2)));
+    mkdirSync(join(repository.state, refusalLogGeneration(3)));
+    expect(
+      spawnSync(["mkfifo", join(repository.state, refusalLogGeneration(4))])
+        .exitCode
+    ).toBe(0);
+    const { entries: read, generations } = readRefusalLog(
+      join(repository.root, ".git")
+    );
+    expect(generations).toEqual([1]);
+    expect(read.map(({ guard }) => guard)).toEqual(["state-lock-busy"]);
   });
 
   test("a repository without a log reports nothing and still writes nothing", () => {

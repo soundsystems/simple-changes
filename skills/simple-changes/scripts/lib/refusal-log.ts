@@ -726,27 +726,52 @@ const parsedEntry = (line: string): RefusalEntry | null => {
   return valid ? (entry as unknown as RefusalEntry) : null;
 };
 
-// A generation's text, or its last MAX_READ_BYTES from a whole line on.
+// Reads, never through a symbolic link, and never waits on a FIFO.
+const READ =
+  // biome-ignore lint/suspicious/noBitwiseOperators: open(2) flags.
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+// Open errors that mean there is no generation to read: one a writer removed
+// after it was listed, a symbolic link, or a socket.
+const NOT_A_GENERATION = new Set(["ELOOP", "ENOENT", "ENXIO"]);
+
+// A generation's text, or its last MAX_READ_BYTES from a whole line on, read
+// through one descriptor, so a writer that removes it once it is open takes
+// nothing away. Null when it is gone or not a regular file.
 const generationText = (path: string): string | null => {
-  const entry = lstatOrNull(path);
-  if (!entry?.isFile()) {
-    return null;
-  }
-  if (entry.size <= MAX_READ_BYTES) {
-    return readFileSync(path, "utf8");
-  }
-  const descriptor = openSync(path, constants.O_RDONLY);
+  let descriptor: number;
   try {
-    const buffer = Buffer.alloc(MAX_READ_BYTES);
-    const read = readSync(
-      descriptor,
-      buffer,
-      0,
-      MAX_READ_BYTES,
-      entry.size - MAX_READ_BYTES
-    );
+    descriptor = openSync(path, READ);
+  } catch (error) {
+    if (NOT_A_GENERATION.has((error as NodeJS.ErrnoException).code ?? "")) {
+      return null;
+    }
+    throw error;
+  }
+  try {
+    const opened = fstatSync(descriptor);
+    if (!opened.isFile()) {
+      return null;
+    }
+    const length = Math.min(opened.size, MAX_READ_BYTES);
+    const start = opened.size - length;
+    const buffer = Buffer.alloc(length);
+    let read = 0;
+    while (read < length) {
+      const count = readSync(
+        descriptor,
+        buffer,
+        read,
+        length - read,
+        start + read
+      );
+      if (count === 0) {
+        break;
+      }
+      read += count;
+    }
     const text = buffer.subarray(0, read).toString("utf8");
-    return text.slice(text.indexOf("\n") + 1);
+    return start > 0 ? text.slice(text.indexOf("\n") + 1) : text;
   } finally {
     closeSync(descriptor);
   }
@@ -761,21 +786,42 @@ export interface RefusalLogContents {
   skipped: number;
 }
 
-/** Reads every generation; a line that is not a valid entry is skipped. */
+// The generations listed in `directory`, or none once it is gone.
+const listedGenerations = (directory: string): number[] => {
+  if (!lstatOrNull(directory)?.isDirectory()) {
+    return [];
+  }
+  try {
+    return refusalLogGenerations(directory);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return [];
+    }
+    throw error;
+  }
+};
+
+/**
+ * Reads every generation; a line that is not a valid entry is skipped, and
+ * so is a generation writers removed between its listing and its open.
+ */
 export const readRefusalLog = (
   commonGitDirectory: string
 ): RefusalLogContents => {
   const directory = join(commonGitDirectory, STATE_DIRECTORY);
-  const generations = lstatOrNull(directory)?.isDirectory()
-    ? refusalLogGenerations(directory)
-    : [];
+  const generations: number[] = [];
   const entries: RefusalEntry[] = [];
   let skipped = 0;
-  for (const generation of generations) {
+  for (const generation of listedGenerations(directory)) {
     const text = generationText(
       join(directory, refusalLogGeneration(generation))
     );
-    for (const line of text?.split("\n") ?? []) {
+    if (text === null) {
+      continue;
+    }
+    generations.push(generation);
+    for (const line of text.split("\n")) {
       if (line.trim() === "") {
         continue;
       }

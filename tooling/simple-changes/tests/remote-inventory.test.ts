@@ -820,6 +820,41 @@ describe("remote inventory through the CLI and a loop", () => {
     expect(readFileSync(pages, "utf8")).toBe(original);
   });
 
+  test("glab's exit status must agree with GitLab's answer; only a 404 passes at exit 1", () => {
+    const fixture = createTestRepository();
+    repositories.push(fixture);
+    // A glab that prints valid 200 answers while exiting 1 on every call.
+    const fake = installFakeGlab(fixture.base, {
+      branches: [branchRow("main", SHA.target, true)],
+      exitCode: 1,
+      mergeRequests: [],
+    });
+    expect(() =>
+      fetchGitLabRemoteInventory({
+        glab: fake.glab,
+        output: join(fixture.base, "pages.json"),
+        project: "group/project",
+        targetBranch: "main",
+      })
+    ).toThrow("GitLab answered 200, and glab exited 1");
+    expect(fake.calls()).toHaveLength(1);
+    // A branch-absence 404 that glab reports as a success is not trusted.
+    fake.update({
+      branches: [branchRow("main", SHA.target, true)],
+      exitCode: 0,
+      mergeRequests: [],
+    });
+    expect(() =>
+      fetchGitLabRemoteInventory({
+        confirmAbsent: ["gone"],
+        glab: fake.glab,
+        output: join(fixture.base, "pages.json"),
+        project: "group/project",
+        targetBranch: "main",
+      })
+    ).toThrow("GitLab answered 404, and glab exited 0");
+  });
+
   test("the GitLab fetcher pages read-only API calls into valid pages", () => {
     const fixture = createTestRepository();
     repositories.push(fixture);

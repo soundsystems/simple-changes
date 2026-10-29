@@ -249,19 +249,33 @@ const glabGet =
       );
     }
     const parsed = parseIncludedResponse(result.stdout ?? new Uint8Array());
-    // glab exits 1 for a 4xx or 5xx answer; the status decides, and only
-    // an absence check accepts one.
-    if (result.exitCode === 0 || (result.exitCode === 1 && parsed)) {
-      return (
-        parsed ??
-        unsettled(`glab api ${endpoint} printed no complete HTTP response`)
+    if (result.exitCode === 0 && !parsed) {
+      return unsettled(
+        `glab api ${endpoint} printed no complete HTTP response`
       );
     }
-    const stderr = decoder.decode(result.stderr ?? new Uint8Array()).trim();
-    return unavailable(
-      `glab api ${endpoint} failed: ${stderr || `exit ${result.exitCode}`}${SIGN_IN_STATUS.test(stderr) ? `; ${signInAdvice(options.hostname)}` : ""}`
-    );
+    if (parsed && exitAgrees(result.exitCode, parsed.status)) {
+      return parsed;
+    }
+    return unavailable(glabFailure(options, endpoint, result, parsed));
   };
+
+// Why a glab call is refused, with sign-in advice when glab asks for it.
+const glabFailure = (
+  options: Pick<FetchOptions, "hostname">,
+  endpoint: string,
+  result: ReturnType<typeof spawnSync>,
+  parsed: GitLabResponse | null
+): string => {
+  const stderr = decoder.decode(result.stderr ?? new Uint8Array()).trim();
+  return `glab api ${endpoint} failed: ${stderr || `exit ${result.exitCode}`}${parsed ? ` (GitLab answered ${parsed.status}, and glab exited ${result.exitCode})` : ""}${SIGN_IN_STATUS.test(stderr) ? `; ${signInAdvice(options.hostname)}` : ""}`;
+};
+
+// glab exits 0 for a success and 1 for a 4xx or 5xx answer. Only a 404
+// passes at exit 1, because only an absence check accepts one; any other
+// failure, or an exit that disagrees with the status, refuses.
+const exitAgrees = (exitCode: number | null, status: number): boolean =>
+  (exitCode === 0 && status < 400) || (exitCode === 1 && status === 404);
 
 const requireStatus = (
   response: GitLabResponse,

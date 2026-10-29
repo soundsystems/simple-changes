@@ -22,6 +22,8 @@ export interface FakeGitLabState {
   counts?: { locked?: number; opened?: number };
   /** Rows removed from a page body, keyed `branches:1`; totals unchanged. */
   dropRows?: Record<string, number[]>;
+  /** Every answered call exits with this status instead of glab's own. */
+  exitCode?: number;
   /** Every call fails this way, before any answer. */
   fail?: { exitCode: number; stderr: string };
   /** Header overrides per page, keyed `branches:1`; null removes one. */
@@ -228,7 +230,7 @@ for (const [name, values] of response.headers) {
 }
 process.stdout.write(head + "\\r\\n");
 process.stdout.write(response.body);
-process.exit(response.status >= 400 ? 1 : 0);
+process.exit(state.exitCode ?? (response.status >= 400 ? 1 : 0));
 `;
 
 export interface FakeGlab {

@@ -82,6 +82,7 @@ const context = (
   overrides: Partial<NextStepContext> = {}
 ): NextStepContext => ({
   cleanupErrors: [],
+  outcomeKeptForRetry: [],
   outcomeReasons: [],
   primaryBranch: "main",
   targetBranch: "main",
@@ -183,6 +184,40 @@ describe("the next step", () => {
       kind: "outcome-missing",
       summary: expect.stringContaining("CHANGELOG.md"),
     });
+  });
+
+  test("names a retry with the run's request while finalize kept the author checkouts it reads", () => {
+    const blockers = [BLOCKERS["outcome-missing"]];
+    const reasons = [
+      "pass the run's --authoring-request to loop finalize, as to loop start --mode resume",
+      "1 path(s) changed on the target outside every scoped unit (feature.txt)",
+    ];
+    const kept = finalizationNextStep(
+      lease,
+      blockers,
+      context({
+        outcomeKeptForRetry: ["/work/author"],
+        outcomeReasons: reasons,
+      })
+    );
+    expect(kept?.command).toBe(
+      `simple-changes loop start --mode resume --agent-id controller --authoring-request @<request.json> --repo ${PRIMARY}`
+    );
+    expect(kept?.summary).toStartWith(
+      "Finalize could not prove the shipment outcome itself: pass the run's --authoring-request"
+    );
+    expect(kept?.summary).toContain("/work/author");
+    expect(kept?.summary).toContain("loop record-outcome");
+    // Without a kept checkout no retry can attribute its head, so the step
+    // names drafting by hand.
+    const gone = finalizationNextStep(
+      lease,
+      blockers,
+      context({ outcomeReasons: reasons })
+    );
+    expect(gone?.command).toBe(
+      `simple-changes loop draft-outcome --run-id ${RUN} --output <outcome.json> --repo ${PRIMARY}`
+    );
   });
 
   test("puts a pause for the user's answer first", () => {

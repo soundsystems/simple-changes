@@ -477,6 +477,28 @@ describe("finalize records a proven shipment outcome", () => {
     );
   });
 
+  test("leaves the outcome while another author checkout the run prepared has unfinished work", () => {
+    const { author, lease, root } = shipFixture();
+    const other = prepareAgentWorktree(author, lease.runId, "other", "other");
+    writeFixture(other.path, "unfinished.txt", "unfinished work\n");
+    ship(root);
+
+    const result = finalizeLoop(author, lease.runId, CONTROLLER, "Shipped.");
+
+    expect(result.outcome).toBe("relinquished");
+    expect(result.receipt.deliveryStatus).toBe("unverified");
+    expect(readLoopLease(root)?.shipmentOutcome).toBeUndefined();
+    expect(result.receipt.outcomeRecording).toEqual({
+      reasons: [
+        expect.stringContaining(
+          "an author checkout this run prepared has staged, unstaged or untracked changes"
+        ),
+      ],
+      status: "not-recorded",
+    });
+    expect(existsSync(join(other.path, "unfinished.txt"))).toBe(true);
+  });
+
   test("records nothing while the run pauses for the user's answer", () => {
     const { author, lease, root } = shipFixture();
     ship(root);
@@ -902,6 +924,11 @@ const ADVERSARIAL_REQUEST = parseAuthoringRequest(
   })
 );
 
+// The next step when finalize kept an author's checkout for a retry with the
+// run's request.
+const RETRY_STEP =
+  /^Finalize could not prove the shipment outcome itself: pass the run's --authoring-request to loop finalize/u;
+
 // A request that defines nothing, so the saved settings are the run's gate.
 const SAVED_GATE_REQUEST = parseAuthoringRequest(
   JSON.stringify({ harnesses: {}, roles: {}, schemaVersion: 1 })
@@ -1056,19 +1083,20 @@ describe("finalize records target changes the run's reviewed authors brought in"
     expect(result.outcome).toBe("relinquished");
     expect(readLoopLease(run.root)?.shipmentOutcome).toBeUndefined();
     expect(result.receipt.outcomeRecording).toEqual({
+      keptForRetry: [run.author],
       reasons: [
-        expect.stringContaining("the scope has no unit to deliver"),
-        expect.stringContaining("(feature.txt)"),
         expect.stringContaining(
           `review attempt(s) ${reviewed.attempt.attemptId}`
         ),
+        expect.stringContaining("the scope has no unit to deliver"),
+        expect.stringContaining("(feature.txt)"),
       ],
       status: "not-recorded",
     });
     expect(
       result.receipt.outcomeRecording?.status === "not-recorded" &&
-        result.receipt.outcomeRecording.reasons[2]
-    ).toContain("Pass the run's --authoring-request to loop finalize");
+        result.receipt.outcomeRecording.reasons[0]
+    ).toStartWith("pass the run's --authoring-request to loop finalize");
   });
 
   test("records a review the run's own request accepts under the saved gate", () => {
@@ -1111,6 +1139,119 @@ describe("finalize records target changes the run's reviewed authors brought in"
     expect(result.stderr).toContain("--authoring-request must be JSON");
     expect(readLoopLease(root)?.runId).toBe(lease.runId);
     expect(readLoopLease(root)?.shipmentOutcome).toBeUndefined();
+  });
+
+  test("leaves the outcome while the author's checkout has work the target lacks, and names the checkout", () => {
+    const run = authorRun();
+    review(run.author, run.head, "clean");
+    merge(run.root, run.head);
+    // The author started more work after its reviewed head merged.
+    writeFixture(run.author, "unfinished.txt", "unfinished work\n");
+
+    const result = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      CONTROLLER,
+      "Merged."
+    );
+
+    expect(result.outcome).toBe("relinquished");
+    expect(result.receipt).toMatchObject({
+      deliveryStatus: "unverified",
+      shipmentStatus: "open",
+    });
+    expect(readLoopLease(run.root)?.shipmentOutcome).toBeUndefined();
+    const recording = result.receipt.outcomeRecording;
+    expect(recording?.status).toBe("not-recorded");
+    const [first] =
+      recording?.status === "not-recorded" ? recording.reasons : [];
+    expect(first).toContain(run.author);
+    expect(first).toContain(AUTHOR);
+    expect(result.receipt.nextStep?.summary).toContain(run.author);
+    expect(readFileSync(join(run.author, "unfinished.txt"), "utf8")).toBe(
+      "unfinished work\n"
+    );
+  });
+
+  test("never verifies a recorded outcome's delivery while a run author's checkout has work the target lacks", () => {
+    const run = authorRun();
+    review(run.author, run.head, "clean");
+    merge(run.root, run.head);
+    writeFixture(run.author, "unfinished.txt", "unfinished work\n");
+    const blob = git(run.root, ["rev-parse", `${run.head}:feature.txt`]);
+    // The agent records the merge itself, as loop record-outcome would.
+    recordShipmentOutcome(run.root, run.lease.runId, CONTROLLER, {
+      additionalPaths: [
+        {
+          classification: "external-target-change",
+          entry: `100644:blob:${blob}`,
+          path: "feature.txt",
+          reason: "Merged reviewed head of the run's author.",
+        },
+      ],
+      runId: run.lease.runId,
+      schemaVersion: 1,
+      targetRevision: run.head,
+      units: [],
+    } satisfies ShipmentOutcomeReceipt);
+
+    const result = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      CONTROLLER,
+      "Merged."
+    );
+
+    expect(result.outcome).toBe("relinquished");
+    expect(result.receipt).toMatchObject({
+      deliveryStatus: "unverified",
+      shipmentStatus: "open",
+    });
+    expect(existsSync(join(run.author, "unfinished.txt"))).toBe(true);
+  });
+
+  test("keeps the author's checkout for a retry with the run's request, and the next step leads with it", () => {
+    const run = authorRun();
+    sameModelReview(run.author, run.head);
+    merge(run.root, run.head);
+
+    const result = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      CONTROLLER,
+      "Merged."
+    );
+
+    expect(result.outcome).toBe("relinquished");
+    const recording = result.receipt.outcomeRecording;
+    expect(recording).toMatchObject({
+      keptForRetry: [run.author],
+      status: "not-recorded",
+    });
+    // Cleanup kept the checkout whose head a retry attributes.
+    expect(result.cleanup.removedWorktrees).not.toContain(run.author);
+    expect(existsSync(run.author)).toBe(true);
+    expect(result.receipt.nextStep).toEqual({
+      command: `simple-changes loop start --mode resume --agent-id controller --authoring-request @<request.json> --repo ${run.root}`,
+      kind: "outcome-missing",
+      summary: expect.stringMatching(RETRY_STEP),
+    });
+
+    // The retry the step names records the outcome.
+    startLoop(run.root, "controller-2", "resume", undefined, {
+      request: SAVED_GATE_REQUEST,
+    });
+    const retried = finalizeLoop(
+      run.root,
+      run.lease.runId,
+      "controller-2",
+      "Merged.",
+      { authoringRequest: SAVED_GATE_REQUEST }
+    );
+
+    expect(retried.outcome).toBe("completed");
+    expect(retried.receipt.outcomeRecording?.status).toBe("recorded");
+    expect(retried.cleanup.removedWorktrees).toContain(run.author);
   });
 
   test("leaves the outcome when the review found problems", () => {

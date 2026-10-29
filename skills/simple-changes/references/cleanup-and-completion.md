@@ -479,7 +479,10 @@ coordination locks. Without an exact verified shipment outcome, a missing or
 stale target, dirty or off-target primary, or remaining cleanup candidate keeps
 the run open. With that outcome, clean source worktrees proven contained in the
 current target may finish while an unchanged primary explicitly preserved by
-the scope or unrelated late arrivals remain untouched. The same holds for an
+the scope or unrelated late arrivals remain untouched. Delivery is never
+verified while an author checkout the run prepared, other than a scoped
+unit's source, has any staged, unstaged, or untracked change: that is the
+run's own unfinished work, which the target lacks. The same holds for an
 unchanged primary whose scoped dirty paths were packaged elsewhere and shipped
 as reviewed results recorded in the target: delivery is proven when its branch
 and content digest match the baseline, its HEAD is contained in the target, and
@@ -643,7 +646,10 @@ these hold:
   `--authoring-request`, which you pass to `loop finalize` too and which is
   never saved. Without it, finalize cannot tell whether the run's request
   made the gate adversarial, so it counts only a review that passes the
-  adversarial gate. One such head explains the path, not two;
+  adversarial gate. That author's checkout must be clean, with nothing
+  staged, unstaged, or untracked as Git reads its status whole, since any
+  change there is work the target lacks. One such head explains the path,
+  not two;
 - something was delivered: a scoped unit or such a path;
 - with that outcome, each unit's source shows its shipped head in the
   target, as [verified delivery](#complete-and-finalize) requires, and the
@@ -666,13 +672,21 @@ records only as a pairing), when another path changed on the target that no
 reviewed head of the run's own authors brought in exactly under the run's
 gate (release preparation, another person's merge, work outside the run, or
 a review that passes only the saved gate when finalize was given no
-`--authoring-request`), or when a source has work the target lacks. Draft it
-with `loop draft-outcome`, review it, and record it with `loop
-record-outcome`. An outcome you recorded is never replaced. Like any
-recorded outcome, the one finalization records ends `loop replan` and `loop
-hold-unit` for the run, and it stays in the lease when another blocker keeps
-the run open, so the next finalization does not record it again. If the
-target moves afterward, draft and record the outcome again.
+`--authoring-request`), when an author checkout of the run whose head
+reached the target has any change (the reason names the checkout), or when a
+source has work the target lacks. A reason naming a step you can take now
+comes first. Draft it with `loop draft-outcome`, review it, and record it
+with `loop record-outcome`. When a review counts only with the run's
+`--authoring-request`, the first reason says to pass it, and automatic
+cleanup keeps those author checkouts, listed in
+`outcomeRecording.keptForRetry`, so a retry can still read their heads:
+resume the run with the request and finalize with it again. Once an outcome
+is recorded, a later finalization cleans them up as usual. An outcome you
+recorded is never replaced. Like any recorded outcome, the one finalization
+records ends `loop replan` and `loop hold-unit` for the run, and it stays in
+the lease when another blocker keeps the run open, so the next finalization
+does not record it again. If the target moves afterward, draft and record
+the outcome again.
 
 ### The next step
 
@@ -691,4 +705,7 @@ repair, names `loop start --mode resume` as its command and the repair in its
 summary; other summaries say when to resume. A run that never recorded its
 scope cannot record one once finalization froze it, so its step names `loop
 replan-status` for a replan with the user's approval, or `loop
-close-equivalent` when the target already contains the work.
+close-equivalent` when the target already contains the work. A missing
+outcome's step leads with the first reason finalization gave. Its command
+resumes the run with `--authoring-request` while finalization kept author
+checkouts for that retry, and otherwise drafts the outcome.

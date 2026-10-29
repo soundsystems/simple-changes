@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type { AuthoringSidecar } from "./authoring.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { completeChangedPaths } from "./git-complete.ts";
@@ -22,6 +23,7 @@ import type {
   LoopLease,
   RepositoryInventory,
   ShipmentOutcomeReceipt,
+  WorktreeInventory,
 } from "./types.ts";
 
 /**
@@ -30,9 +32,10 @@ import type {
  * instead of placeholders, then the same checks `loop record-outcome` runs.
  * A target change outside every scoped unit counts only when the review
  * ledger shows one of the run's own authors brought it in at a head
- * reviewed under the run's gate. Every Git answer it rests on is read
- * whole, and a lost one leaves the outcome alone. Anything Git cannot prove
- * stays for the agent, with the reason in the finalization receipt. See
+ * reviewed under the run's gate, and that author's checkout is clean. Every
+ * Git answer it rests on is read whole, and a lost one leaves the outcome
+ * alone. Anything Git cannot prove stays for the agent, with the reason in
+ * the finalization receipt. See
  * references/cleanup-and-completion.md, "Record a proven outcome".
  */
 
@@ -45,7 +48,16 @@ export type FinalizationOutcomeRecording =
       units: string[];
     }
   | {
-      /** Why the outcome is left for the agent, in plain words. */
+      /**
+       * Run author checkouts automatic cleanup kept, because a retry with
+       * the run's `--authoring-request` reads their heads. Absent when no
+       * retry can record the outcome.
+       */
+      keptForRetry?: string[];
+      /**
+       * Why the outcome is left for the agent, in plain words, a reason
+       * naming a step the agent can take now first.
+       */
       reasons: string[];
       status: "not-recorded";
     };
@@ -95,6 +107,8 @@ interface ReviewedAuthorHead {
   /** The reviewed range is `base..head`, as `record-authors` recorded it. */
   base: string;
   head: string;
+  /** The author's checkout. */
+  path: string;
   proposalId: string;
 }
 
@@ -114,7 +128,20 @@ interface RunAuthorHeads {
   needRequest: ReviewedAuthorHead[];
   /** Covered by an accepted clean review under the run's gate. */
   reviewed: ReviewedAuthorHead[];
+  /**
+   * Run authors whose head reached the target but whose checkout is not
+   * proven clean, so their work may not be finished.
+   */
+  unfinished: { agentId: string; path: string }[];
 }
+
+// Git read this checkout's status whole, untracked files included, and it
+// shows nothing staged, unstaged or untracked. A checkout whose status the
+// inventory could not read (bare, prunable or missing) proves nothing.
+const provenClean = (worktree: WorktreeInventory): boolean =>
+  !(worktree.bare || worktree.prunable) &&
+  existsSync(worktree.path) &&
+  worktree.changes.length === 0;
 
 /**
  * The authors this run prepared (registered as `author` and created by the
@@ -122,6 +149,8 @@ interface RunAuthorHeads {
  * accepted clean review that still passes the gate `loop start --mode
  * resume` applies with the run's `request`, and which reached the target
  * during the run: the target contains it and the opening target did not.
+ * Only a clean checkout counts: one with any change still holds work the
+ * target lacks, so its head is not the author's finished delivery.
  * The caller holds the loop lock.
  */
 const reviewedRunAuthorHeads = (
@@ -135,7 +164,7 @@ const reviewedRunAuthorHeads = (
       worktree.role === "author" && worktree.createdByRun && worktree.agentId
   );
   if (authors.length === 0) {
-    return { needRequest: [], reviewed: [] };
+    return { needRequest: [], reviewed: [], unfinished: [] };
   }
   const root = lease.primaryCheckout;
   const ledger = reviewedProposalHeads(
@@ -143,31 +172,33 @@ const reviewedRunAuthorHeads = (
     root,
     request === undefined ? {} : { request }
   );
+  // Each author whose head reached the target during the run.
+  const arrived = authors.flatMap((registered) => {
+    const worktree = inventory.worktrees.find(
+      (item) => item.path === registered.path
+    );
+    const head = worktree?.headSha;
+    return worktree &&
+      head &&
+      isAncestor(root, head, targetRevision) &&
+      !isAncestor(root, head, lease.targetRevision)
+      ? [{ agentId: registered.agentId as string, head, worktree }]
+      : [];
+  });
+  const clean = arrived.filter(({ worktree }) => provenClean(worktree));
   const delivered = (
     covered: readonly ReviewedProposalHead[]
   ): ReviewedAuthorHead[] =>
-    authors.flatMap((registered): ReviewedAuthorHead[] => {
-      const head = inventory.worktrees.find(
-        (worktree) => worktree.path === registered.path
-      )?.headSha;
-      const review = head
-        ? covered.find((item) => item.head === head)
-        : undefined;
-      if (
-        !(
-          head &&
-          review &&
-          isAncestor(root, head, targetRevision) &&
-          !isAncestor(root, head, lease.targetRevision)
-        )
-      ) {
-        return [];
-      }
-      return [{ ...review, agentId: registered.agentId as string }];
+    clean.flatMap(({ agentId, head, worktree }): ReviewedAuthorHead[] => {
+      const review = covered.find((item) => item.head === head);
+      return review ? [{ ...review, agentId, path: worktree.path }] : [];
     });
   return {
     needRequest: delivered(ledger.needRequest),
     reviewed: delivered(ledger.heads),
+    unfinished: arrived
+      .filter(({ worktree }) => !provenClean(worktree))
+      .map(({ agentId, worktree }) => ({ agentId, path: worktree.path })),
   };
 };
 
@@ -182,6 +213,7 @@ interface AuthorAttributions {
   /** Run author heads whose review counts only with the run's request. */
   needRequest: ReviewedAuthorHead[];
   unexplained: string[];
+  unfinished: RunAuthorHeads["unfinished"];
 }
 
 const authorAttributions = (
@@ -191,7 +223,7 @@ const authorAttributions = (
   request: AuthoringSidecar | undefined
 ): AuthorAttributions => {
   if (evidence.additionalPaths.length === 0) {
-    return { attributed: [], needRequest: [], unexplained: [] };
+    return { attributed: [], needRequest: [], unexplained: [], unfinished: [] };
   }
   const root = lease.primaryCheckout;
   const heads = reviewedRunAuthorHeads(
@@ -230,8 +262,18 @@ const authorAttributions = (
       unexplained.push(item.path);
     }
   }
-  return { attributed, needRequest: heads.needRequest, unexplained };
+  return {
+    attributed,
+    needRequest: heads.needRequest,
+    unexplained,
+    unfinished: heads.unfinished,
+  };
 };
+
+// Whether a retry with the run's request could attribute what is now
+// unexplained: some run author head counts only under it.
+const retriesWithRequest = (attributions: AuthorAttributions): boolean =>
+  attributions.unexplained.length > 0 && attributions.needRequest.length > 0;
 
 /**
  * A unit's rename originals its frozen scope does not show its source
@@ -279,8 +321,9 @@ const unprovenOriginals = (
  * Why Git does not prove this outcome, or nothing when it does: every scoped
  * unit's final target entries, rename originals included, are exactly the
  * opening source result its frozen scope recorded, every other path that
- * changed on the target came from a reviewed run author head, and something
- * was delivered.
+ * changed on the target came from a reviewed run author head whose checkout
+ * is clean, and something was delivered. A reason naming a step the agent
+ * can take now comes first, since the next step leads with it.
  */
 const unprovenReasons = (
   lease: LoopLease,
@@ -288,6 +331,16 @@ const unprovenReasons = (
   attributions: AuthorAttributions
 ): string[] => {
   const reasons: string[] = [];
+  if (retriesWithRequest(attributions)) {
+    reasons.push(
+      `pass the run's --authoring-request to loop finalize, as to loop start --mode resume: review attempt(s) ${attributions.needRequest.map((author) => author.attemptId).join(", ")} accept a head of this run's authors only under the saved review gate, and a run's request can make the gate adversarial, so without it finalize counts only a review that passes that gate`
+    );
+  }
+  if (attributions.unfinished.length > 0) {
+    reasons.push(
+      `run author checkout(s) ${attributions.unfinished.map((author) => `${author.path} (${author.agentId})`).join(", ")} brought a head into the target but have staged, unstaged or untracked changes, or a status Git could not read, so their work may not be finished; finish or remove that work, and finalize attributes nothing to a checkout until it is clean`
+    );
+  }
   if (evidence.units.length === 0 && attributions.attributed.length === 0) {
     reasons.push(
       "the scope has no unit to deliver and no reviewed run author brought a change into the target, so there is no delivery to prove"
@@ -308,13 +361,8 @@ const unprovenReasons = (
   }
   if (attributions.unexplained.length > 0) {
     reasons.push(
-      `${attributions.unexplained.length} path(s) changed on the target outside every scoped unit, and no reviewed head of this run's own authors brought exactly that entry (${listed(attributions.unexplained)}); only a reviewer can say whether each was release preparation, another change, or unscoped work`
+      `${attributions.unexplained.length} path(s) changed on the target outside every scoped unit, and no reviewed head of a clean checkout of this run's own authors brought exactly that entry (${listed(attributions.unexplained)}); only a reviewer can say whether each was release preparation, another change, or unscoped work`
     );
-    if (attributions.needRequest.length > 0) {
-      reasons.push(
-        `review attempt(s) ${attributions.needRequest.map((author) => author.attemptId).join(", ")} accept a head of this run's authors only under the saved review gate, and loop finalize was given no --authoring-request; a run's request can make the gate adversarial, so finalize counts only a review that passes it. Pass the run's --authoring-request to loop finalize, as to loop start --mode resume`
-      );
-    }
   }
   return reasons;
 };
@@ -375,7 +423,8 @@ export interface ProvenOutcomeChecks {
   awaitingUser: boolean;
   /**
    * Whether the run would prove verified delivery with this outcome
-   * recorded: every unit's source shows its shipped head in the target.
+   * recorded: every unit's source shows its shipped head in the target, and
+   * no other author checkout the run prepared has a change.
    */
   deliveryVerified: (candidate: LoopLease) => boolean;
   /**
@@ -402,9 +451,13 @@ export const recordProvenShipmentOutcome = (
   if (!lease.shipmentScope || lease.shipmentOutcome) {
     return { lease, recording: null };
   }
-  const notRecorded = (why: string[]) => ({
+  const notRecorded = (why: string[], keptForRetry: string[] = []) => ({
     lease,
-    recording: { reasons: why, status: "not-recorded" as const },
+    recording: {
+      ...(keptForRetry.length > 0 ? { keptForRetry } : {}),
+      reasons: why,
+      status: "not-recorded" as const,
+    },
   });
   if (checks.awaitingUser) {
     return notRecorded([
@@ -449,7 +502,14 @@ export const recordProvenShipmentOutcome = (
   }
   const reasons = unprovenReasons(lease, evidence, attributions);
   if (reasons.length > 0) {
-    return notRecorded(reasons);
+    // Cleanup keeps the checkouts a retry with the run's request reads, or
+    // the retry the first reason names could no longer attribute their heads.
+    return notRecorded(
+      reasons,
+      retriesWithRequest(attributions)
+        ? [...new Set(attributions.needRequest.map((author) => author.path))]
+        : []
+    );
   }
   let checked: ReturnType<typeof checkShipmentOutcomeInput>;
   let verified = false;
@@ -478,7 +538,7 @@ export const recordProvenShipmentOutcome = (
   }
   if (!verified) {
     return notRecorded([
-      "the target holds every scoped unit's exact result, but a unit's source checkout does not show its shipped head in the target (it has other changes, or the target does not contain its head), or the target changes prove no delivery",
+      "the target holds every scoped unit's exact result, but a unit's source checkout does not show its shipped head in the target (it has other changes, or the target does not contain its head), an author checkout this run prepared has staged, unstaged or untracked changes, or the target changes prove no delivery",
     ]);
   }
   if (!consistent) {

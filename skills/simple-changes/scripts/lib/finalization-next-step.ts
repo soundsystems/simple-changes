@@ -131,7 +131,15 @@ export interface FinalizationNextStep {
 export interface NextStepContext {
   /** Lines from automatic cleanup that stopped it, apart from the blockers. */
   cleanupErrors: readonly string[];
-  /** Why finalization did not record the outcome itself, when it tried. */
+  /**
+   * Run author checkouts finalization kept for a retry with the run's
+   * `--authoring-request`, when that retry can record the outcome.
+   */
+  outcomeKeptForRetry: readonly string[];
+  /**
+   * Why finalization did not record the outcome itself, when it tried, a
+   * reason naming a step the agent can take now first.
+   */
   outcomeReasons: readonly string[];
   /** The primary checkout's branch, when known. */
   primaryBranch: string | null;
@@ -162,6 +170,29 @@ interface StepInput {
 
 /** A step's summary and its command. */
 type Step = readonly [summary: string, command: string | null];
+
+// The step leads with the first reason, which names an action when one can
+// be taken now. When finalize kept author checkouts for a retry with the
+// run's request, that retry is the command; drafting by hand stays the
+// fallback, and the only path once those checkouts are gone.
+const outcomeMissingStep = ({
+  agent,
+  context,
+  draft,
+  repo,
+}: StepInput): Step => {
+  const [reason] = context.outcomeReasons;
+  const why = `Finalize could not prove the shipment outcome itself${reason ? `: ${shortened(reason)}.` : "."}`;
+  const manual = (verb: string) =>
+    `${verb} it, review and complete every entry, then resume the run and record it with \`loop record-outcome\`.`;
+  if (context.outcomeKeptForRetry.length > 0) {
+    return [
+      `${why} It kept ${context.outcomeKeptForRetry.join(", ")} so a retry can read their heads: resume the run with its --authoring-request, then run \`loop finalize\` with it again. If the outcome stays open, ${manual("draft")}`,
+      `simple-changes loop start --mode resume --agent-id ${agent} --authoring-request @<request.json> --repo ${repo}`,
+    ];
+  }
+  return [`${why} ${manual("Draft")}`, draft];
+};
 
 // Finalization relinquishes the controller whenever a step remains, and a
 // manifest repair is a controller command, so the step resumes the run first
@@ -246,14 +277,7 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
     `${shortened(blocker)} Status shows the run's state and next commands.`,
     `simple-changes loop status --json --repo ${repo}`,
   ],
-  "outcome-missing": ({ context, draft }) => [
-    `Finalize could not prove the shipment outcome itself${
-      context.outcomeReasons[0]
-        ? `: ${shortened(context.outcomeReasons[0])}.`
-        : "."
-    } Draft it, review and complete every entry, then resume the run and record it with \`loop record-outcome\`.`,
-    draft,
-  ],
+  "outcome-missing": outcomeMissingStep,
   "outcome-stale": ({ draft }) => [
     "The recorded shipment outcome no longer matches the target. Draft it again at the current target, review it, then resume the run and record it with `loop record-outcome`.",
     draft,

@@ -1631,7 +1631,10 @@ const bindAutomaticPrimaryBranchChange = (
 const automaticFinalizationCleanup = (
   leaseInput: LoopLease,
   inventoryInput: RepositoryInventory,
-  verification: LoopVerification
+  verification: LoopVerification,
+  // Checkouts that stay for a retry, such as the run author heads a missing
+  // outcome's retry with the run's request reads.
+  kept: ReadonlySet<string> = new Set()
 ): { cleanup: FinalizationCleanupResult; lease: LoopLease } => {
   const cleanup = emptyFinalizationCleanup();
   if (!(AUTOMATIC_CLEANUP_MODES.has(leaseInput.mode) && verification.ok)) {
@@ -1723,6 +1726,12 @@ const automaticFinalizationCleanup = (
     inventoryInput,
     targetRevision
   ).filter((candidate) => {
+    if (kept.has(candidate.path)) {
+      cleanup.notes.push(
+        `Kept ${candidate.path}: finalize reads its head to record the shipment outcome when given the run's --authoring-request.`
+      );
+      return false;
+    }
     const refusal = exactBranchRefusal(
       candidate.branch,
       `the removal disposition of ${candidate.path}`
@@ -2473,6 +2482,25 @@ const hasVerifiedDelivery = (
   if (allUnitsHeld(lease, holds)) {
     return false;
   }
+  // A checkout this run prepared for an author that still has any change
+  // holds work the target lacks, so the run has not finished delivering,
+  // whatever the outcome shows. A scoped unit's source is judged as that
+  // unit's below, where a held or user-preserved source may stay dirty.
+  const sources = new Set(scope.plan.units.map((unit) => unit.sourceWorktree));
+  if (
+    lease.worktrees.some(
+      (registered) =>
+        registered.role === "author" &&
+        registered.createdByRun &&
+        !sources.has(registered.path) &&
+        inventory.worktrees.some(
+          (worktree) =>
+            worktree.path === registered.path && worktree.changes.length > 0
+        )
+    )
+  ) {
+    return false;
+  }
   const held = heldUnitIds(holds);
   return scope.plan.units.every((unit) => {
     if (held.has(unit.id)) {
@@ -2689,6 +2717,10 @@ const followUpFields = (
   }
   const nextStep = finalizationNextStep(lease, blockers, {
     cleanupErrors: cleanup.errors,
+    outcomeKeptForRetry:
+      outcomeRecording?.status === "not-recorded"
+        ? (outcomeRecording.keptForRetry ?? [])
+        : [],
     outcomeReasons:
       outcomeRecording?.status === "not-recorded"
         ? outcomeRecording.reasons
@@ -3005,7 +3037,16 @@ const finalizeOwnedLoop = (
   const automaticCleanup =
     lease.shipmentScopeRequired && !lease.shipmentScope
       ? { cleanup: emptyFinalizationCleanup(), lease }
-      : automaticFinalizationCleanup(lease, inventory, openingVerification);
+      : automaticFinalizationCleanup(
+          lease,
+          inventory,
+          openingVerification,
+          new Set(
+            proven.recording?.status === "not-recorded"
+              ? proven.recording.keptForRetry
+              : []
+          )
+        );
   ({ lease } = automaticCleanup);
   const finalInventory = captureInventory(repositoryPath);
   const { blockers, verification, receipt } = finalizationDecision(

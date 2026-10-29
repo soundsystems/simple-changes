@@ -104,8 +104,9 @@
   change has exactly its entry at a head of an author the run prepared that
   the target contains, that the review ledger shows reviewed clean under the
   gate resume applies with the run's `--authoring-request` (adversarial when
-  finalize is given none), and whose reviewed range changed it (recorded as
-  an ordinary `additionalPaths` entry naming that review);
+  finalize is given none), whose reviewed range changed it, and whose
+  checkout is clean (recorded as an ordinary `additionalPaths` entry naming
+  that review);
   something was delivered; and with that outcome each source shows its
   shipped head in the target and verification passes as finalization judges
   it. It uses the evidence of
@@ -114,7 +115,11 @@
   rather than placeholders, never replaces a recorded outcome, never records
   while the run pauses for the user, and never records for a run that holds
   a unit. Otherwise it records nothing and the receipt's `outcomeRecording`
-  says why. When anything still blocks, the receipt's `nextStep` names one
+  says why, a reason naming an action first; when a retry with the run's
+  `--authoring-request` could record it, automatic cleanup keeps the author
+  checkouts that retry reads. Delivery is never verified while an author
+  checkout the run prepared, other than a scoped unit's source, has any
+  change. When anything still blocks, the receipt's `nextStep` names one
   next step, by blocker kind, with its plain-language summary and command.
 - A controller records the harness session that started, resumed, or last
   commanded it, when the harness exports one. That binding and any paused

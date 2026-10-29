@@ -351,6 +351,75 @@ describe("the next step", () => {
     );
   });
 
+  test("says why finalize left a behind or missing target, and never runs Git in another checkout", () => {
+    const left = (
+      kind: "checked-out" | "primary-unproven",
+      reason: string,
+      from: string | null = "b"
+    ) =>
+      context({
+        localTarget: {
+          branch: "main",
+          from,
+          left: { kind, reason },
+          result: "left",
+          to: REVISION,
+        },
+      });
+    const dirty = finalizationNextStep(
+      lease,
+      [BLOCKERS["target-behind"]],
+      left("primary-unproven", "it is checked out in the primary checkout")
+    );
+    expect(dirty?.summary).toContain(
+      "Finalize left it: it is checked out in the primary checkout."
+    );
+    expect(dirty?.command).toBe(
+      `git -C ${PRIMARY} merge --ff-only ${REVISION}`
+    );
+    const other = finalizationNextStep(
+      lease,
+      [BLOCKERS["target-behind"]],
+      left("checked-out", "it is checked out in /work/other")
+    );
+    expect(other?.summary).toContain(
+      "Finalize left it: it is checked out in /work/other. Ask that checkout's owner"
+    );
+    expect(other?.command).toBe(
+      `simple-changes inventory --json --repo ${PRIMARY}`
+    );
+    const unborn = finalizationNextStep(
+      lease,
+      [BLOCKERS["target-missing"]],
+      left("checked-out", "it is checked out in /work/orphan", null)
+    );
+    expect(unborn?.summary).toContain(
+      "does not exist. Finalize left it: it is checked out in /work/orphan."
+    );
+    expect(unborn?.command).toBe(
+      `simple-changes inventory --json --repo ${PRIMARY}`
+    );
+    // A record for another target says nothing about this one.
+    const stale = finalizationNextStep(lease, [BLOCKERS["target-behind"]], {
+      ...left("checked-out", "it is checked out in /work/other"),
+      targetRevision: "f".repeat(40),
+    });
+    expect(stale?.summary).not.toContain("Finalize left it");
+  });
+
+  test("a line finalize appended its reason to keeps its kind", () => {
+    expect(
+      finalizationBlockerKind(
+        `${BLOCKERS["target-behind"]} Finalize did not fast-forward it: it is checked out in /work/other.`
+      )
+    ).toBe("target-behind");
+    expect(
+      finalizationBlockerKind(
+        `${BLOCKERS["target-missing"]} Finalize did not create it: it is checked out in /work/orphan.`
+      )
+    ).toBe("target-missing");
+  });
+
   test("a GitLab run without a current reconciliation resumes, since finalize records it itself", () => {
     const resume = `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`;
     for (const kind of [

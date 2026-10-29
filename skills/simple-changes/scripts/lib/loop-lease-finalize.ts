@@ -18,6 +18,7 @@ import {
   type FinalizationNextStep,
   finalizationBlockerKind,
   finalizationNextStep,
+  LOCAL_TARGET_LEFT_MARKERS,
   remoteAttemptSentence,
   remoteReconciliationNextStep,
 } from "./finalization-next-step.ts";
@@ -25,6 +26,7 @@ import {
   type FinalizationOutcomeRecording,
   recordProvenShipmentOutcome,
 } from "./finalize-outcome.ts";
+import { completeObjectId, hiddenIndexChange } from "./git-complete.ts";
 import { sha256, sha256Json } from "./hash.ts";
 import { heldUnitIds, readHeldUnits } from "./held-units.ts";
 import {
@@ -35,6 +37,15 @@ import {
   locateRepository,
   provenCleanWorktree,
 } from "./inventory.ts";
+import {
+  checkoutGitDirectory,
+  checkoutsHoldingBranch,
+  type FinalizationLocalTarget,
+  type LocalTargetLeftKind,
+  localBranchCommit,
+  realAncestry,
+  swapLocalTarget,
+} from "./local-target-sync.ts";
 import {
   assertControllerActive,
   assertMatchingRun,
@@ -109,7 +120,7 @@ import {
   recordedPreservedSourceEvidence,
 } from "./preserved-source-override.ts";
 import { primaryDeliveryProof } from "./primary-delivery-proof.ts";
-import { runGit } from "./process.ts";
+import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
 import {
   boundInstancesRecord,
   controllerParties,
@@ -175,6 +186,12 @@ export interface FinalizationReleasedClaim {
 export interface FinalizationCleanupResult {
   cleanedPrimaryPaths: string[];
   errors: string[];
+  /**
+   * What finalization did about a local target branch behind the target or
+   * missing: moved or created it, or left it and why. Absent when it was
+   * already at the target or automatic cleanup did not run.
+   */
+  localTarget?: FinalizationLocalTarget;
   /** Non-fatal: unlike `errors`, a note never blocks completion. */
   notes: string[];
   primaryUpdated: boolean;
@@ -990,6 +1007,15 @@ const switchCleanPrimaryToTarget = (
   );
   if (result.exitCode === 0) {
     cleanup.primaryUpdated = true;
+    if (!targetExists) {
+      cleanup.localTarget = {
+        branch: targetBranch,
+        from: null,
+        method: "switch-create",
+        result: "created",
+        to: targetRevision,
+      };
+    }
     return;
   }
   cleanup.errors.push(
@@ -1447,6 +1473,23 @@ const settleCarriedPolicyPaths = (
   }
 };
 
+// The record of a fast-forward in the primary that Git refused or that did
+// not read back at the target.
+const primaryFastForwardLeft = (
+  from: string,
+  branch: string,
+  to: string,
+  error: string
+): FinalizationLocalTarget => ({
+  branch,
+  from,
+  left: { kind: "unknown", reason: error.replace(TRAILING_PERIOD, "") },
+  result: "left",
+  to,
+});
+
+const TRAILING_PERIOD = /\.$/u;
+
 const fastForwardCleanPrimary = (
   lease: LoopLease,
   inventory: RepositoryInventory,
@@ -1474,28 +1517,258 @@ const fastForwardCleanPrimary = (
       ) &&
       localTarget &&
       localTarget.sha !== targetRevision &&
+      // Real history only, so no replacement ref or graft fakes ancestry.
       targetContainsRevision(
         inventory.repository.primaryCheckout,
         targetRevision,
-        localTarget.sha
+        localTarget.sha,
+        REAL_HISTORY_ENVIRONMENT
       )
   );
-  if (!(canFastForward && localTarget)) {
+  if (!(canFastForward && localTarget && primary)) {
+    return;
+  }
+  // The merge overwrites a file whose index entry is marked assume-unchanged
+  // or skip-worktree as if it held no edit, so the whole index must first be
+  // proven to hide nothing.
+  let hidden: string | null;
+  try {
+    hidden = hiddenIndexChange(primary.path);
+  } catch (error) {
+    hidden = error instanceof Error ? error.message : String(error);
+  }
+  if (hidden !== null) {
     return;
   }
   const result = runGit(
     lease.primaryCheckout,
     // Autostash would stash and rewrite carried policy bytes.
     ["merge", "--ff-only", "--no-autostash", targetRevision],
-    true
+    true,
+    REAL_HISTORY_ENVIRONMENT
   );
   if (result.exitCode === 0) {
     cleanup.primaryUpdated = true;
+    // The primary is at the target only when its HEAD and the branch both
+    // read back whole as the target.
+    let verified = false;
+    try {
+      verified =
+        completeObjectId(lease.primaryCheckout, "HEAD") === targetRevision &&
+        localBranchCommit(lease.primaryCheckout, targetBranch) ===
+          targetRevision;
+    } catch {
+      verified = false;
+    }
+    if (verified) {
+      cleanup.localTarget = {
+        branch: targetBranch,
+        from: localTarget.sha,
+        method: "merge-ff-only",
+        result: "fast-forwarded",
+        to: targetRevision,
+      };
+      return;
+    }
+    const unread = `Fast-forwarded primary checkout ${lease.primaryCheckout}, but it does not read back at ${targetRevision}. Look at it before finalizing again.`;
+    cleanup.errors.push(unread);
+    cleanup.localTarget = primaryFastForwardLeft(
+      localTarget.sha,
+      targetBranch,
+      targetRevision,
+      unread
+    );
     return;
   }
-  cleanup.errors.push(
-    `Could not fast-forward clean primary checkout to ${targetRevision}: ${result.stderr.trim() || result.stdout.trim()}`
+  const refused = `Could not fast-forward clean primary checkout to ${targetRevision}: ${result.stderr.trim() || result.stdout.trim()}`;
+  cleanup.errors.push(refused);
+  cleanup.localTarget = primaryFastForwardLeft(
+    localTarget.sha,
+    targetBranch,
+    targetRevision,
+    refused
   );
+};
+
+// Why the primary checkout, which holds the local target branch, was left
+// on it unsynchronized.
+const primaryHolderLeft = (
+  lease: LoopLease,
+  repositoryPath: string,
+  protection: HeldProtection,
+  targetBranch: string
+): { kind: LocalTargetLeftKind; reason: string } => {
+  const where = `it is checked out in the primary checkout ${lease.primaryCheckout}`;
+  if (protection.sources.has(lease.primaryCheckout)) {
+    return {
+      kind: "held",
+      reason: `${where}, a held unit's source, which keeps its branch and bytes as held`,
+    };
+  }
+  const primary = captureInventory(repositoryPath).worktrees.find(
+    (worktree) => worktree.path === lease.primaryCheckout
+  );
+  if (!primary || primary.branch !== targetBranch) {
+    return {
+      kind: "primary-unproven",
+      reason: `${where}, which the inventory does not show on ${targetBranch}`,
+    };
+  }
+  if (!provenCleanWorktree(primary)) {
+    let hidden: string | null = null;
+    if (primary.changes.length === 0) {
+      try {
+        hidden = hiddenIndexChange(primary.path);
+      } catch {
+        hidden = null;
+      }
+    }
+    let detail =
+      "Git could not prove it has nothing staged, unstaged, or untracked";
+    if (primary.changes.length > 0) {
+      detail = `it has ${primary.changes.length} changed path${primary.changes.length === 1 ? "" : "s"}, which finalize preserves`;
+    } else if (hidden) {
+      detail = `its index marks ${hidden} assume-unchanged or skip-worktree and cannot be proven to hide nothing`;
+    }
+    return {
+      kind: "primary-unproven",
+      reason: `${where}, which is not proven clean: ${detail}`,
+    };
+  }
+  return {
+    kind: "primary-unproven",
+    reason: `${where}, which changed from the run's baseline, so finalize does not synchronize it`,
+  };
+};
+
+/**
+ * Moves the local target branch, behind the target or missing, to the
+ * target finalize resolved for the run, only when that is proven safe (see
+ * local-target-sync.ts). The clean primary's fast-forward runs before this
+ * and records itself; a branch any checkout holds is left, and the receipt
+ * says why.
+ */
+const synchronizeLocalTarget = (
+  lease: LoopLease,
+  repositoryPath: string,
+  targetBranch: string,
+  targetRevision: string,
+  protection: HeldProtection,
+  cleanup: FinalizationCleanupResult
+): void => {
+  if (cleanup.localTarget) {
+    return;
+  }
+  let from: string | null = null;
+  const leave = (kind: LocalTargetLeftKind, reason: string): void => {
+    cleanup.localTarget = {
+      branch: targetBranch,
+      from,
+      left: { kind, reason },
+      result: "left",
+      to: targetRevision,
+    };
+  };
+  try {
+    const current = localBranchCommit(repositoryPath, targetBranch);
+    if (current === "not-commit") {
+      leave(
+        "unknown",
+        `refs/heads/${targetBranch} names an object that is not a commit`
+      );
+      return;
+    }
+    from = current;
+    if (from === targetRevision) {
+      return;
+    }
+    // A held unit's branch, and the pinned target of a run that held every
+    // unit, never move under it.
+    if (protection.branches.has(targetBranch)) {
+      leave(
+        "held",
+        `${targetBranch} is a held unit's source branch, which keeps its commit as held`
+      );
+      return;
+    }
+    if (
+      allUnitsHeld(lease, protection.holds) &&
+      targetRevision !== lease.targetRevision
+    ) {
+      leave(
+        "held",
+        `every scoped unit is held and the target moved from ${lease.targetRevision}, so the run closes only at its pinned target`
+      );
+      return;
+    }
+    if (from !== null) {
+      const ancestry = realAncestry(repositoryPath, from, targetRevision);
+      if (ancestry === "not-ancestor") {
+        leave(
+          "not-behind",
+          `its commit ${from} is not an ancestor of ${targetRevision} on real history, so it is ahead of or diverged from the target, and finalize moves it only by a fast-forward`
+        );
+        return;
+      }
+      if (ancestry === "unknown") {
+        leave(
+          "unknown",
+          `Git could not settle whether ${from} is an ancestor of ${targetRevision}`
+        );
+        return;
+      }
+    }
+    const holders = checkoutsHoldingBranch(
+      repositoryPath,
+      lease.commonGitDirectory,
+      targetBranch
+    );
+    if (holders.length > 0) {
+      const primaryGitDirectory = checkoutGitDirectory(lease.primaryCheckout);
+      const others = holders.filter(
+        (holder) => holder.gitDirectory !== primaryGitDirectory
+      );
+      if (others.length > 0) {
+        leave(
+          "checked-out",
+          `it is checked out in ${others.map((holder) => holder.checkout).join(", ")}, which is not the run's primary checkout, and finalize never changes another checkout`
+        );
+        return;
+      }
+      const why = primaryHolderLeft(
+        lease,
+        repositoryPath,
+        protection,
+        targetBranch
+      );
+      leave(why.kind, why.reason);
+      return;
+    }
+    const refusal = swapLocalTarget(
+      repositoryPath,
+      lease.runId,
+      targetBranch,
+      from,
+      targetRevision,
+      `simple-changes: finalize ${lease.runId} moves ${targetBranch} to ${lease.targetRef}`
+    );
+    if (refusal) {
+      leave("changed", refusal);
+      return;
+    }
+    cleanup.localTarget = {
+      branch: targetBranch,
+      from,
+      method: "update-ref",
+      result: from === null ? "created" : "fast-forwarded",
+      to: targetRevision,
+    };
+  } catch (error) {
+    leave(
+      "unknown",
+      `a Git answer it rests on was lost or failed (${error instanceof Error ? error.message : String(error)})`
+    );
+  }
 };
 
 const primarySynchronizationIntent = (
@@ -1866,6 +2139,14 @@ const automaticFinalizationCleanup = (
     lease = reconcilePrimarySynchronization(lease, inventory);
     lease = bindAutomaticPrimaryBranchChange(lease, inventory);
   }
+  synchronizeLocalTarget(
+    lease,
+    repositoryPath,
+    targetBranch,
+    targetRevision,
+    protection,
+    cleanup
+  );
   removeTargetContainedBranches(
     lease,
     repositoryPath,
@@ -2238,15 +2519,21 @@ const repositoryCleanupBlockers = (
   lease: LoopLease,
   inventory: RepositoryInventory,
   targetBranch: string | null,
-  targetRevision: string | null
+  targetRevision: string | null,
+  sync?: FinalizationLocalTarget
 ): string[] => {
   const blockers: string[] = [];
   const localTarget = targetBranch
     ? inventory.branches.find((branch) => branch.name === targetBranch)
     : undefined;
+  // Why finalize left the branch, when it tried this target.
+  const left =
+    sync?.left && sync.branch === targetBranch && sync.to === targetRevision
+      ? sync.left.reason
+      : null;
   if (targetBranch && targetRevision && !localTarget) {
     blockers.push(
-      `Create local target branch ${targetBranch} at ${targetRevision} before ending the loop.`
+      `Create local target branch ${targetBranch} at ${targetRevision} before ending the loop.${left ? ` ${LOCAL_TARGET_LEFT_MARKERS.missing}: ${left}.` : ""}`
     );
   } else if (
     targetRevision &&
@@ -2254,7 +2541,7 @@ const repositoryCleanupBlockers = (
     localTarget.sha !== targetRevision
   ) {
     blockers.push(
-      `Update local target branch ${localTarget.name} from ${localTarget.sha} to ${targetRevision} before ending the loop.`
+      `Update local target branch ${localTarget.name} from ${localTarget.sha} to ${targetRevision} before ending the loop.${left ? ` ${LOCAL_TARGET_LEFT_MARKERS.behind}: ${left}.` : ""}`
     );
   }
   const primaryWorktree = inventory.worktrees.find(
@@ -2332,7 +2619,8 @@ const loopCompletionBlockers = (
   inventory: RepositoryInventory,
   verification: LoopVerification,
   cleanupErrors: string[] = [],
-  scopedCompletion = false
+  scopedCompletion = false,
+  localTarget?: FinalizationLocalTarget
 ): string[] => {
   const blockers: string[] = [...cleanupErrors];
   blockers.push(...missingShipmentScopeBlockers(lease));
@@ -2380,7 +2668,8 @@ const loopCompletionBlockers = (
         lease,
         inventory,
         targetBranch,
-        targetRevision
+        targetRevision,
+        localTarget
       )
     );
   }
@@ -3003,6 +3292,7 @@ const followUpFields = (
   }
   const nextStep = finalizationNextStep(lease, blockers, {
     cleanupErrors: cleanup.errors,
+    localTarget: cleanup.localTarget ?? null,
     outcomeKeptForRetry:
       outcomeRecording?.status === "not-recorded"
         ? (outcomeRecording.keptForRetry ?? [])
@@ -3196,7 +3486,8 @@ const finalizationDecision = (
       finalInventory,
       verification,
       cleanup.errors,
-      scopedCompletion
+      scopedCompletion,
+      cleanup.localTarget
     ),
     remoteAttempt?.failure
   );
@@ -3236,7 +3527,9 @@ const finalizationDecision = (
       lease,
       finalInventory,
       strictVerification,
-      cleanup.errors
+      cleanup.errors,
+      false,
+      cleanup.localTarget
     ).length > 0 ||
     (report?.pending.length ?? 0) > 0 ||
     (report?.deletedExternally?.length ?? 0) > 0 ||

@@ -224,6 +224,11 @@ tooling/simple-changes/check-fork-sync.sh \
   on a run reaching `loop finalize`. It requires an approver and reason,
   supports `--dry-run`, names the containment method for each removal, and
   refuses to touch anything a lease that is not provably stale registers.
+- Fast-forwards the local target branch at `loop finalize` to the target the
+  run already resolved, without fetching, only when real history proves it is
+  behind, no checkout other than a proven-clean primary holds it, and a
+  compare-and-swap still finds it unchanged; otherwise the receipt says why
+  it stayed.
 - Builds a deterministic preview plan for stable work and validates path
   conservation, authority, and closed JSON schemas.
 - Classifies database and data-system changes without prescribing a provider,

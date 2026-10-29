@@ -1,0 +1,669 @@
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "bun";
+import {
+  captureInventory,
+  compareSnapshots,
+} from "../../../skills/simple-changes/scripts/lib/inventory.ts";
+import {
+  finalizeLoop,
+  holdScopedUnit,
+  prepareAgentWorktree,
+  readLoopLease,
+  recordShipmentScope,
+  startLoop,
+} from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
+import type { ChangeUnit } from "../../../skills/simple-changes/scripts/lib/types.ts";
+import { claimWorktree } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import { runWithFakeGit } from "./fake-git.ts";
+import {
+  createTestRepository,
+  git,
+  type TestRepository,
+  writeFixture,
+} from "./helpers.ts";
+
+/**
+ * Finalize's own move of the local target branch (#22 item 4): it
+ * fast-forwards `main` to the `origin/main` the run resolved, never
+ * fetching, only when the move is proven safe, and otherwise leaves it with
+ * the reason in the receipt, the blocker, and the next step.
+ */
+
+setDefaultTimeout(
+  Number(process.env.SIMPLE_CHANGES_TEST_TIMEOUT_MS ?? "") || 60_000
+);
+
+let cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const cleanup of cleanups.reverse()) {
+    cleanup();
+  }
+  cleanups = [];
+});
+
+const repository = (): TestRepository => {
+  const fixture = createTestRepository();
+  cleanups.push(fixture.cleanup);
+  return fixture;
+};
+
+const BEHIND = "Update local target branch main";
+const MISSING = "Create local target branch main";
+
+interface Run {
+  author: string;
+  base: string;
+  /** The commit main and origin/main were at before the author's work. */
+  opening: string;
+  root: string;
+  runId: string;
+  /** origin/main, which already holds the author's commit. */
+  target: string;
+}
+
+/**
+ * An Integrate run whose target, origin/main, already holds an author's
+ * commit that the local main lacks, as after a fetch. `setup` shapes the
+ * primary checkout before the run starts; the controller runs from the
+ * author checkout unless `fromPrimary`.
+ */
+const behindRun = (
+  setup: (fixture: Omit<Run, "runId">) => void = () => undefined,
+  fromPrimary = false
+): Run => {
+  const { base, root } = repository();
+  git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+  git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+  git(root, [
+    "symbolic-ref",
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+  ]);
+  const opening = git(root, ["rev-parse", "HEAD"]);
+  const author = join(base, "author");
+  git(root, ["worktree", "add", "-q", "-b", "author", author]);
+  writeFixture(author, "delivered.txt", "Delivered\n");
+  writeFixture(author, "README.md", "# Fixture, delivered\n");
+  git(author, ["add", "."]);
+  git(author, ["commit", "-q", "-m", "Delivered change"]);
+  const target = git(author, ["rev-parse", "HEAD"]);
+  git(root, ["update-ref", "refs/remotes/origin/main", target]);
+  const fixture = { author, base, opening, root, target };
+  setup(fixture);
+  const lease = startLoop(
+    fromPrimary ? root : author,
+    "controller",
+    "integrate"
+  );
+  return { ...fixture, runId: lease.runId };
+};
+
+const finalize = (run: Run, from = run.author) =>
+  finalizeLoop(from, run.runId, "controller", "Delivered the change.");
+
+// The primary leaves main for a branch of its own and keeps unrelated work,
+// so finalize neither switches nor fast-forwards it, and no checkout holds
+// main.
+const dirtyOnSide = ({ root }: { root: string }): void => {
+  git(root, ["switch", "-q", "-c", "side"]);
+  writeFixture(root, "personal.txt", "Unrelated work\n");
+};
+
+/** A commit with `parent` and `parent`'s tree, made without any checkout. */
+const commitOn = (root: string, parent: string, message: string): string =>
+  git(root, ["commit-tree", `${parent}^{tree}`, "-p", parent, "-m", message]);
+
+const branchAt = (root: string, name = "main"): string =>
+  git(root, ["rev-parse", `refs/heads/${name}`]);
+
+const gitExitCode = (root: string, args: string[]): number =>
+  spawnSync(["git", "-C", root, ...args], { stderr: "pipe", stdout: "pipe" })
+    .exitCode;
+
+const blockerFor = (blockers: string[], start: string): string | undefined =>
+  blockers.find((blocker) => blocker.startsWith(start));
+
+describe("a local target behind the target", () => {
+  test("not checked out anywhere: fast-forwarded by compare-and-swap", () => {
+    const run = behindRun(dirtyOnSide);
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toEqual({
+      branch: "main",
+      from: run.opening,
+      method: "update-ref",
+      result: "fast-forwarded",
+      to: run.target,
+    });
+    expect(branchAt(run.root)).toBe(run.target);
+    expect(blockerFor(result.blockers, BEHIND)).toBeUndefined();
+    expect(result.receipt.cleanup.localTarget?.result).toBe("fast-forwarded");
+    // The primary stays where it was, with its work.
+    expect(git(run.root, ["branch", "--show-current"])).toBe("side");
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+    expect(readFileSync(join(run.root, "personal.txt"), "utf8")).toBe(
+      "Unrelated work\n"
+    );
+    // The move names the run in the branch's reflog.
+    expect(git(run.root, ["reflog", "-1", "--format=%gs", "main"])).toBe(
+      `simple-changes: finalize ${run.runId} moves main to origin/main`
+    );
+  });
+
+  test("checked out in the clean primary: fast-forwarded with its files, and the run completes", () => {
+    const run = behindRun(() => undefined, true);
+    const result = finalize(run, run.root);
+    expect(result.outcome).toBe("completed");
+    expect(result.blockers).toEqual([]);
+    expect(result.receipt.cleanupStatus).toBe("complete");
+    expect(result.cleanup.primaryUpdated).toBe(true);
+    expect(result.cleanup.localTarget).toEqual({
+      branch: "main",
+      from: run.opening,
+      method: "merge-ff-only",
+      result: "fast-forwarded",
+      to: run.target,
+    });
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.target);
+    expect(git(run.root, ["branch", "--show-current"])).toBe("main");
+    expect(readFileSync(join(run.root, "delivered.txt"), "utf8")).toBe(
+      "Delivered\n"
+    );
+    expect(
+      git(run.root, ["status", "--porcelain=v1", "--untracked-files=all"])
+    ).toBe("");
+    expect(readLoopLease(run.root)).toBeNull();
+  });
+
+  test("already at the target: nothing to do and nothing recorded", () => {
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      git(fixture.root, ["branch", "-f", "main", fixture.target]);
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toBeUndefined();
+    expect(branchAt(run.root)).toBe(run.target);
+    expect(blockerFor(result.blockers, BEHIND)).toBeUndefined();
+  });
+
+  test.each(["ahead", "diverged"] as const)(
+    "%s of the target: left, with the reason in the blocker",
+    (shape) => {
+      let local = "";
+      const run = behindRun((fixture) => {
+        dirtyOnSide(fixture);
+        local = commitOn(
+          fixture.root,
+          shape === "ahead" ? fixture.target : fixture.opening,
+          `Local ${shape} commit`
+        );
+        git(fixture.root, ["branch", "-f", "main", local]);
+      });
+      const result = finalize(run);
+      expect(result.cleanup.localTarget).toMatchObject({
+        branch: "main",
+        from: local,
+        left: { kind: "not-behind" },
+        result: "left",
+        to: run.target,
+      });
+      expect(branchAt(run.root)).toBe(local);
+      expect(blockerFor(result.blockers, BEHIND)).toContain(
+        `Finalize did not fast-forward it: its commit ${local} is not an ancestor of ${run.target} on real history`
+      );
+    }
+  );
+
+  test("checked out in a primary with preserved changes: left, and its work stays", () => {
+    const run = behindRun(({ root }) => {
+      writeFixture(root, "personal.txt", "Unrelated work\n");
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      from: run.opening,
+      left: { kind: "primary-unproven" },
+      result: "left",
+    });
+    expect(result.cleanup.localTarget?.left?.reason).toContain(
+      `it is checked out in the primary checkout ${run.root}, which is not proven clean: it has 1 changed path`
+    );
+    expect(branchAt(run.root)).toBe(run.opening);
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+    expect(readFileSync(join(run.root, "personal.txt"), "utf8")).toBe(
+      "Unrelated work\n"
+    );
+    expect(blockerFor(result.blockers, BEHIND)).toContain(
+      "Finalize did not fast-forward it: it is checked out in the primary checkout"
+    );
+  });
+
+  test.each(["assume-unchanged", "skip-worktree"] as const)(
+    "checked out in a clean-looking primary whose index hides an edit (%s): left, and the edit stays",
+    (flag) => {
+      const run = behindRun(({ root }) => {
+        writeFixture(root, "README.md", "# Fixture, edited by hand\n");
+        git(root, ["update-index", `--${flag}`, "README.md"]);
+      }, true);
+      // Status sees nothing, so only the whole-index proof stops the merge,
+      // which would write the target's README.md over the hidden edit.
+      expect(
+        git(run.root, ["status", "--porcelain=v1", "--untracked-files=all"])
+      ).toBe("");
+      const result = finalize(run, run.root);
+      expect(result.outcome).toBe("relinquished");
+      expect(result.cleanup.primaryUpdated).toBe(false);
+      // The merge is never tried, so Git's own refusal is not what stops it.
+      expect(result.cleanup.errors).toEqual([]);
+      expect(result.cleanup.localTarget).toMatchObject({
+        left: { kind: "primary-unproven" },
+        result: "left",
+      });
+      expect(result.cleanup.localTarget?.left?.reason).toContain(
+        "its index marks README.md assume-unchanged or skip-worktree"
+      );
+      expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+      expect(readFileSync(join(run.root, "README.md"), "utf8")).toBe(
+        "# Fixture, edited by hand\n"
+      );
+      expect(blockerFor(result.blockers, BEHIND)).toBeDefined();
+    }
+  );
+
+  test("checked out in another agent's worktree: never touched", () => {
+    let other = "";
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      other = join(fixture.base, "other");
+      git(fixture.root, ["worktree", "add", "-q", other, "main"]);
+      claimWorktree(fixture.root, "other-agent", other, "codex");
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "checked-out" },
+      result: "left",
+    });
+    expect(result.cleanup.localTarget?.left?.reason).toContain(
+      `it is checked out in ${other}, which is not the run's primary checkout`
+    );
+    expect(branchAt(run.root)).toBe(run.opening);
+    expect(git(other, ["rev-parse", "HEAD"])).toBe(run.opening);
+    expect(
+      git(other, ["status", "--porcelain=v1", "--untracked-files=all"])
+    ).toBe("");
+  });
+
+  test("a rebase in progress on another checkout holds the branch", () => {
+    let other = "";
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      other = join(fixture.base, "other");
+      git(fixture.root, ["worktree", "add", "-q", "--detach", other]);
+      writeFixture(other, "untracked-work.txt", "Work in progress\n");
+      // What `git rebase` leaves in the checkout's Git directory while it
+      // runs: HEAD detached, and the branch it started from.
+      const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
+      git(other, ["update-ref", "--no-deref", "HEAD", fixture.opening]);
+      writeFixture(gitDirectory, "rebase-merge/head-name", "refs/heads/main\n");
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "checked-out" },
+      result: "left",
+    });
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+
+  test("a concurrent change between the checks and the move: the compare-and-swap refuses, and the change stays", () => {
+    let concurrent = "";
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      concurrent = commitOn(fixture.root, fixture.opening, "Concurrent work");
+    });
+    process.env.SIMPLE_CHANGES_TEST_MOVE_LOCAL_TARGET = `${run.runId} ${concurrent}`;
+    let result: ReturnType<typeof finalize>;
+    try {
+      result = finalize(run);
+    } finally {
+      delete process.env.SIMPLE_CHANGES_TEST_MOVE_LOCAL_TARGET;
+    }
+    expect(result.cleanup.localTarget).toMatchObject({
+      from: run.opening,
+      left: { kind: "changed" },
+      result: "left",
+    });
+    expect(result.cleanup.localTarget?.left?.reason).toContain(
+      "Git refused the compare-and-swap"
+    );
+    expect(branchAt(run.root)).toBe(concurrent);
+    expect(blockerFor(result.blockers, BEHIND)).toContain(
+      `from ${concurrent} to ${run.target}`
+    );
+  });
+
+  test.each(["replace", "graft"] as const)(
+    "a %s that shows a diverged branch as an ancestor: real history leaves it",
+    (kind) => {
+      let local = "";
+      const run = behindRun((fixture) => {
+        dirtyOnSide(fixture);
+        local = commitOn(fixture.root, fixture.opening, "Diverged commit");
+        git(fixture.root, ["branch", "-f", "main", local]);
+        // The target's commit, shown with the diverged commit as its parent.
+        if (kind === "replace") {
+          git(fixture.root, ["replace", "--graft", fixture.target, local]);
+        } else {
+          const common = git(fixture.root, ["rev-parse", "--git-common-dir"]);
+          writeFixture(
+            join(fixture.root, common),
+            "info/grafts",
+            `${fixture.target} ${local}\n`
+          );
+        }
+      });
+      // Without real history, Git would call the move a fast-forward.
+      expect(
+        gitExitCode(run.root, [
+          "merge-base",
+          "--is-ancestor",
+          local,
+          run.target,
+        ])
+      ).toBe(0);
+      const result = finalize(run);
+      expect(result.cleanup.localTarget).toMatchObject({
+        left: { kind: "not-behind" },
+        result: "left",
+      });
+      expect(branchAt(run.root)).toBe(local);
+    }
+  );
+});
+
+describe("a local target missing", () => {
+  test("no ref and no checkout holding it: created at the target by compare-and-swap", () => {
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      git(fixture.root, ["branch", "-q", "-D", "main"]);
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toEqual({
+      branch: "main",
+      from: null,
+      method: "update-ref",
+      result: "created",
+      to: run.target,
+    });
+    expect(branchAt(run.root)).toBe(run.target);
+    expect(blockerFor(result.blockers, MISSING)).toBeUndefined();
+  });
+
+  test("a checkout on the unborn branch: left, with the reason in the blocker", () => {
+    let orphan = "";
+    const run = behindRun((fixture) => {
+      dirtyOnSide(fixture);
+      git(fixture.root, ["branch", "-q", "-D", "main"]);
+      orphan = join(fixture.base, "orphan");
+      git(fixture.root, [
+        "worktree",
+        "add",
+        "-q",
+        "--orphan",
+        "-b",
+        "main",
+        orphan,
+      ]);
+      writeFixture(orphan, "orphan.txt", "Work on an unborn branch\n");
+    });
+    const result = finalize(run);
+    expect(result.cleanup.localTarget).toMatchObject({
+      from: null,
+      left: { kind: "checked-out" },
+      result: "left",
+    });
+    expect(
+      gitExitCode(run.root, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "refs/heads/main",
+      ])
+    ).toBe(1);
+    expect(blockerFor(result.blockers, MISSING)).toContain(
+      `Finalize did not create it: it is checked out in ${orphan}`
+    );
+    expect(result.receipt.nextStep?.kind).not.toBe("target-missing");
+  });
+});
+
+describe("held units", () => {
+  const CONTROLLER = "controller";
+  const commitAll = (root: string, message: string): string => {
+    git(root, ["add", "-A"]);
+    git(root, ["commit", "-q", "-m", message]);
+    return git(root, ["rev-parse", "HEAD"]);
+  };
+  const unitFrom = (
+    template: ChangeUnit,
+    id: string,
+    paths: string[]
+  ): ChangeUnit => ({
+    ...template,
+    dependencies: [],
+    id,
+    operations: ["commit"],
+    outcome: `${id}.`,
+    paths,
+    requiredAuthority: ["local-write"],
+    title: id,
+  });
+  const hold = (root: string, runId: string, unitId: string) => {
+    const request = {
+      agentId: CONTROLLER,
+      readinessEvidence: [`${unitId}: failed review.`],
+      reason: "Independent review found a defect.",
+      runId,
+      unitId,
+    };
+    const preview = holdScopedUnit(root, request);
+    return holdScopedUnit(root, {
+      ...request,
+      approval: {
+        approvalReference: "chat:user-approval-1",
+        approvedBy: "repository-owner",
+        observationDigest: preview.observationDigest,
+      },
+    });
+  };
+
+  /**
+   * A Ship run from a primary checkout on its own branch, `work`, whose
+   * committed units are held; a prepared author's commit moved the target
+   * past the local main, which no checkout holds.
+   */
+  const heldRun = (held: string[], onMain = false, unrelatedTarget = false) => {
+    const { root } = repository();
+    git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(root, [
+      "symbolic-ref",
+      "refs/remotes/origin/HEAD",
+      "refs/remotes/origin/main",
+    ]);
+    const opening = git(root, ["rev-parse", "HEAD"]);
+    if (!onMain) {
+      git(root, ["switch", "-q", "-c", "work"]);
+    }
+    writeFixture(root, "feature.txt", "draft feature\n");
+    writeFixture(root, "role/check.ts", "export const check = 1;\n");
+    const lease = startLoop(root, CONTROLLER, "ship");
+    const inventory = captureInventory(root);
+    const preview = buildPreviewPlan(
+      inventory,
+      inventory,
+      compareSnapshots(inventory, inventory)
+    );
+    const [template] = preview.units;
+    if (!template) {
+      throw new Error("Expected a previewed unit");
+    }
+    recordShipmentScope(root, lease.runId, CONTROLLER, {
+      ...preview,
+      units: [
+        unitFrom(template, "feature", ["feature.txt"]),
+        unitFrom(template, "role", ["role/check.ts"]),
+      ],
+    });
+    const prepared = prepareAgentWorktree(
+      root,
+      lease.runId,
+      "delivery-author",
+      "delivery"
+    );
+    // The target gains the feature, or, when every unit stays held, only
+    // unrelated work.
+    writeFixture(
+      prepared.path,
+      unrelatedTarget ? "unrelated.txt" : "feature.txt",
+      unrelatedTarget ? "unrelated work\n" : "draft feature\n"
+    );
+    const target = commitAll(prepared.path, "Target work");
+    git(root, ["update-ref", "refs/remotes/origin/main", target]);
+    if (!onMain) {
+      commitAll(root, "Work in progress");
+    }
+    for (const unitId of held) {
+      expect(hold(root, lease.runId, unitId).status).toBe("held");
+    }
+    return { opening, root, runId: lease.runId, target };
+  };
+
+  test("a held unit on another branch does not hold main: fast-forwarded", () => {
+    const run = heldRun(["role"]);
+    const result = finalizeLoop(run.root, run.runId, CONTROLLER, "Held one.");
+    expect(result.receipt.heldUnits?.map((unit) => unit.unitId)).toEqual([
+      "role",
+    ]);
+    expect(result.cleanup.localTarget).toMatchObject({
+      method: "update-ref",
+      result: "fast-forwarded",
+    });
+    expect(branchAt(run.root)).toBe(run.target);
+    expect(branchAt(run.root, "work")).toBe(
+      git(run.root, ["rev-parse", "HEAD"])
+    );
+  });
+
+  test("every unit held and the target moved: the pinned target's main stays", () => {
+    const run = heldRun(["feature", "role"], false, true);
+    const result = finalizeLoop(run.root, run.runId, CONTROLLER, "Held all.");
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "held" },
+      result: "left",
+    });
+    expect(result.cleanup.localTarget?.left?.reason).toContain(
+      `every scoped unit is held and the target moved from ${run.opening}`
+    );
+    expect(branchAt(run.root)).toBe(run.opening);
+    expect(blockerFor(result.blockers, BEHIND)).toContain(
+      "Finalize did not fast-forward it: every scoped unit is held"
+    );
+  });
+
+  test("a held unit packaged from the primary on main: main keeps its commit", () => {
+    const run = heldRun(["role"], true);
+    const result = finalizeLoop(run.root, run.runId, CONTROLLER, "Held one.");
+    expect(result.cleanup.localTarget).toMatchObject({
+      left: { kind: "held" },
+      result: "left",
+    });
+    expect(branchAt(run.root)).toBe(run.opening);
+    expect(readFileSync(join(run.root, "role/check.ts"), "utf8")).toBe(
+      "export const check = 1;\n"
+    );
+  });
+});
+
+describe("a lost or failed Git answer", () => {
+  const libraryPath = (name: string): string =>
+    fileURLToPath(
+      new URL(
+        `../../../skills/simple-changes/scripts/lib/${name}`,
+        import.meta.url
+      )
+    );
+
+  const finalizeInChild = (
+    run: Run,
+    flag: string,
+    lost: number,
+    failFlag = "",
+    from = run.author
+  ) => {
+    const body = `import { finalizeLoop } from ${JSON.stringify(libraryPath("loop-lease.ts"))};
+const result = finalizeLoop(${JSON.stringify(from)}, ${JSON.stringify(run.runId)}, "controller", "Delivered the change.");
+console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.errors, localTarget: result.cleanup.localTarget ?? null }));
+`;
+    return runWithFakeGit({ body, failFlag, flag, lost }, (cleanup) =>
+      cleanups.push(cleanup)
+    );
+  };
+
+  test("the branch's commit lost twice: left as unknown", () => {
+    const run = behindRun(dirtyOnSide);
+    const { reply } = finalizeInChild(
+      run,
+      "rev-parse --verify --quiet refs/heads/main",
+      2
+    );
+    expect(reply).toMatchObject({
+      localTarget: { left: { kind: "unknown" }, result: "left" },
+    });
+    expect(
+      (reply as { localTarget: { left: { reason: string } } }).localTarget.left
+        .reason
+    ).toContain("retry the command");
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+
+  test("the ancestry question failing: left as unknown", () => {
+    const run = behindRun(dirtyOnSide);
+    const { reply } = finalizeInChild(run, "", 0, "--is-ancestor");
+    expect(reply).toMatchObject({
+      localTarget: { left: { kind: "unknown" }, result: "left" },
+    });
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+
+  test("Git refusing the clean primary's fast-forward: left, with Git's refusal as the reason", () => {
+    const run = behindRun(() => undefined, true);
+    const { reply } = finalizeInChild(run, "", 0, "--ff-only", run.root);
+    const { errors, localTarget } = reply as {
+      errors: string[];
+      localTarget: { left: { kind: string; reason: string } };
+    };
+    expect(errors).toEqual([
+      `Could not fast-forward clean primary checkout to ${run.target}: error: simulated failure`,
+    ]);
+    expect(localTarget).toMatchObject({
+      from: run.opening,
+      left: { kind: "unknown" },
+      result: "left",
+    });
+    expect(localTarget.left.reason).toBe(
+      `Could not fast-forward clean primary checkout to ${run.target}: error: simulated failure`
+    );
+    expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+  });
+
+  test("which checkout holds the branch lost twice: left as unknown", () => {
+    const run = behindRun(dirtyOnSide);
+    const { reply } = finalizeInChild(run, "symbolic-ref -q HEAD", 2);
+    expect(reply).toMatchObject({
+      localTarget: { left: { kind: "unknown" }, result: "left" },
+    });
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+});

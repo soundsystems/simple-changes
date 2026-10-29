@@ -1,3 +1,4 @@
+import type { FinalizationLocalTarget } from "./local-target-sync.ts";
 import { commandWord, controllerRepo } from "./loop-lease-verify.ts";
 import type { LoopLease, LoopVerification } from "./types.ts";
 import { violationGuidanceCommands } from "./violation-guidance.ts";
@@ -48,6 +49,15 @@ export const REMOTE_ATTEMPT_MARKERS = {
   refused: "Finalize could not record the reconciliation",
   targetMoved: "Finalize did not use GitLab's listing because its",
   unreadable: "Finalize could not read a complete listing from GitLab",
+} as const;
+
+/**
+ * What finalize appends to the local target branch's line when it left the
+ * branch behind or missing, followed by why.
+ */
+export const LOCAL_TARGET_LEFT_MARKERS = {
+  behind: "Finalize did not fast-forward it",
+  missing: "Finalize did not create it",
 } as const;
 
 // Either gate line: no receipt, or a stale or mismatched one.
@@ -204,6 +214,8 @@ export interface FinalizationNextStep {
 export interface NextStepContext {
   /** Lines from automatic cleanup that stopped it, apart from the blockers. */
   cleanupErrors: readonly string[];
+  /** What finalize did about the local target branch, when it tried. */
+  localTarget?: FinalizationLocalTarget | null;
   /**
    * Run author checkouts finalization kept for a retry with the run's
    * `--authoring-request`, when that retry can record the outcome.
@@ -300,6 +312,22 @@ const manifestStep = ({
       ];
 };
 
+// Why finalize left the local target branch, as a sentence, when it tried
+// this target; empty otherwise.
+const localTargetLeft = (context: NextStepContext): string => {
+  const sync = context.localTarget;
+  return sync?.left &&
+    sync.branch === context.targetBranch &&
+    sync.to === context.targetRevision
+    ? ` Finalize left it: ${shortened(sync.left.reason)}.`
+    : "";
+};
+
+// Finalize never changes a checkout other than the run's primary, so a
+// branch another checkout holds is that checkout's owner's to move.
+const heldElsewhere = (context: NextStepContext): boolean =>
+  context.localTarget?.left?.kind === "checked-out";
+
 const targetBehindStep = ({ context, inventory, primary }: StepInput): Step => {
   const { primaryBranch, targetBranch, targetRevision } = context;
   if (!(targetBranch && targetRevision)) {
@@ -308,8 +336,15 @@ const targetBehindStep = ({ context, inventory, primary }: StepInput): Step => {
       inventory,
     ];
   }
+  const why = localTargetLeft(context);
+  if (heldElsewhere(context)) {
+    return [
+      `The local target branch ${targetBranch} is behind the target.${why} Ask that checkout's owner to fast-forward it to ${targetRevision} there, or to switch off it, then finalize again. The inventory shows who holds it.`,
+      inventory,
+    ];
+  }
   return [
-    `The local target branch ${targetBranch} is behind the target. Fast-forward it to ${targetRevision}; Git refuses if it is not a fast-forward.`,
+    `The local target branch ${targetBranch} is behind the target.${why} Fast-forward it to ${targetRevision}; Git refuses if it is not a fast-forward.`,
     primaryBranch === targetBranch
       ? `git -C ${primary} merge --ff-only ${targetRevision}`
       : `git -C ${primary} fetch . ${targetRevision}:refs/heads/${commandWord(targetBranch)}`,
@@ -537,8 +572,8 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
   ],
   "target-behind": targetBehindStep,
   "target-missing": ({ context, inventory, primary }) => [
-    `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist. Create it at the target.`,
-    context.targetBranch && context.targetRevision
+    `The local target branch${context.targetBranch ? ` ${context.targetBranch}` : ""} does not exist.${localTargetLeft(context)} Create it at the target.`,
+    context.targetBranch && context.targetRevision && !heldElsewhere(context)
       ? `git -C ${primary} branch ${commandWord(context.targetBranch)} ${context.targetRevision}`
       : inventory,
   ],

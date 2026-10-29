@@ -925,6 +925,49 @@ the lease when another blocker keeps the run open, so the next finalization
 does not record it again. If the target moves afterward, draft and record
 the outcome again.
 
+### The local target branch
+
+Finalization moves the local target branch, such as `main`, to the target
+it resolved for the run, such as `origin/main`, only when that is proven
+safe, and otherwise leaves it with today's blocker. It never fetches, so
+the destination is the remote-tracking revision the run's receipts were
+checked against, and moving the local branch never changes that target. A
+branch behind the target moves only when all of these hold:
+
+- its commit is a strict ancestor of the target on real history:
+  `merge-base --is-ancestor` exit codes with replacement refs and grafts
+  ignored, every revision read whole, so equal, ahead, diverged, or a Git
+  answer lost or failed leaves it;
+- no held unit's source branch is the target branch, and the run did not
+  hold every unit while the target moved, since such a run closes only at
+  its pinned target;
+- no checkout holds it, read from Git's own worktree records on disk, with
+  a rebase or bisect started from it counted as holding it. The branch then
+  moves by compare-and-swap (`git update-ref refs/heads/<branch> <target>
+  <old>`), so a branch changed after the checks keeps its commit; or the
+  only checkout holding it is the run's primary, which the primary
+  synchronization above fast-forwards with its files (`git merge
+  --ff-only`) only when it is [proven clean](#complete-and-finalize),
+  whole-index proof included, not a held unit's source, and not changed
+  from its baseline, then reads its HEAD and the branch back at the target.
+
+A branch any other checkout holds, such as another agent's, is never
+touched, and neither is a primary with preserved changes. A missing local
+target branch is created at the target the same way: by the clean
+primary's switch, or by compare-and-swap creation, which refuses if the
+ref appeared, when no checkout holds the name (a checkout on the unborn
+branch does). The receipt's `cleanup.localTarget` says what finalization
+did: the `branch`, `from` (null when it was missing or unreadable), `to`,
+and `result`, `fast-forwarded` or `created` with the `method`
+(`update-ref`, `merge-ff-only`, or `switch-create`), or `left` with its
+`kind` and `reason`. It is absent when the branch was already at the
+target or automatic cleanup did not run. When the branch was left, its
+blocker line ends with why, and the next step says it; for a branch
+another checkout holds, the step names the inventory and that checkout's
+owner, never a Git command in their checkout. The field is new in 0.34.0
+and lives only in the finalization receipt, which no schema closes, so the
+lease an older runtime reads is unchanged.
+
 ### The next step
 
 When something still blocks, the finalization receipt's `nextStep` names the

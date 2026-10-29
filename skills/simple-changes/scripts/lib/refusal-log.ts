@@ -380,13 +380,24 @@ const activeRunId = (commonGitDirectory: string): string | null => {
     const { runId } = JSON.parse(readFileSync(path, "utf8")) as {
       runId?: unknown;
     };
-    return typeof runId === "string" && RUN_ID_PATTERN.test(runId)
-      ? runId
-      : null;
+    return typeof runId === "string" ? runId : null;
   } catch {
     return null;
   }
 };
+
+/**
+ * The run ID the log keeps: one in the run-ID grammar that `redactArgv`
+ * keeps whole as an argument, since it keeps only what is plainly safe, and
+ * otherwise none. Both `--run-id` and the active loop's lease pass through
+ * it, so a run ID shaped like a credential is never kept.
+ */
+const keptRunId = (runId: string | null): string | null =>
+  runId !== null &&
+  RUN_ID_PATTERN.test(runId) &&
+  redactArgv(["refusal-log", runId])[1] === runId
+    ? runId
+    : null;
 
 /** What the CLI hands over after it has reported a refusal. */
 export interface RefusalInput {
@@ -401,7 +412,10 @@ export interface RefusalInput {
   refusal: RefusalMetadata;
   /** The directory the command acted on: `--repo`, or the working directory. */
   repository: string;
-  /** `--run-id`, when given; otherwise the active loop's run is recorded. */
+  /**
+   * `--run-id`, when given; otherwise the active loop's run is recorded. A
+   * run ID that is not plainly safe (`keptRunId`) is recorded as null.
+   */
   runId: string | null;
   version: string;
 }
@@ -622,7 +636,9 @@ export const recordRefusal = (
     return "disabled";
   }
   const { blockers, guard } = refusalGuard(input.refusal);
-  const runId = input.runId ?? activeRunId(location.commonGitDirectory);
+  const runId = keptRunId(
+    input.runId ?? activeRunId(location.commonGitDirectory)
+  );
   const line = serialized({
     at: (input.now ?? new Date()).toISOString(),
     ...(blockers.length > 0
@@ -634,7 +650,7 @@ export const recordRefusal = (
     paths: repositoryPaths(location.checkout, input.paths).map((relativePath) =>
       bounded(relativePath, MAX_PATH_LENGTH)
     ),
-    runId: runId !== null && RUN_ID_PATTERN.test(runId) ? bounded(runId) : null,
+    runId: runId === null ? null : bounded(runId),
     schemaVersion: 1,
     version: bounded(input.version, 32),
   });

@@ -34,6 +34,7 @@ import {
   parsePolicyRequest,
   withSavedUnaskedSettings,
 } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import { redactArgv } from "../../../skills/simple-changes/scripts/lib/redact.ts";
 import {
   REFUSAL_COMMANDS,
   refusalCommandLine,
@@ -135,6 +136,11 @@ const entries = (state: string): RefusalEntry[] =>
 
 const policyText = (extra: Record<string, unknown>): string =>
   `${JSON.stringify({ ...DEFAULT_POLICY, ...extra }, null, 2)}\n`;
+
+// The run ID an entry keeps: a minted one only when, like any argument,
+// it is plainly safe (`redactArgv`); random hex often is not.
+const keptRunId = (runId: string): string | null =>
+  redactArgv(["refusal-log", runId])[1] === runId ? runId : null;
 
 // A refusal naming a registered guard, built in this file.
 const named = (
@@ -238,6 +244,53 @@ describe("refusal log entries", () => {
         runId: "run-active-1",
       }),
     ]);
+  });
+
+  test("a run ID shaped like a credential is never kept, from --run-id or from the active loop", () => {
+    const repository = usedRepository();
+    const lease = join(repository.state, "active-loop.json");
+    const shaped = `run-glrt-${"a".repeat(24)}`;
+    const finalize = (runId: string) =>
+      cli(["loop", "finalize", "--run-id", runId, "--repo", repository.root])
+        .exitCode;
+    const unknown = (runId: string) => {
+      writeFileSync(lease, JSON.stringify({ runId }));
+      return cli(["NOT A COMMAND", "--repo", repository.root]).exitCode;
+    };
+    // No loop is active, so finalize refuses the run as a mismatch; a
+    // plainly safe run ID is kept from either source.
+    expect(finalize(shaped)).toBe(EXIT_CODES.unsafe);
+    expect(finalize("run-abc-123")).toBe(EXIT_CODES.unsafe);
+    expect(unknown(shaped)).toBe(EXIT_CODES.usage);
+    expect(unknown("run-active-1")).toBe(EXIT_CODES.usage);
+    expect(
+      entries(repository.state).map((entry) => [entry.command, entry.runId])
+    ).toEqual([
+      ["loop finalize", null],
+      ["loop finalize", "run-abc-123"],
+      ["unknown", null],
+      ["unknown", "run-active-1"],
+    ]);
+    expect(logText(repository.state)).not.toContain("glrt");
+    // Every form the argument rule refuses is refused here too.
+    for (const runId of [
+      "run-glpat-abcdefghijklmnopqrst",
+      `run-${"0123456789abcdef".repeat(2)}`,
+      "run-a1b2c3d4e5",
+    ]) {
+      expect(keptRunId(runId)).toBeNull();
+      expect(
+        recordRefusal({
+          command: "loop guard",
+          paths: [],
+          refusal: named("state-lock-busy"),
+          repository: repository.root,
+          runId,
+          version: "0.0.0",
+        })
+      ).toBe("recorded");
+      expect(entries(repository.state).at(-1)?.runId).toBeNull();
+    }
   });
 
   test("records nothing in a repository that holds no Simple Changes state", () => {
@@ -553,13 +606,13 @@ describe("real refusal paths", () => {
         command: "loop end",
         exitCode: EXIT_CODES.unsafe,
         guard: "outcome-missing",
-        runId,
+        runId: keptRunId(runId),
       }),
       expect.objectContaining({
         blockers: ["outcome-missing"],
         command: "loop finalize",
         guard: "outcome-missing",
-        runId,
+        runId: keptRunId(runId),
       }),
     ]);
   });
@@ -588,7 +641,7 @@ describe("real refusal paths", () => {
     expect(entries(state).at(-1)).toMatchObject({
       command: "loop guard",
       guard: "state-lock-busy",
-      runId,
+      runId: keptRunId(runId),
     });
   });
 });

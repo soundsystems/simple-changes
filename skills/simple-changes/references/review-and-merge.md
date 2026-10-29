@@ -114,8 +114,9 @@ may carry an `extensions` object for fields a newer Simple Changes adds. A
 reader accepts any members in it without interpreting them, every write keeps
 them byte for byte, and a new ledger has none. The one member this runtime
 reads and writes is the root's `capDecisions` ([review rounds](#review-rounds)):
-it only appends decisions there, and keeps each recorded one, and every other
-member, exactly. A ledger holding extensions
+it only appends decisions there, at the end of a proposal's list, and keeps
+each recorded one exactly under its proposal at its position, and every other
+member exactly. A ledger holding extensions
 spelled otherwise than Simple Changes writes JSON (a number, string escape,
 key order, repeated key, or a byte that is not valid UTF-8), for example after
 a hand edit, reads as malformed, since no write could keep them exactly; one

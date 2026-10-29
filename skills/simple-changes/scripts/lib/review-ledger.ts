@@ -90,7 +90,8 @@ import {
 // and no write drops or changes an extensions object already in the file.
 // The one exception is the root's `capDecisions`, the round-cap decisions:
 // this runtime reads it and appends to it, keeping every recorded decision
-// and every other root member exactly.
+// exactly, under its proposal at its position, and every other root member
+// exactly.
 
 type Environment = Record<string, string | undefined>;
 
@@ -1355,9 +1356,11 @@ export const readCapDecisions = (ledger: ReviewLedger): CapDecisionsState => {
       };
 };
 
-// The decisions under the ledger root's extensions by decision id, when the
-// member is a map of lists whose records each carry a distinct UUID; null
-// otherwise, and then the root extensions object is kept whole.
+// The decisions under the ledger root's extensions by proposal and position,
+// when the member is a map of lists whose records each carry a distinct
+// UUID; null otherwise, and then the root extensions object is kept whole.
+// Keying by position keeps them append-only: a later write may add lists and
+// add entries at the end of one, never move, reorder, or insert before one.
 const appendedDecisions = (
   root: RecordExtensions
 ): Map<string, { path: string; text: string }> | null => {
@@ -1366,16 +1369,18 @@ const appendedDecisions = (
     return null;
   }
   const found = new Map<string, { path: string; text: string }>();
+  const ids = new Set<string>();
   for (const [proposalId, list] of Object.entries(value)) {
     if (!Array.isArray(list)) {
       return null;
     }
     for (const [index, entry] of list.entries()) {
       const id = isRecord(entry) ? entry.decisionId : undefined;
-      if (!isUuid(id) || found.has(id)) {
+      if (!isUuid(id) || ids.has(id)) {
         return null;
       }
-      found.set(id, {
+      ids.add(id);
+      found.set(JSON.stringify([proposalId, index]), {
         path: `ledger.${EXTENSIONS_KEY}.${CAP_DECISIONS_KEY}.${proposalId}[${index}]`,
         text: JSON.stringify(entry),
       });
@@ -1548,8 +1553,8 @@ const extensionsByRecord = (
       path: `ledger.${EXTENSIONS_KEY}`,
       text: JSON.stringify(rest),
     });
-    for (const [id, decision] of decisions) {
-      found.set(JSON.stringify(["capDecision", id]), decision);
+    for (const [position, decision] of decisions) {
+      found.set(JSON.stringify(["capDecision", position]), decision);
     }
   } else {
     note("ledger", "ledger", ledger);
@@ -1587,11 +1592,12 @@ const extensionsByRecord = (
 /**
  * The writer's own boundary: a write replaces the file only when that keeps
  * every `extensions` object in it byte for byte, the root's apart from the
- * round-cap decisions appended to it, each of which is kept exactly. It refuses to replace a
- * malformed ledger, which it could not read back, a ledger holding
- * extensions whose text is not exactly what `serializeLedger` writes (other
- * spacing; a reader already refuses other spellings), and a new ledger that
- * drops or changes an extensions object the file holds.
+ * round-cap decisions appended to it, each of which is kept exactly under
+ * its proposal at its position. It refuses to replace a malformed ledger,
+ * which it could not read back, a ledger holding extensions whose text is
+ * not exactly what `serializeLedger` writes (other spacing; a reader already
+ * refuses other spellings), and a new ledger that drops or changes an
+ * extensions object the file holds.
  */
 const assertReplaceable = (previous: LedgerFile, next: ReviewLedger): void => {
   const { state } = previous;

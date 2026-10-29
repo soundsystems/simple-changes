@@ -910,6 +910,63 @@ describe("round-cap decisions in the ledger", () => {
     expect(() => decideAt(run)).toThrow("cap-decisions-unreadable");
   });
 
+  test("the writer only appends decisions: each keeps its proposal and position", () => {
+    const run = capRun(5);
+    decideAt(run, { clause: "root-cause", outcome: "redesign" });
+    run.round();
+    decideAt(run);
+    const common = commonDirectory(run.root);
+    const recorded = readReviewLedger(common).ledger;
+    const lists = () => {
+      const ledger = structuredClone(recorded);
+      const decisions = (ledger.extensions as Record<string, unknown>)
+        .capDecisions as Record<string, Record<string, unknown>[]>;
+      return { decisions, ledger };
+    };
+    const OTHER = "group/project!30";
+    withLoopStateLock(common, "test", () => {
+      const lock = heldLoopLock(common, "test");
+      // Moved, unchanged, to another proposal.
+      const moved = lists();
+      const [first, second] = moved.decisions[PROPOSAL] as [
+        Record<string, unknown>,
+        Record<string, unknown>,
+      ];
+      moved.decisions[PROPOSAL] = [second];
+      moved.decisions[OTHER] = [first];
+      expect(() => writeReviewLedger(lock, moved.ledger)).toThrow(
+        `drops or changes ledger.extensions.capDecisions.${PROPOSAL}[0]`
+      );
+      // Reordered within its proposal.
+      const reordered = lists();
+      reordered.decisions[PROPOSAL] = [second, first];
+      expect(() => writeReviewLedger(lock, reordered.ledger)).toThrow(
+        "drops or changes ledger.extensions.capDecisions"
+      );
+      // A new decision placed before the recorded ones.
+      const fresh = {
+        ...second,
+        decisionId: randomUUID(),
+        roundAttemptId: randomUUID(),
+      };
+      const inserted = lists();
+      inserted.decisions[PROPOSAL] = [fresh, first, second];
+      expect(() => writeReviewLedger(lock, inserted.ledger)).toThrow(
+        "drops or changes ledger.extensions.capDecisions"
+      );
+      // Appended at the end of a list, or as a new proposal's list: kept.
+      const appended = lists();
+      appended.decisions[PROPOSAL] = [first, second, fresh];
+      appended.decisions[OTHER] = [
+        { ...first, decisionId: randomUUID(), roundAttemptId: randomUUID() },
+      ];
+      writeReviewLedger(lock, appended.ledger);
+    });
+    expect(
+      Object.keys(readCapDecisions(readReviewLedger(common).ledger).decisions)
+    ).toEqual([PROPOSAL, OTHER]);
+  });
+
   test("proposal record-decision records from the command line, and initialize reports the setting and the decision", () => {
     const run = capRun(5);
     const config = mkdtempSync(join(tmpdir(), "simple-changes-cap-config-"));

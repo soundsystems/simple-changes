@@ -280,11 +280,7 @@ command recognizably, never its secrets. It cannot tell every credential
 from a word, so give the smoke command any credential it needs through the
 environment it inherits, never its argv.
 
-The smoke command's output is shown only redacted: it is captured, never
-passed through, a passing command's is not shown, and a failing command's
-refusal shows the first and last 8 KiB of each stream, in whole lines, with
-every redacted argument, URL credentials, and likely credentials replaced by
-`[REDACTED]`.
+The smoke command's output is never shown or kept.
 
 `release-install` reads the tag, its tree, and the target's history as Git
 stores them, ignoring replacement refs and any graft file, and so does

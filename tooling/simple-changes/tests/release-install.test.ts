@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
 } from "node:fs";
@@ -673,25 +674,30 @@ describe("release install receipt", () => {
 
 describe("smoke command output", () => {
   // Credentials a smoke command can print from its environment or files,
-  // never its argv, in forms the CLI redacts: URL credentials, `token=`, a
-  // bearer token, and known token prefixes, joined here as above.
+  // never its argv, joined here as above: URL credentials, `token=`, a
+  // bearer token on the line after its header, a marker in no form any
+  // redaction knows, and known token prefixes.
   const PRINTED_SECRETS = [
     "Pr1ntedUrlS3cretValue",
     "Pr1ntedT0kenValueAbc",
     "Pr1ntedBearerValue99",
+    "Pr1ntedPlainMarkerQx7Zw",
     ["ghp", "Pr1ntedGitHubTokenValueXyz0123"].join("_"),
     ["glpat", "Pr1ntedGitLabTokenValue"].join("-"),
   ];
   const PRINTED = [
     `https://user:${PRINTED_SECRETS[0]}@example.invalid/repo.git`,
     `token=${PRINTED_SECRETS[1]}`,
-    `Authorization: Bearer ${PRINTED_SECRETS[2]}`,
+    `Authorization: Bearer\n${PRINTED_SECRETS[2]}`,
     PRINTED_SECRETS[3] as string,
     PRINTED_SECRETS[4] as string,
+    PRINTED_SECRETS[5] as string,
   ];
   const MARKERS = [...CREDENTIAL_MARKERS, ...PRINTED_SECRETS];
   // Beside the install, like SMOKE_SEEN.
   const SMOKE_PRINTS = "../smoke-prints.json";
+  // What printingSmoke's output starts and ends with.
+  const OUTPUT_MARK = "smoke-output";
 
   const outputFixture = () => {
     const fixture = skillReleaseFixture();
@@ -708,41 +714,52 @@ describe("smoke command output", () => {
     process.execPath,
     "-e",
     `const printed = JSON.parse(require("node:fs").readFileSync(${JSON.stringify(SMOKE_PRINTS)}, "utf8"));
-const line = ["smoke-output", ...process.argv.slice(1), ...printed].join(" ");
+const line = [${JSON.stringify(OUTPUT_MARK)}, ...process.argv.slice(1), ...printed].join(" ");
 const split = printed.at(-1);
 (async () => {
   for (const stream of [process.stdout, process.stderr]) {
     stream.write(line + "\\n");
     stream.write(split.slice(0, 9));
     await Bun.sleep(50);
-    stream.write(split.slice(9) + " smoke-output-end\\n");
+    stream.write(split.slice(9) + " ${OUTPUT_MARK}-end\\n");
   }
   process.exitCode = ${exitCode};
 })();`,
     ...CREDENTIAL_MARKERS,
   ];
 
-  // The JSON the CLI printed: a result on stdout, or an error on stderr.
-  const cliJson = (run: {
-    exitCode: number | null;
-    stderr: string;
-    stdout: string;
-  }) =>
-    JSON.stringify(
-      JSON.parse(
-        run.exitCode === 0
-          ? run.stdout
-          : (run.stderr.trim().split("\n").at(-1) as string)
-      )
-    );
+  /** The refusal of `smoke` exiting `exitCode` in `fixture`'s install. */
+  const exitRefusal = (
+    fixture: ReturnType<typeof skillReleaseFixture>,
+    smoke: string[],
+    exitCode: number
+  ) => {
+    const installed = realpathSync(fixture.install);
+    return `The smoke command ${JSON.stringify(redactArgv(smoke))} exited ${exitCode} in ${installed}; no install receipt was recorded. Its output is never shown or kept; to inspect it, ask the user to run the smoke command they approved in ${installed}.`;
+  };
 
-  test("shows a smoke command's output only redacted, and only when it fails", async () => {
+  /** The one line the CLI prints for `refusal`, on stderr. */
+  const cliRefusal = (refusal: string, json: boolean) =>
+    json
+      ? `${JSON.stringify({ error: refusal, exitCode: 5, ok: false })}\n`
+      : `simple-changes: ${refusal}\n`;
+
+  test("never shows or keeps a smoke command's output, and refuses a failing one", async () => {
     const fixture = outputFixture();
-    const failure = await record(fixture, { smoke: printingSmoke(3) }).then(
+    const failing = printingSmoke(3);
+    const failure = await record(fixture, { smoke: failing }).then(
       () => "",
       (error: Error) => error.message
     );
+    // The refusal names the exit code, the install, the command redacted,
+    // that nothing was recorded, and how to see the output.
+    expect(failure).toBe(exitRefusal(fixture, failing, 3));
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+    // A passing command still records its receipt.
     const result = await record(fixture, { smoke: printingSmoke(0) });
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([
+      { path: result.receiptPath, receipt: result.receipt },
+    ]);
     const texts: [string, string][] = [
       ["exit-3 refusal", failure],
       ["result", JSON.stringify(result)],
@@ -754,73 +771,117 @@ const split = printed.at(-1);
       [true, 3],
       [false, 3],
     ] as const) {
-      const run = recordFromCli(outputFixture(), printingSmoke(exitCode), json);
+      const cliFixture = outputFixture();
+      const smoke = printingSmoke(exitCode);
+      const run = recordFromCli(cliFixture, smoke, json);
       const where = `CLI ${json ? "JSON" : "text"}, exit ${exitCode}`;
       texts.push(
         [`${where}, stdout`, run.stdout],
         [`${where}, stderr`, run.stderr]
       );
-      expect([where, leakedMarkers(run.stderr, MARKERS)]).toEqual([where, []]);
       expect([where, run.exitCode]).toEqual([where, exitCode === 0 ? 0 : 5]);
-      // A passing command's output is not shown at all.
-      expect([
-        where,
-        `${run.stdout}${run.stderr}`.includes("smoke-output"),
-      ]).toEqual([where, exitCode !== 0]);
-      if (json) {
-        texts.push([`${where}, JSON`, cliJson(run)]);
+      if (exitCode === 0) {
+        expect([where, run.stderr]).toEqual([where, ""]);
+      } else {
+        expect([where, run.stdout, run.stderr]).toEqual([
+          where,
+          "",
+          cliRefusal(exitRefusal(cliFixture, smoke, 3), json),
+        ]);
+        expect(readReleaseInstallReceipts(cliFixture.lease)).toEqual([]);
       }
     }
     for (const [where, text] of texts) {
-      expect([where, leakedMarkers(text, MARKERS)]).toEqual([where, []]);
+      expect([
+        where,
+        leakedMarkers(text, MARKERS),
+        text.includes(OUTPUT_MARK),
+      ]).toEqual([where, [], false]);
     }
-    // The refusal carries an excerpt of each stream, redacted whole, so a
-    // credential split across two writes is redacted too.
-    expect(failure).toContain("exited 3");
-    expect(failure).toContain("Its stdout, redacted:\nsmoke-output [REDACTED]");
-    expect(failure).toContain("Its stderr, redacted:\nsmoke-output [REDACTED]");
-    expect(failure).toContain("[REDACTED] smoke-output-end");
   });
 
-  test("shows a program's own diagnostic about a credential argument only redacted", () => {
+  test("shows neither round-5 payload, from either stream, in text or JSON", () => {
+    const marker = "5ca1ab1e".repeat(8);
+    // Beside the install, so the second payload's marker is in no argv.
+    const SMOKE_MARKER = "../smoke-marker.txt";
+    // The first payload wraps an argument the argv redaction replaces in
+    // blank lines; the second puts a credential on the line after `Bearer`.
+    const payloadSmoke = (stream: string, payload: number) => [
+      process.execPath,
+      "-e",
+      `const [stream, payload, argument] = process.argv.slice(1);
+const marker = require("node:fs").readFileSync(${JSON.stringify(SMOKE_MARKER)}, "utf8");
+process[stream].write(
+  payload === "1"
+    ? "p\\n".repeat(10000) + argument + "s".repeat(8125)
+    : "p\\n".repeat(10000) + "Bearer\\n" + marker + "\\n" + "s".repeat(8126)
+);
+process.exitCode = 3;`,
+      stream,
+      String(payload),
+      ...(payload === 1 ? [`\n\n${marker}\n\n`] : []),
+    ];
+    for (const payload of [1, 2]) {
+      for (const stream of ["stdout", "stderr"]) {
+        for (const json of [true, false]) {
+          const fixture = skillReleaseFixture();
+          writeFixture(fixture.install, SMOKE_MARKER, marker);
+          const smoke = payloadSmoke(stream, payload);
+          const run = recordFromCli(fixture, smoke, json);
+          const where = `payload ${payload}, ${stream}, ${json ? "JSON" : "text"}`;
+          expect([where, run.exitCode]).toEqual([where, 5]);
+          expect([where, run.stdout, run.stderr]).toEqual([
+            where,
+            "",
+            cliRefusal(exitRefusal(fixture, smoke, 3), json),
+          ]);
+          expect([
+            where,
+            `${run.stdout}${run.stderr}`.includes(marker.slice(0, 8)),
+          ]).toEqual([where, false]);
+        }
+      }
+    }
+  });
+
+  test("never shows a program's own diagnostic about a credential argument", () => {
     // A credential in Bun's script position, which Bun reports as a script
-    // it could not find: a GitHub token's form, and one only the argv
-    // redaction knows.
+    // it could not find before it exits 1: a GitHub token's form, and one
+    // only the argv redaction knows.
     for (const credential of [CREDENTIAL_MARKERS[0], "5ca1ab1e".repeat(8)]) {
       for (const json of [true, false]) {
-        const run = recordFromCli(
-          skillReleaseFixture(),
-          [process.execPath, credential as string],
-          json
-        );
+        const fixture = skillReleaseFixture();
+        const smoke = [process.execPath, credential as string];
+        const run = recordFromCli(fixture, smoke, json);
         const where = `${credential?.slice(0, 4)}, ${json ? "JSON" : "text"}`;
         expect([
           where,
           leakedMarkers(`${run.stdout}${run.stderr}`, [credential as string]),
         ]).toEqual([where, []]);
         expect([where, run.exitCode]).toEqual([where, 5]);
-        const shown = json
-          ? (JSON.parse(cliJson(run)) as { error: string }).error
-          : run.stderr;
-        expect(shown).toContain('Script not found "[REDACTED]"');
+        expect([where, run.stdout, run.stderr]).toEqual([
+          where,
+          "",
+          cliRefusal(exitRefusal(fixture, smoke, 1), json),
+        ]);
       }
     }
   });
 
-  test("output past the bound neither stalls the command nor leaks", () => {
+  test("a flood of output neither stalls the command nor is shown", () => {
     const marker = "Zq9Xw7Vb3Nm5Lk1Jh8Gf2Ds4";
-    // Every 8 characters of the marker in a row, so a part of it cut at
-    // the excerpt's edge counts as a leak too.
+    // Every 8 characters of the marker in a row, so a part of it counts as
+    // a leak too.
     const parts = Array.from({ length: marker.length - 7 }, (_, index) =>
       marker.slice(index, index + 8)
     );
-    // About a mebibyte on each stream, of lines made of the marker alone.
+    // About 4 MiB on each stream, of lines made of the marker alone.
     const flooding = (exitCode: number) => [
       process.execPath,
       "-e",
       `const marker = process.argv[1];
 const words = Array(40).fill(marker).join(" ");
-for (let index = 0; index < 1000; index += 1) {
+for (let index = 0; index < 4000; index += 1) {
   process.stdout.write("o" + words + "\\n");
   process.stderr.write("e: " + words + "\\n");
 }
@@ -828,7 +889,9 @@ process.exitCode = ${exitCode};`,
       marker,
     ];
     for (const exitCode of [0, 3]) {
-      const run = recordFromCli(outputFixture(), flooding(exitCode), false);
+      const fixture = outputFixture();
+      const smoke = flooding(exitCode);
+      const run = recordFromCli(fixture, smoke, false);
       const where = `exit ${exitCode}`;
       expect([where, run.exitCode]).toEqual([where, exitCode === 0 ? 0 : 5]);
       const output = `${run.stdout}${run.stderr}`;
@@ -836,11 +899,14 @@ process.exitCode = ${exitCode};`,
         where,
         [],
       ]);
-      expect(output.length).toBeLessThan(64 * 1024);
-      if (exitCode !== 0) {
-        expect(run.stderr).toContain("bytes left out]");
-        expect(run.stderr).toContain("o[REDACTED] [REDACTED]");
-        expect(run.stderr).toContain("e: [REDACTED] [REDACTED]");
+      if (exitCode === 0) {
+        expect([where, run.stderr]).toEqual([where, ""]);
+      } else {
+        expect([where, run.stdout, run.stderr]).toEqual([
+          where,
+          "",
+          cliRefusal(exitRefusal(fixture, smoke, 3), false),
+        ]);
       }
     }
   });
@@ -863,6 +929,49 @@ process.exitCode = ${exitCode};`,
       const pid = Number(readFileSync(pidFile, "utf8").trim());
       expect(() => process.kill(pid, 0)).toThrow();
       expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+    }
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "a smoke command's execution error shows its arguments only redacted",
+    async () => {
+      // A script named by a marker only the argv redaction knows, which the
+      // error for a left-behind process names.
+      const marker = "5ca1ab1e".repeat(8);
+      const script = `../${marker}.sh`;
+      const lingering = (target: ReturnType<typeof skillReleaseFixture>) => {
+        writeFixture(
+          target.install,
+          script,
+          "sleep 30 &\necho $! > ../background.pid\n"
+        );
+        return ["sh", script];
+      };
+      const fixture = skillReleaseFixture();
+      const failure = await record(fixture, {
+        smoke: lingering(fixture),
+      }).then(
+        () => "",
+        (error: Error) => error.message
+      );
+      expect(failure).toContain(
+        `The smoke command ["sh","[REDACTED]"] could not run in ${realpathSync(fixture.install)}: sh [REDACTED] left background processes`
+      );
+      const texts: [string, string][] = [["refusal", failure]];
+      for (const json of [true, false]) {
+        const cliFixture = skillReleaseFixture();
+        const run = recordFromCli(cliFixture, lingering(cliFixture), json);
+        const where = `CLI ${json ? "JSON" : "text"}`;
+        expect([where, run.exitCode]).toEqual([where, 5]);
+        expect(run.stderr).toContain("sh [REDACTED] left background processes");
+        texts.push([where, `${run.stdout}${run.stderr}`]);
+      }
+      for (const [where, text] of texts) {
+        expect([where, text.includes(marker.slice(0, 8))]).toEqual([
+          where,
+          false,
+        ]);
+      }
     }
   );
 });

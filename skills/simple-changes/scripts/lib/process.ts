@@ -407,15 +407,16 @@ export const gitExecutable = (): string => {
 };
 
 export interface ProcessGroupRunOptions {
+  /**
+   * With captured output, read both streams and drop every byte, never
+   * decoding, keeping, forwarding, or returning any, so both come back
+   * empty; and settle once the command exits rather than once its output
+   * closes, so neither a flood of output nor a descendant that holds the
+   * output open stalls the run or its process-group cleanup.
+   */
+  discardOutput?: boolean;
   /** Extra environment for the child, on top of this process's own. */
   environment: Record<string, string>;
-  /**
-   * With captured output, keep at most this many bytes of each stream
-   * (`boundedOutput`), and settle once the command exits rather than once
-   * its output closes, so neither a flood of output nor a descendant that
-   * holds the output open stalls the run or its process-group cleanup.
-   */
-  outputLimit?: number;
   /**
    * In-memory input written to the child's stdin, which is then closed.
    * Without it the child's stdin is ignored.
@@ -438,42 +439,6 @@ export interface ProcessGroupRunDependencies {
     options: SpawnOptions
   ) => ChildProcess;
 }
-
-/**
- * One stream's output, kept within `limit` bytes: its first and last
- * halves. Past the limit its text keeps whole lines only, on either side of
- * a line naming how many bytes were left out, so nothing cut at the gap is
- * kept in part.
- */
-const boundedOutput = (limit: number) => {
-  const half = Math.floor(limit / 2);
-  let head = Buffer.alloc(0);
-  let tail = Buffer.alloc(0);
-  let total = 0;
-  return {
-    add: (chunk: Buffer): void => {
-      total += chunk.length;
-      const taken = Math.min(half - head.length, chunk.length);
-      if (taken > 0) {
-        head = Buffer.concat([head, chunk.subarray(0, taken)]);
-      }
-      if (taken < chunk.length) {
-        const joined = Buffer.concat([tail, chunk.subarray(taken)]);
-        tail = Buffer.from(joined.subarray(Math.max(0, joined.length - half)));
-      }
-    },
-    text: (): string => {
-      if (total === head.length + tail.length) {
-        return textDecoder.decode(Buffer.concat([head, tail]));
-      }
-      const before = head.subarray(0, head.lastIndexOf(0x0a) + 1);
-      const lineEnd = tail.indexOf(0x0a);
-      const after =
-        lineEnd === -1 ? Buffer.alloc(0) : tail.subarray(lineEnd + 1);
-      return `${textDecoder.decode(before)}[${total - before.length - after.length} bytes left out]\n${textDecoder.decode(after)}`;
-    },
-  };
-};
 
 // Resolves once `stream` closes, or at once when there is none.
 const streamClosed = (stream: ChildProcess["stdout"]): Promise<void> =>
@@ -538,21 +503,14 @@ export const runInProcessGroup = (
     }
     let stdout = "";
     let stderr = "";
-    const limit = options.outputLimit;
-    const bounded =
-      limit === undefined
-        ? null
-        : {
-            closed: Promise.all([
-              streamClosed(child.stdout),
-              streamClosed(child.stderr),
-            ]),
-            stderr: boundedOutput(limit),
-            stdout: boundedOutput(limit),
-          };
-    if (bounded) {
-      child.stdout?.on("data", bounded.stdout.add);
-      child.stderr?.on("data", bounded.stderr.add);
+    // With output discarded, when both of its streams have closed.
+    const discarded = options.discardOutput
+      ? Promise.all([streamClosed(child.stdout), streamClosed(child.stderr)])
+      : null;
+    if (discarded) {
+      // Flowing with no reader: each chunk is read and dropped as it comes.
+      child.stdout?.resume();
+      child.stderr?.resume();
     } else {
       child.stdout?.setEncoding("utf8");
       child.stderr?.setEncoding("utf8");
@@ -597,21 +555,19 @@ export const runInProcessGroup = (
       );
       return;
     }
-    child.once(bounded ? "exit" : "close", async (code: number | null) => {
+    child.once(discarded ? "exit" : "close", async (code: number | null) => {
       const exitCode = code ?? 1;
       const processGroupError = await lingeringProcessGroupError(
         command,
         args[0],
         childPid
       );
-      if (bounded) {
+      if (discarded) {
         // With the group gone its output closes; whatever still holds it
         // open from outside the group is cut off after the same grace.
-        await settledWithin(bounded.closed, PROCESS_GROUP_EXIT_GRACE_MS);
+        await settledWithin(discarded, PROCESS_GROUP_EXIT_GRACE_MS);
         child.stdout?.destroy();
         child.stderr?.destroy();
-        stdout = bounded.stdout.text();
-        stderr = bounded.stderr.text();
       }
       if (processGroupError) {
         rejectPromise(processGroupError);

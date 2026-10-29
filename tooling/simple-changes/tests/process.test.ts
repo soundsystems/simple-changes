@@ -932,34 +932,41 @@ describe("guarded process input", () => {
   });
 });
 
-describe("bounded guarded output", () => {
-  const bounded = (script: string, cwd = tmpdir()) =>
+describe("discarded guarded output", () => {
+  const discarding = (script: string, cwd = tmpdir()) =>
     runInProcessGroup(process.execPath, ["-e", script], cwd, () => undefined, {
+      discardOutput: true,
       environment: {},
-      outputLimit: 64,
       streamOutputToStderr: false,
     });
 
-  test("keeps each stream within its bound, whole lines on either side of the gap", async () => {
-    const lines = Array.from({ length: 100 }, (_, index) => `line-${index}`);
-    const long = await bounded(
-      `process.stdout.write(${JSON.stringify(`${lines.join("\n")}\n`)}); process.stderr.write("short\\n")`
-    );
-    // Output within the bound comes back whole.
-    expect(long.stderr).toBe("short\n");
-    // The first and last 32 of 790 bytes, each cut back to whole lines.
-    expect(long.stdout).toBe(
-      "line-0\nline-1\nline-2\nline-3\n[738 bytes left out]\nline-97\nline-98\nline-99\n"
-    );
-    // A line longer than either half is never kept in part.
-    const single = await bounded(`process.stdout.write("x".repeat(200))`);
-    expect(single.stdout).toBe("[200 bytes left out]\n");
+  test("drops both streams and still reports the exit code", async () => {
+    expect(
+      await discarding(
+        'process.stdout.write("dropped\\n"); process.stderr.write("dropped\\n"); process.exitCode = 7'
+      )
+    ).toEqual({ exitCode: 7, stderr: "", stdout: "" });
   });
+
+  test("drains a flood on both streams without stalling the command", async () => {
+    // 32 MiB on each stream in blocking writes, which would stop for good
+    // at the first full pipe if either stream were left unread.
+    const started = Date.now();
+    expect(
+      await discarding(`const { writeSync } = require("node:fs");
+const block = Buffer.alloc(1 << 20, 120);
+for (let index = 0; index < 32; index += 1) {
+  writeSync(1, block);
+  writeSync(2, block);
+}`)
+    ).toEqual({ exitCode: 0, stderr: "", stdout: "" });
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 30_000);
 
   test.skipIf(process.platform === "win32")(
     "settles when the command exits, terminating a descendant that holds its output open",
     async () => {
-      const directory = mkdtempSync(join(tmpdir(), "bounded-group-"));
+      const directory = mkdtempSync(join(tmpdir(), "discarded-group-"));
       const pidFile = join(directory, "descendant.pid");
       try {
         const started = Date.now();
@@ -969,7 +976,11 @@ describe("bounded guarded output", () => {
             ["-c", `sleep 30 & echo $! > "${pidFile}"; echo started`],
             directory,
             () => undefined,
-            { environment: {}, outputLimit: 1024, streamOutputToStderr: false }
+            {
+              discardOutput: true,
+              environment: {},
+              streamOutputToStderr: false,
+            }
           )
         ).rejects.toThrow("left background processes");
         expect(Date.now() - started).toBeLessThan(15_000);
@@ -981,6 +992,42 @@ describe("bounded guarded output", () => {
     }
   );
 
+  test.skipIf(process.platform === "win32")(
+    "settles when a descendant outside its group holds its output open",
+    async () => {
+      const directory = mkdtempSync(join(tmpdir(), "discarded-escape-"));
+      const pidFile = join(directory, "escaped.pid");
+      try {
+        const started = Date.now();
+        // A descendant in a session of its own, which no group cleanup
+        // reaches, keeps both streams open after the command exits.
+        expect(
+          await discarding(
+            `process.stdout.write("started\\n");
+const escaped = require("node:child_process").spawn("sleep", ["30"], {
+  detached: true,
+  stdio: ["ignore", "inherit", "inherit"],
+});
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(escaped.pid));
+escaped.unref();`,
+            directory
+          )
+        ).toEqual({ exitCode: 0, stderr: "", stdout: "" });
+        expect(Date.now() - started).toBeLessThan(15_000);
+      } finally {
+        try {
+          process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL");
+        } catch {
+          // It already ended, or never started.
+        }
+        rmSync(directory, { force: true, recursive: true });
+      }
+    },
+    60_000
+  );
+});
+
+describe("real Git history", () => {
   test("reads Git history as the merge gate does", () => {
     expect(REAL_HISTORY_ENVIRONMENT).toEqual(MERGE_GATE_REAL_HISTORY);
   });

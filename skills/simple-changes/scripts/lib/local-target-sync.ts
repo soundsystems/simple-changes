@@ -28,9 +28,10 @@ import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
  * - no checkout holds the branch, by every source Git's own branch.c
  *   (`prepare_checked_out_branches`) counts, read from Git's worktree
  *   records on disk, not from a listing a lost answer could cut (see
- *   `holdsBranch`); a record that cannot be read whole leaves it. Those
- *   records stay files when refs are kept in reftable, and each checkout's
- *   HEAD is asked of Git, never read from its file; and
+ *   `checkoutsHoldingBranches`); a record that cannot be read whole leaves
+ *   it. Those records stay files when refs are kept in reftable, and each
+ *   checkout's HEAD is asked of Git, never read from its file; a bare
+ *   repository's HEAD names no checkout, and does not count; and
  * - the update is a compare-and-swap that never follows a symbolic ref
  *   (`git update-ref --no-deref <ref> <new> <old>`), so a branch that
  *   changed after the checks keeps its commit.
@@ -38,7 +39,10 @@ import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
  * A branch the clean primary checkout holds is fast-forwarded with the
  * primary's files by the primary synchronization, never here, and only when
  * the primary's HEAD names it directly. A branch any other checkout holds is
- * never touched. Every answer lost or failed on the way leaves the branch as
+ * never touched: every move, whichever path makes it, the primary's switch
+ * to the branch or to a new one, its fast-forward, or the compare-and-swap
+ * here, first passes the same scan of every checkout, immediately before
+ * it. Every answer lost or failed on the way leaves the branch as
  * `unknown`, with its reason, never as another kind.
  */
 
@@ -345,10 +349,47 @@ export interface BranchHolder {
   gitDirectory: string;
 }
 
+interface CheckoutDirectory extends BranchHolder {
+  /** Whether its HEAD names a checkout's branch: not a bare repository's. */
+  headCounts: boolean;
+}
+
+const IS_BARE_ANSWER = /^(?:true|false)$/u;
+
+/**
+ * Whether the common Git directory is a bare repository's, whose HEAD
+ * names no checkout's branch: `rev-parse --is-bare-repository` asked of
+ * that directory itself (`--git-dir`), so Git settles it from the
+ * repository's own `core.bare` rather than from the checkout `cwd` is in,
+ * read whole. Null when the answer is lost or Git fails.
+ */
+const commonDirectoryIsBare = (
+  cwd: string,
+  commonGitDirectory: string
+): boolean | null => {
+  try {
+    const answer = completeLine(
+      cwd,
+      [`--git-dir=${commonGitDirectory}`, "rev-parse", "--is-bare-repository"],
+      IS_BARE_ANSWER
+    );
+    return answer.line === null ? null : answer.line === "true";
+  } catch {
+    return null;
+  }
+};
+
 // Every Git directory a checkout of this repository can use: the common
-// directory, whose HEAD is the main checkout's, and each linked record
-// Git keeps under `worktrees/`, with the checkout it names.
-const checkoutDirectories = (commonGitDirectory: string): BranchHolder[] => {
+// directory, whose HEAD is the main checkout's unless the repository is
+// bare, as Git's worktree.c (`is_shared_symref`) and branch.c skip a bare
+// main worktree, and each linked record Git keeps under `worktrees/`, with
+// the checkout it names. A bareness answer lost or failed counts the
+// common directory's HEAD, as for a checkout. Its rebase and bisect
+// records count either way, stricter than Git.
+const checkoutDirectories = (
+  cwd: string,
+  commonGitDirectory: string
+): CheckoutDirectory[] => {
   const directories = [
     {
       checkout:
@@ -356,6 +397,7 @@ const checkoutDirectories = (commonGitDirectory: string): BranchHolder[] => {
           ? dirname(commonGitDirectory)
           : commonGitDirectory,
       gitDirectory: commonGitDirectory,
+      headCounts: commonDirectoryIsBare(cwd, commonGitDirectory) !== true,
     },
   ];
   const records = join(commonGitDirectory, "worktrees");
@@ -374,7 +416,7 @@ const checkoutDirectories = (commonGitDirectory: string): BranchHolder[] => {
           ".."
         )
       : gitDirectory;
-    directories.push({ checkout, gitDirectory });
+    directories.push({ checkout, gitDirectory, headCounts: true });
   }
   return directories;
 };
@@ -438,6 +480,27 @@ const reservedRefs = (path: string): string[] => {
   return refs;
 };
 
+// The ref the HEAD of the checkout whose Git directory is `gitDirectory`
+// names, fully resolved: `symbolic-ref -q HEAD`, whose exit 1 says HEAD is
+// detached (null). Any other failure throws.
+const resolvedHead = (cwd: string, gitDirectory: string): string | null => {
+  const head = completeLine(cwd, [
+    `--git-dir=${gitDirectory}`,
+    "symbolic-ref",
+    "-q",
+    "HEAD",
+  ]);
+  if (head.line !== null) {
+    return head.line;
+  }
+  if (head.exitCode !== 1) {
+    throw new Error(
+      `git symbolic-ref HEAD failed in ${gitDirectory}: ${head.stderr.trim() || `exit ${head.exitCode}`}`
+    );
+  }
+  return null;
+};
+
 /**
  * Whether the HEAD of the checkout whose Git directory is `gitDirectory`,
  * fully resolved, names `ref`: `symbolic-ref -q HEAD`, whose exit 1 says
@@ -447,23 +510,7 @@ export const headResolvesTo = (
   cwd: string,
   gitDirectory: string,
   ref: string
-): boolean => {
-  const head = completeLine(cwd, [
-    `--git-dir=${gitDirectory}`,
-    "symbolic-ref",
-    "-q",
-    "HEAD",
-  ]);
-  if (head.line !== null) {
-    return head.line === ref;
-  }
-  if (head.exitCode !== 1) {
-    throw new Error(
-      `git symbolic-ref HEAD failed in ${gitDirectory}: ${head.stderr.trim() || `exit ${head.exitCode}`}`
-    );
-  }
-  return false;
-};
+): boolean => resolvedHead(cwd, gitDirectory) === ref;
 
 // The rebase or bisect in the Git directory that started from `branch`, in
 // words with the record that says so, or null when none did.
@@ -514,7 +561,7 @@ const startedFromBranch = (
  * rebase (`rebase-merge/head-name`, `rebase-apply/head-name`) or a bisect
  * (`BISECT_START`) started from, or a ref a `rebase --update-refs` will
  * move (`rebase-merge/update-refs`). A record that cannot be read whole
- * throws (see `holdsBranch`).
+ * throws (see `checkoutsHoldingBranches`).
  */
 export const branchReservation = (
   gitDirectory: string,
@@ -531,33 +578,57 @@ export const branchReservation = (
     : null;
 };
 
-// Whether a checkout's Git directory holds `branch`, by every source Git's
-// branch.c (`prepare_checked_out_branches`, Git 2.38) counts as a branch in
-// use:
-//
-// - HEAD, fully resolved, as Git's worktree records it (Git 2.5);
-// - `rebase-merge/head-name` and `rebase-apply/head-name`, the branch a
-//   rebase started from, and `BISECT_START`, the one a bisect did (both
-//   Git 2.9, counted by the same check since Git 2.38); and
-// - `rebase-merge/update-refs`, the refs a `rebase --update-refs` will move
-//   (Git 2.38).
-//
-// It is stricter than Git where Git cannot tell. A `BISECT_START` counts
-// without the `BISECT_LOG` Git also asks for, and a `rebase-apply`
-// head-name even when an `applying` file says `git am`. A rebase directory
-// without its head-name, a bisect log without its start record, an empty
-// record, a malformed update-refs file, which Git ignores, or any record
-// that cannot be read throws, so the caller leaves the branch.
-const holdsBranch = (
+/**
+ * For each of `branches`, the checkouts that hold it, with real Git
+ * directory paths, from one read of every checkout's HEAD and records. A
+ * checkout holds a branch by every source Git's branch.c
+ * (`prepare_checked_out_branches`, Git 2.38) counts as a branch in use:
+ *
+ * - HEAD, fully resolved, as Git's worktree records it (Git 2.5), unless it
+ *   is a bare repository's (see `checkoutDirectories`);
+ * - `rebase-merge/head-name` and `rebase-apply/head-name`, the branch a
+ *   rebase started from, and `BISECT_START`, the one a bisect did (both
+ *   Git 2.9, counted by the same check since Git 2.38); and
+ * - `rebase-merge/update-refs`, the refs a `rebase --update-refs` will move
+ *   (Git 2.38).
+ *
+ * It is stricter than Git where Git cannot tell. A `BISECT_START` counts
+ * without the `BISECT_LOG` Git also asks for, and a `rebase-apply`
+ * head-name even when an `applying` file says `git am`. A rebase directory
+ * without its head-name, a bisect log without its start record, an empty
+ * record, a malformed update-refs file, which Git ignores, or any record or
+ * answer that cannot be read whole throws, so the caller leaves every
+ * branch where it is.
+ */
+export const checkoutsHoldingBranches = (
   cwd: string,
-  gitDirectory: string,
-  branch: string
-): boolean =>
-  headResolvesTo(cwd, gitDirectory, `refs/heads/${branch}`) ||
-  branchReservation(gitDirectory, branch) !== null;
+  commonGitDirectory: string,
+  branches: readonly string[]
+): Map<string, BranchHolder[]> => {
+  const holders = new Map<string, BranchHolder[]>(
+    branches.map((branch) => [branch, []])
+  );
+  for (const directory of checkoutDirectories(cwd, commonGitDirectory)) {
+    const head = directory.headCounts
+      ? resolvedHead(cwd, directory.gitDirectory)
+      : null;
+    for (const branch of branches) {
+      if (
+        head === `refs/heads/${branch}` ||
+        branchReservation(directory.gitDirectory, branch) !== null
+      ) {
+        holders.get(branch)?.push({
+          checkout: directory.checkout,
+          gitDirectory: realOrResolved(directory.gitDirectory),
+        });
+      }
+    }
+  }
+  return holders;
+};
 
 /**
- * The checkouts that hold `branch`, with real Git directory paths. Throws
+ * The checkouts that hold `branch` (see `checkoutsHoldingBranches`). Throws
  * when a record cannot be read, which leaves the branch where it is.
  */
 export const checkoutsHoldingBranch = (
@@ -565,12 +636,7 @@ export const checkoutsHoldingBranch = (
   commonGitDirectory: string,
   branch: string
 ): BranchHolder[] =>
-  checkoutDirectories(commonGitDirectory)
-    .filter(({ gitDirectory }) => holdsBranch(cwd, gitDirectory, branch))
-    .map(({ checkout, gitDirectory }) => ({
-      checkout,
-      gitDirectory: realOrResolved(gitDirectory),
-    }));
+  checkoutsHoldingBranches(cwd, commonGitDirectory, [branch]).get(branch) ?? [];
 
 /** The real path of the Git directory the checkout at `path` uses. */
 export const checkoutGitDirectory = (path: string): string | null => {

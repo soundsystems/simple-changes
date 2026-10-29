@@ -955,8 +955,17 @@ branch behind the target moves only when all of these hold:
   backend, the branch a rebase (`rebase-merge/head-name`,
   `rebase-apply/head-name`) or a bisect (`BISECT_START`) started from, and
   every ref a `rebase --update-refs` reserves (`rebase-merge/update-refs`).
-  A record that cannot be read, or is empty or malformed, leaves the
-  branch, where Git would ignore it. The branch then moves by
+  A bare repository's HEAD names no checkout and does not count, as in
+  Git, when Git's `rev-parse --is-bare-repository`, asked of the common
+  Git directory and read whole, says the repository is bare; a lost or
+  failed answer counts it. A record that cannot be read, or is empty or
+  malformed, leaves the branch, where Git would ignore it. This scan runs
+  immediately before every move, whichever path makes it: the clean
+  primary's `git switch` to the branch or `git switch -c` to a new one,
+  which in Git count no update-refs reservation and, for a new branch, no
+  checkout at all, its fast-forward, and the compare-and-swap. A clean
+  primary is not switched to a branch another checkout holds; a note says
+  so. The branch then moves by
   compare-and-swap that never follows a symbolic ref (`git update-ref
   --no-deref refs/heads/<branch> <target> <old>`), so a branch changed
   after the checks keeps its commit; or the only checkout holding it is the
@@ -965,13 +974,18 @@ branch behind the target moves only when all of these hold:
   [proven clean](#complete-and-finalize), whole-index proof included, not a
   held unit's source, not changed from its baseline, and its HEAD names the
   branch itself rather than through a symbolic ref, then reads its HEAD and
-  the branch back at the target. A primary whose HEAD is detached
+  the branch back at the target; a branch its switch creates is read back
+the same way. A primary whose HEAD is detached
   (`symbolic-ref -q HEAD` exit 1), or on another branch, while its own
   rebase or bisect reserves the branch is left as `checked-out`, naming
   that reservation, never as symbolic.
 
 A branch any other checkout holds, such as another agent's, is never
-touched, and neither is a primary with preserved changes. A missing local
+touched, and neither is a primary with preserved changes. Finalize's
+deletion of target-contained branches passes the same scan first: a branch
+a checkout holds by a rebase, a bisect, or a `rebase --update-refs`, which
+Git's own `branch -d` refuses, is kept with a note and is not asked to be
+deleted, and a scan that cannot be read whole deletes none. A missing local
 target branch is created at the target the same way: by the clean
 primary's switch, or by compare-and-swap creation, which refuses if the
 ref appeared, when no checkout holds the name (a checkout on the unborn

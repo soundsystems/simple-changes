@@ -43,9 +43,11 @@ import {
   provenCleanWorktree,
 } from "./inventory.ts";
 import {
+  type BranchHolder,
   branchReservation,
   checkoutGitDirectory,
   checkoutsHoldingBranch,
+  checkoutsHoldingBranches,
   type FinalizationLocalTarget,
   headNames,
   headResolvesTo,
@@ -966,19 +968,59 @@ const removeTargetContainedBranches = (
   // A branch a run-created retirement relies on stays, or the retirement
   // would end.
   const retirementBacked = retirementBackedBranches(lease, inventory);
+  // Deletion acts on names, so a branch whose name is not exact is never
+  // deleted automatically, whichever record named it.
+  const eligible = inventory.branches.filter(
+    (branch) =>
+      !(isLossyName(branch.name) || retirementBacked.has(branch.name)) &&
+      branch.name !== targetBranch &&
+      !heldBranches.has(branch.name) &&
+      branch.worktreePath === null &&
+      (openingBranches.get(branch.name) === branch.sha ||
+        runOwnedBranches.has(branch.name) ||
+        reconciledAbsentBranches.has(branch.name))
+  );
+  if (eligible.length === 0) {
+    return;
+  }
+  // Immediately before the deletion, the scan every move of the local
+  // target passes: a branch a rebase or bisect in any checkout started
+  // from, or one a `rebase --update-refs` will move, stays like a
+  // checked-out one, since Git's own `branch -d` refuses it and deleting it
+  // would fail that rebase. Records that cannot be read whole keep every
+  // branch.
+  let holders: Map<string, BranchHolder[]>;
+  try {
+    holders = checkoutsHoldingBranches(
+      repositoryPath,
+      lease.commonGitDirectory,
+      eligible.map((branch) => branch.name)
+    );
+  } catch (error) {
+    noteOnce(
+      cleanup,
+      `Deleted no target-contained branch: which branches a checkout holds could not be read whole (${error instanceof Error ? error.message : String(error)}).`
+    );
+    return;
+  }
+  const held = eligible.filter(
+    (branch) => (holders.get(branch.name)?.length ?? 0) > 0
+  );
+  // Only a branch the target contains, which would have been deleted, is
+  // worth a note.
+  for (const { branch } of deleteTargetContainedBranches({
+    branches: held,
+    dryRun: true,
+    repositoryPath,
+    targetRevision,
+  }).removed) {
+    noteOnce(
+      cleanup,
+      `Kept branch ${branch}, which ${lease.targetRef} contains: it is checked out in ${checkoutList(holders.get(branch) ?? [])}, and finalize never deletes a branch Git counts as in use.`
+    );
+  }
   const deletion = deleteTargetContainedBranches({
-    // Deletion acts on names, so a branch whose name is not exact is never
-    // deleted automatically, whichever record named it.
-    branches: inventory.branches.filter(
-      (branch) =>
-        !(isLossyName(branch.name) || retirementBacked.has(branch.name)) &&
-        branch.name !== targetBranch &&
-        !heldBranches.has(branch.name) &&
-        branch.worktreePath === null &&
-        (openingBranches.get(branch.name) === branch.sha ||
-          runOwnedBranches.has(branch.name) ||
-          reconciledAbsentBranches.has(branch.name))
-    ),
+    branches: eligible.filter((branch) => !held.includes(branch)),
     repositoryPath,
     targetRevision,
   });
@@ -987,6 +1029,16 @@ const removeTargetContainedBranches = (
     ...deletion.removed.map(({ branch, method }) => ({ branch, method }))
   );
 };
+
+// Removal runs twice, so a note it makes is recorded once.
+const noteOnce = (cleanup: FinalizationCleanupResult, note: string): void => {
+  if (!cleanup.notes.includes(note)) {
+    cleanup.notes.push(note);
+  }
+};
+
+const checkoutList = (holders: readonly BranchHolder[]): string =>
+  holders.map((holder) => holder.checkout).join(", ");
 
 // Why finalize left the local target branch when a Git answer or record a
 // check rests on was lost, failed, or could not be read whole: never another
@@ -1119,6 +1171,60 @@ const primaryIndexRefusal = (
   }
 };
 
+type LocalTargetGate = { left: LocalTargetLeft } | { primaryHolds: boolean };
+
+// The one gate every move of the local target branch passes, run
+// immediately before it, whichever path makes it: the clean primary's
+// switch to the branch (`switch`) or to a new one (`switch -c`), its
+// fast-forward (`merge --ff-only`), and the compare-and-swap that moves or
+// creates it (`update-ref`). It reads every checkout Git counts as holding
+// the branch (`checkoutsHoldingBranch`), since Git's own switch counts no
+// ref a `rebase --update-refs` reserves, and its switch to a new branch no
+// checkout at all. A holder other than the primary is `checked-out`; a
+// record or answer that cannot be read whole, or a primary whose Git
+// directory Git does not name while the branch has a holder, is
+// `unknown`. Otherwise it says whether the primary holds the branch, which
+// each path judges for itself.
+const localTargetGate = (
+  lease: LoopLease,
+  repositoryPath: string,
+  targetBranch: string
+): LocalTargetGate => {
+  try {
+    const holders = checkoutsHoldingBranch(
+      repositoryPath,
+      lease.commonGitDirectory,
+      targetBranch
+    );
+    if (holders.length === 0) {
+      return { primaryHolds: false };
+    }
+    const primaryGitDirectory = checkoutGitDirectory(lease.primaryCheckout);
+    // Without it, no holder can be told apart from the primary.
+    if (primaryGitDirectory === null) {
+      return {
+        left: {
+          kind: "unknown",
+          reason: `it is checked out in ${checkoutList(holders)}, and Git did not name the primary checkout's Git directory, so whether that is the primary is unknown`,
+        },
+      };
+    }
+    const others = holders.filter(
+      (holder) => holder.gitDirectory !== primaryGitDirectory
+    );
+    return others.length > 0
+      ? {
+          left: {
+            kind: "checked-out",
+            reason: `it is checked out in ${checkoutList(others)}, which is not the run's primary checkout, and finalize never changes another checkout`,
+          },
+        }
+      : { primaryHolds: true };
+  } catch (error) {
+    return { left: unsettledLocalTarget(error) };
+  }
+};
+
 const switchCleanPrimaryToTarget = (
   lease: LoopLease,
   inventory: RepositoryInventory,
@@ -1150,6 +1256,30 @@ const switchCleanPrimaryToTarget = (
   const targetExists = inventory.branches.some(
     (branch) => branch.name === targetBranch
   );
+  // Immediately before the switch: a branch another checkout holds stays,
+  // with a note, and the local target synchronization records why; a
+  // primary that holds it already, by its own rebase or bisect, is never
+  // switched, and that synchronization says why too.
+  const gate = localTargetGate(
+    lease,
+    inventory.repository.primaryCheckout,
+    targetBranch
+  );
+  if ("left" in gate) {
+    if (gate.left.kind === "unknown") {
+      cleanup.errors.push(
+        `Could not restore clean primary checkout to ${targetBranch}: ${gate.left.reason}`
+      );
+    } else {
+      cleanup.notes.push(
+        `Did not switch primary checkout ${lease.primaryCheckout} to ${targetBranch}: ${gate.left.reason}.`
+      );
+    }
+    return;
+  }
+  if (gate.primaryHolds) {
+    return;
+  }
   const result = runGit(
     lease.primaryCheckout,
     targetExists
@@ -1157,22 +1287,41 @@ const switchCleanPrimaryToTarget = (
       : ["switch", "-c", targetBranch, targetRevision],
     true
   );
-  if (result.exitCode === 0) {
-    cleanup.primaryUpdated = true;
-    if (!targetExists) {
-      cleanup.localTarget = {
-        branch: targetBranch,
-        from: null,
-        method: "switch-create",
-        result: "created",
-        to: targetRevision,
-      };
-    }
+  if (result.exitCode !== 0) {
+    cleanup.errors.push(
+      `Could not restore clean primary checkout to ${targetBranch}: ${result.stderr.trim() || result.stdout.trim()}`
+    );
     return;
   }
-  cleanup.errors.push(
-    `Could not restore clean primary checkout to ${targetBranch}: ${result.stderr.trim() || result.stdout.trim()}`
+  cleanup.primaryUpdated = true;
+  if (targetExists) {
+    return;
+  }
+  // A branch the switch created is read back like any other move.
+  const readBack = primaryReadBack(
+    lease.primaryCheckout,
+    targetBranch,
+    targetRevision
   );
+  if (readBack === null) {
+    cleanup.localTarget = {
+      branch: targetBranch,
+      from: null,
+      method: "switch-create",
+      result: "created",
+      to: targetRevision,
+    };
+    return;
+  }
+  const unread = `Switched primary checkout ${lease.primaryCheckout} to a new ${targetBranch}, but ${readBack}. Look at it before finalizing again.`;
+  cleanup.errors.push(unread);
+  cleanup.localTarget = {
+    branch: targetBranch,
+    from: null,
+    left: { kind: "unknown", reason: unread.replace(TRAILING_PERIOD, "") },
+    result: "left",
+    to: targetRevision,
+  };
 };
 
 // Primary paths are file names, never patterns: a tracked name such as
@@ -1694,6 +1843,24 @@ const fastForwardCleanPrimary = (
     leave(refusal);
     return;
   }
+  // Immediately before the merge: no other checkout may hold the branch,
+  // and the primary, whose HEAD names it, must be found holding it.
+  const gate = localTargetGate(
+    lease,
+    inventory.repository.primaryCheckout,
+    targetBranch
+  );
+  if ("left" in gate) {
+    leave(gate.left);
+    return;
+  }
+  if (!gate.primaryHolds) {
+    leave({
+      kind: "unknown",
+      reason: `${inPrimary(lease)}, whose HEAD names ${targetBranch}, yet the scan of every checkout did not find it there, so the primary changed while finalize looked`,
+    });
+    return;
+  }
   const result = runGit(
     lease.primaryCheckout,
     // Autostash would stash and rewrite carried policy bytes.
@@ -1856,39 +2023,22 @@ const primaryHolderLeft = (
 };
 
 // Why a checkout that holds the local target branch keeps it, or null when
-// none holds it: another checkout is `checked-out`; the primary alone says
-// why itself (`primaryHolderLeft`). A lost or failed answer throws.
+// none holds it: another checkout is `checked-out`, and an answer lost or
+// failed is `unknown` (`localTargetGate`); the primary alone says why
+// itself (`primaryHolderLeft`). A lost or failed answer there throws.
 const holderLeft = (
   lease: LoopLease,
   repositoryPath: string,
   protection: HeldProtection,
   targetBranch: string
 ): LocalTargetLeft | null => {
-  const holders = checkoutsHoldingBranch(
-    repositoryPath,
-    lease.commonGitDirectory,
-    targetBranch
-  );
-  if (holders.length === 0) {
-    return null;
+  const gate = localTargetGate(lease, repositoryPath, targetBranch);
+  if ("left" in gate) {
+    return gate.left;
   }
-  const primaryGitDirectory = checkoutGitDirectory(lease.primaryCheckout);
-  // Without it, no holder can be told apart from the primary.
-  if (primaryGitDirectory === null) {
-    return {
-      kind: "unknown",
-      reason: `it is checked out in ${holders.map((holder) => holder.checkout).join(", ")}, and Git did not name the primary checkout's Git directory, so whether that is the primary is unknown`,
-    };
-  }
-  const others = holders.filter(
-    (holder) => holder.gitDirectory !== primaryGitDirectory
-  );
-  return others.length > 0
-    ? {
-        kind: "checked-out",
-        reason: `it is checked out in ${others.map((holder) => holder.checkout).join(", ")}, which is not the run's primary checkout, and finalize never changes another checkout`,
-      }
-    : primaryHolderLeft(lease, repositoryPath, protection, targetBranch);
+  return gate.primaryHolds
+    ? primaryHolderLeft(lease, repositoryPath, protection, targetBranch)
+    : null;
 };
 
 /**
@@ -2752,6 +2902,30 @@ const shipmentOutcomeCompletionBlockers = (
   ];
 };
 
+// Which of `names` a checkout holds (`checkoutsHoldingBranches`), or none
+// when that cannot be read whole, so each is still asked to be deleted.
+const inUseBranches = (
+  lease: LoopLease,
+  repositoryPath: string,
+  names: readonly string[]
+): Set<string> => {
+  if (names.length === 0) {
+    return new Set();
+  }
+  try {
+    const holders = checkoutsHoldingBranches(
+      repositoryPath,
+      lease.commonGitDirectory,
+      names
+    );
+    return new Set(
+      names.filter((name) => (holders.get(name)?.length ?? 0) > 0)
+    );
+  } catch {
+    return new Set();
+  }
+};
+
 const repositoryCleanupBlockers = (
   lease: LoopLease,
   inventory: RepositoryInventory,
@@ -2834,7 +3008,7 @@ const repositoryCleanupBlockers = (
     );
   }
   const retirementBacked = retirementBackedBranches(lease, inventory);
-  const mergedCleanupBranchNames = inventory.branches
+  const containedBranchNames = inventory.branches
     .filter(
       (branch) =>
         branch.name !== targetBranch &&
@@ -2843,6 +3017,17 @@ const repositoryCleanupBlockers = (
         isTargetContained(branch.sha)
     )
     .map((branch) => branch.name);
+  // A branch a checkout holds by a rebase, a bisect, or a `rebase
+  // --update-refs` stays like a checked-out one, so it is not asked to be
+  // deleted.
+  const inUse = inUseBranches(
+    lease,
+    inventory.repository.primaryCheckout,
+    containedBranchNames
+  );
+  const mergedCleanupBranchNames = containedBranchNames.filter(
+    (name) => !inUse.has(name)
+  );
   if (mergedCleanupBranchNames.length > 0) {
     blockers.push(
       `Delete local branches contained in ${lease.targetRef}: ${mergedCleanupBranchNames.join(", ")}`

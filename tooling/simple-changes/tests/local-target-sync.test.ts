@@ -158,6 +158,127 @@ const gitExitCode = (root: string, args: string[]): number =>
 const blockerFor = (blockers: string[], start: string): string | undefined =>
   blockers.find((blocker) => blocker.startsWith(start));
 
+/** A test with refs kept as files, and again in the reftable format. */
+const eachBackend = (
+  title: string,
+  body: (initArguments: readonly string[]) => void
+): void => {
+  test(`${title} (files)`, () => body([]));
+  test.skipIf(!reftableSupported)(`${title} (reftable)`, () => body(REFTABLE));
+};
+
+/**
+ * Another agent's checkout, `other`, on a branch of its own off main, whose
+ * real `git rebase --update-refs` onto a new root stopped at once on a
+ * conflict: main, and every other branch no checkout holds at main's
+ * commit, is reserved for an update, and HEAD is detached. Git's own
+ * `branch -f` refuses to move main.
+ */
+const stopRebaseReservingMain = (fixture: Omit<Run, "runId">): string => {
+  const other = join(fixture.base, "other");
+  git(fixture.root, [
+    "worktree",
+    "add",
+    "-q",
+    "-b",
+    "feature",
+    other,
+    fixture.opening,
+  ]);
+  writeFixture(other, "feature.txt", "Feature\n");
+  git(other, ["add", "feature.txt"]);
+  git(other, ["commit", "-q", "-m", "Feature"]);
+  // A new root whose README.md conflicts with main's, so the rebase of
+  // main's commit and the feature onto it stops at once.
+  const upstream = commitWithFile(
+    fixture.root,
+    fixture.base,
+    fixture.opening,
+    "README.md",
+    "# Upstream\n",
+    []
+  );
+  expect(gitExitCode(other, ["rebase", "-q", "--update-refs", upstream])).toBe(
+    1
+  );
+  const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
+  expect(
+    readFileSync(join(gitDirectory, "rebase-merge/update-refs"), "utf8")
+  ).toContain(`refs/heads/main\n${fixture.opening}\n`);
+  expect(gitExitCode(other, ["symbolic-ref", "-q", "HEAD"])).toBe(1);
+  expect(
+    gitExitCode(fixture.root, ["branch", "-f", "main", fixture.target])
+  ).toBe(128);
+  return other;
+};
+
+/** Resolves the stopped rebase's conflict and continues it: its exit code. */
+const finishRebase = (other: string): number => {
+  writeFixture(other, "README.md", "# Resolved\n");
+  git(other, ["add", "README.md"]);
+  return spawnSync(
+    ["git", "-C", other, "-c", "core.editor=true", "rebase", "--continue"],
+    { stderr: "pipe", stdout: "pipe" }
+  ).exitCode;
+};
+
+type BareRun = Run & { bare: string };
+
+/**
+ * An Integrate run in `checkout`, a linked checkout on `side` of the bare
+ * repository `bare.git`, whose HEAD names main; origin/main holds a commit
+ * the local main lacks, and no checkout is on main. The primary is the
+ * first linked checkout by path, so `setup` names any other one after it.
+ * With `work`, the primary keeps work of its own, so finalize neither
+ * switches nor fast-forwards it. `root` and `author` are the primary.
+ */
+const bareRun = (
+  initArguments: readonly string[],
+  work: boolean,
+  setup: (fixture: { bare: string; base: string }) => void = () => undefined
+): BareRun => {
+  const { base, root } = repository(initArguments);
+  const opening = git(root, ["rev-parse", "HEAD"]);
+  git(root, [
+    "update-ref",
+    "refs/heads/delivered",
+    commitOn(root, opening, "Delivered change"),
+  ]);
+  const bare = join(base, "bare.git");
+  git(base, ["init", "-q", "--bare", "-b", "main", ...initArguments, bare]);
+  git(bare, [
+    "fetch",
+    "-q",
+    root,
+    "main:main",
+    "delivered:refs/remotes/origin/main",
+  ]);
+  git(bare, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+  git(bare, [
+    "symbolic-ref",
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+  ]);
+  const primary = join(base, "checkout");
+  git(bare, ["worktree", "add", "-q", "-b", "side", primary, "main"]);
+  if (work) {
+    writeFixture(primary, "personal.txt", "Unrelated work\n");
+  }
+  expect(git(bare, ["rev-parse", "--is-bare-repository"])).toBe("true");
+  expect(git(bare, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+  setup({ bare, base });
+  const lease = startLoop(primary, "controller", "integrate");
+  return {
+    author: primary,
+    bare,
+    base,
+    opening,
+    root: primary,
+    runId: lease.runId,
+    target: git(bare, ["rev-parse", "refs/remotes/origin/main"]),
+  };
+};
+
 describe("a local target behind the target", () => {
   test("not checked out anywhere: fast-forwarded by compare-and-swap", () => {
     const run = behindRun(dirtyOnSide);
@@ -640,34 +761,7 @@ describe("a branch Git counts as in use", () => {
     let other = "";
     const run = behindRun((fixture) => {
       dirtyOnSide(fixture);
-      other = join(fixture.base, "other");
-      git(fixture.root, ["worktree", "add", "-q", "-b", "feature", other]);
-      writeFixture(other, "feature.txt", "Feature\n");
-      git(other, ["add", "feature.txt"]);
-      git(other, ["commit", "-q", "-m", "Feature"]);
-      // A new root whose README.md conflicts with main's, so the rebase
-      // of main's commit and the feature onto it stops at once, with main
-      // reserved for an update and HEAD detached.
-      const upstream = commitWithFile(
-        fixture.root,
-        fixture.base,
-        fixture.opening,
-        "README.md",
-        "# Upstream\n",
-        []
-      );
-      expect(
-        gitExitCode(other, ["rebase", "-q", "--update-refs", upstream])
-      ).toBe(1);
-      const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
-      expect(
-        readFileSync(join(gitDirectory, "rebase-merge/update-refs"), "utf8")
-      ).toStartWith(`refs/heads/main\n${fixture.opening}\n`);
-      expect(gitExitCode(other, ["symbolic-ref", "-q", "HEAD"])).toBe(1);
-      // Git's own branch move refuses.
-      expect(
-        gitExitCode(fixture.root, ["branch", "-f", "main", fixture.target])
-      ).toBe(128);
+      other = stopRebaseReservingMain(fixture);
     });
     expect(
       checkoutsHoldingBranch(run.root, join(run.root, ".git"), "main").map(
@@ -684,17 +778,7 @@ describe("a branch Git counts as in use", () => {
     );
     expect(branchAt(run.root)).toBe(run.opening);
     // The rebase finishes, and moves main as it planned to.
-    writeFixture(other, "README.md", "# Resolved\n");
-    git(other, ["add", "README.md"]);
-    expect(
-      spawnSync(
-        ["git", "-C", other, "-c", "core.editor=true", "rebase", "--continue"],
-        {
-          stderr: "pipe",
-          stdout: "pipe",
-        }
-      ).exitCode
-    ).toBe(0);
+    expect(finishRebase(other)).toBe(0);
     expect(branchAt(run.root)).not.toBe(run.opening);
   });
 
@@ -779,6 +863,224 @@ describe("a branch Git counts as in use", () => {
     });
     expect(branchAt(run.root)).toBe(run.opening);
   });
+});
+
+describe("one holder scan before every move of a branch", () => {
+  eachBackend(
+    "a clean primary on another branch while a real `rebase --update-refs` in another checkout reserves main: neither switched to nor merged, and the rebase still finishes",
+    (initArguments) => {
+      let other = "";
+      const run = behindRun(
+        (fixture) => {
+          git(fixture.root, ["switch", "-q", "-c", "side"]);
+          other = stopRebaseReservingMain(fixture);
+          // Git's own switch does not count the reservation.
+          expect(gitExitCode(fixture.root, ["switch", "-q", "main"])).toBe(0);
+          git(fixture.root, ["switch", "-q", "side"]);
+        },
+        true,
+        initArguments
+      );
+      const result = finalize(run, run.root);
+      expect(result.cleanup.primaryUpdated).toBe(false);
+      expect(result.cleanup.localTarget).toMatchObject({
+        branch: "main",
+        from: run.opening,
+        left: { kind: "checked-out" },
+        result: "left",
+        to: run.target,
+      });
+      expect(result.cleanup.localTarget?.left?.reason).toContain(
+        `it is checked out in ${other}, which is not the run's primary checkout`
+      );
+      expect(result.cleanup.notes).toContainEqual(
+        expect.stringContaining(
+          `Did not switch primary checkout ${run.root} to main: it is checked out in ${other}, which is not the run's primary checkout`
+        )
+      );
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+      expect(branchAt(run.root)).toBe(run.opening);
+      // The rebase finishes, and moves main as it planned to.
+      expect(finishRebase(other)).toBe(0);
+      expect(branchAt(run.root)).not.toBe(run.opening);
+    }
+  );
+
+  eachBackend(
+    "a clean primary on another branch, main missing, and another checkout on the unborn main: the primary never creates it",
+    (initArguments) => {
+      let orphan = "";
+      const run = behindRun(
+        (fixture) => {
+          git(fixture.root, ["switch", "-q", "-c", "side"]);
+          git(fixture.root, ["branch", "-q", "-D", "main"]);
+          orphan = join(fixture.base, "orphan");
+          git(fixture.root, [
+            "worktree",
+            "add",
+            "-q",
+            "--orphan",
+            "-b",
+            "main",
+            orphan,
+          ]);
+          writeFixture(orphan, "orphan.txt", "Work on an unborn branch\n");
+        },
+        true,
+        initArguments
+      );
+      const result = finalize(run, run.root);
+      expect(result.cleanup.primaryUpdated).toBe(false);
+      expect(result.cleanup.localTarget).toMatchObject({
+        from: null,
+        left: { kind: "checked-out" },
+        result: "left",
+      });
+      expect(result.cleanup.localTarget?.left?.reason).toContain(
+        `it is checked out in ${orphan}`
+      );
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(
+        gitExitCode(run.root, [
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          "refs/heads/main",
+        ])
+      ).toBe(1);
+    }
+  );
+
+  eachBackend(
+    "a clean primary on another branch, main missing, and no checkout holding it: switched to a new main at the target, read back",
+    (initArguments) => {
+      const run = behindRun(
+        ({ root }) => {
+          git(root, ["switch", "-q", "-c", "side"]);
+          git(root, ["branch", "-q", "-D", "main"]);
+        },
+        true,
+        initArguments
+      );
+      const result = finalize(run, run.root);
+      expect(result.cleanup.errors).toEqual([]);
+      expect(result.cleanup.localTarget).toEqual({
+        branch: "main",
+        from: null,
+        method: "switch-create",
+        result: "created",
+        to: run.target,
+      });
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+      expect(branchAt(run.root)).toBe(run.target);
+    }
+  );
+
+  eachBackend(
+    "a target-contained branch a real `rebase --update-refs` in another checkout reserves: never deleted, and the rebase still finishes",
+    (initArguments) => {
+      let other = "";
+      const run = behindRun(
+        (fixture) => {
+          dirtyOnSide(fixture);
+          // At main's commit, which the target contains, and held by no
+          // checkout's HEAD, so finalize deletes it when nothing reserves it.
+          git(fixture.root, ["branch", "-q", "parked", fixture.opening]);
+          other = stopRebaseReservingMain(fixture);
+          const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
+          expect(
+            readFileSync(join(gitDirectory, "rebase-merge/update-refs"), "utf8")
+          ).toContain(`refs/heads/parked\n${fixture.opening}\n`);
+        },
+        false,
+        initArguments
+      );
+      const result = finalize(run);
+      expect(
+        result.cleanup.removedBranches.map(({ branch }) => branch)
+      ).not.toContain("parked");
+      expect(branchAt(run.root, "parked")).toBe(run.opening);
+      expect(result.cleanup.notes).toContainEqual(
+        expect.stringContaining(
+          `Kept branch parked, which origin/main contains: it is checked out in ${other}`
+        )
+      );
+      expect(
+        blockerFor(result.blockers, "Delete local branches contained")
+      ).toBeUndefined();
+      // The rebase finishes, and moves parked as it planned to.
+      expect(finishRebase(other)).toBe(0);
+      expect(branchAt(run.root, "parked")).not.toBe(run.opening);
+    }
+  );
+});
+
+describe("a bare repository with linked worktrees", () => {
+  eachBackend(
+    "its HEAD naming main, every checkout off main, and a primary with work of its own: main is fast-forwarded by compare-and-swap",
+    (initArguments) => {
+      const run = bareRun(initArguments, true);
+      expect(
+        checkoutsHoldingBranch(run.root, run.bare, "main").map(
+          ({ checkout }) => checkout
+        )
+      ).toEqual([]);
+      const result = finalize(run);
+      expect(result.cleanup.localTarget).toEqual({
+        branch: "main",
+        from: run.opening,
+        method: "update-ref",
+        result: "fast-forwarded",
+        to: run.target,
+      });
+      expect(branchAt(run.bare)).toBe(run.target);
+      expect(git(run.bare, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(readFileSync(join(run.root, "personal.txt"), "utf8")).toBe(
+        "Unrelated work\n"
+      );
+    }
+  );
+
+  eachBackend(
+    "its HEAD naming main, and a clean primary on another branch: switched to main, which is fast-forwarded",
+    (initArguments) => {
+      const run = bareRun(initArguments, false);
+      const result = finalize(run);
+      expect(result.cleanup.errors).toEqual([]);
+      expect(result.cleanup.localTarget).toEqual({
+        branch: "main",
+        from: run.opening,
+        method: "merge-ff-only",
+        result: "fast-forwarded",
+        to: run.target,
+      });
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+      expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.target);
+    }
+  );
+
+  eachBackend(
+    "a linked checkout on main: it still holds main, which is left",
+    (initArguments) => {
+      let other = "";
+      const run = bareRun(initArguments, true, ({ bare, base }) => {
+        other = join(base, "other");
+        git(bare, ["worktree", "add", "-q", other, "main"]);
+        writeFixture(other, "untracked-work.txt", "Work in progress\n");
+      });
+      const result = finalize(run);
+      expect(result.cleanup.localTarget).toMatchObject({
+        left: { kind: "checked-out" },
+        result: "left",
+      });
+      const reason = result.cleanup.localTarget?.left?.reason ?? "";
+      expect(reason).toContain(`it is checked out in ${other}`);
+      expect(reason).not.toContain(run.bare);
+      expect(branchAt(run.bare)).toBe(run.opening);
+    }
+  );
 });
 
 describe.skipIf(!reftableSupported)(REFTABLE_TITLE, () => {
@@ -1445,6 +1747,58 @@ console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "
       expect(branchAt(run.root)).toBe(run.opening);
     }
   );
+
+  test.each(["lost twice", "failing"] as const)(
+    "whether a bare repository's common directory is bare %s: its HEAD counts, as before, and main is left as checked out there",
+    (how) => {
+      const run = bareRun([], true);
+      const question = `--git-dir=${run.bare} rev-parse --is-bare-repository`;
+      const { remaining, reply } =
+        how === "lost twice"
+          ? finalizeInChild(run, question, 2)
+          : finalizeInChild(run, "", 0, question, run.author, {
+              exitCode: 128,
+              stderr: "fatal: simulated failure",
+            });
+      expect(remaining).toBe(0);
+      const { localTarget } = reply as Left;
+      expect(localTarget).toMatchObject({
+        left: { kind: "checked-out" },
+        result: "left",
+      });
+      expect(localTarget.left.reason).toContain(
+        `it is checked out in ${run.bare}`
+      );
+      expect(branchAt(run.bare)).toBe(run.opening);
+    }
+  );
+
+  test("reading the primary back after its switch to a new main lost twice: left as unknown, never created", () => {
+    const run = behindRun(({ root }) => {
+      git(root, ["switch", "-q", "-c", "side"]);
+      git(root, ["branch", "-q", "-D", "main"]);
+    }, true);
+    const { remaining, reply } = finalizeInChild(
+      run,
+      "rev-parse --verify --quiet HEAD",
+      2,
+      "",
+      run.root
+    );
+    expect(remaining).toBe(0);
+    const { errors, localTarget } = reply as Left & { errors: string[] };
+    expect(localTarget).toMatchObject({
+      from: null,
+      left: { kind: "unknown" },
+      result: "left",
+    });
+    expect(localTarget.left.reason).toContain(
+      `Switched primary checkout ${run.root} to a new main, but reading it back failed`
+    );
+    expect(errors).toContain(`${localTarget.left.reason}.`);
+    // The switch itself ran.
+    expect(branchAt(run.root)).toBe(run.target);
+  });
 
   test("which checkout holds the branch lost twice: left as unknown", () => {
     const run = behindRun(dirtyOnSide);

@@ -922,20 +922,44 @@ export const repositoryStatusFor = (directory: string): StatusRepository =>
     );
   });
 
+/**
+ * The roots `status --all` scans, with the repositories and skill copies
+ * under them, found by reading the file system only: no Git command runs.
+ * Each repository is listed once, by its common Git directory, preferring a
+ * primary checkout over a linked worktree.
+ */
+export const discoverStatusRoots = (
+  options: Pick<StatusOptions, "home" | "roots">
+): {
+  repositories: Array<{ commonGitDirectory: string; path: string }>;
+  roots: string[];
+  skills: string[];
+} => {
+  const home = options.home ?? homedir();
+  const roots = [
+    ...GLOBAL_SKILL_ROOTS.map((root) => join(home, root)),
+    ...PROJECT_ROOTS.map((root) => join(home, root)),
+    ...(options.roots ?? []).map((root) => resolve(root)),
+  ].filter(
+    (root, index, all) => existsSync(root) && all.indexOf(root) === index
+  );
+  const found: Discovered = { repositories: new Map(), skills: [] };
+  for (const root of roots) {
+    walk(root, 0, found, false);
+  }
+  return {
+    repositories: [...found.repositories.entries()]
+      .filter(([common, { path }]) => usesSimpleChanges(path, common))
+      .map(([commonGitDirectory, { path }]) => ({ commonGitDirectory, path })),
+    roots,
+    skills: found.skills,
+  };
+};
+
 export const statusAll = (options: StatusOptions): StatusReport =>
   withReadOnlyGit(() => {
-    const home = options.home ?? homedir();
-    const roots = [
-      ...GLOBAL_SKILL_ROOTS.map((root) => join(home, root)),
-      ...PROJECT_ROOTS.map((root) => join(home, root)),
-      ...(options.roots ?? []).map((root) => resolve(root)),
-    ].filter(
-      (root, index, all) => existsSync(root) && all.indexOf(root) === index
-    );
-    const found: Discovered = { repositories: new Map(), skills: [] };
-    for (const root of roots) {
-      walk(root, 0, found, false);
-    }
+    const found = discoverStatusRoots(options);
+    const { roots } = found;
     const seenSkills = new Set<string>();
     const forks: StatusFork[] = [];
     const sources: StatusSource[] = [];
@@ -956,9 +980,10 @@ export const statusAll = (options: StatusOptions): StatusReport =>
       }
     }
     const upstream = newestSource(sources);
-    const repositories = [...found.repositories.entries()]
-      .filter(([common, { path }]) => usesSimpleChanges(path, common))
-      .map(([common, { path }]) => repositoryStatus(path, common))
+    const repositories = found.repositories
+      .map(({ commonGitDirectory, path }) =>
+        repositoryStatus(path, commonGitDirectory)
+      )
       .sort((left, right) => left.repository.localeCompare(right.repository));
     return {
       forks: forks

@@ -833,6 +833,17 @@ bun run behavior --adapter tooling/simple-changes/adapters/grok-eval.ts
 See [tooling/simple-changes/EVAL.md](tooling/simple-changes/EVAL.md) for
 isolation, authentication, model selection, and case-filtering details.
 
+Measure how often runs finish with the read-only run scan. It finds
+repositories under the same roots as `simple-changes status --all`, reads
+only the recorded state under each Git directory's `simple-changes/` folder
+(no Git command, lock, or write), and reports finalized and complete runs,
+repeated finalizations, and blockers by kind:
+
+```sh
+bun tooling/simple-changes/run-scan.ts [--root DIR ...] [--since 2026-08-15] \
+  [--until 2026-10-21] [--json]
+```
+
 This repository is the production, open-source Simple Changes package. The
 portable skill, CLI, schemas, and references are tracked under
 `skills/simple-changes`. Fixtures, release-writing guidance, fork maintenance,

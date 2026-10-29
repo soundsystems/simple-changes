@@ -2,11 +2,14 @@
 
 **Date:** 2026-10-28
 
-**Status:** Design, revised after review round 1. No code yet. The first
-draft (`01104a1`) went through an independent review by GPT-6.1 Sol at
-xhigh, which found two blocking and three should-fix problems. This revision
-resolves all five (see "Changes since review round 1"). It needs a second
-review at xhigh before anyone builds 2b, because it touches deletion safety.
+**Status:** Design, revised after review round 2. No code yet. Round 1, an
+independent review by GPT-6.1 Sol at xhigh, found two blocking and three
+should-fix problems in the first draft (`01104a1`); `6586c64` resolved them.
+Round 2, at the same level, confirmed all five resolved and agreed with the
+recommendations on owner questions A and B. It found one blocking problem,
+one should-fix, and one nit. This revision resolves all three (see "Changes
+since review round 2"). It needs another review at xhigh before anyone
+builds 2b, because it touches deletion safety.
 
 **Scope:** #22 item 2 (finalize builds and records the final remote-branch
 reconciliation) and #25 items 2 to 5: an open merge request that lost a
@@ -31,6 +34,20 @@ Opus 5.5 at xhigh effort (agent `d2b-reconcile-design`).
 Paths are relative to `skills/simple-changes/` unless they start with a
 repository-level folder such as `tooling/` or `docs/`. GitLab merge requests
 are written `!12`, as GitLab does.
+
+## Changes since review round 2
+
+| Finding | Resolution | Where |
+|---|---|---|
+| R2-1, blocking: matching counts could hide an open MR dropped by the fork filter. A missing `source_project_id` made a same-project MR read as a fork, so a present branch it needed was proposed for deletion and a deleted one recorded as `deleted-merged` | Each read first gets the project's own ID. Then the fetcher checks every raw row before any filter, count, or normalization. A merge request needs a positive integer `iid` and a known `state`. Its `target_project_id` must equal the project's ID, and its `source_project_id` must be a positive integer or an explicit `null` (GitLab's mark for a deleted source project). A missing or invalid field refuses the whole fetch at once (`incomplete-listing`) and names the merge request and the field. Supported nulls are handled separately: a deleted source project is set aside for its own reason, and a null `sha` never proves a head. Each set-aside row is named in the pages, so the builder's per-page check becomes an equality. A sweep applies the same rule to every raw field that a safety decision reads. A probe against the pinned 0.33.0 code reproduced the finding and found four more silent paths. The F2 count rules stay. New fixtures keep the totals and open counts matching while a field is missing, with the source branch present and with it deleted. | Gap 5 under "The GitLab fetcher", "Raw rows are checked before anything filters them", "Pages file additions and the builder's re-checks", "Open merge request count", "Stable reads", "Builder" under "#25 item 2", "Compatibility", "Failure modes", invariant 11, the risk table, tests 8 and 29 |
+| R2-2, should-fix: the report promised a pin that may not exist | For `deletedWithOpenProposal`, the report checks pins live, through one helper it shares with `deletedExternally`. `pinRef` is null without a live pin, and `pinExpiresAt` appears only with a pin. The note says whether the last head is pinned, in this clone but unpinned, not in this clone, or could not be checked. Recovery depends on the relation. A `source` dependent can be restored at its merge request's own head, which GitLab keeps. A `target` dependent is restored from the deleted branch's own last head, never from the dependent merge request's head. | "Report", "Pins", "What finalize does automatically", invariant 14, "Failure modes", the risk table, "Implementation map", "Docs and guidance", test 30 |
+| R2-3, nit: test 26 applied the missing-record refusal to the target-only receipt | Test 26 is split in three. A missing required record for a branchless or `source` entry refuses. A target-only external deletion without its optional record stays valid and pending. A record that exists but does not re-join refuses for every shape. Rule 3, the report's missing-evidence rule, and the compatibility table now say the same. | "Validator" rule 3, "Report", "How each runtime reads these receipts", tests 26a to 26c |
+
+Everything else is unchanged from `6586c64`, including the five round-1
+resolutions, the ten recorded decisions, and owner questions A and B. The
+approach is unchanged too. R2-1 needs a check where the fetcher reads raw
+rows, R2-2 needs the report to check what exists, and R2-3 needs one test
+split.
 
 ## Changes since review round 1
 
@@ -137,7 +154,9 @@ GitLab for the inventory; nothing in `scripts/lib/` calls a provider.
   `state=all&scope=all`, oldest first.
   - `normalizeBranch` keeps the name, head, and protection.
   - `normalizeMergeRequest` maps `locked` to open.
-  - Merge requests from forks are left out of `proposals`.
+  - Merge requests from forks are left out of `proposals`. The filter is
+    `source_project_id === target_project_id`, run on raw rows before
+    anything is normalized.
   - `openProposalTargets` lists every open merge request on the raw page,
     forks included, with its target branch.
 - `stableSnapshot` reads the whole listing until two consecutive reads
@@ -155,6 +174,20 @@ Gaps that matter once nobody watches the fetch:
    agree.
 3. A deleted branch and a branch the listing skipped look the same.
 4. glab's stderr reaches messages and receipts unredacted.
+5. Raw fields are trusted before they are checked (review finding R2-1). A
+   probe on 2026-10-28 against the pinned 0.33.0 fetcher and builder showed
+   five silent paths:
+   - an open same-project merge request without `source_project_id` reads
+     as a fork. It leaves `proposals` while the raw rows and the open
+     targets still add up, so a present branch it comes from is proposed
+     for deletion, and a deleted one records as `deleted-merged`;
+   - a fork row whose `state` is missing or unknown silently leaves
+     `openProposalTargets`. A state such as `constructor` counts here,
+     because states are looked up on a plain object;
+   - a same-project row without `sha` reads as a null head;
+   - an `iid` of 1.5 becomes the object ID "1.5";
+   - `target_project_id` is never compared with the project, so a row with
+     99 for both project IDs reads as same-project.
 
 ### Building the final receipt
 
@@ -326,6 +359,8 @@ Finalize does, for an eligible run:
 
 - reads one stable final snapshot of every branch and every open, merged,
   and closed MR with read-only `glab api` GET calls, within a time limit;
+- checks every raw row's fields before it filters, counts, or normalizes
+  anything, and refuses a row it cannot read;
 - checks every page and listing against GitLab's pagination headers and
   totals, and checks the open MR set against an independent count;
 - confirms with a direct read that each needed branch missing from the
@@ -334,7 +369,9 @@ Finalize does, for an eligible run:
 - validates it with the runtime's own validator and runs the same Git proofs
   as `loop reconcile-remote-branches`;
 - pins the last heads of branches deleted outside the run or deleted with an
-  open MR, and records the receipt, its sidecars, and the lease;
+  open MR when this clone has them. It never fetches a head to pin it, and
+  the report never claims a pin it has not found. Then it records the
+  receipt, its sidecars, and the lease;
 - reports deletion proposals, held branches, and what is pending, and names
   the guarded deletion as the next step;
 - says why it could not record, with a next step that fits whether the run
@@ -735,7 +772,7 @@ All in `scripts/adapters/gitlab-remote-inventory.ts`.
   compared without regard to case. A header that appears twice, or that
   cannot be parsed, fails the check.
 - **Status.**
-  - A listing or count call needs exactly 200.
+  - A project, listing, or count call needs exactly 200.
   - An absence call needs exactly 404, with a JSON body whose `message` is
     `404 Branch Not Found`. A probe on 2026-10-28 showed `HTTP/2.0 404 Not
     Found`, that body, and exit 1. `404 Project Not Found` or any other
@@ -745,6 +782,92 @@ All in `scripts/adapters/gitlab-remote-inventory.ts`.
 - **Digest and saved bytes.** `responseDigest` stays the SHA-256 of the body
   bytes only, and `--raw-dir` saves the body, so the digest still matches the
   saved file.
+
+### Raw rows are checked before anything filters them
+
+This resolves review finding R2-1. Totals, raw-row counts, and the open count
+show how many rows there are, not what each row is. So a row whose identity
+cannot be read can leave `proposals` while every count still matches. 2b
+therefore checks each raw row before any filter, count, or normalization
+touches it. It requires the fields that each safety decision reads.
+
+**The project's own ID.** Each read starts with `GET projects/<project>`.
+The call needs status 200 and a JSON object whose `id` is a positive safe
+integer; call it P. P belongs to the read's normalized content, so the two
+matching reads must agree on it. It is written to `listing.projectId`. The
+listing asks for merge requests into P, so every merge request row must name
+P as its target project.
+
+**Branch rows**, checked by `checkBranchRow`:
+
+| Field | Accepted values | Decisions that read it |
+|---|---|---|
+| `name` | a non-empty string | the ledger key: the opening match, holds, open targets, absence checks |
+| `commit.id` | 40 or 64 lowercase hexadecimal characters | exact-head proofs, moved branches, pins, the target binding |
+| `protected` | a boolean | preserving protected branches |
+
+0.33.0 already refuses most of these, through `normalizeBranch` and the pages
+schema. 2b keeps those refusals and adds the field's name to each message.
+
+**Merge request rows**, checked by `classifyMergeRequestRow(row, P)` on every
+row, forks included, in this order:
+
+| Field | Required on | Accepted values | Decisions that read it |
+|---|---|---|---|
+| `iid` | every row | a positive safe integer | `objectId`: duplicates, matching opening and final records, open targets, records |
+| `state` | every row | `opened`, `locked`, `merged`, or `closed`, looked up with `Object.hasOwn` | open, merged, or closed; the open count |
+| `target_project_id` | every row | exactly P | that the merge request goes into this project, so its target is one of this project's branches |
+| `source_project_id` | every row | a positive safe integer, or `null` | whether the merge request comes from this project |
+| `target_branch` | open rows, forks included | a non-empty string | open targets: holds, F1's dependents, absence checks |
+| `source_branch` | same-project rows | a non-empty string | ledger matching, `source` dependents, branchless entries |
+| `sha` | same-project rows | 40 or 64 lowercase hexadecimal characters, or `null` | exact-head proofs, deletion candidates, heads in records |
+
+- **Required only where read.** Nothing reads a fork's `source_branch` or
+  `sha`, or the `target_branch` of a closed or merged merge request. So none
+  of those is required, and a fork row without them is not refused.
+- **Missing differs from `null`.** A field is missing when its key is
+  absent. `null` is a value, accepted only where the table lists it.
+- **Refusal is immediate.** A row that fails a check refuses the whole fetch
+  at once with `incomplete-listing`. The detail names the page, the merge
+  request's IID or the branch name when it can be read, and the field. For
+  example: "GitLab returned merge request !2 without `source_project_id`, so
+  finalize cannot tell whether it comes from this project, and that decides
+  whether a branch here is still needed." Nothing from that read is
+  filtered, counted, or normalized. There is no retry: a listing that changes
+  mid-read moves rows between pages, but it does not strip a field from one.
+
+**What each merge request row is.** After its checks, a row is exactly one
+of these:
+
+- **Same-project:** `source_project_id` equals P. The row is normalized into
+  `proposals`.
+- **Fork:** `source_project_id` is a positive integer other than P. The row
+  is set aside.
+- **Source project deleted:** `source_project_id` is `null`. GitLab sets the
+  field to null when it deletes the source project. P exists, because this
+  read returned it, so the merge request cannot come from this project. The
+  row is set aside with its own reason. GitLab's own reports describe this
+  nulling, but its API documentation does not, so the builder of 2b checks
+  GitLab's source to confirm it. If GitLab never nulls the field, `null`
+  refuses like a missing field.
+
+Every open row adds an open target, whatever its class. A `sha` of `null` on
+a same-project row is recorded as a null head, as in 0.33.0. It never equals
+any head, so it never proves a merge, a deletion, or a deletion candidate. An
+open merge request with a null head still preserves its branch and still
+counts as a dependent. No other field accepts `null`.
+
+**Set-aside rows are named.** Each proposal page gains `setAside: [{
+objectId, state, reason }]`. It holds one item for each row left out of
+`proposals`, and `reason` is `fork` or `source-project-deleted`. So the
+pages file names every row it leaves out of `proposals`, with the reason.
+
+**The sweep.** The tables cover every raw field the fetcher reads. Nothing
+else in a GitLab response reaches a decision. The headers, the absence
+check's status and message, and the open count's `X-Total` have their own
+checks elsewhere under "Fetcher changes". The names for absence checks come
+only from rows that passed. Phase A's target comparison reads the target
+branch's checked row.
 
 ### Checks for one page
 
@@ -808,6 +931,11 @@ states `opened` and `locked` across the pass, forks included. Without
 `X-Total` (more than 10,000 open MRs), the count refuses as
 `incomplete-listing`.
 
+The count checks how many rows are open, not whose they are. An open
+same-project row misread as a fork still counts once, so the count cannot
+catch R2-1. The raw row checks above catch it, and they run first, so every
+row the count compares has a known state.
+
 The builder of 2b must check against GitLab's documentation or source
 whether `state=opened` already includes `locked`. If it does, the second
 call is dropped. Either way, a mismatch only refuses, which fails toward
@@ -815,7 +943,9 @@ keeping.
 
 ### Stable reads
 
-- One read is the branch listing, the merge request listing, and the count.
+- One read is the project read, the branch listing, the merge request
+  listing, and the count. Its normalized content includes P and the
+  set-aside rows, so two matching reads agree on both.
 - A read that fails any check above is unsettled. It counts as an attempt,
   but never as one of the two matching reads, because a listing changing
   mid-read can cause any of those failures.
@@ -825,6 +955,8 @@ keeping.
 - Transport and status failures refuse at once (`provider-unavailable`): glab
   missing, a non-zero exit, a status other than the one required, a timeout,
   or the deadline.
+- A raw row that fails its checks also refuses at once, as
+  `incomplete-listing`.
 
 ### Absence checks
 
@@ -848,25 +980,33 @@ path segment can be `.` or `..`. It is passed as one argument.
 
 ### Pages file additions and the builder's re-checks
 
-`remote-inventory-pages.schema.json` gains three optional fields:
+`remote-inventory-pages.schema.json` gains four optional fields:
 
 - `rawItemCount` on every page;
-- a top-level `listing`: `{ perPage: 100, branches: { advertisedTotal },
-  proposals: { advertisedTotal | null, openCount } }`;
+- `setAside` on every proposal page: `[{ objectId, state, reason: "fork" |
+  "source-project-deleted" }]`, with `state` normalized as for proposals;
+- a top-level `listing`: `{ perPage: 100, projectId, branches: {
+  advertisedTotal }, proposals: { advertisedTotal | null, openCount } }`;
 - a top-level `absenceChecks`.
 
-The 0.34.0 fetcher always writes `rawItemCount` and `listing`, and writes
-`absenceChecks` when it is not empty. Pages without them stay readable by
-0.34.0's `remote-inventory build`.
+The 0.34.0 fetcher always writes `rawItemCount`, `setAside`, and `listing`,
+and writes `absenceChecks` when it is not empty. Pages without them stay
+readable by 0.34.0's `remote-inventory build`.
 
 When `listing` is present, `readSnapshot` in the builder re-checks:
 
 - cursors are page numbers: page i has `cursorIn` null for i = 1 and
   `String(i)` otherwise, and `cursorOut` is `String(i + 1)`, or null on the
   last page;
-- every page has `rawItemCount`. A branch page's equals its branch count. A
-  proposal page's is at least its proposal count and at least its
-  `openProposalTargets` count, and every proposal page lists targets;
+- `listing.projectId` is a positive integer;
+- every page has `rawItemCount`, and every proposal page has `setAside` and
+  `openProposalTargets`. A branch page's `rawItemCount` equals its branch
+  count. A proposal page's equals its proposals plus its set-aside rows;
+- each `objectId` appears once across every page's proposals and set-aside
+  rows;
+- on each proposal page, the open targets name exactly that page's open
+  proposals and open set-aside rows, each once. Open includes `locked`,
+  which the fetcher already normalizes to open;
 - a page with a next page has exactly `perPage` raw rows. The last page has
   between 1 and `perPage`, except a single empty page;
 - the branch raw rows add up to `branches.advertisedTotal`, which must not
@@ -876,6 +1016,13 @@ When `listing` is present, `readSnapshot` in the builder re-checks:
 - the `openProposalTargets` add up to `proposals.openCount`;
 - each `absenceChecks` name appears once and is absent from the branch
   pages.
+
+These checks read what the fetcher wrote, not GitLab's raw rows. They prove
+that no row was lost between the raw count and the normalized pages, and
+that every row left out of `proposals` is named with its reason. Only the
+fetcher's raw checks can prove that a set-aside row really comes from
+another project or a deleted one. That is why R2-1 is fixed in the fetcher.
+As before, supplied pages must come from this runtime's fetcher.
 
 Finalize sets `requireListingChecks`, so supplied pages without `listing`
 fail with `incomplete-listing`: "these pages do not carry the fetcher's
@@ -926,6 +1073,11 @@ deletion or merged deletion and is unchanged.
   `requireOpenProposalTargets` (finalize and `--fetch`) refuses pages whose
   targets are unknown. The manual build with unknown targets keeps 0.33.0's
   result, and the report then counts it as pending (below).
+
+  The `source` relation is only as good as the fetcher's split between
+  same-project and set-aside rows. A row whose project IDs cannot be read
+  therefore refuses the fetch; it never drops out of the dependents (see
+  "Raw rows are checked before anything filters them").
 - **With any dependent:**
   - an explicit decision refuses, as written in "Decisions". A carried
     decision is dropped;
@@ -1052,7 +1204,10 @@ The new rules:
 3. **A `target` relation** in a record entry must appear in the open targets
    when they are known. An external-deletion entry with only `target`
    relations is valid with or without a record entry, because its shape is
-   already a plain external deletion and claims nothing.
+   already a plain external deletion and claims nothing. The record is
+   optional, but its integrity is not. When a record file exists at the
+   receipt's digest, it must re-join strictly and pass these rules for every
+   entry, including target-only ones.
 4. **A proven deletion that a known open target names** refuses: a
    `deleted-merged` entry, or a `deleted-proven-obsolete` entry with a proof
    or a supersession. The message: "an open merge request targets this
@@ -1070,33 +1225,97 @@ remote-branch reconciliation receipt that no longer validates:".
 
 ### Report
 
-`remoteBranchCleanupReport` gains an `orphaned` input, the re-joined record
-or null, and two lists:
+`remoteBranchCleanupReport` gains an `orphaned` input and two lists.
+`orphaned` takes one of three values:
+
+- the record, re-joined for this receipt;
+- `"missing"`, when no file exists at the receipt's digest;
+- `{ failure }`, when a file exists but does not re-join.
+
+The two lists:
 
 - **`deletedWithOpenProposal[]`**: `{ name, lastHeadRevision, openProposals:
-  [{ objectId, relation }], pinRef, pinExpiresAt?, note }`.
+  [{ objectId, relation, headRevision? }], pinRef, pinExpiresAt?, note }`.
+  - `headRevision` appears only on a `source` relation, and it is that merge
+    request's own head (null when GitLab records none). A `target`
+    relation's merge request comes from another branch, so its head says
+    nothing about the deleted branch and is never shown as its head.
   - An external-deletion entry goes here, instead of `deletedExternally`, when
     the record names it, when the receipt shows an open MR from it, or when
     recorded open targets name it. Nothing is listed twice.
   - A proven deletion named by recorded open targets also goes here, with an
     error: that can only be a receipt recorded before 2b.
-  - The note depends on the relation:
-    - for `source`: "This branch was deleted while merge request !12 from it
-      was still open, so that merge request cannot merge. Its last head is
-      pinned at REF until TIME; restore the branch from that ref, or close
-      the merge request."
-    - for `target`: "This branch was deleted while merge request !15 into it
-      was still open, so that merge request has no target. Its last head is
-      pinned at REF until TIME; restore the branch from that ref, or retarget
-      or close the merge request."
 - **`branchlessProposals[]`**: `{ objectId, sourceBranch, headRevision, note
   }`, one per open MR of each branchless entry. The note: "Merge request !21
   is open, but its source branch feature/x no longer exists. GitLab keeps its
-  head at refs/merge-requests/21/head. Restore the branch or close the merge
-  request."
-- **Missing evidence is an error, never clean.** When a shape that needs the
-  record has none, or a mismatched one, the item is still listed from the
-  receipt's own proposals, and `errors` names the missing record.
+  head at refs/merge-requests/21/head. Restore the branch at that head or
+  close the merge request." When the merge request records no head, the
+  second sentence becomes "GitLab records no head for it."
+
+**The last head is checked live, never assumed (review finding R2-2).** The
+unchanged `pinExternallyDeletedHeads` pins a last head only when this clone
+has the commit, and finalize never fetches one. So a shallow or freshly made
+clone, or a branch pushed from another clone, leaves the head unpinned. That
+state is supported. A pin can also be removed after recording. So the report
+never infers a pin from a record, and it checks every pin when it reports.
+
+`lastHeadKeep(repositoryPath, runId, head, retentionDays)`, a new helper in
+`scripts/lib/remote-branch-prune.ts`, does this for `deletedWithOpenProposal`
+and `deletedExternally` alike. `keepNote` and the live pin check that
+`externallyDeletedItems` makes today move into it. It finds the newest live
+pin of this run for the head (`liveExternalDeletionPin`), then returns one of
+four states:
+
+| State | `pinRef` | `pinExpiresAt` | Sentence in the note |
+|---|---|---|---|
+| Pinned | the live pin | the pin's time plus the policy retention | "Its last head this run observed, X, is pinned at REF until TIME." |
+| In this clone, unpinned | null | absent | "Its last head this run observed, X, is in this clone, but nothing pins it, so Git may remove it; create a branch or tag at X now if the work is still needed." |
+| Not in this clone | null | absent | "Its last head this run observed, X, is not in this clone, so nothing pins it." Then, only when the receipt records a merge request *from this branch* at exactly X: "GitLab keeps that head at refs/merge-requests/IID/head." Otherwise: "No merge request in the receipt records that head; fetch it from a clone that has it if the work is still needed." |
+| Unchecked: the pin listing failed | null | absent | "Whether a pin keeps its last head, X, could not be checked." `errors` gains "Whether a pin keeps the last head of NAME could not be checked: REASON." |
+
+- **An unchecked pin keeps the item.** It stays listed, and it keeps cleanup
+  pending through the error. In 0.33.0 a failed pin listing replaced the
+  whole report with one error.
+- **What "last head" means.** It is the opening head, the last head this run
+  observed. A branch that moved before it was deleted may have had a later
+  head, which only a `source` merge request's own head can show.
+
+The note for `deletedWithOpenProposal` has three parts, in order:
+
+1. **One sentence per dependent.**
+   - `source`: "This branch was deleted while merge request !12 from it was
+     still open, so that merge request cannot merge."
+   - `target`: "This branch was deleted while merge request !15 into it was
+     still open, so that merge request has no target branch."
+2. **The last-head sentence** from the table.
+3. **The recovery, per relation.**
+   - `source`, with a head Y: "To let !12 merge, restore the branch at its
+     head Y, which GitLab keeps at refs/merge-requests/12/head, or close
+     !12." That ref lives on GitLab, so this recovery works even when
+     nothing local is pinned. When Y equals the last head X, the
+     recovery says "restore the branch at that head" and names the ref
+     once.
+   - `source`, when the merge request records no head: "!12 records no head,
+     so restore the branch from its last head above, or close !12."
+   - `target`: "To give !15 its target again, restore the branch from its
+     last head above, or retarget or close !15." It never names !15's own
+     head or merge request ref, because those belong to the branch !15 comes
+     from.
+
+**Missing or mismatched evidence is an error, never clean.**
+
+- **A record that exists but does not re-join is an error for every shape.**
+  That covers another run or digest, an invalid file, and entries that break
+  rules 1 to 5. The gate refuses it (`remote-reconciliation-invalid`). The
+  items are still listed, from the receipt's own proposals and the recorded
+  open targets.
+- **A missing record is an error only where one is required:** a branchless
+  entry, or an external deletion with an open merge request from it. Such an
+  item is still listed from the receipt's own proposals, and `errors` names
+  the missing record.
+- **A target-only external deletion needs no record** (rule 3). Without one,
+  it is listed from the recorded open targets with no error. It is pending,
+  like every item in the list.
 - **Unknown targets plus a deletion is an error.** When the open targets are
   `unknown` and the receipt records any deletion, `errors` gains "Open merge
   request targets were not recorded, so no deleted branch can be confirmed
@@ -1106,9 +1325,13 @@ or null, and two lists:
   them. A stale MR that predates the run counts too, the same way a merged
   branch left over from before the run counts as pending today.
 
-**Pins.** A deleted entry with dependents carries `externalDeletion`, so
-`pinExternallyDeletedHeads` pins it unchanged. A branchless MR has nothing
-local to pin; its note points at the MR head ref.
+**Pins.** A deleted entry with dependents carries `externalDeletion`, so the
+unchanged `pinExternallyDeletedHeads` treats it like any external deletion.
+It pins the last head when this clone has that commit and no pin of this run
+already keeps it. Otherwise it skips the head without stopping the record.
+Finalize never fetches a head to pin it. The report checks each pin live
+through `lastHeadKeep`, and names no pin it has not found. A branchless MR has
+nothing local to pin; its note points at GitLab's merge request head ref.
 
 ### How each runtime reads these receipts
 
@@ -1141,7 +1364,7 @@ This is the refusal mechanism for review finding F3.
 | Plain (no new shape) | As before | As before | As before | As before | n/a |
 | Branchless entry | Gate refuses; relinquishes; cleanup pending | Refuses | Closes: it checks only presence and the target, for every receipt, and records no cleanup status | `branchlessProposals`, pending | Gate refuses (`remote-reconciliation-invalid`). A finalize that can read GitLab records the receipt and its records again; otherwise it relinquishes. The report has an error, so pending |
 | Deleted, open MR from it | Gate refuses; relinquishes; cleanup pending | Refuses | Closes, as above | `deletedWithOpenProposal`, pending | Same as the row above |
-| Deleted, open MR into it | Valid external deletion; may close with cleanup pending under `deletedExternally` | Ends, reporting no cleanup, as for every 0.33.0 external deletion | Closes, as above | `deletedWithOpenProposal`, pending | Still a valid external deletion, listed from recorded targets when known, plus an error; pending |
+| Deleted, open MR into it | Valid external deletion; may close with cleanup pending under `deletedExternally` | Ends, reporting no cleanup, as for every 0.33.0 external deletion | Closes, as above | `deletedWithOpenProposal`, pending | Missing: still valid, because the record is optional here (rule 3). It is listed from the recorded open targets with no error, and pending. With unknown targets, it is listed under `deletedExternally` with the unknown-targets error, and pending. Mismatched (a file exists but does not re-join): the gate refuses (`remote-reconciliation-invalid`), as in the two rows above |
 | Proven deletion named by an open target (0.33.0's gap) | Accepted; cleanup can read complete (the gap) | Accepted | Closes | Gate refuses (rule 4); the report lists it, pending; a refresh replaces it | Targets unknown: the report error makes it pending |
 
 0.33.0 can no longer close a 0.34.0 run whose receipt holds a branchless or
@@ -1235,10 +1458,10 @@ From "Remote-branch reconciliation gate" in
 | 8 | `loop guard` before and `loop verify` after each deletion; never batch | Unchanged; finalize makes no deletion. |
 | 9 | A fresh final inventory after the last provider mutation; new or moved branches stay preserved; remaining branches preserved and deleted ones absent | Finalize is the last step, and it refreshes on every eligible run. Absence is confirmed by a direct read for every missing opening branch and every missing open-MR source or target. |
 | 10 | Bind the complete receipt to the final target, starting from the exact opening | Same binding code, re-run under the lock. A target mismatch records nothing. |
-| 11 | Complete cursor chains and response digests for every page and proposal state | Same builder and validator. Each listing's end and size now come from GitLab's headers and totals, checked against raw rows, plus an independent open-MR count, and the builder re-checks them. |
+| 11 | Complete cursor chains and response digests for every page and proposal state | Same builder and validator. Each listing's end and size now come from GitLab's headers and totals, checked against raw rows, plus an independent open-MR count, and the builder re-checks them. Every raw row's fields are checked against the project's own ID before any filter, and every set-aside row is named with its reason. So no row leaves `proposals` unnamed or as the wrong kind while the counts match (R2-1). |
 | 12 | The builder calls no provider and refuses duplicates, broken chains, a missing target, and protection changes | Unchanged. The open-MR refusal now yields a recorded disposition, only with a confirmed absence. |
 | 13 | Holds keep a branch from being proposed; a shallow clone or unreadable state holds all | Unchanged, with 1A's holds. `resolveHolds` reads under the coordination lock. |
-| 14 | External deletions never count as delivered, merged, or obsolete, are pinned, stay pending, and never block closing | Unchanged. The same holds for deletions with an open MR. Pin retention follows policy. |
+| 14 | External deletions never count as delivered, merged, or obsolete, are pinned, stay pending, and never block closing | Unchanged. The same holds for deletions with an open MR. A head is pinned when this clone has it and is never fetched for a pin. The report checks every pin live before it names one, and says when a head is unpinned or missing from this clone (R2-2). Pin retention follows policy. |
 | 15 | The report keeps pending and held apart, never deletes contained branches automatically, and never reads unknown evidence as clean | Unchanged. A failed refresh keeps cleanup pending. A missing required record, or unknown open targets with any deletion, is an error, so pending. |
 | 16 | `loop end` refuses a missing, unsafe, or stale receipt, except an untouched Ship run | Unchanged. Finalize never records for an untouched run, so it stays untouched. |
 | 17 | Never recreate a deleted branch to make the ledger fit | Finalize creates no provider object. |
@@ -1260,16 +1483,17 @@ follows "Recovery instructions follow the lifecycle".
 | The open MR count does not match the listing | `incomplete-listing` after four reads. | Same | Same |
 | The listing shifts while paging | Up to four reads; a duplicate branch, MR, or open target refuses the build. | Same | Same |
 | An absence check returns 200, an unexpected status, or another 404 body | `incomplete-listing`. | Same | Same |
+| A raw row lacks a field a decision reads, or has an invalid value: a missing or foreign project ID, an unknown state, a non-integer IID, a missing head, or a project read without an ID | `incomplete-listing` at once, naming the merge request or branch and the field. Nothing from that read is used. | Same | Same |
 | GitLab's target head differs from the local `lease.targetRef` | Pages unused: `target-mismatch`. | Kept; closes with cleanup pending; next: the next GitLab run | Relinquishes; next: fetch the target, then resume and finalize |
 | A branch moved or arrived during the run | Preserved as ambiguous; reported with `movedDuringRun` when finished. | Normal | Normal |
 | An open MR on a present branch | `preserved-open-proposal`; never reportable. | Normal | Normal |
-| A branch deleted while an MR from or into it is open, or a branchless open MR | Recorded with a confirmed absence; reported as pending. | Never blocks closing | Never blocks closing |
+| A branch deleted while an MR from or into it is open, or a branchless open MR | Recorded with a confirmed absence; reported as pending. The last head is pinned only when this clone has it, and the report says which of the four last-head states applies. | Never blocks closing | Never blocks closing |
 | A shallow clone | A plain receipt records. Holds and patch audits fail closed into `errors`. A carried `target-contains-head` that Git cannot prove is refused. | Closes with cleanup pending | Relinquishes when no current receipt can be recorded |
 | A decision refused (a present branch held by a claim, or a deleted branch an open MR needs) | `build-refused`, with the builder's own message. | Kept | Relinquishes |
 | A Git proof fails while recording (missing head, target lacks it) | `record-refused`, with the recorder's own message. Pins already made stay and expire. | Kept, if it still validates | Relinquishes |
 | The supersession sidecar cannot be re-joined for carry-forward | `carry-forward-incomplete`: "finalize again with your decisions file". | Kept | Relinquishes |
 | The recorded receipt is newer than the snapshot | Nothing written. | `kept-newer` | `stale-snapshot`; relinquishes |
-| The recorded receipt no longer validates (a missing or mismatched record) and the refresh fails | Not kept. | n/a: not current | `remote-reconciliation-invalid`; relinquishes |
+| The recorded receipt no longer validates (a missing required record, or a record that exists but does not re-join) and the refresh fails | Not kept. | n/a: not current | `remote-reconciliation-invalid`; relinquishes |
 | Unexpected error inside Phase B | Caught by `relinquishAfterFinalizationError`, as any finalize error is. | Relinquishes | Relinquishes |
 
 ## Compatibility
@@ -1283,11 +1507,17 @@ follows "Recovery instructions follow the lifecycle".
     0.34.0 finalize that can read GitLab replaces such a receipt.
   - A run started by 0.33.0 with opening evidence gets automatic
     reconciliation when 0.34.0 finalizes it.
+  - That opening may have been fetched without the raw row checks, so it may
+    lack a same-project merge request that 0.33.0 misread as a fork. The
+    final build then sees that merge request only finally, marked
+    `observedInitially: false`. Its branch is preserved while it is open,
+    or recorded as deleted with an open MR. The opening digest is unchanged,
+    because the initial phase still comes from the opening receipt.
 - **New state goes in new places only.**
   - The orphaned-proposals record is a new folder that older runtimes never
     open.
-  - `absenceChecks`, `listing`, and `rawItemCount` are new optional pages
-    fields.
+  - `absenceChecks`, `listing`, `rawItemCount`, and `setAside` are new
+    optional pages fields.
   - The finalization receipt's new fields go into immutable history, which no
     runtime reads back strictly.
   - There are no policy keys and nothing new in the lease schema.
@@ -1381,13 +1611,19 @@ has not moved since. That removes one resume cycle from that recovery path.
   - calls: the response parser for `--include`, timeouts and the deadline,
     page and listing checks, the open count, and the stable-read attempt
     rules;
+  - raw rows: the project read (`readProjectId`), `checkBranchRow`, and
+    `classifyMergeRequestRow`, run before `openProposalTargets`, the fork
+    split, and normalization; `PROPOSAL_STATES` looked up with
+    `Object.hasOwn`;
   - absence checks: name validation and encoding;
-  - output: `rawItemCount`, `listing`, and `absenceChecks`;
+  - output: `rawItemCount`, `setAside`, `listing` with `projectId`, and
+    `absenceChecks`;
   - errors: `RemoteInventoryFetchError` kinds and redaction;
   - the fixed GET argument array and the standalone
     `--opening-remote-inventory` flag.
 - `scripts/lib/remote-inventory.ts`:
-  - the new pages types and `readSnapshot` re-checks;
+  - the new pages types and `readSnapshot` re-checks, including the
+    set-aside accounting;
   - the `requireListingChecks`, `requireAbsenceChecks`, and
     `requireOpenProposalTargets` options;
   - open dependents in `deletedEntry`;
@@ -1419,9 +1655,14 @@ has not moved since. That removes one resume cycle from that recovery path.
     `endLoop`.
 - `scripts/lib/finalization-next-step.ts`: five kinds, their patterns,
   `PRIORITY` places, and `STEPS`, plus the reworded generic remote steps.
-- `scripts/lib/remote-branch-prune.ts`: the `orphaned` input, the two report
-  lists, the unknown-targets error, and retention as a parameter for
-  `pinExpiresAt`.
+- `scripts/lib/remote-branch-prune.ts`:
+  - the `orphaned` input with its three values, the two report lists, and
+    the unknown-targets error;
+  - `lastHeadKeep`, which takes over `keepNote` and the live pin check from
+    `externallyDeletedItems`, serves both lists, and catches a failed pin
+    listing per item;
+  - the relation-specific notes;
+  - retention as a parameter for `pinExpiresAt`.
 - `scripts/lib/loop-lease-recovery.ts`: pruning in `closeLoopTargetEquivalent`
   on a fresh close and in `recoverPostCleanupLoop`.
 - `scripts/simple-changes.ts`: Phase A (`finalRemoteInventoryForFinalize`),
@@ -1440,6 +1681,12 @@ pages by endpoint and logs calls. Add:
 - under `--include`, a status line and every pagination header (`X-Page`,
   `X-Per-Page`, `X-Prev-Page`, `X-Next-Page`, `X-Total`, `X-Total-Pages`),
   each overridable per test, and the two count endpoints;
+- the project endpoint, answering `{"id": 7}` unless a test overrides it;
+- raw rows built from per-test overrides: a key removed, set to `null`, or
+  set to another type or value. The totals and the open count stay matching
+  unless the test changes them too;
+- fork rows (`source_project_id` 9) and rows whose source project was
+  deleted (`source_project_id: null`);
 - a 404 with `{"message":"404 Branch Not Found"}` for a branch read, and a
   404 with another message;
 - failure modes chosen per test:
@@ -1499,10 +1746,10 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
    `incomplete-listing` after the stated reads. The incomplete last page and
    the omitted open MR never propose deleting their branch. MR totals left
    out with a matching open count are accepted. A fork's open MR counts in
-   the raw rows and the open count. At the builder level: supplied pages
-   whose `rawItemCount` or `listing` disagree refuse; supplied pages without
-   `listing` are refused by finalize and accepted by `remote-inventory
-   build`.
+   the raw rows and the open count, and is named under `setAside`. At the
+   builder level: supplied pages whose `rawItemCount` or `listing` disagree
+   refuse; supplied pages without `listing` are refused by finalize and
+   accepted by `remote-inventory build`.
 9. An untouched Ship run: closes without mutation, the call log is empty, and
    `firstMutationAt` stays null.
 10. A legacy run without opening evidence: no call, the existing close-only
@@ -1571,25 +1818,123 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
     - a plain receipt behaves as before;
     - `close-equivalent` closes and writes no cleanup status.
 26. **Mixed runtimes, under 0.34.0.** The same receipts read as pending, with
-    the new lists. With the orphaned-proposals record removed, or replaced by
-    another receipt's record:
-    - finalize with `--no-remote-fetch` relinquishes with
-      `remote-reconciliation-invalid`;
-    - `loop end` refuses;
-    - the report lists an error, and `cleanupStatus` is pending;
-    - finalize with a fetch records the record again and closes.
+    the new lists. Then the orphaned-proposals record is changed, and the
+    expectations split by shape:
+    - 26a. **Required record missing or mismatched** (branchless and
+      `source` receipts). The record is removed, or replaced by another
+      receipt's record:
+      - finalize with `--no-remote-fetch` relinquishes with
+        `remote-reconciliation-invalid`;
+      - `loop end` refuses;
+      - the report lists an error, and `cleanupStatus` is pending;
+      - finalize with a fetch records the record again and closes.
+    - 26b. **Optional record missing** (the `target` receipt). The record is
+      removed:
+      - the receipt still validates (rule 3);
+      - finalize with `--no-remote-fetch` closes when nothing else blocks,
+        and lists the branch under `deletedWithOpenProposal` from the
+        recorded open targets, with no record error. `cleanupStatus` is
+        pending;
+      - `loop end` accepts;
+      - with the open-targets sidecar also removed, the branch is listed
+        under `deletedExternally` with the unknown-targets error, and
+        `cleanupStatus` stays pending.
+    - 26c. **Existing record that does not re-join** (the `target` receipt).
+      The file at the receipt's digest is replaced by another receipt's
+      record, or keeps the right digest but names a `target` relation the
+      open targets lack:
+      - the gate refuses, so finalize with `--no-remote-fetch` relinquishes
+        with `remote-reconciliation-invalid`;
+      - `loop end` refuses;
+      - finalize with a fetch records a fresh receipt and closes.
 27. Schema compatibility: a fixture copy of the 0.33.0 lease schema validates
     every lease 0.34.0 writes in these tests.
 28. `sameReconciliation`: a change only in a page digest, an absence digest,
     or `observedAt` gives `unchanged`. A changed relation, open target, or
     disposition records a new receipt.
+29. **Raw rows (R2-1).** In every fixture here, `X-Total` equals the raw
+    rows, and the open count equals the open rows and the open targets. So
+    only the row checks can refuse.
+    - 29a. **Present source branch.** The opening has `main` and `topic` at
+      H, and !1 merged from `topic` at H. In the final listing, `topic` is
+      still at H, and !2 is open from `topic` into `main`, but its row lacks
+      `source_project_id`. Totals 2, two rows, open count 1, one open
+      target. 0.33.0 proposes deleting `topic`, as the reviewer's probe
+      and the gap 5 probe showed. In 2b the fetch refuses at once with
+      `incomplete-listing`, naming !2 and `source_project_id`. The call log
+      shows one read, not four. Finalize records nothing and lists no
+      deletion proposal; `reconcile-remote-branches --fetch` does the same.
+    - 29b. **Deleted source branch.** The same, but `topic` is deleted
+      during the run, and its absence check answers 404. 0.33.0 records
+      `deleted-merged`. 2b refuses as in 29a. Without a receipt, the run
+      relinquishes with `remote-reconciliation-unreadable`. With a current
+      receipt, the result is `kept-after-failure` and cleanup stays
+      pending. `topic` is never recorded as `deleted-merged`.
+    - 29c. **Other project IDs.** 29a and 29b again, with
+      `target_project_id` removed. Then `source_project_id` as `"7"`, `0`,
+      and `7.5`. Then `target_project_id` as `null` and as 99, the second
+      also with `source_project_id` 99. Each refuses.
+    - 29d. **The rest of the sweep.** One fixture per remaining field, each
+      refused at once with the field named:
+      - `iid` missing, `"2"`, `1.5`, or `0`;
+      - `state` missing, `"constructor"`, or `"reopened"`, on a
+        same-project row and on a fork row;
+      - `target_branch` missing on an open fork row;
+      - `source_branch` missing on a same-project row;
+      - `sha` missing, or a number, on a same-project row;
+      - a branch row without `commit.id`, with a 39-character head, or with
+        `protected` as a string;
+      - a project read without `id`.
+    - 29e. **Supported nulls.**
+      - An open MR from a branch named `topic` into `sub`, with
+        `source_project_id: null`. It is set aside as
+        `source-project-deleted`, its target counts, and `sub` is held. A
+        present `topic` with !1 merged at its head is still proposed,
+        because that MR does not come from this project.
+      - `sha: null` on a merged same-project MR never proves a deletion. A
+        present branch is not proposed, and a deleted one is recorded as
+        deleted outside the run and stays pending.
+      - A fork row without `source_branch` or `sha` is accepted.
+    - 29f. **Builder accounting on supplied pages.** Under finalize, each of
+      these refuses with `incomplete-listing`:
+      - a dropped row (raw count 2, one proposal, nothing set aside);
+      - a row in both `proposals` and `setAside`;
+      - an open set-aside row missing from the open targets;
+      - an open target that names no row;
+      - `listing` present while a proposal page lacks `setAside`;
+      - `listing.projectId` missing.
+30. **Last heads and pins in the report (R2-2).** Use the `source` and
+    `target` fixtures of tests 14 and 15.
+    - 30a. **Pinned.** This clone has the last head when the receipt is
+      recorded. `pinRef` names the live pin, and `pinExpiresAt` is the pin's
+      time plus the policy retention. The note names both.
+    - 30b. **Not in this clone.** The last head was never in this clone: it
+      was pushed from another clone, then deleted. Recording succeeds and
+      makes no pin. `pinRef` is null, there is no `pinExpiresAt`, and the
+      note says the head is not in this clone.
+      - The `source` recovery names !12's head and
+        `refs/merge-requests/12/head`.
+      - For `target`, when `topic`'s own !1 merged at exactly the last head,
+        the note names `refs/merge-requests/1/head`. Without such an MR, it
+        says no merge request records the head.
+      - The `target` note never names !15's head or ref.
+    - 30c. **Pin removed after recording** (`git update-ref -d`, with the
+      object kept). The next report has `pinRef` null and no expiry, and the
+      note says the head is in this clone but unpinned.
+    - 30d. **A pin listing that fails,** injected through the report's Git
+      runner. The item stays listed with `pinRef` null, no expiry, the
+      unchecked sentence, and an error. `cleanupStatus` is pending.
+    - 30e. **`deletedExternally`.** It now uses the same helper, so 30a to
+      30d hold for it too, and its expiry uses the policy retention.
 
 ## Risk grading against `SECURITY.md`
 
 | Risk | Threat-model class | Mitigation | Residual |
 |---|---|---|---|
 | A partial listing reads as complete, so a remaining branch reads as deleted and clean, or a branch with an omitted open MR is proposed | In scope: unreliable tools | Page headers, totals checked against raw rows, an independent open count, two matching reads, a direct read per absent branch, and the builder's re-checks | Low |
+| A same-project open MR misread as a fork hides the branch it needs while every count matches | In scope: unreliable tools | Raw identity fields checked against the project's own ID before any filter; refusal at once; set-aside rows named and accounted by the builder | Low |
 | A deleted branch that an open MR still targets reads as finished | In scope: truthful reporting, agents' mistakes | The dependents check before any proof, validator rule 4, and the report's pending rules | Low |
+| The report names a pin or a recovery ref that does not exist | In scope: truthful reporting | Live pin check per item, `pinRef` null and no expiry without a pin, recovery by relation, never the dependent MR's head for a `target` | Low |
 | A deletion the run approved but never recorded is reported as external | In scope: truthful reporting | The decisions file is required again, with reminders, carry-forward for proven deletions, and honest wording; fails toward keeping | Low; issue-level |
 | Finalize hangs on the network and the run never relinquishes | In scope: unreliable tools | Per-call timeout, overall deadline, no lock held, no stdin | Low |
 | A recovery instruction names a command that cannot work | In scope: hide Git, not its safety | `next` is chosen after the lifecycle decision | Low |
@@ -1616,12 +1961,14 @@ recorded at `loop start`, then either `--final-remote-pages` or the fake
       run;
     - the pages file's `listing`, `rawItemCount`, and `absenceChecks`;
   - "Branches deleted outside the run": deletions with an open MR from or
-    into the branch, branchless MRs, and retention from policy;
+    into the branch, branchless MRs, and retention from policy. Also the
+    four last-head states: a head is pinned only when this clone has it, and
+    recovery depends on the relation;
   - "Complete and finalize": the new report lists, `remoteReconciliation`,
     and how the next step differs for closed and relinquished runs.
 - `references/providers/gitlab.md`: the fetcher's header and totals rules,
-  the open count, absence checks, time limits, the 10,000-item limit, and
-  in-process use.
+  the project read and raw row checks, set-aside rows, the open count,
+  absence checks, time limits, the 10,000-item limit, and in-process use.
 - `references/recovery.md`: `close-equivalent`, `loop end`, and
   `recover-post-cleanup` prune expired pins and records.
 - `README.md`, Security model, "Git and `glab` with the user's existing
@@ -1689,6 +2036,9 @@ still override any of them.
 10. **Age records by file modification time.**
 
 ## Remaining questions for the owner
+
+The round-2 reviewer agreed with both recommendations. They stay here
+because they are the owner's to confirm.
 
 A. **Refuse automatic and manual reconciliation when GitLab omits the branch
    total (projects over 10,000 branches)?** Recommended: yes for 0.34.0, with

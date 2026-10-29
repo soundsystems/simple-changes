@@ -1253,8 +1253,19 @@ const capDeciderErrors = (value: unknown, path: string): string[] => {
   ) {
     errors.push(`${path}.harness must be a harness id, never "running"`);
   }
-  if (Object.hasOwn(value, "model")) {
-    errors.push(...modelErrors(value.model, `${path}.model`));
+  // A decision records the model ID that ran, so the setting names one, or
+  // a sentinel the decider resolves at run time: a display name or an effort
+  // label is refused, as setup's model question refuses it.
+  if (
+    Object.hasOwn(value, "model") &&
+    !(
+      MODEL_SENTINELS.includes(value.model as string) ||
+      (isModelName(value.model) && canonicalModelId(value.model) !== null)
+    )
+  ) {
+    errors.push(
+      `${path}.model must be a model ID, such as \`model-5-5\`, or ${MOST_CAPABLE} or ${FAST_CAPABLE}, never a display name or an effort label`
+    );
   }
   errors.push(...effortErrors(value.effort, `${path}.effort`));
   return errors;

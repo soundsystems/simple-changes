@@ -10,6 +10,7 @@ import {
   type AuthoringSidecar,
   canonicalModelId,
   FAST_CAPABLE,
+  MOST_CAPABLE,
   parseAuthoringRequest,
   REPOSITORY_AUTHORING_FILENAME,
   REVIEW_LOOP_DEFAULTS,
@@ -469,6 +470,35 @@ describe("round-cap settings", () => {
       decider: { harness: "codex", model: FAST_CAPABLE },
       setting: "decide",
     });
+  });
+
+  test("a decider model must be a model ID or a sentinel: setup and requests refuse another, and a sidecar holding one leaves the decider unresolved", () => {
+    const fixture = repository();
+    const path = join(fixture.root, REPOSITORY_AUTHORING_FILENAME);
+    for (const model of ["medium", "Model 5.5", "model-5-5 high"]) {
+      const value = sidecar(decides({ harness: "codex", model }));
+      const message = `roles.review.extensions.capDecider.model must be a model ID, such as \`model-5-5\`, or ${MOST_CAPABLE} or ${FAST_CAPABLE}`;
+      expect(() => parseAuthoringRequest(JSON.stringify(value))).toThrow(
+        message
+      );
+      expect(() => writeAuthoringSidecar(path, value, false)).toThrow(message);
+      writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+      expect(readAuthoringFile(path).state).toBe("valid");
+      const { capDecision } = resolveRepositoryAuthoring(fixture.root);
+      expect(capDecision).toMatchObject({
+        decider: { origin: "configured", status: "unresolved" },
+        setting: "decide",
+      });
+      expect(capDecision.problems).toEqual([expect.stringContaining(message)]);
+    }
+    // An ID, also with a provider prefix, and a sentinel are accepted.
+    for (const model of ["model-gamma", "openai/model-gamma", MOST_CAPABLE]) {
+      expect(
+        parseAuthoringRequest(
+          JSON.stringify(sidecar(decides({ harness: "codex", model })))
+        )
+      ).toBeDefined();
+    }
   });
 
   test("a sidecar holding both members stays valid under the rules 0.32.0 and 0.33.0 apply", () => {

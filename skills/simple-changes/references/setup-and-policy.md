@@ -450,10 +450,10 @@ two members this runtime reads:
   [review rounds](review-and-merge.md#review-rounds), and the run continues.
 - `capDecider`: `{ "harness": "<agent id>", "model": "<model ID or
   sentinel>", "effort": "medium" }`, the agent, model, and effort that
-  decide; `effort` defaults to `medium`. The model may be `fast-capable`,
-  which the agent resolves at run time to its fastest model that is still
-  strong at reasoning, recording the model ID that actually ran, or
-  `most-capable`. With `decide` and no `capDecider`, the onboarding
+  decide; `effort` defaults to `medium`. The model is a model ID, never a
+  display name or an effort label, or `fast-capable`, which the agent
+  resolves at run time to its fastest model that is still strong at
+  reasoning, recording the model ID that actually ran, or `most-capable`. With `decide` and no `capDecider`, the onboarding
   recommendation applies to the recorded agents and the running one
   ([onboarding](onboarding.md#agents-models-and-reviews)).
 

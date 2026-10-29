@@ -51,6 +51,10 @@ import {
   probeCoordinationAdapter,
 } from "./lib/coordination-adapter.ts";
 import { EXIT_CODES, SimpleChangesError } from "./lib/errors.ts";
+import {
+  blockerKindsByPriority,
+  FINALIZE_INCOMPLETE_GUARD,
+} from "./lib/finalization-next-step.ts";
 import { createFork } from "./lib/fork.ts";
 import {
   acknowledgedGuidance,
@@ -129,8 +133,7 @@ import {
 import {
   controllerLifecycle,
   currentTargetRevision,
-  gitLabHostnameForTargetRef,
-  gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   REMOTE_RECONCILIATION_MODES,
   targetBranchForRef,
   targetUsesGitLab,
@@ -199,6 +202,19 @@ import {
 } from "./lib/ready-work.ts";
 import { parseReviewerInstanceOption } from "./lib/receipt-instances.ts";
 import { redactSecrets } from "./lib/redact.ts";
+import { refusalCommandLine } from "./lib/refusal-commands.ts";
+import {
+  isFinalizationGuard,
+  type RefusalGuardId,
+} from "./lib/refusal-guards.ts";
+import {
+  locateRefusalLog,
+  type RefusalMetadata,
+  readRefusalLog,
+  recordRefusal,
+  renderRefusalReport,
+  summarizeRefusals,
+} from "./lib/refusal-log.ts";
 import {
   checkReleaseConsistency,
   type ReleaseConsistencyReport,
@@ -439,6 +455,7 @@ Usage:
   simple-changes inventory [--json] [--repo PATH]
   simple-changes status [--all [--root DIR ...]] [--json] [--repo PATH]
   simple-changes preview [--json] [--repo PATH] [--settle-ms N]
+  simple-changes report refusals [--json] [--repo PATH]
   simple-changes remote-inventory build --pages PAGES_FILE
     [--opening-remote-inventory FILE [--decisions FILE]] [--output FILE]
     [--json]
@@ -999,7 +1016,7 @@ const BOOLEAN_OPTIONS = new Set([
 ]);
 
 const requiredOptionValue = (
-  args: string[],
+  args: readonly string[],
   index: number,
   option: string
 ): string => {
@@ -1770,7 +1787,34 @@ const applyBooleanOption = (options: CliOptions, option: string): void => {
   }
 };
 
-const parseOptions = (args: string[]): CliOptions => {
+/**
+ * A command line as the parser reads it. The refusal log names the command
+ * from these same options (`logRefusal`), so the two never read it apart.
+ */
+export interface ParsedCommandLine {
+  options: CliOptions;
+  /** The first argument the parser refused, or null when it refused none. */
+  refusal: Error | null;
+}
+
+// Once an argument is refused, the rest are still read the same way, so the
+// options name the command the whole line names, but of their options only
+// these, which the refusal log reads, are applied; no other value is read.
+const OPTIONS_READ_AFTER_A_REFUSAL: ReadonlySet<string> = new Set([
+  "--dry-run",
+  "--mode",
+  "--repo",
+  "--run-id",
+]);
+
+/**
+ * Parses the arguments after the command. The first argument it refuses is
+ * returned rather than thrown, with the same message and exit code, beside
+ * the options of the whole line.
+ */
+export const parseCommandLine = (
+  args: readonly string[]
+): ParsedCommandLine => {
   const options: CliOptions = {
     acknowledgePushScope: false,
     all: false,
@@ -1811,51 +1855,70 @@ const parseOptions = (args: string[]): CliOptions => {
     write: false,
     yes: false,
   };
+  let refusal: Error | null = null;
+  const read = (option: string, apply: () => void): void => {
+    if (refusal !== null && !OPTIONS_READ_AFTER_A_REFUSAL.has(option)) {
+      return;
+    }
+    try {
+      apply();
+    } catch (error) {
+      refusal ??= error instanceof Error ? error : new Error(String(error));
+    }
+  };
   let index = 0;
   while (index < args.length) {
-    const argument = args[index];
+    const argument = args[index] ?? "";
     if (argument === "--") {
       options.positional.push(...args.slice(index + 1));
       break;
     }
     if (argument === "--help" || argument === "-h") {
-      options.help = true;
+      read(argument, () => {
+        options.help = true;
+      });
       index += 1;
       continue;
     }
-    if (argument && BOOLEAN_OPTIONS.has(argument)) {
-      if (
-        !(
-          applyTurnGuardBooleanOption(options, argument) ||
-          applyRemoteBooleanOption(options, argument)
+    if (BOOLEAN_OPTIONS.has(argument)) {
+      read(argument, () => {
+        if (
+          !(
+            applyTurnGuardBooleanOption(options, argument) ||
+            applyRemoteBooleanOption(options, argument)
+          )
+        ) {
+          applyBooleanOption(options, argument);
+        }
+      });
+      index += 1;
+      continue;
+    }
+    if (VALUED_OPTIONS.has(argument)) {
+      const valueIndex = index;
+      read(argument, () =>
+        applyValuedOption(
+          options,
+          argument,
+          requiredOptionValue(args, valueIndex, argument)
         )
-      ) {
-        applyBooleanOption(options, argument);
-      }
-      index += 1;
-      continue;
-    }
-    if (argument && VALUED_OPTIONS.has(argument)) {
-      applyValuedOption(
-        options,
-        argument,
-        requiredOptionValue(args, index, argument)
       );
       index += 2;
       continue;
     }
-    if (argument?.startsWith("--")) {
-      throw new SimpleChangesError(
-        `Unknown option: ${argument}. Run 'simple-changes help' for usage.`,
-        EXIT_CODES.usage
-      );
-    }
-    if (argument) {
+    if (argument.startsWith("--")) {
+      read(argument, () => {
+        throw new SimpleChangesError(
+          `Unknown option: ${argument}. Run 'simple-changes help' for usage.`,
+          EXIT_CODES.usage
+        );
+      });
+    } else if (argument) {
       options.positional.push(argument);
     }
     index += 1;
   }
-  return options;
+  return { options, refusal };
 };
 
 const writeOutput = (value: unknown, json: boolean, text: string): void => {
@@ -2011,6 +2074,59 @@ const runPreview = async (options: CliOptions): Promise<void> => {
   const comparison = compareSnapshots(opening, current);
   const plan = buildPreviewPlan(opening, current, comparison);
   writeOutput(plan, options.json, renderPlan(plan));
+};
+
+/**
+ * A refusal a command made by returning its exit code, such as an incomplete
+ * `author coverage`: its output is written and its exit code kept, and the
+ * CLI records it in the refusal log as it records a thrown refusal.
+ */
+interface ReturnedRefusal extends RefusalMetadata {
+  guard: RefusalGuardId;
+}
+
+type CommandResult = number | ReturnedRefusal;
+
+const returnedRefusal = (
+  exitCode: number,
+  guard: RefusalGuardId
+): ReturnedRefusal => ({ blockers: [], exitCode, guard });
+
+// What the refusal log records for a relinquished finalization: the blocker
+// its next step addresses, and every blocker kind that stood, cleanup errors
+// classified as the next step classifies them.
+const relinquishedGuard = (
+  result: LoopFinalizationResult
+): { blockers: string[]; guard: RefusalGuardId } => {
+  const kind = result.receipt.nextStep?.kind;
+  return {
+    blockers: blockerKindsByPriority(result.blockers, result.cleanup.errors),
+    guard:
+      kind !== undefined && isFinalizationGuard(kind)
+        ? kind
+        : FINALIZE_INCOMPLETE_GUARD,
+  };
+};
+
+// Read-only: it reads where refusals are logged and writes nothing, not even
+// the state directory.
+const runReport = (options: CliOptions): void => {
+  if (options.positional.length !== 1 || options.positional[0] !== "refusals") {
+    throw new SimpleChangesError("report requires refusals", EXIT_CODES.usage);
+  }
+  const location = locateRefusalLog(options.repo);
+  if (location === null) {
+    throw new SimpleChangesError(
+      `Cannot find the repository of ${options.repo} from its .git entries; run report refusals inside a checkout, with GIT_DIR and GIT_COMMON_DIR unset.`,
+      EXIT_CODES.inventory,
+      { guard: "refusal-log-unlocated" }
+    );
+  }
+  const report = summarizeRefusals(
+    readRefusalLog(location.commonGitDirectory),
+    location
+  );
+  writeOutput(report, options.json, renderRefusalReport(report));
 };
 
 const defaultChoiceIndex = (
@@ -3476,7 +3592,8 @@ const migrationDecisionForOptions = (
     if (safePath.symlink) {
       throw new SimpleChangesError(
         `Pending migration revision contains a symlink: ${operation.revision}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "migration-pending-changed" }
       );
     }
     const actualDigest = createHash("sha256")
@@ -3485,7 +3602,8 @@ const migrationDecisionForOptions = (
     if (actualDigest !== operation.contentDigest) {
       throw new SimpleChangesError(
         `Pending migration content changed after evidence capture: ${operation.revision}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "migration-pending-changed" }
       );
     }
   }
@@ -3507,7 +3625,8 @@ const migrationDecisionForOptions = (
   ) {
     throw new SimpleChangesError(
       "This migration authorization has already been consumed; regenerate fresh pending, review, ledger, nonce, and command evidence.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "migration-authorization-consumed" }
     );
   }
   return {
@@ -3549,7 +3668,8 @@ const runMigrationApplyCommand = (options: CliOptions): void => {
   ) {
     throw new SimpleChangesError(
       "This migration authorization has already been consumed.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "migration-authorization-consumed" }
     );
   }
   const result = applyMigrationAuthorization(
@@ -3576,7 +3696,8 @@ const runPermissionCommand = (options: CliOptions): void => {
   if (!Array.isArray(input)) {
     throw new SimpleChangesError(
       "Permission bundle input must be an array of exact request objects.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "permission-request-invalid" }
     );
   }
   const bundle = buildPermissionBundle(input);
@@ -3605,7 +3726,8 @@ const runChangelogNegotiation = (options: CliOptions): void => {
   if (!result.compatible) {
     throw new SimpleChangesError(
       "Changelog protocol negotiation failed",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "changelog-negotiation-failed" }
     );
   }
 };
@@ -3667,7 +3789,9 @@ const renderReleaseTag = (receipt: ReleaseTagReceipt): string => {
 
 // Exit 0 for ready, created, already-present, and not-applicable; a blocked
 // tag exits 5 so the deployment it gates cannot proceed by accident.
-const runReleaseTagCommand = async (options: CliOptions): Promise<number> => {
+const runReleaseTagCommand = async (
+  options: CliOptions
+): Promise<CommandResult> => {
   const receipt = await runReleaseTag({
     agentId: requireCliOption(options.agentId, "--agent-id"),
     alreadyLive: options.alreadyLive,
@@ -3687,7 +3811,9 @@ const runReleaseTagCommand = async (options: CliOptions): Promise<number> => {
     tagAutomationAuthorized: options.tagAutomationAuthorized,
   });
   writeOutput(receipt, options.json, renderReleaseTag(receipt));
-  return receipt.status === "blocked" ? EXIT_CODES.unsafe : EXIT_CODES.success;
+  return receipt.status === "blocked"
+    ? returnedRefusal(EXIT_CODES.unsafe, "release-tag-blocked")
+    : EXIT_CODES.success;
 };
 
 const parseSmokeArgv = (text: string): string[] => {
@@ -3801,7 +3927,8 @@ const runReleaseDelivery = (options: CliOptions): void => {
   if (receipt.status !== "complete") {
     throw new SimpleChangesError(
       `Release delivery is ${receipt.status}: ${receipt.requiredAction}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "release-delivery-incomplete" }
     );
   }
 };
@@ -3875,7 +4002,8 @@ const runMarkdownAudit = (options: CliOptions): void => {
   if (!audit.valid) {
     throw new SimpleChangesError(
       "Markdown audit failed",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "markdown-audit-failed" }
     );
   }
 };
@@ -4070,7 +4198,7 @@ const renderCoverageReport = (report: AuthorCoverage): string => {
 
 // A check, like `proposal audit`: the report goes to stdout either way, and
 // incomplete or unreadable coverage exits with the validation code.
-const runAuthorCoverage = (options: CliOptions): number => {
+const runAuthorCoverage = (options: CliOptions): CommandResult => {
   const report = withReadOnlyGit(() =>
     authorCoverage(
       options.repo,
@@ -4081,7 +4209,7 @@ const runAuthorCoverage = (options: CliOptions): number => {
   writeOutput(report, options.json, renderCoverageReport(report));
   return report.status === "covered"
     ? EXIT_CODES.success
-    : EXIT_CODES.validation;
+    : returnedRefusal(EXIT_CODES.validation, "author-coverage-incomplete");
 };
 
 // The executing identity a ledger write is told about: the session and
@@ -4118,7 +4246,7 @@ const controllerIdentityOptions = (
 
 // `author attest` is a public command that takes the loop lock itself, so it
 // runs after `loop exec` returns and never inside it.
-const runAuthorCommand = (options: CliOptions): number => {
+const runAuthorCommand = (options: CliOptions): CommandResult => {
   if (options.positional.length === 1 && options.positional[0] === "coverage") {
     return runAuthorCoverage(options);
   }
@@ -4514,6 +4642,15 @@ export const renderExpiredExternalDeletionPins = (
     ...(expired?.errors ?? []).map((error) => `Pin expiry: ${error}\n`),
   ].join("");
 
+// What a close removed when pins and records of earlier runs expired.
+const renderExpiredRemoteBranchEvidence = (
+  result: Pick<
+    LoopFinalizationResult,
+    "expiredExternalDeletionPins" | "expiredExternalDeletionRecords"
+  >
+): string =>
+  `${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderExpiredExternalDeletionRecords(result.expiredExternalDeletionRecords)}`;
+
 type GatheredPages = Exclude<FinalRemoteInventory, { kind: "skipped" }>;
 
 const DECISIONS_REMINDER =
@@ -4524,23 +4661,41 @@ const DECISIONS_REMINDER =
  * snapshot from GitLab with read-only `glab api` GET calls, made here in the
  * CLI layer before any loop lock. Pages whose target head is not the run's
  * local target are not used, because finalize never moves local refs and
- * such a receipt could never bind. Any failure becomes a redacted failure,
- * so finalize can always finish.
+ * such a receipt could never bind. Any failure, an unreadable decisions file
+ * or malformed pages included, becomes a redacted failure, so finalize can
+ * always finish.
  */
 const gatherFinalRemotePages = (
   options: CliOptions,
   lease: LoopLease
 ): GatheredPages => {
   const source = options.finalRemotePagesPath ? "supplied" : "fetched";
-  const decisions = options.decisionsPath
-    ? { decisions: readJsonFile(options.decisionsPath) }
-    : {};
+  const refused = (error: unknown): GatheredPages => ({
+    failure: reconciliationFailure(
+      "build-refused",
+      error instanceof Error ? error.message : String(error)
+    ),
+    kind: "failed",
+    source,
+  });
+  let decisions: { decisions?: unknown };
+  try {
+    decisions = options.decisionsPath
+      ? { decisions: readJsonFile(options.decisionsPath) }
+      : {};
+  } catch (error) {
+    return refused(error);
+  }
   let pages: unknown;
   try {
     if (options.finalRemotePagesPath) {
       pages = readJsonFile(options.finalRemotePagesPath);
     } else {
-      const project = gitLabProjectForTargetRef(
+      // Host and project come from the one URL Git fetches the target
+      // remote from, in a shape automatic reconciliation reads, and glab
+      // runs in the target's own checkout, so no other checkout, endpoint,
+      // or environment can choose them. Anything else makes no call.
+      const target = gitLabRemoteForTargetRef(
         lease.primaryCheckout,
         lease.targetRef
       );
@@ -4548,28 +4703,25 @@ const gatherFinalRemotePages = (
         lease.primaryCheckout,
         lease.targetRef
       );
-      if (!(project && targetBranch)) {
+      if ("failure" in target || !targetBranch) {
         return {
           failure: reconciliationFailure(
             "provider-unavailable",
-            `the target ${lease.targetRef} names no GitLab project and branch`
+            `${"failure" in target ? target.failure : `the target ${lease.targetRef} names no GitLab branch`}; no GitLab call was made`
           ),
           kind: "failed",
           source,
         };
       }
-      const hostname = gitLabHostnameForTargetRef(
-        lease.primaryCheckout,
-        lease.targetRef
-      );
       pages = fetchGitLabRemoteInventory({
         confirmAbsent:
           lease.openingRemoteInventory?.branches.map((branch) => branch.name) ??
           [],
-        ...(hostname ? { hostname } : {}),
+        hostname: target.hostname,
         output: "-",
-        project,
+        project: target.project,
         targetBranch,
+        workingDirectory: lease.primaryCheckout,
       });
     }
   } catch (error) {
@@ -4584,7 +4736,13 @@ const gatherFinalRemotePages = (
       source,
     };
   }
-  const mismatch = targetMismatch(lease, pages);
+  try {
+    // The builder checks the pages again; this read only needs their shape.
+    validateSchema("remote-inventory-pages", pages);
+  } catch (error) {
+    return refused(error);
+  }
+  const mismatch = targetMismatch(lease, pages as RemoteInventoryPages);
   return mismatch
     ? {
         failure: reconciliationFailure("target-mismatch", mismatch),
@@ -4595,11 +4753,13 @@ const gatherFinalRemotePages = (
 };
 
 // Why GitLab's target head and the run's local target differ, if they do.
-const targetMismatch = (lease: LoopLease, pages: unknown): string | null => {
-  const value = pages as Partial<RemoteInventoryPages> | null;
-  const branch = value?.targetBranch;
-  const provider = (value?.branchPages ?? [])
-    .flatMap((page) => page.branches ?? [])
+const targetMismatch = (
+  lease: LoopLease,
+  pages: RemoteInventoryPages
+): string | null => {
+  const branch = pages.targetBranch;
+  const provider = pages.branchPages
+    .flatMap((page) => page.branches)
     .find((item) => item.name === branch)?.headRevision;
   let local: string;
   try {
@@ -4682,7 +4842,16 @@ const finalizeSkip = (
   return options.noRemoteFetch ? "opted-out" : null;
 };
 
-// What finalize did about the final remote-branch reconciliation.
+// A closed run can no longer guard, verify, or record a deletion, so its
+// proposals lead to a fresh Reconcile run, whose own proposals decide.
+const CLOSED_RUN_DELETIONS =
+  "The run closed, so it deletes nothing more. To delete these branches, start a fresh Reconcile run: fetch and build an opening inventory, `loop start --mode reconcile --opening-remote-inventory <file>`, then `loop reconcile-remote-branches --fetch` for refreshed proposals. Delete only a branch that run proposes, at the head it names, with `loop guard`, that exact deletion, and `loop verify`, then finalize that run.";
+
+const CLOSED_RUN_DECISIONS =
+  "A branch a decision approved needs that decision again in the new run (`--decisions`).";
+
+// What finalize did about the final remote-branch reconciliation of a run
+// it closed.
 export const renderRemoteReconciliation = (
   field: FinalizationRemoteReconciliation | undefined
 ): string => {
@@ -4706,9 +4875,15 @@ export const renderRemoteReconciliation = (
       `Remote-branch reconciliation ${field.result} ${from}${field.observedAt ? ` observed at ${field.observedAt}` : ""}.`
     );
   }
-  for (const proposal of field.summary?.deletionProposals ?? []) {
+  const proposals = field.summary?.deletionProposals ?? [];
+  for (const proposal of proposals) {
     lines.push(
-      `Proposed deletion: ${proposal.name} at ${proposal.headRevision} (${proposal.proof}); run \`loop guard\`, delete exactly that branch at that head, run \`loop verify\`, then finalize again.${proposal.basis === "decision" ? ` ${DECISIONS_REMINDER}` : ""}`
+      `Proposed deletion: ${proposal.name} at ${proposal.headRevision} (${proposal.proof}).`
+    );
+  }
+  if (proposals.length > 0) {
+    lines.push(
+      `${CLOSED_RUN_DELETIONS}${proposals.some((proposal) => proposal.basis === "decision") ? ` ${CLOSED_RUN_DECISIONS}` : ""}`
     );
   }
   return lines.map((line) => `${line}\n`).join("");
@@ -4744,7 +4919,8 @@ const runReconcileWithFetch = (
   if (!lease || lease.runId !== runId) {
     throw new SimpleChangesError(
       `No active loop ${runId} to reconcile.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "run-mismatch" }
     );
   }
   const gathered = gatherFinalRemotePages(options, lease);
@@ -4755,6 +4931,10 @@ const runReconcileWithFetch = (
     gathered
   );
   const { attempt, build } = result;
+  const newer =
+    attempt.result === "kept-newer"
+      ? `The recorded reconciliation, observed at ${result.lease.remoteBranchReconciliation?.observedAt}, is newer than this snapshot (${attempt.observedAt}), so this snapshot proposes nothing; fetch again for current proposals.\n`
+      : "";
   writeOutput(
     {
       lease: result.lease,
@@ -4763,7 +4943,7 @@ const runReconcileWithFetch = (
       summary: build?.summary ?? null,
     },
     options.json,
-    `${attempt.result === "recorded" ? "Recorded" : `Kept (${attempt.result})`} the GitLab remote-branch reconciliation for ${runId}.\n${
+    `${attempt.result === "recorded" ? "Recorded" : `Kept (${attempt.result})`} the GitLab remote-branch reconciliation for ${runId}.\n${newer}${
       build ? renderRemoteInventoryBuild(build) : ""
     }${
       build?.summary.deletionProposals.some(
@@ -4853,7 +5033,7 @@ const runLoopFinalizationAction = (
         ended.closedWithoutMutation
           ? `Closed ${runId} without changing anything; it owed no shipment scope, reconciliation, or cleanup. Start a fresh loop for a new baseline.\nReceipt: ${ended.closedWithoutMutation.receiptPath}\n`
           : `Ended ${runId} after a clean manifest verification.\n`
-      }${renderRemovedWorkDirectories(removedWorkDirectories)}`
+      }${renderExpiredRemoteBranchEvidence(ended)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
     );
     return true;
   }
@@ -4893,14 +5073,15 @@ const runLoopFinalizationAction = (
     if (result.outcome === "relinquished") {
       throw new SimpleChangesError(
         `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}${remoteReconciliationSuffix(result.receipt.remoteReconciliation)}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        relinquishedGuard(result)
       );
     }
     if (result.closedWithoutMutation) {
       writeOutput(
         { ...result, manifestDigest: null, removedWorkDirectories },
         options.json,
-        `Closed ${runId} without changing the repository's work: it changed after the loop started, so the loop's shipment scope could not be recorded. Start a fresh loop for a new baseline.\nReceipt: ${result.closedWithoutMutation.receiptPath}\n${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
+        `Closed ${runId} without changing the repository's work: it changed after the loop started, so the loop's shipment scope could not be recorded. Start a fresh loop for a new baseline.\nReceipt: ${result.closedWithoutMutation.receiptPath}\n${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredRemoteBranchEvidence(result)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
       );
       return true;
     }
@@ -5058,7 +5239,8 @@ const runLoopStart = (options: CliOptions): void => {
     if (initialization.preLoopActionRequired) {
       throw new SimpleChangesError(
         "Complete Simple Changes initialization and every required update choice before loop start.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "initialization-incomplete" }
       );
     }
   }
@@ -5256,7 +5438,7 @@ const runLoopCloseEquivalent = (options: CliOptions): void => {
   writeOutput(
     result,
     options.json,
-    `Closed ${result.runId} as target-equivalent: the registered work is already contained in the target, so nothing shipped and only proven-safe local cleanup ran.\n`
+    `Closed ${result.runId} as target-equivalent: the registered work is already contained in the target, so nothing shipped and only proven-safe local cleanup ran.\n${renderExpiredRemoteBranchEvidence(result)}`
   );
 };
 
@@ -5322,7 +5504,7 @@ const runLoopRecoveryAction = (
     writeOutput(
       result,
       options.json,
-      "Cleanup was already complete; Simple Changes repaired and closed its old bookkeeping record.\n"
+      `Cleanup was already complete; Simple Changes repaired and closed its old bookkeeping record.\n${renderExpiredRemoteBranchEvidence(result)}`
     );
     return true;
   }
@@ -5359,7 +5541,8 @@ const runLoopVerifyAction = (
   if (!verification.ok) {
     throw new SimpleChangesError(
       "Active-loop manifest verification failed.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "manifest-violations" }
     );
   }
   if (holds) {
@@ -5537,7 +5720,8 @@ const runLoopCommand = async (options: CliOptions): Promise<void> => {
   if (!lease || lease.runId !== runId) {
     throw new SimpleChangesError(
       `Active loop does not match ${runId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "run-mismatch" }
     );
   }
   if (runLoopVerifyAction(action, options, turnEndReminder(lease))) {
@@ -5676,7 +5860,8 @@ const runWorktreeRequest = (options: CliOptions): void => {
   if (!claim) {
     throw new SimpleChangesError(
       `Unknown worktree claim: ${claimId}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "claim-unknown" }
     );
   }
   const { requestAction } = options;
@@ -6333,7 +6518,8 @@ const runHoldRelease = (options: CliOptions, agentId: string): void => {
   if (!result.withdrawal.ok) {
     throw new SimpleChangesError(
       `The hold is released locally, but its published ref is still on the remote: ${result.withdrawal.error} Rerun hold release to retry the withdrawal.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "hold-withdrawal-failed" }
     );
   }
 };
@@ -6987,7 +7173,9 @@ const runHarnessCommand = (options: CliOptions): void => {
   }
   const script = hookInstallScript(SCRIPT_FILE, VERSION);
   if (!script && options.write) {
-    throw new SimpleChangesError(notInstallableHere(), EXIT_CODES.unsafe);
+    throw new SimpleChangesError(notInstallableHere(), EXIT_CODES.unsafe, {
+      guard: "hook-target-unsafe",
+    });
   }
   const status = stopHookStatus(
     resolveHarness(options),
@@ -7120,10 +7308,52 @@ const invocationHarnessFor = (
   return harness;
 };
 
+/**
+ * Records a refusal the handler has already reported in the repository's
+ * local refusal log (`lib/refusal-log.ts`), when the command may write or is
+ * a guard check (`lib/refusal-commands.ts`) and the policy leaves the log
+ * on. The command is named from the parser's own options, which it gives
+ * even for a line whose arguments it refused, so the log and the parser
+ * never read a line apart. Best effort: nothing it does or fails to do
+ * reaches the output or the exit code.
+ */
+const logRefusal = (
+  command: string,
+  line: ParsedCommandLine,
+  refusal: RefusalMetadata
+): void => {
+  try {
+    const { options } = line;
+    const named = refusalCommandLine(command, options);
+    if (!named.logged) {
+      return;
+    }
+    recordRefusal({
+      command: named.name,
+      // A line whose arguments were refused records no paths.
+      paths:
+        line.refusal === null
+          ? [
+              options.worktreePath,
+              options.filePath,
+              options.skillDirectory,
+              ...options.evidencePaths,
+            ].filter((path) => path !== undefined)
+          : [],
+      refusal,
+      repository: options.repo,
+      runId: options.runId ?? null,
+      version: VERSION,
+    });
+  } catch {
+    // The refusal is already reported; a log it could not reach changes nothing.
+  }
+};
+
 const dispatchCommand = async (
   command: string,
   options: CliOptions
-): Promise<number> => {
+): Promise<CommandResult> => {
   switch (command) {
     case "help":
     case "--help":
@@ -7184,6 +7414,9 @@ const dispatchCommand = async (
       return EXIT_CODES.success;
     case "preview":
       await runPreview(options);
+      return EXIT_CODES.success;
+    case "report":
+      runReport(options);
       return EXIT_CODES.success;
     case "loop":
       await (options.positional[0] === "turn-check"
@@ -7278,7 +7511,7 @@ const dispatchCommand = async (
 const executeCommand = async (
   command: string,
   options: CliOptions
-): Promise<number> => {
+): Promise<CommandResult> => {
   if (options.help) {
     process.stdout.write(HELP);
     return EXIT_CODES.success;
@@ -7296,30 +7529,39 @@ const executeCommand = async (
 
 export const runCli = async (args: string[]): Promise<number> => {
   const [command = "help", ...rest] = args;
+  let line: ParsedCommandLine | null = null;
   try {
-    return await executeCommand(command, parseOptions(rest));
+    line = parseCommandLine(rest);
+    if (line.refusal !== null) {
+      throw line.refusal;
+    }
+    const result = await executeCommand(command, line.options);
+    if (typeof result === "number") {
+      return result;
+    }
+    logRefusal(command, line, result);
+    return result.exitCode;
   } catch (error) {
-    const simpleError =
+    const exitCode =
       error instanceof SimpleChangesError
-        ? error
-        : new SimpleChangesError(
-            error instanceof Error ? error.message : String(error),
-            EXIT_CODES.validation,
-            error instanceof Error ? { cause: error } : undefined
-          );
+        ? error.exitCode
+        : EXIT_CODES.validation;
     const wantsJson = args.includes("--json");
-    const message = redactSecrets(simpleError.message);
+    const message = redactSecrets(
+      error instanceof Error ? error.message : String(error)
+    );
     // A bounded lock wait that ended without the lock adds its report.
     const lockWait =
-      simpleError instanceof LoopLockWaitError
-        ? { lockWait: simpleError.lockWait }
-        : {};
+      error instanceof LoopLockWaitError ? { lockWait: error.lockWait } : {};
     process.stderr.write(
       wantsJson
-        ? `${JSON.stringify({ error: message, exitCode: simpleError.exitCode, ok: false, ...lockWait })}\n`
+        ? `${JSON.stringify({ error: message, exitCode, ok: false, ...lockWait })}\n`
         : `simple-changes: ${message}\n`
     );
-    return simpleError.exitCode;
+    if (error instanceof SimpleChangesError && line !== null) {
+      logRefusal(command, line, error);
+    }
+    return exitCode;
   }
 };
 

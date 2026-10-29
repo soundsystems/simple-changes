@@ -28,10 +28,12 @@ import { redactSecrets } from "../lib/redact.ts";
 import {
   // Owner question A: one switch, in remote-inventory.ts.
   BRANCH_LISTING_REQUIRES_TOTAL,
+  isGitLabHostname,
   type RemoteInventoryAbsenceCheck,
   type RemoteInventoryPages,
   type RemoteInventorySetAsideProposal,
 } from "../lib/remote-inventory.ts";
+import { GIT_ENVIRONMENT_REDIRECTS } from "../lib/replacement-lineage.ts";
 import { validateSchema } from "../lib/schema.ts";
 
 const PER_PAGE = 100;
@@ -45,16 +47,19 @@ export const GLAB_CALL_TIMEOUT_MS = 30_000;
 /** The whole fetch's deadline, absence checks included. */
 export const REMOTE_INVENTORY_FETCH_DEADLINE_MS = 180_000;
 
-const USAGE = `Usage: bun gitlab-remote-inventory.ts --project GROUP/PROJECT
-  --target-branch BRANCH --output PAGES_FILE [--raw-dir DIR] [--hostname HOST]
-  [--opening-remote-inventory FILE]
+const USAGE = `Usage: bun gitlab-remote-inventory.ts --hostname HOST
+  --project GROUP/PROJECT --target-branch BRANCH --output PAGES_FILE
+  [--raw-dir DIR] [--opening-remote-inventory FILE]
 
 Writes normalized remote-inventory pages for one complete GitLab snapshot.
---project is the project path from the target remote URL, not a local path or
-numeric ID. --raw-dir keeps every raw API body; each page's responseDigest is
-the SHA-256 of its saved bytes. --opening-remote-inventory confirms, with a
-direct read, that each opening branch missing from the listing is gone. Then
-run:
+--hostname and --project are the host and project path from the target remote
+URL (gitlab.com included), never a local path or numeric ID: glab is never
+left to choose a host from the current directory or its environment. The pages
+record the host, and loop finalize uses them only when it is the host the
+target remote's one URL names. --raw-dir
+keeps every raw API body; each page's responseDigest is the SHA-256 of its
+saved bytes. --opening-remote-inventory confirms, with a direct read, that
+each opening branch missing from the listing is gone. Then run:
   simple-changes remote-inventory build --pages PAGES_FILE --output FILE
 `;
 
@@ -73,7 +78,9 @@ export class RemoteInventoryFetchError extends SimpleChangesError {
   readonly kind: RemoteInventoryFetchFailureKind;
 
   constructor(kind: RemoteInventoryFetchFailureKind, message: string) {
-    super(redactSecrets(message), EXIT_CODES.inventory);
+    super(redactSecrets(message), EXIT_CODES.inventory, {
+      guard: "gitlab-inventory-failed",
+    });
     this.name = "RemoteInventoryFetchError";
     this.kind = kind;
   }
@@ -102,12 +109,15 @@ export interface FetchOptions {
   confirmAbsent?: readonly string[];
   /** The glab executable; tests pass a fake one. Defaults to `glab`. */
   glab?: string;
-  hostname?: string;
+  /** The target remote's GitLab host, gitlab.com included: every call names it. */
+  hostname: string;
   limits?: { callTimeoutMs: number; deadlineMs: number };
   output: string;
   project: string;
   rawDirectory?: string;
   targetBranch: string;
+  /** Where glab runs: the target's own checkout for a run's fetch. */
+  workingDirectory?: string;
 }
 
 /** One HTTP response: its status, its headers by lowercase name, its body. */
@@ -182,8 +192,8 @@ const excerpt = (bytes: Uint8Array): string => {
   return text.length > 200 ? `${text.slice(0, 197)}...` : text;
 };
 
-const signInAdvice = (hostname: string | undefined): string =>
-  `install or sign in to \`glab\` for ${hostname ?? "gitlab.com"} yourself; Simple Changes never handles credentials`;
+const signInAdvice = (hostname: string): string =>
+  `install or sign in to \`glab\` for ${hostname} yourself; Simple Changes never handles credentials`;
 
 /** The fetch's limits, which tests may shorten through the environment. */
 export const fetchLimits = (): {
@@ -207,8 +217,10 @@ export const fetchLimits = (): {
 };
 
 /**
- * The only provider call: `glab api [--hostname H] --include ENDPOINT`, a
- * GET, from a fixed argument array, with stdin closed and a time limit.
+ * The only provider call: `glab api --hostname HOST --include ENDPOINT`, a
+ * GET, from a fixed argument array, with stdin closed and a time limit. The
+ * host is always named, gitlab.com included, and the endpoint names the
+ * project, so glab never picks either itself.
  */
 export const glabArguments = (
   options: Pick<FetchOptions, "glab" | "hostname">,
@@ -216,10 +228,35 @@ export const glabArguments = (
 ): string[] => [
   options.glab ?? "glab",
   "api",
-  ...(options.hostname ? ["--hostname", options.hostname] : []),
+  "--hostname",
+  options.hostname,
   "--include",
   endpoint,
 ];
+
+/**
+ * Variables glab or the Git it runs would read to choose a host, an API
+ * host, a project, or the checkout whose remotes name them. No call needs
+ * one, so none is passed on; the credentials glab reads stay the user's.
+ */
+export const GLAB_SELECTION_VARIABLES: readonly string[] = [
+  "GITLAB_HOST",
+  "GL_HOST",
+  "GITLAB_URI",
+  "GITLAB_API_HOST",
+  "GITLAB_REPO",
+  "REMOTE_ALIAS",
+  "GIT_REMOTE_URL_VAR",
+  ...GIT_ENVIRONMENT_REDIRECTS,
+];
+
+const glabEnvironment = (): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(process.env).filter(
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined && !GLAB_SELECTION_VARIABLES.includes(entry[0])
+    )
+  );
 
 const glabGet =
   (options: FetchOptions, deadline: number, callTimeoutMs: number): GitLabGet =>
@@ -233,6 +270,8 @@ const glabGet =
     let result: ReturnType<typeof spawnSync>;
     try {
       result = spawnSync(glabArguments(options, endpoint), {
+        ...(options.workingDirectory ? { cwd: options.workingDirectory } : {}),
+        env: glabEnvironment(),
         stderr: "pipe",
         stdin: "ignore",
         stdout: "pipe",
@@ -249,19 +288,33 @@ const glabGet =
       );
     }
     const parsed = parseIncludedResponse(result.stdout ?? new Uint8Array());
-    // glab exits 1 for a 4xx or 5xx answer; the status decides, and only
-    // an absence check accepts one.
-    if (result.exitCode === 0 || (result.exitCode === 1 && parsed)) {
-      return (
-        parsed ??
-        unsettled(`glab api ${endpoint} printed no complete HTTP response`)
+    if (result.exitCode === 0 && !parsed) {
+      return unsettled(
+        `glab api ${endpoint} printed no complete HTTP response`
       );
     }
-    const stderr = decoder.decode(result.stderr ?? new Uint8Array()).trim();
-    return unavailable(
-      `glab api ${endpoint} failed: ${stderr || `exit ${result.exitCode}`}${SIGN_IN_STATUS.test(stderr) ? `; ${signInAdvice(options.hostname)}` : ""}`
-    );
+    if (parsed && exitAgrees(result.exitCode, parsed.status)) {
+      return parsed;
+    }
+    return unavailable(glabFailure(options, endpoint, result, parsed));
   };
+
+// Why a glab call is refused, with sign-in advice when glab asks for it.
+const glabFailure = (
+  options: Pick<FetchOptions, "hostname">,
+  endpoint: string,
+  result: ReturnType<typeof spawnSync>,
+  parsed: GitLabResponse | null
+): string => {
+  const stderr = decoder.decode(result.stderr ?? new Uint8Array()).trim();
+  return `glab api ${endpoint} failed: ${stderr || `exit ${result.exitCode}`}${parsed ? ` (GitLab answered ${parsed.status}, and glab exited ${result.exitCode})` : ""}${SIGN_IN_STATUS.test(stderr) ? `; ${signInAdvice(options.hostname)}` : ""}`;
+};
+
+// glab exits 0 for a success and 1 for a 4xx or 5xx answer. Only a 404
+// passes at exit 1, because only an absence check accepts one; any other
+// failure, or an exit that disagrees with the status, refuses.
+const exitAgrees = (exitCode: number | null, status: number): boolean =>
+  (exitCode === 0 && status < 400) || (exitCode === 1 && status === 404);
 
 const requireStatus = (
   response: GitLabResponse,
@@ -894,6 +947,11 @@ export const fetchGitLabRemoteInventory = (
   options: FetchOptions,
   injected?: GitLabGet
 ): RemoteInventoryPages => {
+  if (!isGitLabHostname(options.hostname)) {
+    unavailable(
+      `${JSON.stringify(options.hostname)} is not a GitLab host name, so no GitLab call was made`
+    );
+  }
   const limits = options.limits ?? fetchLimits();
   const get =
     injected ??
@@ -927,6 +985,7 @@ export const fetchGitLabRemoteInventory = (
           ],
         }
       : {}),
+    hostname: options.hostname,
     observedAt: new Date().toISOString(),
     project: options.project,
     provider: "gitlab",
@@ -970,12 +1029,18 @@ const parseArguments = (args: readonly string[]): FetchOptions | null => {
         EXIT_CODES.usage
       );
     })();
-  const hostname = values.get("--hostname");
+  const hostname = required("--hostname");
+  if (!isGitLabHostname(hostname)) {
+    throw new SimpleChangesError(
+      `--hostname ${JSON.stringify(hostname)} is not a GitLab host name; pass the host from the target remote URL, such as gitlab.com.\n${USAGE}`,
+      EXIT_CODES.usage
+    );
+  }
   const rawDirectory = values.get("--raw-dir");
   const openingPath = values.get("--opening-remote-inventory");
   return {
     ...(openingPath ? { confirmAbsent: openingBranchNames(openingPath) } : {}),
-    ...(hostname ? { hostname } : {}),
+    hostname,
     output: resolve(required("--output")),
     project: required("--project"),
     ...(rawDirectory ? { rawDirectory: resolve(rawDirectory) } : {}),

@@ -76,7 +76,8 @@ export const validatePlanAuthority = (
   ) {
     throw new SimpleChangesError(
       "Preview plans must contain zero mutations",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "preview-has-mutations" }
     );
   }
   for (const unit of plan.units) {
@@ -84,7 +85,8 @@ export const validatePlanAuthority = (
       if (!allowed.has(authority)) {
         throw new SimpleChangesError(
           `Unit ${unit.id} requires unauthorized capability ${authority}`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "plan-unauthorized" }
         );
       }
     }
@@ -93,7 +95,8 @@ export const validatePlanAuthority = (
       if (required && !allowed.has(required)) {
         throw new SimpleChangesError(
           `Operation ${operation} is not authorized in ${plan.mode} mode`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "plan-unauthorized" }
         );
       }
     }

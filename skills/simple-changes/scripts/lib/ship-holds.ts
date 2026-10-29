@@ -107,7 +107,8 @@ export const readShipHoldDocument = (
   if (document.repositoryId !== repositoryIdFor(commonGitDirectory)) {
     throw new SimpleChangesError(
       "Shipment holds belong to a different repository identity.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "holds-foreign-repository" }
     );
   }
   return document;
@@ -199,7 +200,8 @@ const requiredText = (
   if (redactSecrets(trimmed) !== trimmed) {
     throw new SimpleChangesError(
       `${name} must not contain credentials or secrets.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-secret" }
     );
   }
   return trimmed;
@@ -417,7 +419,8 @@ const remoteHold = (
   ) {
     throw new SimpleChangesError(
       "it was published in a format this Simple Changes cannot read; upgrade to evaluate it.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "hold-unreadable" }
     );
   }
   const identity = payload as ShipHoldIdentity;
@@ -444,7 +447,8 @@ const remoteHold = (
   if (holdRef(hold.holdId) !== item.ref) {
     throw new SimpleChangesError(
       "its payload names a different hold ID.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "hold-unreadable" }
     );
   }
   return hold;
@@ -820,7 +824,8 @@ const waiverRun = (
   if (expected?.trim() && expected.trim() !== run) {
     throw new SimpleChangesError(
       `--run-id ${expected.trim()} is not the active controller run; waivers apply only to ${run ?? "an active controller run"}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-waiver-run-mismatch" }
     );
   }
   return run;
@@ -908,7 +913,8 @@ export const assertShipHoldsClear = (
         : [];
     throw new SimpleChangesError(
       `Shipment holds block ${report.action ?? "shipping"}: ${[...held, ...remote].join(", ")}.\n${report.nextSteps.join("\n")}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "holds-block" }
     );
   }
   return report;
@@ -980,7 +986,8 @@ const assertUnmergedBranch = (
   if (evidence.method) {
     throw new SimpleChangesError(
       `${inventory.targetRef} already contains ${branch}; a hold until it merges would clear immediately. Commit the work it waits for first, or hold without --until-merged.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-until-merged-satisfied" }
     );
   }
 };
@@ -1071,13 +1078,15 @@ const releaseRecord = (
   if (!(options.approvedBy?.trim() && options.reason?.trim())) {
     throw new SimpleChangesError(
       `Only ${hold.owner.agentId} may release ${hold.holdId} on its own; another agent needs --approved-by and --reason from the user.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-not-owner" }
     );
   }
   if (hold.severity === "halt" && !options.overrideHalt) {
     throw new SimpleChangesError(
       `${hold.holdId} is a halt owned by ${hold.owner.agentId}. Release it only when the user explicitly approves overriding this exact hold, and pass --override-halt.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-halt-override" }
     );
   }
   return {
@@ -1228,7 +1237,8 @@ const markWithdrawn = (commonGitDirectory: string, holdId: string): ShipHold =>
     if (!current?.publication) {
       throw new SimpleChangesError(
         `Hold ${holdId} has no publication to withdraw.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "hold-not-published" }
       );
     }
     const now = new Date().toISOString();
@@ -1282,12 +1292,14 @@ const findHold = (
   if (listing.read.status === "unavailable") {
     throw new SimpleChangesError(
       `Hold ${holdId} is not local and holds on ${listing.read.name} could not be read: ${listing.read.error}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "hold-remote-unreadable" }
     );
   }
   throw new SimpleChangesError(
     `Unknown shipment hold: ${holdId}`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "hold-unknown" }
   );
 };
 
@@ -1390,13 +1402,15 @@ const publishableHold = (
   if (hold?.source !== "local" || hold.owner.agentId !== agentId) {
     throw new SimpleChangesError(
       "Only the owner of a local hold may publish it.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-not-owner" }
     );
   }
   if (hold.state !== "active") {
     throw new SimpleChangesError(
       `Hold ${holdId} is released; there is nothing to publish.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-released" }
     );
   }
   return hold;
@@ -1412,7 +1426,8 @@ const recordPublicationIntent = (
     if (current?.state !== "active") {
       throw new SimpleChangesError(
         `Hold ${holdId} was released before it was published.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "hold-released" }
       );
     }
     const intended: ShipHold = {
@@ -1459,7 +1474,8 @@ export const publishShipHold = (
   if (pushAuthorizationNever(inventory)) {
     throw new SimpleChangesError(
       "This repository's push authorization is never, and publishing a hold is a push. Keep the hold local or ask the user to change the setting.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-push-never" }
     );
   }
   const hold = publishableHold(commonGitDirectory, holdId, agentId);
@@ -1503,14 +1519,16 @@ export const publishShipHold = (
   if (pushed.exitCode !== 0) {
     throw new SimpleChangesError(
       `Could not publish ${holdId} to ${remote}: ${redactSecrets((pushed.stderr || pushed.stdout).trim())} Retry hold publish; the hold stays local until then.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "hold-publish-failed" }
     );
   }
   const listed = listRemoteHoldRefs(primaryCheckout, remote, ref);
   if (typeof listed === "string" || !listed.some((item) => item.ref === ref)) {
     throw new SimpleChangesError(
       `${remote} accepted ${ref} but does not list it, so other clones cannot see the hold (the host may hide non-branch refs). Release the hold to remove it, and keep it local.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "hold-publish-failed" }
     );
   }
   const published = confirmPublication(commonGitDirectory, holdId);
@@ -1523,7 +1541,8 @@ export const publishShipHold = (
     markWithdrawn(commonGitDirectory, holdId);
     throw new SimpleChangesError(
       `Hold ${holdId} was released while it was being published; the pushed ref was withdrawn.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-released" }
     );
   }
   // A racing release may already have recorded a withdrawal that this push
@@ -1537,7 +1556,8 @@ export const publishShipHold = (
   }
   throw new SimpleChangesError(
     `Hold ${holdId} was released while it was being published and ${ref} could not be withdrawn: ${withdrawal.error} ${retry}`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "hold-released" }
   );
 };
 
@@ -1564,7 +1584,8 @@ const assertWaivingController = (
   ) {
     throw new SimpleChangesError(
       "Only the active controller of this exact run may record a hold waiver.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-waiver-run-mismatch" }
     );
   }
 };
@@ -1595,13 +1616,15 @@ export const waiveShipHold = (
   if (!evaluation || evaluation.status === "satisfied") {
     throw new SimpleChangesError(
       `Hold ${holdId} is not active; nothing to waive.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-released" }
     );
   }
   if (evaluation.hold.severity === "halt" && !options.overrideHalt) {
     throw new SimpleChangesError(
       `${holdId} is a halt. Waive it only when the user explicitly approves overriding this exact hold, and pass --override-halt.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hold-halt-override" }
     );
   }
   const waiver: ShipHoldWaiver = {

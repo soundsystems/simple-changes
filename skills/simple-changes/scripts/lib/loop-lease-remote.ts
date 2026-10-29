@@ -6,11 +6,13 @@ import {
   targetContainsRevision,
 } from "./cleanup-core.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { remoteAttemptBlockerKind } from "./finalization-next-step.ts";
 import { locateRepository } from "./inventory.ts";
 import {
   assertControllerActive,
   currentTargetRevision,
   gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   MISSING_OPENING_REMOTE_INVENTORY_BLOCKER,
   MISSING_REMOTE_RECONCILIATION_BLOCKER,
   ownerProcessEvidence,
@@ -40,13 +42,13 @@ import {
 import { runGit } from "./process.ts";
 import { redactSecrets } from "./redact.ts";
 import {
-  EXTERNAL_DELETION_REF_PREFIX,
   type ExternalDeletionPin,
   externalDeletionPinRef,
   listExternalDeletionPins,
   liveExternalDeletionPin,
   remoteBranchHolds,
   retentionMs,
+  runPinsRemain,
 } from "./remote-branch-prune.ts";
 import {
   externalDeletionsForReceipt,
@@ -206,7 +208,8 @@ const pinExternallyDeletedHeads = (
     if (pinned.exitCode !== 0) {
       throw new SimpleChangesError(
         `Could not pin last head ${lastHeadRevision} of ${branch}, which was deleted outside this run: ${pinned.stderr.trim()}. The reconciliation was not recorded; fix the Git error and record the final reconciliation again.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "remote-deleted-head-unpinned" }
       );
     }
   }
@@ -400,7 +403,8 @@ const assertRemoteBranchAncestry = (
     ) {
       throw new SimpleChangesError(
         `Merged deletion of ${branch.name} is not verified: its proposal was open at the opening inventory, and merged head ${branch.initialHeadRevision} is not contained in target ${receipt.targetRevision} (for example after a squash merge or a merge into another branch). Report the branch, head, and proposal to the user; this receipt cannot be recorded.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "merged-deletion-unverified" }
       );
     }
   }
@@ -415,7 +419,8 @@ const assertRemoteBranchAncestry = (
     ) {
       throw new SimpleChangesError(
         `Merged-head ancestry proof for ${proof.branch} is not verified: initial head ${proof.initialHeadRevision} is not the merged head ${proof.mergedHeadRevision} or a local ancestor of it (rewritten, force-pushed, or GitLab-rebased history, or missing objects). ${reportable}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "merged-ancestry-unverified" }
       );
     }
     if (
@@ -427,7 +432,8 @@ const assertRemoteBranchAncestry = (
     ) {
       throw new SimpleChangesError(
         `Merged-head ancestry proof for ${proof.branch} is not verified: merged head ${proof.mergedHeadRevision} is not contained in target ${receipt.targetRevision} (for example after a squash merge). ${reportable}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "merged-ancestry-unverified" }
       );
     }
   }
@@ -443,7 +449,8 @@ const failBeforeReconciliationLeaseWriteForTest = (): void => {
   ) {
     throw new SimpleChangesError(
       "Test failure before the reconciliation lease write.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "test-injected-failure" }
     );
   }
 };
@@ -488,7 +495,8 @@ const assertRemoteBranchSupersession = (
   ) {
     throw new SimpleChangesError(
       "Supersession cannot be verified in a shallow clone: Git cannot prove a replacement came after the branch forked when commit parents are missing. Run `git fetch --unshallow` (and fetch the deleted head at full depth), then record the final reconciliation again.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "shallow-clone-unverifiable" }
     );
   }
   for (const supersession of supersessions) {
@@ -500,7 +508,8 @@ const assertRemoteBranchSupersession = (
     ) {
       throw new SimpleChangesError(
         `Supersession of ${supersession.branch} is not verified: deleted head ${head} is not present locally. Fetch it first at full depth; a merge request's refs/merge-requests/<iid>/head is only a route, so use it only when the fetched commit is exactly that head. ${reportable}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "supersession-unverified" }
       );
     }
     if (
@@ -516,7 +525,8 @@ const assertRemoteBranchSupersession = (
     ) {
       throw new SimpleChangesError(
         `Supersession of ${supersession.branch} is not verified: deleted head ${head} shares no history with target ${receipt.targetRevision}. ${reportable}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "supersession-unverified" }
       );
     }
     const containment =
@@ -535,7 +545,8 @@ const assertRemoteBranchSupersession = (
     if (containment) {
       throw new SimpleChangesError(
         `Supersession of ${supersession.branch} is unnecessary: target ${receipt.targetRevision} already contains deleted head ${head} (${containment}), so record target-contains-head proof instead.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "supersession-unnecessary" }
       );
     }
     for (const replacement of supersession.replacementRevisions) {
@@ -548,13 +559,15 @@ const assertRemoteBranchSupersession = (
       ) {
         throw new SimpleChangesError(
           `Supersession of ${supersession.branch} is not verified: replacement ${replacement} is not contained in target ${receipt.targetRevision} (or is missing locally). ${reportable}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "supersession-unverified" }
         );
       }
       if (targetContainsRevision(repositoryPath, head, replacement)) {
         throw new SimpleChangesError(
           `Supersession of ${supersession.branch} is not verified: replacement ${replacement} is already an ancestor of deleted head ${head}, so it cannot be the work that replaced it. ${reportable}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "supersession-unverified" }
         );
       }
     }
@@ -598,7 +611,8 @@ const assertTargetContainsDeletedHeads = (
     ) {
       throw new SimpleChangesError(
         `target-contains-head proof for ${branch.name} is not verified: deleted head ${head} is not present locally. Fetch it first at full depth; a merge request's refs/merge-requests/<iid>/head is only a route, so use it only when the fetched commit is exactly that head, and if no clone or merge request still has it, stop and report the branch to the user. ${reportable}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "target-contains-head-unverified" }
       );
     }
     const audit = targetContainmentAudit(
@@ -619,14 +633,16 @@ const assertTargetContainsDeletedHeads = (
     ) {
       throw new SimpleChangesError(
         `target-contains-head proof for ${branch.name} cannot be verified in a shallow clone: missing history hides whether target ${receipt.targetRevision} contains deleted head ${head}. Run \`git fetch --unshallow\`, then record the final reconciliation again.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "shallow-clone-unverifiable" }
       );
     }
     throw new SimpleChangesError(
       audit.exceededMaxCommits
         ? `target-contains-head proof for ${branch.name} is not verified: deleted head ${head} is not in target ${receipt.targetRevision} and has more than ${PATCH_EQUIVALENCE_MAX_COMMITS} unique commits, too many to prove by patch equivalence. ${nextStep} ${reportable}`
         : `target-contains-head proof for ${branch.name} is not verified: target ${receipt.targetRevision} neither contains deleted head ${head} nor has a patch-equivalent commit for each of its unique commits (merge and empty commits never match). ${nextStep} ${reportable}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "target-contains-head-unverified" }
     );
   }
 };
@@ -657,7 +673,8 @@ const pinSupersededHeads = (
     if (pinned.exitCode !== 0) {
       throw new SimpleChangesError(
         `Could not pin superseded head ${initialHeadRevision} of ${branch}: ${pinned.stderr.trim()}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "remote-deleted-head-unpinned" }
       );
     }
   }
@@ -796,10 +813,10 @@ const validateRecordedRemoteBranchReconciliation = (
       ),
     ];
     if (missing.length > 0 && error instanceof SimpleChangesError) {
-      throw SimpleChangesError.withCause(
+      throw SimpleChangesError.wrapping(
         `${error.message} No ${missing.join(" or ")} sidecar exists for ${lease.runId}; if one was recorded it is missing, so record the final reconciliation again.`,
-        error.exitCode,
-        error
+        error,
+        "remote-reconciliation-stale"
       );
     }
     throw error;
@@ -824,7 +841,8 @@ const assertCurrentRemoteBranchReconciliation = (
   if (targetUsesGitLab(inventory) && !lease.openingRemoteInventory) {
     throw new SimpleChangesError(
       MISSING_OPENING_REMOTE_INVENTORY_BLOCKER,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "legacy-remote-inventory" }
     );
   }
   if (
@@ -838,7 +856,8 @@ const assertCurrentRemoteBranchReconciliation = (
   if (!receipt) {
     throw new SimpleChangesError(
       MISSING_REMOTE_RECONCILIATION_BLOCKER,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-missing" }
     );
   }
   let evidence: RecordedEvidence;
@@ -848,10 +867,10 @@ const assertCurrentRemoteBranchReconciliation = (
     if (!(error instanceof SimpleChangesError)) {
       throw error;
     }
-    throw SimpleChangesError.withCause(
+    throw SimpleChangesError.wrapping(
       `${INVALID_REMOTE_RECONCILIATION_BLOCKER} ${error.message}`,
-      error.exitCode,
-      error
+      error,
+      "remote-reconciliation-invalid"
     );
   }
   const targetBranch = targetBranchForRef(
@@ -871,7 +890,8 @@ const assertCurrentRemoteBranchReconciliation = (
   ) {
     throw new SimpleChangesError(
       STALE_REMOTE_RECONCILIATION_BLOCKER,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-stale" }
     );
   }
   assertRemoteBranchAncestry(
@@ -933,6 +953,19 @@ const validatedReconciliation = (
   return { receipt, split };
 };
 
+// Nothing is recorded, or reused, over a manifest that fails verification.
+const assertRecordableManifest = (verification: LoopVerification): void => {
+  if (!verification.ok) {
+    throw new SimpleChangesError(
+      `Cannot record remote branch reconciliation with manifest violations: ${verification.violations
+        .map((violation) => `${violation.code}:${violation.path}`)
+        .join(", ")}`,
+      EXIT_CODES.unsafe,
+      { guard: "manifest-violations" }
+    );
+  }
+};
+
 /**
  * The body both recorders share, under the state lock. Ownership stays with
  * each caller. Every check here is the same code for `loop
@@ -956,21 +989,16 @@ const recordReconciliationUnderLock = (
   if (!lease.openingRemoteInventory) {
     throw new SimpleChangesError(
       "A legacy GitLab run without opening evidence cannot record an ordinary reconciliation receipt; use approved close-only post-cleanup recovery.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "legacy-remote-inventory" }
     );
   }
-  if (!verification.ok) {
-    throw new SimpleChangesError(
-      `Cannot record remote branch reconciliation with manifest violations: ${verification.violations
-        .map((violation) => `${violation.code}:${violation.path}`)
-        .join(", ")}`,
-      EXIT_CODES.unsafe
-    );
-  }
+  assertRecordableManifest(verification);
   if (!(targetUsesGitLab(inventory) && receipt.provider === "gitlab")) {
     throw new SimpleChangesError(
       "Remote branch reconciliation provider must match the target GitLab remote.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-mismatch" }
     );
   }
   const targetBranch = targetBranchForRef(
@@ -989,7 +1017,8 @@ const recordReconciliationUnderLock = (
   ) {
     throw new SimpleChangesError(
       `Remote branch reconciliation must bind GitLab project ${project ?? "(unresolved)"} and refreshed target ${targetBranch ?? "(unresolved)"} at ${targetRevision}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-mismatch" }
     );
   }
   if (
@@ -998,7 +1027,8 @@ const recordReconciliationUnderLock = (
   ) {
     throw new SimpleChangesError(
       "Final remote reconciliation does not begin from the exact opening inventory persisted at loop start.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-mismatch" }
     );
   }
   assertRemoteBranchAncestry(lease.primaryCheckout, receipt, ancestryProofs);
@@ -1142,6 +1172,7 @@ export interface RemoteReconciliationAttempt {
   result: "recorded" | "unchanged" | "kept-newer" | "skipped" | "attempted";
   skippedBecause?: RemoteReconciliationSkip;
   source: "fetched" | "supplied" | "none";
+  /** Only when the lease keeps this snapshot: `recorded` or `unchanged`. */
   summary?: RemoteReconciliationSummary;
 }
 
@@ -1283,7 +1314,8 @@ const carryForward = (
       if (stored === null) {
         throw new SimpleChangesError(
           `no supersession approval sidecar exists for ${lease.runId}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "remote-reconciliation-stale" }
         );
       }
       supersessions = validateRemoteBranchSupersessionRecord(
@@ -1351,6 +1383,50 @@ const buildFinalReceipt = (
 };
 
 /**
+ * Pages count only from the target remote's own GitLab endpoint. The
+ * identity is resolved again here, under the locks, from the target
+ * remote's one URL, and the pages must name exactly its host and project:
+ * fetched pages name them because the fetch used them, and supplied pages
+ * name the `--hostname` the standalone fetcher was given. So pages read
+ * from another host, a remote changed since the fetch, or a remote
+ * automatic reconciliation does not read never build a receipt.
+ */
+const pagesIdentityFailure = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  pages: unknown
+): RemoteReconciliationFailure | null => {
+  const identity = gitLabRemoteForTargetRef(
+    inventory.repository.primaryCheckout,
+    lease.targetRef
+  );
+  if ("failure" in identity) {
+    return reconciliationFailure(
+      "provider-unavailable",
+      `${identity.failure}; no pages are used`
+    );
+  }
+  const named =
+    pages !== null && typeof pages === "object"
+      ? (pages as { hostname?: unknown; project?: unknown })
+      : {};
+  if (named.hostname !== identity.hostname) {
+    return reconciliationFailure(
+      "build-refused",
+      typeof named.hostname === "string"
+        ? `the pages were read from GitLab host ${named.hostname}, but the target remote names ${identity.hostname}; use pages fetched with --hostname ${identity.hostname}`
+        : `the pages name no GitLab host; use pages this runtime's fetcher read with --hostname ${identity.hostname}`
+    );
+  }
+  return named.project === identity.project
+    ? null
+    : reconciliationFailure(
+        "build-refused",
+        `the pages are for GitLab project ${String(named.project)}, but the target remote names ${identity.project}`
+      );
+};
+
+/**
  * Phase B: build the final receipt from pages read before the locks, over
  * the lease's exact opening, and record it unless the recorded receipt
  * already says the same or is newer. Evidence problems never throw; they
@@ -1378,6 +1454,17 @@ const reconcileWithPages = (
       lease,
     };
   }
+  const mismatch = pagesIdentityFailure(
+    lease,
+    inventory,
+    remoteInventory.pages
+  );
+  if (mismatch) {
+    return {
+      attempt: { failure: mismatch, result: "attempted", source },
+      lease,
+    };
+  }
   const built = buildFinalReceipt(
     lease,
     inventory,
@@ -1391,11 +1478,11 @@ const reconcileWithPages = (
     };
   }
   const { build, validated } = built;
-  const base = {
-    observedAt: validated.receipt.observedAt,
-    source,
-    summary: summaryOf(build),
-  };
+  // Only a snapshot the lease keeps reports its summary and returns its
+  // build: its proposals rest on the retained evidence and the holds just
+  // resolved. A rejected snapshot's proposals are never instructions.
+  const base = { observedAt: validated.receipt.observedAt, source };
+  const kept = { ...base, summary: summaryOf(build) };
   const recorded = lease.remoteBranchReconciliation;
   if (recorded) {
     const current = remoteReconciliationCurrent(lease, inventory) === null;
@@ -1409,14 +1496,14 @@ const reconcileWithPages = (
         validated
       )
     ) {
-      return { attempt: { ...base, result: "unchanged" }, build, lease };
+      return { attempt: { ...kept, result: "unchanged" }, build, lease };
     }
     // A newer observation is never replaced by an older one.
     if (
       Date.parse(recorded.observedAt) > Date.parse(validated.receipt.observedAt)
     ) {
       return current
-        ? { attempt: { ...base, result: "kept-newer" }, build, lease }
+        ? { attempt: { ...base, result: "kept-newer" }, lease }
         : {
             attempt: {
               ...base,
@@ -1426,14 +1513,13 @@ const reconcileWithPages = (
               ),
               result: "attempted",
             },
-            build,
             lease,
           };
     }
   }
   try {
     return {
-      attempt: { ...base, result: "recorded" },
+      attempt: { ...kept, result: "recorded" },
       build,
       lease: recordReconciliationUnderLock(
         lease,
@@ -1452,7 +1538,6 @@ const reconcileWithPages = (
         failure: reconciliationFailure("record-refused", error.message),
         result: "attempted",
       },
-      build,
       lease,
     };
   }
@@ -1529,21 +1614,32 @@ export const reconcileRemoteBranchesFromPages = (
               skip === "legacy"
                 ? "A legacy GitLab run without opening evidence cannot record an ordinary reconciliation receipt; use approved close-only post-cleanup recovery."
                 : `This run records no GitLab remote-branch reconciliation (${skip}).`,
-              EXIT_CODES.unsafe
+              EXIT_CODES.unsafe,
+              {
+                guard:
+                  skip === "legacy"
+                    ? "legacy-remote-inventory"
+                    : "remote-reconciliation-not-owed",
+              }
             );
           }
+          // The strict check comes first: `unchanged` and `kept-newer`
+          // reuse the recorded receipt without reaching the recorder.
+          const verification = verificationAgainst(lease, inventory);
+          assertRecordableManifest(verification);
           const result = reconcileWithPages(
             lease,
             inventory,
             remoteInventory,
-            verificationAgainst(lease, inventory)
+            verification
           );
           if (result.attempt.failure) {
             throw new SimpleChangesError(
               `Could not record the remote-branch reconciliation (${result.attempt.failure.kind}): ${result.attempt.failure.detail}`,
               result.attempt.failure.kind === "provider-unavailable"
                 ? EXIT_CODES.inventory
-                : EXIT_CODES.unsafe
+                : EXIT_CODES.unsafe,
+              { guard: remoteAttemptBlockerKind(result.attempt.failure.kind) }
             );
           }
           return { ...result, build: result.build ?? null };
@@ -1601,13 +1697,8 @@ const pruneRunRecords = (
   }
 };
 
-const runHasPins = (repositoryPath: string, runId: string): boolean =>
-  listExternalDeletionPins(
-    repositoryPath,
-    `${EXTERNAL_DELETION_REF_PREFIX}${runId}/`
-  ).length > 0;
-
-// One record folder: each run folder of a run that is over and has no pin.
+// One record folder: each run folder of a run that is over, with nothing
+// left under its pin prefix by a whole listing.
 const pruneRecordDirectory = (
   repositoryPath: string,
   base: string,
@@ -1633,7 +1724,7 @@ const pruneRecordDirectory = (
       continue;
     }
     try {
-      if (!runHasPins(repositoryPath, runId)) {
+      if (!runPinsRemain(repositoryPath, runId)) {
         pruneRunRecords(folder, cutoff, result);
       }
     } catch (error) {
@@ -1647,8 +1738,10 @@ const pruneRecordDirectory = (
 /**
  * Removes the per-receipt records of runs that are over: not the run being
  * closed, not the run of the lease file present now (a relinquished run
- * keeps its lease, so its records stay), with no pin of that run left, and
- * older than the retention. Callers hold the state lock.
+ * keeps its lease, so its records stay), with no ref of that run left under
+ * its pin prefix, and older than the retention. A pin listing that cannot be
+ * shown whole keeps the run's records and is reported. Callers hold the
+ * state lock.
  */
 const pruneExpiredRemoteBranchRecords = (
   repositoryPath: string,

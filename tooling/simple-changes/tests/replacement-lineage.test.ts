@@ -22,6 +22,7 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import { startLoop } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import { refusalGuard } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import {
   deleteTrackedPins,
   GIT_ENVIRONMENT_REDIRECTS,
@@ -103,6 +104,7 @@ const PIN_REF_PATTERN =
 const AGENT_REQUIRED_PATTERN =
   /agent ID \(with a lineage receipt\) is required/u;
 const UNPROVEN_HEAD_PATTERN = /neither contained in nor patch-equivalent/u;
+const RULE_CODE_PATTERN = /^([a-z][a-z0-9]*(?:-[a-z0-9]+)+): /u;
 const DIRTY_PATTERN = /uncommitted changes/u;
 const CLAIMED_PATTERN = /claim .* still covers the checkout/u;
 const LEASE_REGISTERED_PATTERN = /open loop lease registers the checkout/u;
@@ -638,6 +640,15 @@ const expectRefusal = (run: () => unknown, pattern: RegExp): void => {
   }
   expect(caught).toBeInstanceOf(SimpleChangesError);
   expect((caught as Error).message).toMatch(pattern);
+  // A refusal that names its rule, such as independence-unproven, counts
+  // under that rule in the refusal log.
+  const code = RULE_CODE_PATTERN.exec((caught as Error).message)?.[1];
+  if (code !== undefined) {
+    const { guard }: { guard: string } = refusalGuard(
+      caught as SimpleChangesError
+    );
+    expect(guard).toBe(code);
+  }
 };
 
 // The removal records; each removal's instance record sits beside them.

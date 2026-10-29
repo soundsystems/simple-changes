@@ -470,13 +470,15 @@ const readSettings = (path: string): HookSettings => {
         error instanceof Error ? error.message : String(error)
       }). Fix the file, then retry.`,
       EXIT_CODES.validation,
-      error
+      error,
+      { guard: "hook-settings-invalid" }
     );
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new SimpleChangesError(
       `Cannot install the turn-end hook: ${path} does not hold a JSON object.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "hook-settings-invalid" }
     );
   }
   return parsed as HookSettings;
@@ -562,13 +564,15 @@ export const stopHookStatus = (
   if (insideLinkedWorktree(scriptPath)) {
     throw new SimpleChangesError(
       `Refusing to point the user-level turn-end hook at ${scriptPath}: it lives in a linked Git worktree that is removed when its work ships. Install from the globally installed Simple Changes copy instead.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hook-target-unsafe" }
     );
   }
   if (isForkRuntime(scriptPath)) {
     throw new SimpleChangesError(
       `Refusing to point the user-level turn-end hook at ${scriptPath}: it is a repository fork's runtime, so every session in every repository would run that one copy. Install from the globally installed Simple Changes copy instead.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hook-target-unsafe" }
     );
   }
   writeSettings(path, mergeTurnCheckHook(settings, command, installed));

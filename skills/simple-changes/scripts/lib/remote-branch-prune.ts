@@ -5,9 +5,11 @@ import {
   type ConfigEntry,
   completeConfigListing,
   completeLine,
+  completeListing,
   completeMergeBase,
   completeRemoteNames,
   LostGitAnswerError,
+  refUnderPrefixExists,
 } from "./git-complete.ts";
 import { runGit } from "./process.ts";
 import {
@@ -656,29 +658,63 @@ export const parseExternalDeletionPin = (
 };
 
 /**
- * The pins under a prefix of `refs/simple-changes/external/`. It throws when
- * Git cannot list them, so a failed listing never reads as no pin.
+ * Every ref under a prefix of `refs/simple-changes/external/`, one
+ * `<refname> <objectname>` line each, read as a whole answer
+ * (lib/git-complete.ts). A listing cut inside a line is asked once more and
+ * then refused. Git gives no count of refs, so a listing lost entirely could
+ * read as no pin: an empty one counts only when a second, self-checking
+ * question (`refUnderPrefixExists`) finds no ref there either, whatever
+ * object each names, and is otherwise asked once more and then refused. A
+ * listing that names some refs can still leave others out, so a caller
+ * removes only a pin it lists, and any listed ref means the prefix still
+ * holds something. A failed listing throws, so it never reads as none.
+ */
+const refsUnderPinPrefix = (
+  repositoryPath: string,
+  prefix: string
+): string[] => {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const listed = completeListing(
+      repositoryPath,
+      ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+      "\n"
+    );
+    if (listed.exitCode !== 0) {
+      throw new Error(
+        `cannot list pins under ${prefix}: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`
+      );
+    }
+    const lines = listed.stdout.split("\n").filter(Boolean);
+    if (lines.length > 0 || !refUnderPrefixExists(repositoryPath, prefix)) {
+      return lines;
+    }
+  }
+  throw new LostGitAnswerError(
+    `git for-each-ref ${prefix} twice listed nothing while Git finds a ref there, so the listing was lost on its way to this process (seen under heavy load).`
+  );
+};
+
+/**
+ * The pins under a prefix of `refs/simple-changes/external/`, from a whole
+ * listing (see `refsUnderPinPrefix`): no pin means none is there, and a
+ * listing lost or cut short throws.
  */
 export const listExternalDeletionPins = (
   repositoryPath: string,
   prefix: string = EXTERNAL_DELETION_REF_PREFIX
-): ExternalDeletionPin[] => {
-  const listed = runGit(
-    repositoryPath,
-    ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
-    true
-  );
-  if (listed.exitCode !== 0) {
-    throw new Error(
-      `cannot list pins under ${prefix}: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`
-    );
-  }
-  return listed.stdout
-    .split("\n")
-    .filter(Boolean)
+): ExternalDeletionPin[] =>
+  refsUnderPinPrefix(repositoryPath, prefix)
     .map(parseExternalDeletionPin)
     .filter((pin): pin is ExternalDeletionPin => pin !== null);
-};
+
+/**
+ * Whether a run's pin prefix still holds any ref, one of its pins or not,
+ * from a whole listing. A run's records stay while this is true, and a
+ * listing that cannot be shown whole throws, so they stay then too.
+ */
+export const runPinsRemain = (repositoryPath: string, runId: string): boolean =>
+  refsUnderPinPrefix(repositoryPath, `${EXTERNAL_DELETION_REF_PREFIX}${runId}/`)
+    .length > 0;
 
 /** The newest pin that exists now for this run and head, if any. */
 export const liveExternalDeletionPin = (
@@ -777,6 +813,11 @@ export interface RemoteBranchCleanupInput {
   receipt: RemoteBranchReconciliationReceipt;
   /** `archiveRetention.days`, for `pinExpiresAt`; the default otherwise. */
   retentionDays?: number;
+  /**
+   * Whether the run closes with this report. Its advice then names only
+   * what a closed run leaves possible, never a step that needs its lease.
+   */
+  runCloses?: boolean;
   /** The run whose pins to check; without it no pin is claimed. */
   runId?: string;
 }
@@ -899,8 +940,8 @@ const keptFields = (keep: LastHeadKeep) => ({
   pinRef: keep.pinRef,
 });
 
-const UNEXPLAINED_DELETION =
-  "No merged merge request, recorded decision, or approval in this run proves this deletion, so it is treated as deleted outside this run. If this run deleted it under a decisions file, pass that file to `loop finalize --decisions`.";
+const unexplainedDeletion = (runCloses: boolean): string =>
+  `No merged merge request, recorded decision, or approval in this run proves this deletion, so it is treated as deleted outside this run. ${runCloses ? "If this run deleted it under a decisions file, the run closed without that file, so the deletion stays recorded as outside the run." : "If this run deleted it under a decisions file, pass that file to `loop finalize --decisions`."}`;
 
 const finalRecords = (entry: RemoteBranchReconciliationEntry) =>
   entry.proposals.filter((proposal) => proposal.observedFinally !== false);
@@ -1131,7 +1172,7 @@ const deletedItems = (
       deletedExternally.push({
         lastHeadRevision: head,
         name: entry.name,
-        note: `This branch was deleted outside this run; its last head was ${head}. It is not counted as delivered or obsolete. ${UNEXPLAINED_DELETION} ${keep.sentence}`,
+        note: `This branch was deleted outside this run; its last head was ${head}. It is not counted as delivered or obsolete. ${unexplainedDeletion(input.runCloses === true)} ${keep.sentence}`,
         ...keptFields(keep),
       });
     }
@@ -1211,7 +1252,7 @@ const cleanupItem = (
   repositoryPath: string,
   patchIdCache: Map<string, Map<string, string>>,
   errors: string[],
-  shallow: boolean
+  { runCloses, shallow }: { runCloses: boolean; shallow: boolean }
 ): RemoteBranchCleanupItem | null => {
   const head = entry.finalHeadRevision;
   const moved =
@@ -1238,7 +1279,7 @@ const cleanupItem = (
     shallow ? unsettled(`${SHALLOW_ADVICE}.`) : null;
   if (!headIsLocal(repositoryPath, head)) {
     return unsettled(
-      "the head is not present locally, so its containment could not be checked; fetch the branch and finalize again."
+      `the head is not present locally, so its containment could not be checked; ${runCloses ? "fetch the branch, and the next run's finalize checks it again." : "fetch the branch and finalize again."}`
     );
   }
   const commit = `${head}^{commit}`;
@@ -1375,7 +1416,7 @@ export const remoteBranchCleanupReport = (
       repositoryPath,
       patchIdCache,
       reasons.length > 0 ? [] : errors,
-      shallow
+      { runCloses: input.runCloses === true, shallow }
     );
     if (!item) {
       continue;

@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { fetchGitLabRemoteInventory } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
 import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import {
@@ -26,7 +27,9 @@ import {
 import { externalDeletionPinRef } from "../../../skills/simple-changes/scripts/lib/remote-branch-prune.ts";
 import { buildRemoteInventory } from "../../../skills/simple-changes/scripts/lib/remote-inventory.ts";
 import { observeWorktreeClaims } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
 import { branchRow, fakeGet } from "./fake-glab.ts";
+import { runCli } from "./gitlab-run-fixture.ts";
 import {
   createTestRepository,
   git,
@@ -37,11 +40,16 @@ import {
 setDefaultTimeout(120_000);
 
 let repositories: TestRepository[] = [];
+let cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const fixture of repositories) {
     fixture.cleanup();
   }
   repositories = [];
+  for (const cleanup of cleanups.reverse()) {
+    cleanup();
+  }
+  cleanups = [];
 });
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -90,6 +98,17 @@ const record = (
   utimesSync(path, time, time);
   return path;
 };
+
+/** A library module's path, quoted for a child script's import. */
+const library = (name: string) =>
+  JSON.stringify(
+    fileURLToPath(
+      new URL(
+        `../../../skills/simple-changes/scripts/lib/${name}`,
+        import.meta.url
+      )
+    )
+  );
 
 const retention = (days: unknown) =>
   archiveRetentionPolicy({ archiveRetention: { days } } as Parameters<
@@ -172,6 +191,147 @@ describe("17. pins and records expire together", () => {
     ).toEqual([own, young].sort());
   });
 
+  test("17a. a pin listing lost or cut short never removes a record while its run's pin remains", () => {
+    for (const mode of ["empty", "bytes:20"] as const) {
+      for (const lost of [2, 4]) {
+        const { common, root } = repository();
+        const kept = record(common, "run-pinned-0001", 30);
+        const young = pin(root, "run-pinned-0001", 1);
+        const { reply } = runWithFakeGit(
+          {
+            body: `import { pruneExpiredRemoteBranchEvidence } from ${library("loop-lease-remote.ts")};
+import { archiveRetentionPolicy } from ${library("policy.ts")};
+const retention = archiveRetentionPolicy({ archiveRetention: { days: 3 } });
+console.log(JSON.stringify(pruneExpiredRemoteBranchEvidence(${JSON.stringify(root)}, ${JSON.stringify(common)}, "run-current-0002", retention)));
+`,
+            flag: "for-each-ref",
+            lost,
+            mode,
+          },
+          (cleanup) => cleanups.push(cleanup)
+        );
+        const result = reply as ReturnType<
+          typeof pruneExpiredRemoteBranchEvidence
+        >;
+        expect(existsSync(kept)).toBe(true);
+        expect(result.records.removed).toEqual([]);
+        expect(result.pins.removed).toEqual([]);
+        expect(
+          git(root, [
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/simple-changes/external/",
+          ])
+        ).toBe(young);
+        // An answer lost twice is refused and reported, never read as none.
+        expect(result.pins.errors.join("\n")).toContain(
+          "Refusing to act on a partial answer"
+        );
+        if (lost === 4) {
+          expect(result.records.errors.join("\n")).toContain(
+            "Kept the records of run-pinned-0001"
+          );
+        }
+      }
+    }
+  });
+
+  test("17c. a lost pin listing never removes a record while a ref that names no commit remains under its run", () => {
+    for (const kind of ["blob", "tree"] as const) {
+      for (const lost of [2, 4]) {
+        const { common, root } = repository();
+        const kept = record(common, "run-odd-0001", 30);
+        const object =
+          kind === "blob"
+            ? git(root, ["hash-object", "-w", "--", "README.md"])
+            : git(root, ["rev-parse", "HEAD^{tree}"]);
+        const odd = "refs/simple-changes/external/run-odd-0001/odd";
+        git(root, ["update-ref", odd, object]);
+        const { reply } = runWithFakeGit(
+          {
+            body: `import { pruneExpiredRemoteBranchEvidence } from ${library("loop-lease-remote.ts")};
+import { archiveRetentionPolicy } from ${library("policy.ts")};
+const retention = archiveRetentionPolicy({ archiveRetention: { days: 3 } });
+console.log(JSON.stringify(pruneExpiredRemoteBranchEvidence(${JSON.stringify(root)}, ${JSON.stringify(common)}, "run-current-0002", retention)));
+`,
+            flag: "for-each-ref",
+            lost,
+          },
+          (cleanup) => cleanups.push(cleanup)
+        );
+        const result = reply as ReturnType<
+          typeof pruneExpiredRemoteBranchEvidence
+        >;
+        expect(existsSync(kept)).toBe(true);
+        expect(result.records.removed).toEqual([]);
+        expect(git(root, ["rev-parse", "--verify", "--quiet", odd])).toBe(
+          object
+        );
+        expect(result.pins.errors.join("\n")).toContain(
+          "twice listed nothing while Git finds a ref there"
+        );
+        if (lost === 4) {
+          expect(result.records.errors.join("\n")).toContain(
+            "Kept the records of run-odd-0001"
+          );
+        }
+      }
+    }
+  });
+
+  test("17d. the question that confirms an empty pin listing finds a ref of any object type, and is refused when its own answer is lost or cut short", () => {
+    const { root } = repository();
+    const prefix = "refs/simple-changes/external/run-any-0001/";
+    const head = git(root, ["rev-parse", "HEAD"]);
+    git(root, ["tag", "-a", "-m", "Tag", "v-any"]);
+    const objects = {
+      blob: git(root, ["hash-object", "-w", "--", "README.md"]),
+      commit: head,
+      missing: "1".repeat(head.length),
+      tag: git(root, ["rev-parse", "refs/tags/v-any"]),
+      tree: git(root, ["rev-parse", "HEAD^{tree}"]),
+    };
+    const ask = (lost: number, mode: FakeGitLoss = "empty") =>
+      runWithFakeGit(
+        {
+          body: `import { refUnderPrefixExists } from ${library("git-complete.ts")};
+try {
+  console.log(JSON.stringify(refUnderPrefixExists(${JSON.stringify(root)}, ${JSON.stringify(prefix)})));
+} catch (error) {
+  console.log(JSON.stringify(String(error)));
+}
+`,
+          flag: "rev-parse",
+          lost,
+          mode,
+        },
+        (cleanup) => cleanups.push(cleanup)
+      ).reply;
+    expect(ask(0)).toBe(false);
+    for (const [kind, object] of Object.entries(objects)) {
+      const ref = `${prefix}${kind}/1`;
+      if (kind === "missing") {
+        // A ref whose object this clone lacks, written as Git stores one.
+        const path = join(root, ".git", ref);
+        mkdirSync(join(path, ".."), { recursive: true });
+        writeFileSync(path, `${object}\n`);
+      } else {
+        git(root, ["update-ref", ref, object]);
+      }
+      expect(ask(0)).toBe(true);
+      git(root, ["update-ref", "-d", ref]);
+      expect(ask(0)).toBe(false);
+    }
+    git(root, ["update-ref", `${prefix}blob/1`, objects.blob]);
+    for (const mode of ["empty", "first-line", "bytes:20"] as const) {
+      // Lost once, asked again; lost twice, refused.
+      expect(ask(1, mode)).toBe(true);
+      expect(ask(2, mode)).toContain(
+        "twice gave an answer without the flag that ends it"
+      );
+    }
+  });
+
   test("18. an invalid archiveRetention.days falls back to 14 days, with a note", () => {
     const { common, root } = repository();
     const fortnight = pin(root, "run-old-0001", 4);
@@ -193,18 +353,34 @@ describe("17. pins and records expire together", () => {
     ).toBe(fortnight);
   });
 
-  test("finalize, close-equivalent, and loop end prune with the policy's retention; a close-equivalent replay prunes nothing again", () => {
-    for (const close of ["finalize", "close-equivalent", "end"] as const) {
+  test("finalize, close-equivalent, and loop end prune with the policy's retention, untouched Ship closes included; a close-equivalent replay prunes nothing again", () => {
+    for (const close of [
+      "finalize",
+      "finalize-untouched",
+      "close-equivalent",
+      "end",
+      "end-untouched",
+    ] as const) {
       const { common, root } = repository(3);
-      const lease = startLoop(root, "controller", "integrate");
+      const untouched = close.endsWith("-untouched");
+      if (untouched) {
+        // A Ship run that starts dirty and changes nothing closes early.
+        writeFixture(root, "contact.ts", "export const email = 1;\n");
+      }
+      const lease = startLoop(
+        root,
+        "controller",
+        untouched ? "ship" : "integrate"
+      );
       const old = pin(root, "run-old-0001", 4);
       const young = pin(root, "run-young-0002", 2);
       const oldRecord = record(common, "run-old-0001", 4);
       let result: {
+        closedWithoutMutation?: unknown;
         expiredExternalDeletionPins?: { removed: string[] };
         expiredExternalDeletionRecords?: { removed: string[] };
       };
-      if (close === "finalize") {
+      if (close.startsWith("finalize")) {
         result = finalizeLoop(root, lease.runId, "controller", "Done.");
       } else if (close === "close-equivalent") {
         result = closeLoopTargetEquivalent(
@@ -217,6 +393,7 @@ describe("17. pins and records expire together", () => {
       } else {
         result = endLoop(root, lease.runId, "controller");
       }
+      expect(Boolean(result.closedWithoutMutation)).toBe(untouched);
       expect(result.expiredExternalDeletionPins?.removed).toEqual([old]);
       expect(result.expiredExternalDeletionRecords?.removed).toEqual([
         oldRecord,
@@ -251,6 +428,33 @@ describe("17. pins and records expire together", () => {
     }
   });
 
+  test("17b. loop end and finalize report what an untouched close pruned", () => {
+    for (const action of ["end", "finalize"] as const) {
+      const { common, root } = repository(3);
+      writeFixture(root, "contact.ts", "export const email = 1;\n");
+      const lease = startLoop(root, "controller", "ship");
+      const old = pin(root, "run-old-0001", 4);
+      const oldRecord = record(common, "run-old-0001", 4);
+      const closed = runCli(root, [
+        "loop",
+        action,
+        "--run-id",
+        lease.runId,
+        "--agent-id",
+        "controller",
+        "--reason",
+        "Nothing was changed.",
+      ]);
+      expect(closed.stderr).toBe("");
+      expect(closed.exitCode).toBe(0);
+      expect(closed.stdout).toContain(`Closed ${lease.runId} without changing`);
+      expect(closed.stdout).toContain(`Removed expired pin ${old}`);
+      expect(closed.stdout).toContain(
+        `Removed expired remote-branch record ${oldRecord}.`
+      );
+    }
+  });
+
   test("recover-post-cleanup prunes after it closes", () => {
     const { common, root } = repository(3);
     git(root, ["remote", "add", "origin", "git@gitlab.com:group/project.git"]);
@@ -259,6 +463,7 @@ describe("17. pins and records expire together", () => {
       ...buildRemoteInventory(
         fetchGitLabRemoteInventory(
           {
+            hostname: "gitlab.com",
             output: "unused.json",
             project: "group/project",
             targetBranch: "main",

@@ -105,7 +105,8 @@ const forkPoint = (cwd: string, base: string, head: string): string | null => {
   }
   throw new SimpleChangesError(
     `Could not find where ${head} leaves ${base}: ${result.stderr.trim()}`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-command-failed" }
   );
 };
 
@@ -122,7 +123,8 @@ const rangeCommits = (cwd: string, base: string, head: string): string[] => {
   if (!Number.isSafeInteger(count) || count > MAX_COVERAGE_COMMITS) {
     throw new SimpleChangesError(
       `${base}..${head} holds more than ${MAX_COVERAGE_COMMITS} commits; check the base.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "range-too-long" }
     );
   }
   return runGit(cwd, [
@@ -268,7 +270,8 @@ export const authorCoverage = (
   if (base === null) {
     throw new SimpleChangesError(
       `--head ${headInput} shares no history with --base ${baseInput}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "range-unrelated" }
     );
   }
   return coverageOf(repositoryPath, base, head);
@@ -290,14 +293,16 @@ export const readyRangeCoverage = (
   if (!isCommitSha(target)) {
     throw new SimpleChangesError(
       `The target ${targetRef} does not resolve to a commit here, so the commits it lacks cannot be listed; fetch it first.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "target-unresolved" }
     );
   }
   const base = forkPoint(cwd, target, head);
   if (base === null) {
     throw new SimpleChangesError(
       `${head} shares no history with the target ${targetRef}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "range-unrelated" }
     );
   }
   return coverageOf(cwd, base, head);
@@ -386,7 +391,8 @@ export const assertReadyCoverage = (
   if (coverage.status === "ledger-unreadable") {
     throw new SimpleChangesError(
       `The review ledger at ${coverage.ledger.path} is malformed (${coverage.ledger.errors.join("; ")}), so author coverage of ${range} cannot be shown. Ask the owner to repair it; ready work was not recorded and claim ${owner.claimId} is still yours.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ledger-malformed" }
     );
   }
   const named = [...new Set(leaveUncoveredInput.map((sha) => sha.trim()))];
@@ -402,7 +408,8 @@ export const assertReadyCoverage = (
   if (stray.length > 0) {
     throw new SimpleChangesError(
       `--leave-uncovered names commits that are not outstanding in ${range}: ${stray.join(", ")}. Name exactly the outstanding commits; nothing was recorded.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "leave-uncovered-stray" }
     );
   }
   const left = new Set(named);
@@ -420,6 +427,7 @@ export const assertReadyCoverage = (
       ...ownerCommands(coverage, remaining, owner.agentId, owner.path),
       "A commit another agent made is that agent's to attest from its own session; never attest it for them. To hand off with such commits still uncovered, pass --leave-uncovered with exactly their SHAs. That records nothing: worktree status keeps showing them, and review stays blocked until they are attested or the owner waives them on the proposal.",
     ].join("\n"),
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "coverage-incomplete-on-release" }
   );
 };

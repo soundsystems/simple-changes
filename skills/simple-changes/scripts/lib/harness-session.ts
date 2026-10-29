@@ -203,7 +203,8 @@ export const requireHarnessSession = (
   if (resolution.status === "mismatch") {
     throw new SimpleChangesError(
       mismatchedSessionMessage(resolution.requested ?? "", resolution.present),
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "session-mismatch" }
     );
   }
   return resolution.session;

@@ -15,6 +15,7 @@ import {
   readyReceiptsPath,
   recordReadyWork,
 } from "../../../skills/simple-changes/scripts/lib/ready-work.ts";
+import { readRefusalLog } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import {
   attestCommits,
   recordProposalAuthors,
@@ -516,6 +517,16 @@ describe("author coverage command", () => {
     expect(text.stdout).toContain(`- ${first}: no attested author`);
     expect(text.stdout).toContain("Never attest another agent's commits.");
     expect(text.stdout).not.toContain("--agent-id");
+    // A guard check: each incomplete report, which refuses by its exit
+    // code alone, counts under its own guard in the refusal log.
+    expect(readRefusalLog(commonDirectory(path)).entries).toEqual([
+      expect.objectContaining({
+        command: "author coverage",
+        exitCode: 3,
+        guard: "author-coverage-incomplete",
+      }),
+      expect.objectContaining({ guard: "author-coverage-incomplete" }),
+    ]);
 
     attest(path, "author", [first]);
     // The target moving on does not widen the range: it starts where the

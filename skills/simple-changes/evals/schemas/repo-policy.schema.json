@@ -90,6 +90,10 @@
         }
       }
     },
+    "refusalLog": {
+      "description": "Whether refused commands are counted in the local refusal log. Absent means on. Read only from the repository's own policy file.",
+      "enum": ["on", "off"]
+    },
     "repositoryKind": {
       "description": "What delivery means for this repository. Absent keeps today's inferred behavior. Read only from the repository's own policy file.",
       "enum": ["application", "skill", "library"]

@@ -36,7 +36,8 @@ export class LostGitAnswerError extends SimpleChangesError {
   constructor(message: string) {
     super(
       `${message} Refusing to act on a partial answer; retry the command.`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-answer-lost" }
     );
   }
 }
@@ -245,7 +246,8 @@ export const completeChangedPaths = (
     if (quiet.exitCode !== 1) {
       throw new SimpleChangesError(
         `git ${subcommand} --quiet failed: ${quiet.stderr.trim() || `exit ${quiet.exitCode}`}`,
-        EXIT_CODES.inventory
+        EXIT_CODES.inventory,
+        { guard: "git-command-failed" }
       );
     }
   }
@@ -343,6 +345,50 @@ export const completeListing = (
   );
 };
 
+const GLOB_CHARACTERS = /[*?[\\]/u;
+
+// The flag `refUnderPrefixExists` passes to `rev-parse`, which prints a flag
+// it does not know back as is, to mark where Git's answer ends.
+const REF_GLOB_END_FLAG = "--simple-changes-answer-end";
+
+/**
+ * Whether any ref under `prefix` (which ends with `/`) exists, whatever
+ * object it names: commit, tag, tree, blob, or one this clone lacks. Git
+ * gives no count of refs, so the question carries its own end: `rev-parse
+ * --glob=<prefix>* <end flag>` prints each matching ref's object ID, one per
+ * line, then the end flag with a fresh value. A whole answer ends with
+ * exactly that flag after nothing but object IDs, and an answer lost or cut
+ * short does not, so it is asked once more and then refused. A listing that
+ * names no ref under the prefix is whole only when this says none is there.
+ */
+export const refUnderPrefixExists = (cwd: string, prefix: string): boolean => {
+  if (!prefix.endsWith("/") || GLOB_CHARACTERS.test(prefix)) {
+    throw new SimpleChangesError(
+      `Cannot count refs under ${quoted(prefix)}: a prefix ends with a slash and holds no glob character.`,
+      EXIT_CODES.inventory,
+      { guard: "ref-prefix-unsafe" }
+    );
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const end = `${REF_GLOB_END_FLAG}=${crypto.randomUUID()}`;
+    const lines = runGit(cwd, [
+      "rev-parse",
+      `--glob=${prefix}*`,
+      end,
+    ]).stdout.split("\n");
+    if (
+      lines.pop() === "" &&
+      lines.pop() === end &&
+      lines.every((line) => OBJECT_ID.test(line))
+    ) {
+      return lines.length > 0;
+    }
+  }
+  throw new LostGitAnswerError(
+    `git rev-parse --glob=${prefix}* twice gave an answer without the flag that ends it, so the answer was lost or cut short ${LOST_IN_TRANSIT}`
+  );
+};
+
 export interface ConfigEntry {
   /** As Git prints it: section and variable lowercased, subsection as is. */
   key: string;
@@ -425,7 +471,8 @@ export const remoteIsConfigured = (cwd: string, name: string): boolean => {
   }
   throw new SimpleChangesError(
     `Could not tell whether ${name} is a configured remote: ${result.stderr.trim() || `exit ${result.exitCode}`}`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-command-failed" }
   );
 };
 
@@ -444,7 +491,8 @@ const exitCodeFound = (
   }
   throw new SimpleChangesError(
     `git ${args.join(" ")} failed: ${result.stderr.trim() || `exit ${result.exitCode}`}`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-command-failed" }
   );
 };
 
@@ -713,7 +761,8 @@ const indexFileOf = (cwd: string): { hashBytes: 20 | 32; path: string } => {
   const unanswered = (stderr: string) =>
     new SimpleChangesError(
       `Could not find the index Git keeps for ${cwd}: ${stderr.trim() || "Git failed"}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   if (path.line === null) {
     throw unanswered(path.stderr);
@@ -1004,7 +1053,8 @@ const binaryGit = (
     );
     throw new SimpleChangesError(
       `git ${args[0] ?? ""} failed${detail ? `: ${detail}` : ""}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   }
   return new Uint8Array(result.stdout);

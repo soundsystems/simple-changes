@@ -53,7 +53,8 @@ export const extractReleaseNotes = (
   if (sections.length === 0) {
     throw new SimpleChangesError(
       `${basename(source)} contains no released sections`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "release-notes-missing" }
     );
   }
   const selected = requestedVersion
@@ -62,7 +63,8 @@ export const extractReleaseNotes = (
   if (!selected) {
     throw new SimpleChangesError(
       `${basename(source)} has no release ${requestedVersion}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "release-notes-missing" }
     );
   }
   const selectedIndex = sections.indexOf(selected);
@@ -73,7 +75,8 @@ export const extractReleaseNotes = (
   if (!body) {
     throw new SimpleChangesError(
       `${basename(source)} release ${selected.version} has no public notes`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "release-notes-missing" }
     );
   }
   const heading = selected.date

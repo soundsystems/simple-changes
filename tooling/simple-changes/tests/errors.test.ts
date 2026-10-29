@@ -10,11 +10,13 @@ describe("SimpleChangesError", () => {
     const error = SimpleChangesError.withCause(
       "Active-loop state is busy.",
       EXIT_CODES.unsafe,
-      cause
+      cause,
+      { guard: "state-lock-busy" }
     );
 
     expect(error).toBeInstanceOf(SimpleChangesError);
     expect(error.exitCode).toBe(EXIT_CODES.unsafe);
     expect(error.cause).toBe(cause);
+    expect(error.guard).toBe("state-lock-busy");
   });
 });

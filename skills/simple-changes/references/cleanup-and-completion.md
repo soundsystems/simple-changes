@@ -187,11 +187,18 @@ over the lease's exact opening and records it through the same checks as
 provider, project, branch, and target binding, the opening digest, the Git
 proofs, pins, and sidecars. Only the manifest check differs: it uses the
 verification the run closes under. It never deletes, creates, restores, or
-moves a provider branch, runs no `git fetch`, and writes no decision.
+moves a provider branch, runs no `git fetch`, and writes no decision. Every
+call names the target remote's own host and project, which only a remote
+with one URL of a [shape finalize reads](providers/gitlab.md#remotes-finalize-reads)
+has. For any other remote, finalize makes no call and records
+`provider-unavailable` naming the shape. Its next step is the manual path:
+`loop reconcile-remote-branches --receipt`, then `loop finalize
+--no-remote-fetch`.
 
 It skips an untouched Ship run, a legacy run, `--awaiting-user`, a run whose
 closing verification fails, and `--no-remote-fetch`. `--final-remote-pages
-FILE` uses pages this runtime's fetcher wrote instead of calling GitLab. When
+FILE` uses pages this runtime's fetcher wrote, for the target remote's own
+host and project, instead of calling GitLab. When
 GitLab's target head is not the run's target ref, the pages are not used:
 fetch the target, then resume and finalize again.
 
@@ -200,10 +207,15 @@ The receipt's `remoteReconciliation` says what happened: `recorded`;
 (nothing is written); `kept-newer`, when the recorded receipt was observed
 later; `skipped`, with `skippedBecause`; `kept-after-failure`, when the
 refresh failed but the gate still accepts the recorded receipt; or `failed`.
+Its `summary`, with the deletion proposals, appears only for `recorded` and
+`unchanged`: a snapshot the lease does not keep proposes nothing. An untouched
+Ship run closes before this step, so its receipt has no `remoteReconciliation`.
 A failure names its `kind` and redacted `detail` and keeps cleanup pending.
 Its `next` fits the lifecycle: a run left open resumes and finalizes again,
 while a closed run needs nothing resumed, because the next GitLab run
-refreshes the reconciliation when it finalizes. A recorded receipt counts only
+refreshes the reconciliation when it finalizes. For a remote finalize does
+not read, a closed run's `next` has no command, since no run refreshes it
+automatically. A recorded receipt counts only
 while the gate accepts it, so one whose records no longer re-join is reported
 as `remote-reconciliation-invalid` and recorded again by the next finalize
 that can read GitLab.
@@ -229,9 +241,17 @@ simple-changes loop finalize --run-id "$RUN_ID" --agent-id "$AGENT_ID" \
   --reason "$REASON" [--decisions "$WORK_DIR/decisions.json"]
 ```
 
-`--fetch` keeps the command's strict manifest check and prints the
-deletion proposals, with a reminder to pass the decisions file again beside
-each one a decision approved.
+`--fetch` keeps the command's strict manifest check, even when it keeps the
+recorded receipt, and prints the deletion proposals, with a reminder to pass
+the decisions file again beside each one a decision approved. When it keeps a
+newer recorded receipt, it prints none.
+
+Once finalize has closed the run, nothing can guard, delete, or verify in it.
+Delete what it still proposes from a fresh Reconcile run: fetch and build an
+opening inventory, `loop start --mode reconcile --opening-remote-inventory
+FILE`, then `loop reconcile-remote-branches --fetch`. Delete only a branch
+that run proposes, at the head it names, then finalize that run. A closed
+run's report notes name only what remains possible.
 
 ### Build the receipts from provider pages
 
@@ -361,10 +381,14 @@ Pins and these records expire after the policy's `archiveRetention.days`
 close-equivalent`, `loop end`, or `loop recover-post-cleanup`, it removes
 each pin of another run older than that by the time in its name, by exact
 value, then each record of a run that is over (not the run closing, not the
-lease present now) once no pin of that run remains and the file is older than
-that. It reports them under `expiredExternalDeletionPins` and
-`expiredExternalDeletionRecords`, in the command's result only. Anything
-unexpected in those folders is kept and reported.
+lease present now) once no ref of that run remains under its pin prefix and
+the file is older than that. `loop end` and `loop finalize` do this after an
+untouched Ship run's close too. The command reports what it removed under
+`expiredExternalDeletionPins` and `expiredExternalDeletionRecords` in its
+result, and its text names each one. The pin listing is a whole answer: an
+empty one counts only when a second question that carries its own end
+finds no ref of any object type under that prefix, and one lost or cut
+short twice keeps the run's records and is reported. Anything unexpected in those folders is kept and reported.
 
 ### Open merge requests that lost a branch
 
@@ -772,7 +796,8 @@ that sidecar, `openProposalTargets` is `unknown`, so an open MR's target
 cannot be held and is reported as pending, and any recorded deletion is an
 error, because it cannot be shown free of an open MR into it. A check that fails is listed in
 `errors` and also makes cleanup pending: a head missing locally (fetch it and
-finalize again), a head with more than 200 commits outside the target (too
+finalize again, or, once the run closed, let the next run's finalize check
+it), a head with more than 200 commits outside the target (too
 many to prove by patch equivalence, so classify it yourself), any other Git
 failure while settling containment (such as a missing ancestor object, or a
 merge base, commit listing, diff or patch ID Git lost or cut short twice

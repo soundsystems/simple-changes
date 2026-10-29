@@ -29,6 +29,7 @@ import {
   startLoop,
   withLoopStateLock,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { readRefusalLog } from "../../../skills/simple-changes/scripts/lib/refusal-log.ts";
 import {
   inspectInstructionRule,
   locateInstructionTarget,
@@ -1285,6 +1286,17 @@ describe("round-cap decisions in the ledger", () => {
     const refused = decide(["--authoring-request", `@${askPath}`]);
     expect(refused.exitCode).not.toBe(0);
     expect(refused.stderr).toContain("cap-decision-ask");
+    // The refusal log counts it under the gate's own reason code.
+    expect(
+      readRefusalLog(locateRepository(run.root).repository.commonGitDirectory)
+        .entries
+    ).toEqual([
+      expect.objectContaining({
+        command: "proposal record-decision",
+        exitCode: refused.exitCode,
+        guard: "cap-decision-ask",
+      }),
+    ]);
     const recorded = decide();
     expect(recorded.stderr).toBe("");
     expect(recorded.exitCode).toBe(0);

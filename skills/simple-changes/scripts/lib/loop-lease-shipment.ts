@@ -64,6 +64,7 @@ import {
   preservedSourceInstancesRecord,
   sameInstanceEvidence,
 } from "./receipt-instances.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import {
   type ExecutingIdentityInput,
   executingIdentity,
@@ -323,11 +324,13 @@ const refuseFirstScope = (
   lease: LoopLease,
   inventory: RepositoryInventory,
   verification: LoopVerification,
-  reason: string
+  reason: string,
+  guard: RefusalGuardId
 ): never => {
   throw new SimpleChangesError(
     `${reason}${firstScopeRecoveryStep(lease, inventory, verification)}`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard }
   );
 };
 
@@ -355,12 +358,19 @@ const assertFirstScopeInvariants = (
   ) {
     throw new SimpleChangesError(
       `Record shipment scope from the controller checkout ${controller.path}; this command ran from ${inventory.repository.currentCheckout}. Generate the preview there too.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-wrong-checkout" }
     );
   }
   const failure = openingScopeFailure(lease, inventory);
   if (failure) {
-    refuseFirstScope(lease, inventory, verification, failure);
+    refuseFirstScope(
+      lease,
+      inventory,
+      verification,
+      failure,
+      "scope-baseline-changed"
+    );
   }
   if (!hasScopedOpeningInvariants(lease)) {
     return;
@@ -375,7 +385,8 @@ const assertFirstScopeInvariants = (
         .join(
           ", "
         )}. Run \`simple-changes loop status\` for the exact next commands; a changed unclaimed opening worktree needs a user-approved \`loop allow\` before scope is recorded.${alternative}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "manifest-violations" }
     );
   }
   const sources = [
@@ -388,7 +399,8 @@ const assertFirstScopeInvariants = (
         lease,
         inventory,
         verification,
-        `Scoped source worktree ${source} changed after loop ${lease.runId} started: ${drift}. Scoped source bytes must be the ones registered at loop start; keep its paths preserved or excluded in the plan instead.`
+        `Scoped source worktree ${source} changed after loop ${lease.runId} started: ${drift}. Scoped source bytes must be the ones registered at loop start; keep its paths preserved or excluded in the plan instead.`,
+        "scope-source-drifted"
       );
     }
   }
@@ -403,25 +415,29 @@ const assertShipmentScopeRecordable = (
   if (plan.mode !== "preview" || plan.mutationsAllowed) {
     throw new SimpleChangesError(
       "Shipment scope must come from a non-mutating Simple Changes preview plan.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "scope-not-preview" }
     );
   }
   if (refresh && !lease.shipmentScope) {
     throw new SimpleChangesError(
       "Shipment scope refresh requires an existing recorded scope.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "scope-missing" }
     );
   }
   if (!refresh && lease.shipmentScope) {
     throw new SimpleChangesError(
       "Shipment scope is already recorded. Use loop refresh-scope after review-driven source changes.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-already-recorded" }
     );
   }
   if (refresh && lease.shipmentOutcome) {
     throw new SimpleChangesError(
       "Shipment scope cannot be refreshed after an outcome is recorded.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-after-outcome" }
     );
   }
   // The plan must describe the repository exactly as it is now, so the
@@ -437,7 +453,8 @@ const assertShipmentScopeRecordable = (
       refresh
         ? "Refreshed shipment scope must match the exact current repository inventory."
         : "Shipment scope must come from a preview of the exact current repository inventory. Re-run preview and record the new plan.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-not-preview" }
     );
   }
   if (!refresh) {
@@ -446,7 +463,8 @@ const assertShipmentScopeRecordable = (
   if (plan.questions.length > 0) {
     throw new SimpleChangesError(
       "Resolve every shipment-scope question before guarded mutation.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-questions-open" }
     );
   }
   validatePlanConservation(plan, inventory);
@@ -476,7 +494,8 @@ const assertShipmentScopeRecordable = (
     if (added) {
       throw new SimpleChangesError(
         `Shipment scope refresh cannot add a new path: ${added.path}. Start a new shipment run for expanded scope.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "scope-refresh-adds-path" }
       );
     }
   }
@@ -590,14 +609,16 @@ export const recordShipmentScope = (
       if (lease.runId !== runId || lease.ownerAgentId !== agentId) {
         throw new SimpleChangesError(
           `Only ${lease.ownerAgentId} may record shipment scope for ${lease.runId}.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "not-loop-owner" }
         );
       }
       const frozenAt = effectiveShipmentScopeFrozenAt(lease);
       if (frozenAt && !lease.shipmentScope) {
         throw new SimpleChangesError(
           `Shipment scope for ${lease.runId} froze when its controller relinquished at ${frozenAt}. A resumed controller cannot record a first scope from later repository state. Next: if this work is already contained in the target, run \`simple-changes loop close-equivalent --run-id ${lease.runId} --approved-by <you> --reason <why>\`; otherwise close this loop and start a fresh shipment.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "scope-frozen" }
         );
       }
       assertShipmentScopeRecordable(lease, plan, inventory, refresh);
@@ -835,7 +856,8 @@ const assertShipmentOutcomeEntry = (
   ) {
     throw new SimpleChangesError(
       `${label} does not match final target: ${path}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
 };
@@ -858,7 +880,8 @@ const validateOutcomeUnitFinalPaths = (
   if (new Set(names).size !== names.length) {
     throw new SimpleChangesError(
       `Shipment outcome unit ${unit.unitId} repeats a final path.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   const missing = expected.paths.filter((path) => !names.includes(path));
@@ -870,7 +893,8 @@ const validateOutcomeUnitFinalPaths = (
         : `includes unscoped final path ${unexpected[0]}`;
     throw new SimpleChangesError(
       `Shipment outcome unit ${unit.unitId} ${detail}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   for (const item of unit.finalPaths) {
@@ -902,7 +926,8 @@ const validateOutcomeUnitOriginalPaths = (
   if (new Set(names).size !== names.length) {
     throw new SimpleChangesError(
       `Shipment outcome unit ${unit.unitId} repeats an original path.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   const missing = [...allowed].filter(
@@ -911,14 +936,16 @@ const validateOutcomeUnitOriginalPaths = (
   if (missing.length > 0) {
     throw new SimpleChangesError(
       `Shipment outcome unit ${unit.unitId} omits rename original path ${missing[0]}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   for (const item of unit.originalPaths) {
     if (!(allowed.has(item.path) && targetDeltaPaths.has(item.path))) {
       throw new SimpleChangesError(
         `Shipment outcome unit ${unit.unitId} includes an unrelated original path ${item.path}.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-invalid" }
       );
     }
     assertShipmentOutcomeEntry(
@@ -1277,7 +1304,8 @@ const assertDirectOutcomeMatchesSource = (
     if (issue) {
       throw new SimpleChangesError(
         `Shipment outcome unit ${unit.unitId} has invalid preserved-source handoff: ${issue}.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-override-invalid" }
       );
     }
     // The handoff proved every scoped path's source, copy, and final entry.
@@ -1302,7 +1330,8 @@ const assertDirectOutcomeMatchesSource = (
     if (issue) {
       throw new SimpleChangesError(
         `Shipment outcome unit ${unit.unitId} has invalid manual preserved-source override: ${issue}.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-override-invalid" }
       );
     }
     preservedSourceOverrideAllowed = true;
@@ -1335,7 +1364,8 @@ const assertDirectOutcomeMatchesSource = (
           ? " A reviewed result for work packaged from the primary checkout is accepted only while that checkout is unchanged from its baseline and its HEAD is contained in the bound target."
           : ""
       }`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-source-mismatch" }
     );
   }
 };
@@ -1358,7 +1388,8 @@ const validateShipmentOutcomeUnits = (
   if (!scope) {
     throw new SimpleChangesError(
       "Record shipment scope before reconciling its exact outcome.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-missing" }
     );
   }
   // A held unit is preserved, never delivered or target-equivalent, so the
@@ -1378,14 +1409,16 @@ const validateShipmentOutcomeUnits = (
     if (hold) {
       throw new SimpleChangesError(
         `Shipment outcome unit ${unit.unitId} was held by loop hold-unit at ${hold.recordedAt}. A held unit stays preserved and is never ${unit.disposition}; remove it from units and account for any of its paths the target changed as additionalPaths.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-held-unit" }
       );
     }
     const expected = expectedUnits.get(unit.unitId);
     if (!expected || seenUnits.has(unit.unitId)) {
       throw new SimpleChangesError(
         `Shipment outcome has an unknown or duplicate unit: ${unit.unitId}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-invalid" }
       );
     }
     seenUnits.add(unit.unitId);
@@ -1435,7 +1468,8 @@ const validateShipmentOutcomeUnits = (
   if (missing.length > 0) {
     throw new SimpleChangesError(
       `Shipment outcome omits scoped units: ${missing.join(", ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   return {
@@ -1456,19 +1490,22 @@ const validateAdditionalShipmentPaths = (
     if (scopedPaths.has(item.path)) {
       throw new SimpleChangesError(
         `Scoped path must be reconciled through its unit, not additionalPaths: ${item.path}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-invalid" }
       );
     }
     if (accountedPaths.has(item.path)) {
       throw new SimpleChangesError(
         `Additional shipment path is already accounted for: ${item.path}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-invalid" }
       );
     }
     if (!targetDeltaPaths.has(item.path)) {
       throw new SimpleChangesError(
         `Additional shipment path is not part of the final target delta: ${item.path}`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-invalid" }
       );
     }
     assertShipmentOutcomeEntry(
@@ -1495,7 +1532,8 @@ const assertCompleteTargetDelta = (
   if (missing.length > 0) {
     throw new SimpleChangesError(
       `Shipment outcome omits final target delta paths: ${missing.join(", ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
 };
@@ -1527,7 +1565,8 @@ const assertPreservedSourceApproval = (
     if (approval?.approvedBy || approval?.approvalReference) {
       throw new SimpleChangesError(
         "Manual approval flags require a preserved-source override or handoff in the outcome.",
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "outcome-override-invalid" }
       );
     }
     return;
@@ -1549,7 +1588,8 @@ const assertPreservedSourceApproval = (
   ) {
     throw new SimpleChangesError(
       "Manual preserved-source approval flags must match every exact outcome override and handoff.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-override-invalid" }
     );
   }
 };
@@ -1628,7 +1668,8 @@ const assertNoOutcomeDraftPlaceholders = (receipt: unknown): void => {
   if (first) {
     throw new SimpleChangesError(
       `Shipment outcome still carries ${drafts.length} draft placeholder(s), starting with the ${draftTextLabel(receipt, first)}. Replace every ${OUTCOME_DRAFT_MARKER} placeholder with the reviewed text, check each classification and disposition, then record it again.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-draft-placeholder" }
     );
   }
 };
@@ -1658,7 +1699,8 @@ const assertNotLegacyOutcome = (
   }
   throw new SimpleChangesError(
     `independence-unproven: the shipment outcome of ${lease.runId} was recorded without agent-instance evidence, as a runtime before 0.34.0 records it, at ${recorded.recordedAt}. Nothing shows which controller session or instance recorded it, so its reviewers cannot be shown to be other agent instances than that controller, and agent-instance evidence is never attached afterwards. Nothing was written. Get a new review and approval, then record the outcome again.`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "independence-unproven" }
   );
 };
 
@@ -1761,13 +1803,15 @@ const writeInstanceRecord = (
   if ("mismatch" in bound) {
     throw new SimpleChangesError(
       `An agent-instance record for this exact outcome of ${lease.runId} already exists and is not a valid record for it (${bound.mismatch}), and a recorded one is never replaced. Nothing was written. Restore it, or record a new outcome after a new review and approval.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "outcome-instance-record-conflict" }
     );
   }
   if (!sameInstanceEvidence(bound.record, record)) {
     throw new SimpleChangesError(
       `An agent-instance record for this exact outcome of ${lease.runId} already exists with other reviewers or another controller identity, and a recorded one never changes. Nothing was written. Finish the run with the outcome as recorded, or record a new outcome after a new review and approval.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "outcome-instance-record-conflict" }
     );
   }
 };
@@ -1802,7 +1846,8 @@ export const checkShipmentOutcomeInput = (
   ) {
     throw new SimpleChangesError(
       "This shipment outcome is still an unreviewed loop draft-outcome draft. Review every entry, replace each placeholder, delete the draftReview field, then record it.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-draft-placeholder" }
     );
   }
   // Placeholders are refused before anything else reads the receipt, with
@@ -1864,14 +1909,16 @@ export const recordCheckedShipmentOutcomeUnderLocks = (
   ) {
     throw new SimpleChangesError(
       `Only ${lease.ownerAgentId} may reconcile the exact outcome for ${lease.runId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "not-loop-owner" }
     );
   }
   const finalTargetRevision = currentTargetRevision(lease);
   if (receipt.targetRevision !== finalTargetRevision) {
     throw new SimpleChangesError(
       `Shipment outcome must bind current target ${finalTargetRevision}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "outcome-target-mismatch" }
     );
   }
   const targetDelta = targetDiffPaths(
@@ -2044,7 +2091,8 @@ export const targetTreeEntry = (
   }
   throw new SimpleChangesError(
     `git ls-tree twice gave no whole entry for ${path} at ${targetRevision}, but the path is there, so its answer was lost; retry the command.`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-answer-lost" }
   );
 };
 

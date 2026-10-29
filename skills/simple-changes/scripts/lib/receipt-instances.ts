@@ -114,7 +114,8 @@ export const parseReportedIdentity = (
     throw SimpleChangesError.withCause(
       `${label} must be a reported identity: an object with exactly agent, harness, instance, and session, each a string or null (${error instanceof Error ? error.message : String(error)}).`,
       exitCode,
-      error
+      error,
+      { guard: "reported-identity-invalid" }
     );
   }
   return {

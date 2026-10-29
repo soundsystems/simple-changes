@@ -103,7 +103,8 @@ export const refreshInstructionRule = (
       ) {
         throw new SimpleChangesError(
           `Simple Changes run ${lease.runId} holds this repository, and ${target.path} is in one of its checkouts; refresh it after the run ends.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "instruction-in-run-checkout" }
         );
       }
       const status = inspectInstructionRule(target, rule);
@@ -116,7 +117,8 @@ export const refreshInstructionRule = (
       if (status === "invalid") {
         throw new SimpleChangesError(
           `Instruction file has an invalid Simple Changes managed block; repair it by hand: ${target.path}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "instruction-block-invalid" }
         );
       }
       const written =

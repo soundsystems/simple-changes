@@ -72,6 +72,7 @@ export const pagesFrom = (
   fetchGitLabRemoteInventory(
     {
       confirmAbsent,
+      hostname: "gitlab.com",
       output: "unused.json",
       project: "group/project",
       targetBranch: "main",
@@ -126,6 +127,8 @@ export interface ShipRun {
 export const shipRun = async (
   register: (fixture: TestRepository) => void,
   options: {
+    /** Changes the remote's configuration after `origin`, before the run. */
+    configure?: (root: string) => void;
     /** Extra opening branch rows, made in the repository first. */
     extra?: (root: string) => Record<string, unknown>[];
     /** Extra opening merge request rows. */
@@ -154,6 +157,7 @@ export const shipRun = async (
     "origin",
     options.remoteUrl ?? "git@gitlab.com:group/project.git",
   ]);
+  options.configure?.(root);
   const openingHead = git(root, ["rev-parse", "HEAD"]);
   git(root, ["switch", "-q", "-c", "release/1"]);
   writeFixture(root, "release.txt", "release\n");

@@ -14,7 +14,9 @@ import {
 } from "./emergency-shipping.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
+  blockerKindsByPriority,
   DELIVERY_UNVERIFIED_BLOCKER,
+  FINALIZE_INCOMPLETE_GUARD,
   type FinalizationNextStep,
   finalizationBlockerKind,
   finalizationNextStep,
@@ -66,8 +68,7 @@ import {
   currentTargetRevision,
   effectiveShipmentScopeFrozenAt,
   forgetLeaseSession,
-  gitLabHostnameForTargetRef,
-  gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   loopLeasePath,
   loopManifestDigest,
   MISSING_REMOTE_RECONCILIATION_BLOCKER,
@@ -139,6 +140,7 @@ import {
   controllerParties,
   preservedSourceEntries,
 } from "./receipt-instances.ts";
+import { isFinalizationGuard } from "./refusal-guards.ts";
 import {
   type ReleaseInstallDelivery,
   releaseInstallDelivery,
@@ -149,6 +151,10 @@ import {
   remoteBranchCleanupReport,
 } from "./remote-branch-prune.ts";
 import { remoteBranchReconciliationDigest } from "./remote-branch-reconciliation.ts";
+import {
+  type GitLabRemoteIdentity,
+  UNSUPPORTED_GITLAB_REMOTE,
+} from "./remote-inventory.ts";
 import {
   type ReviewAttemptsReport,
   reviewAttemptsForFinalization,
@@ -491,7 +497,8 @@ const automaticRemovalDisposition = (
   if (!worktree.headSha) {
     throw new SimpleChangesError(
       `Cannot record automatic cleanup without a commit identity for ${worktree.path}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "cleanup-evidence-missing" }
     );
   }
   assertExactBranch(
@@ -506,7 +513,8 @@ const automaticRemovalDisposition = (
   if (!containment.method) {
     throw new SimpleChangesError(
       `Cannot record automatic cleanup without target containment evidence for ${worktree.path}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "cleanup-evidence-missing" }
     );
   }
   return {
@@ -2315,7 +2323,8 @@ const reconcilePrimarySynchronization = (
   if (sha256Json(recorded) !== sha256Json(intent.record)) {
     throw new SimpleChangesError(
       "Primary synchronization intent does not match this run and target.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "primary-sync-intent-mismatch" }
     );
   }
   const expected = intent.record.after;
@@ -2381,7 +2390,8 @@ const preparePrimarySynchronization = (
   if (sha256Json(recorded) !== sha256Json(intent.record)) {
     throw new SimpleChangesError(
       "Primary synchronization intent does not match this run and target.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "primary-sync-intent-mismatch" }
     );
   }
   return true;
@@ -2602,7 +2612,8 @@ const automaticFinalizationCleanup = (
     ) {
       throw new SimpleChangesError(
         "Injected failure after primary synchronization.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "test-injected-failure" }
       );
     }
     inventory = captureInventory(repositoryPath);
@@ -2888,7 +2899,7 @@ const preservedSourceInstanceBlockers = (
     );
     return issue
       ? [
-          `Manually approved preserved source ${source.entry.sourceWorktree} is not shown to be independently reviewed: ${issue}`,
+          `Manually approved preserved source ${JSON.stringify(source.entry.sourceWorktree)} is not shown to be independently reviewed: ${issue}`,
         ]
       : [];
   });
@@ -2973,7 +2984,7 @@ const shipmentOutcomeCompletionBlockers = (
       : null;
     return issue
       ? [
-          `Manually approved preserved source ${expected.sourceWorktree} changed after recording: ${issue}`,
+          `Manually approved preserved source ${JSON.stringify(expected.sourceWorktree)} changed after recording: ${issue}`,
         ]
       : [];
   });
@@ -3290,7 +3301,8 @@ export interface LoopFinalizationReceipt {
    * What finalize did about the final remote-branch reconciliation: read
    * GitLab and recorded it, found it unchanged, kept a newer or a still
    * valid one after a failure, skipped it, or failed. Absent when finalize
-   * was given nothing to reconcile with.
+   * was given nothing to reconcile with, and on an untouched Ship run, whose
+   * close comes before this step and keeps the older receipt shape.
    */
   remoteReconciliation?: FinalizationRemoteReconciliation;
   /** Review attempts recorded during the run, per proposal, when a ledger exists. */
@@ -3317,6 +3329,10 @@ export interface FinalizationRemoteReconciliation {
     | "failed";
   skippedBecause?: RemoteReconciliationSkip;
   source: "fetched" | "supplied" | "none";
+  /**
+   * Only for `recorded` and `unchanged`: an older or refused snapshot's
+   * proposals are never shown as instructions.
+   */
   summary?: RemoteReconciliationSummary;
 }
 
@@ -3380,7 +3396,8 @@ const heldUnitsField = (
  */
 const remoteBranchesField = (
   lease: LoopLease,
-  inventory: RepositoryInventory
+  inventory: RepositoryInventory,
+  runCloses: boolean
 ): Pick<LoopFinalizationReceipt, "remoteBranches"> => {
   const receipt = lease.remoteBranchReconciliation;
   if (!receipt) {
@@ -3397,6 +3414,7 @@ const remoteBranchesField = (
         orphaned: recordedOrphanedProposals(lease),
         receipt,
         retentionDays: archiveRetentionPolicy(inventory.policy.value).days,
+        runCloses,
         runId: lease.runId,
       }),
     };
@@ -3942,27 +3960,40 @@ const remoteReconciliationField = (
 };
 
 // For a run that closed, nothing is resumed: a later GitLab run refreshes
-// the reconciliation, or a Reconcile run does now.
+// the reconciliation, or a Reconcile run does now. The command names the
+// endpoint automatic reconciliation reads, and no command is given when the
+// target remote names none, since a host filled in by hand could be another
+// endpoint's.
 const closedRunRemoteNext = (
   lease: LoopLease,
   failure: RemoteReconciliationFailure
 ): { command: string | null; summary: string } => {
-  let project: string | null = null;
+  let target: GitLabRemoteIdentity | { failure: string };
   let branch: string | null = null;
-  let hostname: string | null = null;
   try {
-    project = gitLabProjectForTargetRef(lease.primaryCheckout, lease.targetRef);
+    target = gitLabRemoteForTargetRef(lease.primaryCheckout, lease.targetRef);
     branch = targetBranchForRef(lease.primaryCheckout, lease.targetRef);
-    hostname = gitLabHostnameForTargetRef(
-      lease.primaryCheckout,
-      lease.targetRef
-    );
-  } catch {
-    // The command keeps its placeholders.
+  } catch (error) {
+    target = {
+      failure: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const closedPrefix = `The run closed. Finalize could not refresh the remote-branch reconciliation (${failure.detail}), so cleanup stays pending on the receipt recorded at ${lease.remoteBranchReconciliation?.observedAt ?? "an earlier time"}. Nothing needs resuming:`;
+  if (
+    "failure" in target &&
+    `${failure.detail} ${target.failure}`.includes(UNSUPPORTED_GITLAB_REMOTE)
+  ) {
+    return {
+      command: null,
+      summary: `${closedPrefix} automatic reconciliation reads nothing for this remote until it has one supported URL. Until then, a run records its reconciliation with \`loop reconcile-remote-branches --receipt\` and finalizes with \`--no-remote-fetch\`.`,
+    };
   }
   return {
-    command: `bun ${commandWord(resolve(SKILL_DIRECTORY, "scripts/adapters/gitlab-remote-inventory.ts"))} --project ${project ? commandWord(project) : "<project>"} --target-branch ${branch ? commandWord(branch) : "<branch>"}${hostname ? ` --hostname ${commandWord(hostname)}` : ""} --output <opening-pages.json>`,
-    summary: `The run closed. Finalize could not refresh the remote-branch reconciliation (${failure.detail}), so cleanup stays pending on the receipt recorded at ${lease.remoteBranchReconciliation?.observedAt ?? "an earlier time"}. Nothing needs resuming: the next Ship, Integrate, or Reconcile run on this repository records a fresh reconciliation when it finalizes. To check sooner, fetch an opening inventory and start a Reconcile run: \`remote-inventory build\`, then \`loop start --mode reconcile --opening-remote-inventory <file>\`.`,
+    command:
+      "failure" in target
+        ? null
+        : `bun ${commandWord(resolve(SKILL_DIRECTORY, "scripts/adapters/gitlab-remote-inventory.ts"))} --hostname ${commandWord(target.hostname)} --project ${commandWord(target.project)} --target-branch ${branch ? commandWord(branch) : "<branch>"} --output <opening-pages.json>`,
+    summary: `${closedPrefix} the next Ship, Integrate, or Reconcile run on this repository records a fresh reconciliation when it finalizes. To check sooner, fetch an opening inventory and start a Reconcile run: \`remote-inventory build\`, then \`loop start --mode reconcile --opening-remote-inventory <file>\`.`,
   };
 };
 
@@ -4024,7 +4055,11 @@ const finalizationDecision = (
           controllerStatus: "relinquished",
           shipmentStatus: "open",
         };
-  const remoteBranches = remoteBranchesField(lease, finalInventory);
+  const remoteBranches = remoteBranchesField(
+    lease,
+    finalInventory,
+    blockers.length === 0
+  );
   const report = remoteBranches.remoteBranches;
   // A failed refresh keeps cleanup pending even on a receipt kept valid.
   const cleanupPending =
@@ -4565,7 +4600,8 @@ export const finalizeLoop = (
           if (lease.ownerAgentId !== ownerAgentId) {
             throw new SimpleChangesError(
               `Only loop owner ${lease.ownerAgentId} may finalize this loop.`,
-              EXIT_CODES.unsafe
+              EXIT_CODES.unsafe,
+              { guard: "not-loop-owner" }
             );
           }
           assertControllerActive(lease);
@@ -4645,11 +4681,25 @@ export const endLoop = (
             "loop end"
           );
           onClosed?.();
-          return { ...verification, closedWithoutMutation };
+          // Expiry follows every close, this early one included.
+          return {
+            ...verification,
+            closedWithoutMutation,
+            ...expiredEvidenceFields(
+              repositoryPath,
+              lease.commonGitDirectory,
+              lease.runId,
+              inventory
+            ),
+          };
         }
         const blockers = loopCompletionBlockers(lease, inventory, verification);
         if (blockers.length > 0) {
-          throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe);
+          const kinds = blockerKindsByPriority(blockers);
+          throw new SimpleChangesError(blockers.join(" "), EXIT_CODES.unsafe, {
+            blockers: kinds,
+            guard: kinds.find(isFinalizationGuard) ?? FINALIZE_INCOMPLETE_GUARD,
+          });
         }
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
         removeIdentityBaselines(lease);

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import {
   holdReasons,
   mergedHeadDeletionCandidate,
@@ -76,6 +77,8 @@ export interface RemoteInventoryPages {
     responseDigest?: string;
   }>;
   evidence?: string[];
+  /** The GitLab host this runtime's fetcher read, as `--hostname` named it. */
+  hostname?: string;
   listing?: RemoteInventoryListing;
   observedAt: string;
   project: string;
@@ -102,6 +105,146 @@ export interface RemoteInventoryPages {
  * and automatic reconciliation alike. Revisit here, and only here.
  */
 export const BRANCH_LISTING_REQUIRES_TOTAL = true;
+
+const GITLAB_HOSTNAME =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/u;
+
+/**
+ * Whether a host name is one every GitLab call can name with `glab api
+ * --hostname`: DNS labels of letters, digits, and inner hyphens, joined by
+ * dots. Nothing else is passed, so no value can read as another option.
+ */
+export const isGitLabHostname = (hostname: string): boolean =>
+  GITLAB_HOSTNAME.test(hostname);
+
+/**
+ * How every refusal of a target remote that automatic reconciliation does
+ * not read ends, so the next step points at the manual path rather than a
+ * retry that would refuse the same way.
+ */
+export const UNSUPPORTED_GITLAB_REMOTE =
+  "automatic reconciliation reads only a remote with exactly one URL: https://HOST/GROUP/PROJECT, git@HOST:GROUP/PROJECT, or ssh://git@HOST/GROUP/PROJECT";
+
+/** The GitLab endpoint a target remote names: its host and project path. */
+export interface GitLabRemoteIdentity {
+  hostname: string;
+  project: string;
+}
+
+const GITLAB_PROJECT_PATH =
+  /^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$/u;
+const URL_SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//u;
+const REMOTE_HELPER_ADDRESS = /^[A-Za-z0-9][A-Za-z0-9+.-]*::/u;
+const PORT_NUMBER = /^[0-9]{1,5}$/u;
+
+type RemoteUrlKind = "https" | "ssh" | "scp-like";
+
+// A URL's kind, its authority (user, host, port), and its path, as Git
+// tells them apart, or the shape that is none of the three read.
+const remoteUrlParts = (
+  url: string
+):
+  | { authority: string; kind: RemoteUrlKind; path: string }
+  | { shape: string } => {
+  const scheme = URL_SCHEME.exec(url)?.[1];
+  if (scheme !== undefined) {
+    if (scheme !== "https" && scheme !== "ssh") {
+      return { shape: `a URL with scheme ${scheme}` };
+    }
+    const rest = url.slice(scheme.length + 3);
+    const slash = rest.indexOf("/");
+    return slash === -1
+      ? { authority: rest, kind: scheme, path: "" }
+      : {
+          authority: rest.slice(0, slash),
+          kind: scheme,
+          path: rest.slice(slash + 1),
+        };
+  }
+  if (REMOTE_HELPER_ADDRESS.test(url)) {
+    return { shape: "a remote helper's address" };
+  }
+  // Git reads `host:path` as an scp-like ssh address only when no slash
+  // comes before the colon; anything else is a local path.
+  const colon = url.indexOf(":");
+  const slash = url.indexOf("/");
+  return colon === -1 || (slash !== -1 && slash < colon)
+    ? { shape: "a local path" }
+    : {
+        authority: url.slice(0, colon),
+        kind: "scp-like",
+        path: url.slice(colon + 1),
+      };
+};
+
+// Why an authority's user or port is not the one its kind allows, if so:
+// no user for https, `git` for ssh, and no port but the default.
+const authorityShape = (
+  kind: RemoteUrlKind,
+  user: string | null,
+  port: string | null
+): string | null => {
+  const named = kind === "scp-like" ? "an scp-like" : `an ${kind}`;
+  if (kind === "https" && user !== null) {
+    return "an https URL with user info or credentials";
+  }
+  if (kind !== "https" && user === null) {
+    return `${named} URL without the git user`;
+  }
+  if (kind !== "https" && user !== "git") {
+    return user?.includes(":")
+      ? `${named} URL with credentials`
+      : `${named} URL whose user is not git`;
+  }
+  if (port === null || port === (kind === "https" ? "443" : "22")) {
+    return null;
+  }
+  return PORT_NUMBER.test(port)
+    ? `${named} URL with port ${port}`
+    : `${named} URL with a port that is not a number`;
+};
+
+/**
+ * The GitLab host and project one remote URL names, for automatic
+ * reconciliation, or the shape that keeps it from naming them. Three
+ * shapes are read: `https://HOST/GROUP/PROJECT` with no port or port 443
+ * and no user, `git@HOST:GROUP/PROJECT`, and `ssh://git@HOST/GROUP/PROJECT`
+ * with no port or port 22, each with or without `.git`. Anything else is
+ * refused rather than modeled: another scheme, a remote helper, a local
+ * path, another port, another user, credentials, or a path that is not a
+ * group and project. The host is lowercased, as DNS reads it. A shape never
+ * repeats the URL, so a credential in it is never printed.
+ */
+export const gitLabIdentityFromRemoteUrl = (
+  url: string
+): GitLabRemoteIdentity | { shape: string } => {
+  const parts = remoteUrlParts(url);
+  if ("shape" in parts) {
+    return parts;
+  }
+  const { authority, kind, path } = parts;
+  const at = authority.lastIndexOf("@");
+  let host = authority.slice(at + 1);
+  const portAt = kind === "scp-like" ? -1 : host.lastIndexOf(":");
+  const port = portAt === -1 ? null : host.slice(portAt + 1);
+  host = (portAt === -1 ? host : host.slice(0, portAt)).toLowerCase();
+  const shape = authorityShape(
+    kind,
+    at === -1 ? null : authority.slice(0, at),
+    port
+  );
+  if (shape) {
+    return { shape };
+  }
+  const named = kind === "scp-like" ? "an scp-like" : `an ${kind}`;
+  if (!isGitLabHostname(host)) {
+    return { shape: `${named} URL whose host is not a plain host name` };
+  }
+  const project = path.endsWith(".git") ? path.slice(0, -4) : path;
+  return GITLAB_PROJECT_PATH.test(project)
+    ? { hostname: host, project }
+    : { shape: `${named} URL whose path is not a GitLab group and project` };
+};
 
 export interface RemoteInventoryDecisions {
   deletedBranches: Array<{
@@ -250,10 +393,11 @@ interface Snapshot {
   target: RemoteInventoryBranchItem;
 }
 
-const fail = (message: string): never => {
+const fail = (message: string, guard: RefusalGuardId): never => {
   throw new SimpleChangesError(
     `Cannot build the remote inventory: ${message}`,
-    EXIT_CODES.validation
+    EXIT_CODES.validation,
+    { guard }
   );
 };
 
@@ -266,7 +410,8 @@ export class RemoteInventoryListingError extends SimpleChangesError {
   constructor(message: string) {
     super(
       `Cannot build the remote inventory: ${message}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-pages-incomplete" }
     );
     this.name = "RemoteInventoryListingError";
   }
@@ -292,14 +437,16 @@ const assertCursorChain = (
 ): void => {
   if (pages[0]?.cursorIn !== null || pages.at(-1)?.cursorOut !== null) {
     fail(
-      `${kind} pages must start at the first page (cursorIn null) and end at the last (cursorOut null)`
+      `${kind} pages must start at the first page (cursorIn null) and end at the last (cursorOut null)`,
+      "remote-pages-incomplete"
     );
   }
   for (let index = 1; index < pages.length; index += 1) {
     const cursor = pages[index]?.cursorIn;
     if (cursor === null || cursor !== pages[index - 1]?.cursorOut) {
       fail(
-        `${kind} page ${index + 1} does not continue from the cursor page ${index} returned; only the first page starts and only the last page ends`
+        `${kind} page ${index + 1} does not continue from the cursor page ${index} returned; only the first page starts and only the last page ends`,
+        "remote-pages-incomplete"
       );
     }
   }
@@ -323,7 +470,8 @@ const readOpenTargets = (
     for (const target of listed) {
       if (seen.has(target.objectId)) {
         fail(
-          `open proposal ${target.objectId} is listed twice in openProposalTargets; the provider listing shifted during pagination, so fetch it again`
+          `open proposal ${target.objectId} is listed twice in openProposalTargets; the provider listing shifted during pagination, so fetch it again`,
+          "remote-pages-incomplete"
         );
       }
       seen.add(target.objectId);
@@ -338,7 +486,8 @@ const readOpenTargets = (
         !listed.some((target) => target.objectId === proposal.objectId)
       ) {
         fail(
-          `open proposal ${proposal.objectId} on proposal page ${index + 1} is missing from that page's openProposalTargets`
+          `open proposal ${proposal.objectId} on proposal page ${index + 1} is missing from that page's openProposalTargets`,
+          "remote-pages-incomplete"
         );
       }
     }
@@ -522,21 +671,26 @@ const readSnapshot = (value: unknown): Snapshot => {
   for (const item of input.branchPages.flatMap((page) => page.branches)) {
     if (branches.has(item.name)) {
       fail(
-        `branch ${item.name} appears on two pages; the provider listing shifted during pagination, so fetch it again`
+        `branch ${item.name} appears on two pages; the provider listing shifted during pagination, so fetch it again`,
+        "remote-pages-incomplete"
       );
     }
     branches.set(item.name, item);
   }
   const target = branches.get(input.targetBranch);
   if (!target) {
-    fail(`target branch ${input.targetBranch} is not in the branch pages`);
+    fail(
+      `target branch ${input.targetBranch} is not in the branch pages`,
+      "remote-pages-incomplete"
+    );
   }
   const seenProposals = new Set<string>();
   const proposalsByBranch = new Map<string, ProposalRecord[]>();
   for (const item of input.proposalPages.flatMap((page) => page.proposals)) {
     if (seenProposals.has(item.objectId)) {
       fail(
-        `proposal ${item.objectId} appears twice; the provider listing shifted during pagination, so fetch it again`
+        `proposal ${item.objectId} appears twice; the provider listing shifted during pagination, so fetch it again`,
+        "remote-pages-incomplete"
       );
     }
     seenProposals.add(item.objectId);
@@ -686,7 +840,8 @@ const branchlessSources = (
       const open = proposals.find((proposal) => proposal.state === "open");
       if (!absence) {
         return fail(
-          `proposal ${open?.objectId} is open on ${branch}, which no inventory lists, and these pages do not confirm with a direct read that the branch is gone; restore or close it, or fetch the pages with this runtime's fetcher`
+          `proposal ${open?.objectId} is open on ${branch}, which no inventory lists, and these pages do not confirm with a direct read that the branch is gone; restore or close it, or fetch the pages with this runtime's fetcher`,
+          "remote-open-proposal-unlisted"
         );
       }
       return { absence, branch, proposals };
@@ -1011,13 +1166,15 @@ const deletedWithDependents = (
   const named = dependents.map((item) => `!${item.objectId}`).join(", ");
   if (decision && !context.decisions?.carried) {
     fail(
-      `the decision for ${opening.name} cannot record its deletion: merge request ${named} is open from or into it; remove the decision, and the branch is recorded as deleted with an open merge request and kept pending, or restore the branch`
+      `the decision for ${opening.name} cannot record its deletion: merge request ${named} is open from or into it; remove the decision, and the branch is recorded as deleted with an open merge request and kept pending, or restore the branch`,
+      "remote-deletion-decision-invalid"
     );
   }
   const source = dependents.filter((item) => item.relation === "source");
   if (source.length > 0 && !context.absence) {
     fail(
-      `branch ${opening.name} was deleted while a proposal on it is still open, and these pages do not confirm with a direct read that it is gone; report the branch, its opening head ${initialHead}, and the open proposal to the user, or fetch the pages with this runtime's fetcher`
+      `branch ${opening.name} was deleted while a proposal on it is still open, and these pages do not confirm with a direct read that it is gone; report the branch, its opening head ${initialHead}, and the open proposal to the user, or fetch the pages with this runtime's fetcher`,
+      "remote-deletion-decision-invalid"
     );
   }
   const merged = base.proposals.find(
@@ -1074,12 +1231,14 @@ const auditedEntry = (
     classification = "closed-unmerged";
   } else {
     return fail(
-      `branch ${opening.name} has a merged proposal record that does not prove its deletion, so no decision can record it; report it to the user`
+      `branch ${opening.name} has a merged proposal record that does not prove its deletion, so no decision can record it; report it to the user`,
+      "remote-deletion-decision-invalid"
     );
   }
   if (Boolean(decision.obsoleteProof) === Boolean(decision.supersession)) {
     fail(
-      `the decision for ${opening.name} must name exactly one of obsoleteProof or supersession`
+      `the decision for ${opening.name} must name exactly one of obsoleteProof or supersession`,
+      "remote-deletion-decision-invalid"
     );
   }
   return {
@@ -1125,7 +1284,8 @@ const deletedEntry = (
   const merged = mergedProof(initialHead, proposals);
   if (merged && decision && !carried) {
     fail(
-      `branch ${opening.name} is already proven obsolete by its merged proposal; remove its decision`
+      `branch ${opening.name} is already proven obsolete by its merged proposal; remove its decision`,
+      "remote-deletion-decision-invalid"
     );
   }
   if (merged) {
@@ -1203,12 +1363,16 @@ const assertDecisionsUsed = (
     (decision) => decision.name
   );
   if (new Set(names).size !== names.length) {
-    fail("each deleted branch may have only one decision");
+    fail(
+      "each deleted branch may have only one decision",
+      "remote-deletion-decision-invalid"
+    );
   }
   const unused = names.filter((name) => !used.has(name));
   if (unused.length > 0) {
     fail(
-      `decisions name branches that were neither deleted during the run nor present in both inventories: ${unused.join(", ")}`
+      `decisions name branches that were neither deleted during the run nor present in both inventories: ${unused.join(", ")}`,
+      "remote-deletion-decision-invalid"
     );
   }
 };
@@ -1274,7 +1438,10 @@ const presentDecisionProposal = (
   const { name } = current;
   const head = current.headRevision;
   const refuse = (why: string): never =>
-    fail(`the decision for ${name} cannot approve deleting it: ${why}`);
+    fail(
+      `the decision for ${name} cannot approve deleting it: ${why}`,
+      "remote-deletion-decision-invalid"
+    );
   const reason = (error: unknown): string =>
     (error instanceof Error ? error.message : String(error)).replace(
       "Cannot build the remote inventory: ",
@@ -1417,7 +1584,8 @@ const deletedOpeningEntry = (
   const { input } = snapshot;
   if (openingBranch.name === input.targetBranch || openingBranch.protected) {
     fail(
-      `${openingBranch.protected ? "protected branch" : "the canonical target"} ${openingBranch.name} is missing from the final inventory`
+      `${openingBranch.protected ? "protected branch" : "the canonical target"} ${openingBranch.name} is missing from the final inventory`,
+      "remote-branch-changed"
     );
   }
   const absence = snapshot.absence.get(openingBranch.name);
@@ -1450,7 +1618,8 @@ const buildFinal = (
     opening.targetBranch !== input.targetBranch
   ) {
     fail(
-      `the final pages describe ${input.provider} ${input.project} ${input.targetBranch}, but the opening inventory describes ${opening.provider} ${opening.project} ${opening.targetBranch}`
+      `the final pages describe ${input.provider} ${input.project} ${input.targetBranch}, but the opening inventory describes ${opening.provider} ${opening.project} ${opening.targetBranch}`,
+      "remote-reconciliation-mismatch"
     );
   }
   assertRequirements(snapshot, requirements);
@@ -1478,7 +1647,8 @@ const buildFinal = (
       }
       if (current.protected !== openingBranch.protected) {
         fail(
-          `branch ${current.name} changed protection during the run; a receipt cannot record both states, so report it and take a fresh opening inventory on the next run`
+          `branch ${current.name} changed protection during the run; a receipt cannot record both states, so report it and take a fresh opening inventory on the next run`,
+          "remote-branch-changed"
         );
       }
       if (
@@ -1588,7 +1758,10 @@ const buildFinal = (
     remoteInventoryDigest(opening, "final") !==
     remoteInventoryDigest(validated, "initial")
   ) {
-    fail("the final receipt does not begin from the exact opening inventory");
+    fail(
+      "the final receipt does not begin from the exact opening inventory",
+      "remote-reconciliation-mismatch"
+    );
   }
   const merged = mergedHeadProposals(
     branches,
@@ -1728,7 +1901,10 @@ export const buildRemoteInventory = (
   const snapshot = readSnapshot(pages);
   if (options.opening === undefined) {
     if (options.decisions !== undefined) {
-      fail("deletion decisions apply only to a final inventory");
+      fail(
+        "deletion decisions apply only to a final inventory",
+        "remote-deletion-decision-invalid"
+      );
     }
     return buildOpening(snapshot);
   }

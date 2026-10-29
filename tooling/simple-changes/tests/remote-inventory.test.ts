@@ -580,6 +580,7 @@ describe("remote-inventory build", () => {
 describe("GitLab fetcher listing stability", () => {
   const main = branchRow("main", SHA.target, true);
   const options = {
+    hostname: "gitlab.com",
     output: "unused.json",
     project: "group/project",
     targetBranch: "main",
@@ -820,6 +821,115 @@ describe("remote inventory through the CLI and a loop", () => {
     expect(readFileSync(pages, "utf8")).toBe(original);
   });
 
+  test("glab's exit status must agree with GitLab's answer; only a 404 passes at exit 1", () => {
+    const fixture = createTestRepository();
+    repositories.push(fixture);
+    // A glab that prints valid 200 answers while exiting 1 on every call.
+    const fake = installFakeGlab(fixture.base, {
+      branches: [branchRow("main", SHA.target, true)],
+      exitCode: 1,
+      mergeRequests: [],
+    });
+    expect(() =>
+      fetchGitLabRemoteInventory({
+        glab: fake.glab,
+        hostname: "gitlab.com",
+        output: join(fixture.base, "pages.json"),
+        project: "group/project",
+        targetBranch: "main",
+      })
+    ).toThrow("GitLab answered 200, and glab exited 1");
+    expect(fake.calls()).toHaveLength(1);
+    // A branch-absence 404 that glab reports as a success is not trusted.
+    fake.update({
+      branches: [branchRow("main", SHA.target, true)],
+      exitCode: 0,
+      mergeRequests: [],
+    });
+    expect(() =>
+      fetchGitLabRemoteInventory({
+        confirmAbsent: ["gone"],
+        glab: fake.glab,
+        hostname: "gitlab.com",
+        output: join(fixture.base, "pages.json"),
+        project: "group/project",
+        targetBranch: "main",
+      })
+    ).toThrow("GitLab answered 404, and glab exited 0");
+  });
+
+  test("23d. the standalone fetcher names its host: --hostname is required, and every call passes it", () => {
+    const fixture = createTestRepository();
+    repositories.push(fixture);
+    // Run from a self-managed GitLab's checkout, whose host glab would
+    // otherwise pick for itself.
+    git(fixture.root, [
+      "remote",
+      "add",
+      "origin",
+      "git@gitlab.example.com:group/project.git",
+    ]);
+    const fake = installFakeGlab(fixture.base, {
+      branches: [branchRow("main", SHA.target, true)],
+      mergeRequests: [],
+    });
+    const adapter = fileURLToPath(
+      new URL(
+        "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts",
+        import.meta.url
+      )
+    );
+    const output = join(fixture.base, "pages.json");
+    const fetchFrom = (extra: string[]) =>
+      spawnSync(
+        [
+          process.execPath,
+          adapter,
+          "--project",
+          "group/project",
+          "--target-branch",
+          "main",
+          "--output",
+          output,
+          ...extra,
+        ],
+        {
+          cwd: fixture.root,
+          env: { ...process.env, PATH: `${fake.bin}:${process.env.PATH}` },
+          stderr: "pipe",
+          stdout: "pipe",
+        }
+      );
+    const missing = fetchFrom([]);
+    expect(missing.exitCode).toBe(2);
+    expect(new TextDecoder().decode(missing.stderr)).toContain(
+      "--hostname is required"
+    );
+    expect(fake.calls()).toEqual([]);
+    const named = fetchFrom(["--hostname", "gitlab.com"]);
+    expect(new TextDecoder().decode(named.stderr)).toBe("");
+    expect(named.exitCode).toBe(0);
+    expect(fake.calls().length).toBeGreaterThan(0);
+    for (const call of fake.calls()) {
+      expect(call.host).toBe("gitlab.com");
+      expect(call.args.slice(0, 3)).toEqual([
+        "api",
+        "--hostname",
+        "gitlab.com",
+      ]);
+    }
+    // The pages record the host, which finalize checks against the
+    // target remote's own before it uses them.
+    expect(JSON.parse(readFileSync(output, "utf8")).hostname).toBe(
+      "gitlab.com"
+    );
+    const invalid = fetchFrom(["--hostname", "-x"]);
+    expect(invalid.exitCode).toBe(2);
+    expect(new TextDecoder().decode(invalid.stderr)).toContain(
+      "is not a GitLab host name"
+    );
+  });
+
   test("the GitLab fetcher pages read-only API calls into valid pages", () => {
     const fixture = createTestRepository();
     repositories.push(fixture);
@@ -847,6 +957,7 @@ describe("remote inventory through the CLI and a loop", () => {
     });
     const pages = fetchGitLabRemoteInventory({
       glab: fake.glab,
+      hostname: "gitlab.com",
       output: join(fixture.base, "pages.json"),
       project: "group/project",
       rawDirectory: join(fixture.base, "raw"),
@@ -910,7 +1021,12 @@ describe("remote inventory through the CLI and a loop", () => {
     // and the two open counts.
     expect(log).toHaveLength(12);
     for (const args of log) {
-      expect(args.slice(0, 2)).toEqual(["api", "--include"]);
+      expect(args.slice(0, 4)).toEqual([
+        "api",
+        "--hostname",
+        "gitlab.com",
+        "--include",
+      ]);
       expect(args.at(-1)?.startsWith("projects/group%2Fproject")).toBe(true);
       for (const forbidden of [
         "-X",

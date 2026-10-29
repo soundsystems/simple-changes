@@ -488,7 +488,25 @@ clean primary, a removal, a claim released as shipped), it must be proven
 clean: its status lists nothing, and because an empty status cannot be told
 from one lost on its way, `git diff --cached --quiet`, `git diff --quiet`,
 and `git ls-files --others --exclude-standard --error-unmatch` must confirm
-by exit code that nothing is staged, unstaged, or untracked. An author
+by exit code that nothing is staged, unstaged, or untracked. Status and diff
+look away from an index entry marked assume-unchanged or skip-worktree, so
+the checkout's whole index must also be proven to hide nothing. It is read
+once and checked entry by entry: `git ls-files --stage -v -z`, with
+`--sparse` for a sparse index, must list exactly the entries the index file
+Git keeps for that checkout (`git rev-parse --git-path index`) stores, as
+many as its header counts, each with the same name, mode, object ID, stage,
+and tag (in a sparse checkout Git clears skip-worktree from a file back on
+disk, so that entry may list as cached); a listing that differs is asked
+once more and then refused. Every marked entry must then be at stage 0 and
+either a skip-worktree path absent from disk, as a sparse checkout leaves
+it, or a present path of the entry's type and executable bit holding its
+object: a file whose bytes, filtered as `git add` would filter them
+(`git hash-object --stdin-paths`), are that object, or a symbolic link
+whose target bytes are, read between two matching lstat calls. A split
+index, an index version other than 2, 3, or 4, a required index extension
+Simple Changes does not read, and a sparse directory entry present on disk
+are never proven to hide nothing; turn the split index off with
+`git update-index --no-split-index`, or run `git sparse-checkout reapply`. An author
 checkout the worktree listing leaves out counts as gone only when its
 directory is. The same holds for an
 unchanged primary whose scoped dirty paths were packaged elsewhere and shipped
@@ -507,7 +525,9 @@ registers checkouts, `loop accept-paused-change` accepts one, or `loop allow`
 approves an override, the run reads each dirty checkout's listed paths and
 any rename original again: each path's type, permission bits, and file bytes
 or symbolic-link target bytes, read between two matching lstat calls, and
-its index entries' tags, modes, object IDs, and stages, read whole. It
+every stage of its index entries, with their tags, modes, and object IDs,
+taken from the whole index read and checked as for a proven-clean
+checkout, so a listing cut between two stages never leaves one out. It
 records them in `<common-git-dir>/simple-changes/worktree-identity/<run-id>.json`,
 beside the lease and never in it, bound to the content digest those same
 reads give, and only when that is the baseline's digest; otherwise it
@@ -516,13 +536,14 @@ other evidence drops the record. Finalization and resume never record
 evidence. A checkout counts as unchanged only when its digest is still its
 baseline's (or its matching override's), its paths read again give that
 digest and exactly the recorded evidence, a rename's original is gone from
-both, and the same three exit codes, with each listed path excluded by a
+both, the same three exit codes, with each listed path excluded by a
 literal pathspec, find nothing else, since a status cut at an entry's end
-still reads as whole. Only lstat's "no such file" counts as absence. A
+still reads as whole, and that same whole index hides nothing, whatever
+paths it names. Only lstat's "no such file" counts as absence. A
 directory, such as a nested repository or submodule, a special or unreadable
 file, a path under a symbolic link or a file, a name that is not exact, and
-a skip-worktree or assume-unchanged entry cannot be compared, so a checkout
-holding one never counts as unchanged. A run an older runtime started has no
+a skip-worktree or assume-unchanged entry at a listed path cannot be
+compared, so a checkout holding one never counts as unchanged. A run an older runtime started has no
 identity evidence, so its dirty primary or approved preserved source is
 never proven unchanged, and finalization never builds evidence from present
 contents: such a run closes once its primary's changes are shipped or moved
@@ -531,7 +552,7 @@ missing, malformed, or another run's is no evidence, never an error.
 Delivery is never verified, and an outcome never recorded automatically,
 while the primary is neither proven clean nor proven unchanged; the receipt
 names the primary and the reason, and says when the baseline has no identity
-evidence or a path cannot be compared. The file is removed when the run
+evidence, a path cannot be compared, or its index may hide a change. The file is removed when the run
 ends, and a run's first capture removes any file another run left. Missing registrations,
 changed claims, changed preserved bytes, remote destination changes, incomplete
 preparations, and stale outcome evidence still block closure; late arrivals

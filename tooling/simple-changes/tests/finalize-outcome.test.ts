@@ -838,11 +838,13 @@ const AUTHOR_SESSION = { CLAUDE_CODE_SESSION_ID: "author-session" };
  * A Ship run that starts clean, so its conserved scope has no unit, and
  * prepares one author whose committed head is recorded for review. The
  * caller reviews it, merges a head by moving the remote-tracking target, and
- * finalizes without recording an outcome.
+ * finalizes without recording an outcome. `seed` commits more of the target
+ * before the run starts.
  */
-const authorRun = () => {
+const authorRun = (seed?: (root: string) => void) => {
   const fixture = repository();
   const { root } = fixture;
+  seed?.(root);
   git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
   git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
   git(root, [
@@ -1295,6 +1297,17 @@ const finalizeWithLostStatus = (
   lost: number,
   mode: FakeGitLoss = "empty"
 ) =>
+  finalizeWithFakeGit(repositoryPath, runId, `${checkout} status`, lost, mode);
+
+// Finalizes in a child whose Git loses `lost` answers to calls naming
+// `flag` (see fake-git.ts), and returns what the receipt says.
+const finalizeWithFakeGit = (
+  repositoryPath: string,
+  runId: string,
+  flag: string,
+  lost: number,
+  mode: FakeGitLoss = "empty"
+) =>
   runWithFakeGit(
     {
       body: `import { finalizeLoop, readLoopLease } from ${JSON.stringify(libraryPath("loop-lease.ts"))};
@@ -1309,7 +1322,7 @@ console.log(JSON.stringify({
   stored: readLoopLease(${JSON.stringify(repositoryPath)})?.shipmentOutcome ?? null,
 }));
 `,
-      flag: `${checkout} status`,
+      flag,
       lost,
       mode,
     },
@@ -1965,6 +1978,184 @@ describe("a retry with the run's request keeps every author checkout the outcome
     ).toEqual(["a.txt", "b.txt"]);
     expect(retried.cleanup.removedWorktrees).toEqual(
       expect.arrayContaining([first.path, second.path])
+    );
+  });
+});
+
+// Every listing of the index, whole or for some paths.
+const INDEX_LISTING = "--stage -v -z";
+
+// Why finalize does not count a primary whose index may hide a change.
+const INDEX_PRIMARY_REASON =
+  "is not proven to hide no change from Git's status";
+
+describe("finalize never closes over an edit Git is told to look away from", () => {
+  // A tracked file, clean when the run starts, is marked and then edited
+  // once the work has shipped. Status, diff and their exit codes never see
+  // the edit, and no status lists the file.
+  const FLAGS = ["--assume-unchanged", "--skip-worktree"] as const;
+  const hide = (checkout: string, flag: string, path = "README.md") => {
+    git(checkout, ["update-index", flag, path]);
+    writeFixture(checkout, path, "hidden edit\n");
+    expect(git(checkout, ["status", "--porcelain"])).not.toContain(path);
+  };
+  const expectKept = (checkout: string, path = "README.md") =>
+    expect(readFileSync(join(checkout, path), "utf8")).toBe("hidden edit\n");
+  const summary = (result: ReturnType<typeof finalizeLoop>) => ({
+    deliveryStatus: result.receipt.deliveryStatus,
+    outcome: result.outcome,
+    shipmentStatus: result.receipt.shipmentStatus,
+  });
+  const OPEN = {
+    deliveryStatus: "unverified",
+    outcome: "relinquished",
+    shipmentStatus: "open",
+  } as const;
+
+  test("a preserved dirty primary with a hidden edit outside its listed paths stays open, and says why", () => {
+    for (const flag of FLAGS) {
+      const fixture = shipFixture();
+      ship(fixture.root);
+      hide(fixture.root, flag);
+
+      const result = finalizeLoop(
+        fixture.author,
+        fixture.lease.runId,
+        CONTROLLER,
+        "Shipped."
+      );
+
+      expect({ flag, ...summary(result) }).toEqual({ flag, ...OPEN });
+      const recording = result.receipt.outcomeRecording;
+      expect(
+        recording?.status === "not-recorded" ? recording.reasons[0] : ""
+      ).toContain(`${fixture.root} ${INDEX_PRIMARY_REASON}`);
+      expect(result.receipt.nextStep?.summary).toContain(INDEX_PRIMARY_REASON);
+      expectKept(fixture.root);
+    }
+  });
+
+  test("a clean primary with a hidden edit stays open", () => {
+    for (const flag of FLAGS) {
+      const run = authorRun();
+      review(run.author, run.head, "clean");
+      merge(run.root, run.head);
+      hide(run.root, flag);
+
+      const result = finalizeLoop(
+        run.root,
+        run.lease.runId,
+        CONTROLLER,
+        "Merged."
+      );
+
+      expect({ flag, ...summary(result) }).toEqual({ flag, ...OPEN });
+      expect(result.blockers).toContainEqual(
+        expect.stringContaining(`Clean primary checkout ${run.root}`)
+      );
+      expectKept(run.root);
+    }
+  });
+
+  test("a run author's checkout with a hidden edit is kept and never closes verified", () => {
+    for (const flag of FLAGS) {
+      const run = authorRun();
+      review(run.author, run.head, "clean");
+      merge(run.root, run.head);
+      hide(run.author, flag);
+
+      const result = finalizeLoop(
+        run.root,
+        run.lease.runId,
+        CONTROLLER,
+        "Merged."
+      );
+
+      expect({ flag, ...summary(result) }).toEqual({ flag, ...OPEN });
+      expect(result.receipt.cleanup.removedWorktrees).not.toContainEqual(
+        expect.objectContaining({ path: run.author })
+      );
+      expectKept(run.author);
+    }
+  });
+
+  test("an index listing cut at an entry's end at finalize never closes over a hidden edit", () => {
+    // z.txt sorts after README.md, so a listing cut after one entry leaves
+    // out the marked file.
+    const run = authorRun((root) => {
+      writeFixture(root, "z.txt", "z\n");
+      commitAll(root, "Track z");
+    });
+    review(run.author, run.head, "clean");
+    merge(run.root, run.head);
+    hide(run.root, "--assume-unchanged", "z.txt");
+
+    const reply = finalizeWithFakeGit(
+      run.root,
+      run.lease.runId,
+      INDEX_LISTING,
+      40,
+      "nul:1"
+    );
+
+    expect(reply).toMatchObject({
+      deliveryStatus: "unverified",
+      outcome: "relinquished",
+    });
+    expectKept(run.root, "z.txt");
+  });
+});
+
+describe("a sparse checkout still finishes", () => {
+  // The target holds docs/guide.md and src/app.ts, and the primary checks
+  // out only src/, so Git removes docs/ and marks docs/guide.md
+  // skip-worktree, or stores docs/ as one sparse directory entry in a
+  // sparse index.
+  const sparseRun = (sparseIndex: boolean) => {
+    const run = authorRun((root) => {
+      writeFixture(root, "docs/guide.md", "guide\n");
+      writeFixture(root, "src/app.ts", "app\n");
+      commitAll(root, "Sources");
+    });
+    review(run.author, run.head, "clean");
+    merge(run.root, run.head);
+    git(run.root, [
+      "sparse-checkout",
+      "set",
+      "--cone",
+      sparseIndex ? "--sparse-index" : "--no-sparse-index",
+      "src",
+    ]);
+    expect(existsSync(join(run.root, "docs"))).toBe(false);
+    return run;
+  };
+  const finalize = (run: ReturnType<typeof sparseRun>) =>
+    finalizeLoop(run.root, run.lease.runId, CONTROLLER, "Merged.");
+  const expectClosedVerified = (result: ReturnType<typeof finalizeLoop>) => {
+    expect(result.outcome).toBe("completed");
+    expect(result.receipt).toMatchObject({
+      deliveryStatus: "verified",
+      outcomeRecording: { status: "recorded" },
+      shipmentStatus: "closed",
+    });
+  };
+
+  test("a primary whose left-out paths are absent records the outcome and closes verified", () => {
+    for (const sparseIndex of [false, true]) {
+      expectClosedVerified(finalize(sparseRun(sparseIndex)));
+    }
+  });
+
+  test("a left-out file back on disk unchanged still closes verified, and a changed one does not", () => {
+    const unchanged = sparseRun(false);
+    writeFixture(unchanged.root, "docs/guide.md", "guide\n");
+    expectClosedVerified(finalize(unchanged));
+
+    const changed = sparseRun(false);
+    writeFixture(changed.root, "docs/guide.md", "changed\n");
+    expect(finalize(changed).receipt.deliveryStatus).toBe("unverified");
+    expect(readFileSync(join(changed.root, "docs/guide.md"), "utf8")).toBe(
+      "changed\n"
     );
   });
 });

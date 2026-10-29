@@ -122,6 +122,7 @@ import {
   withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
 import {
+  indexHidesChange,
   provenUnchangedFrom,
   removeIdentityBaselines,
   type UnchangedProofFailure,
@@ -2603,17 +2604,18 @@ const unprovenPrimaryReason = (
   ) {
     return null;
   }
-  const proof =
-    primary.changes.length > 0
-      ? provenUnchangedFrom(
-          lease,
-          primary,
-          primaryBaselineDigest(lease, primary)
-        )
-      : null;
-  return UNPROVEN_PRIMARY[proof && !proof.proven ? proof.reason : "baseline"](
-    primary.path
-  );
+  let reason: UnchangedProofFailure = "baseline";
+  if (primary.changes.length > 0) {
+    const proof = provenUnchangedFrom(
+      lease,
+      primary,
+      primaryBaselineDigest(lease, primary)
+    );
+    reason = proof.proven ? reason : proof.reason;
+  } else if (indexHidesChange(primary.path)) {
+    reason = "index";
+  }
+  return UNPROVEN_PRIMARY[reason](primary.path);
 };
 
 // Why the primary checkout is not proven clean or unchanged, by proof
@@ -2626,6 +2628,8 @@ const UNPROVEN_PRIMARY: Record<
     `the primary checkout ${path} has changes not proven unchanged from the run's baseline and delivered, preserved or excluded; classify every change in it, then finalize again`,
   incomparable: (path) =>
     `the primary checkout ${path} holds a change whose identity cannot be compared, such as a directory, special or unreadable file, or skip-worktree or assume-unchanged entry; ship or move it out, then finalize again`,
+  index: (path) =>
+    `the primary checkout ${path} is not proven to hide no change from Git's status: a file marked assume-unchanged or skip-worktree, which status looks away from, is not proven to match its index entry (\`git ls-files -v\` tags such files in lowercase or S), or the index cannot be read whole, such as a split index; clear the mark with \`git update-index --no-assume-unchanged --no-skip-worktree <path>\` and classify any change that shows, or turn the split index off, then finalize again`,
   listing: (path) =>
     `the primary checkout ${path} is not proven to hold only what its status listed: Git found another change, or a listed path changed, so the listing may have been cut short; classify every change in it, then finalize again`,
   unrecorded: (path) =>

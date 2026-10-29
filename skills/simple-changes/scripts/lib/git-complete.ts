@@ -1,5 +1,18 @@
+import { createHash } from "node:crypto";
+import {
+  type BigIntStats,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+} from "node:fs";
+import { resolve } from "node:path";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  parseIndexFile,
+  type StoredIndex,
+  type StoredIndexEntry,
+} from "./index-file.ts";
 import { gitExecutable, runGit, runGitWithInput } from "./process.ts";
 import { redactSecrets } from "./redact.ts";
 
@@ -28,6 +41,9 @@ export class LostGitAnswerError extends SimpleChangesError {
 }
 
 const ANSWER_LIMIT = 240;
+
+const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
 
 const quoted = (value: string): string =>
   value.length > ANSWER_LIMIT
@@ -389,13 +405,16 @@ const exitCodeFound = (
  * codes, which a lost answer cannot fake, must agree: `diff --cached
  * --quiet` for the index, `diff --quiet` for the files, and `ls-files
  * --others --exclude-standard --error-unmatch`, which fails only when no
- * untracked file matches. Submodules count, as the status shows them. A
- * failed question throws. `cwd` is the checkout's top level.
+ * untracked file matches. Status and diff look away from an entry marked
+ * assume-unchanged or skip-worktree, so its whole index must also hide no
+ * change (`hiddenIndexChange`). Submodules count, as the status shows them.
+ * A failed question throws. `cwd` is the checkout's top level.
  */
 export const checkoutIsClean = (cwd: string): boolean =>
   !changedByExitCodes(cwd, ["."]) &&
   runGit(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-    .stdout === "";
+    .stdout === "" &&
+  hiddenIndexChange(cwd) === null;
 
 // Whether anything the pathspecs match is staged, unstaged or untracked, by
 // three exit codes (see `checkoutIsClean`). A failed question throws.
@@ -449,14 +468,16 @@ const EXCLUSION_LIMIT_BYTES = 64 * 1024;
  * Whether a checkout has nothing staged, unstaged or untracked apart from
  * `paths`, answered by the exit codes `checkoutIsClean` reads, with each
  * path excluded by a literal pathspec, so no status listing, which can be
- * cut at an entry's end and still read as whole, decides it. Paths are
- * relative to `cwd`, the checkout's top level, and must be exact names;
- * a path names everything under it. Too many paths to name on one command
- * line counts as changed. A failed question throws.
+ * cut at an entry's end and still read as whole, decides it, and with its
+ * whole `index` hiding no change (`hiddenIndexChange`), whatever paths it
+ * names. Paths are relative to `cwd`, the checkout's top level, and must be
+ * exact names; a path names everything under it. Too many paths to name on
+ * one command line counts as changed. A failed question throws.
  */
 export const checkoutIsCleanOutside = (
   cwd: string,
-  paths: readonly string[]
+  paths: readonly string[],
+  index: CompleteIndex = completeIndex(cwd)
 ): boolean => {
   const exclusions = paths.map((path) => `:(exclude,literal)${path}`);
   if (
@@ -465,7 +486,10 @@ export const checkoutIsCleanOutside = (
   ) {
     return false;
   }
-  return !changedByExitCodes(cwd, [".", ...exclusions], EXACT_PATHSPECS);
+  return (
+    !changedByExitCodes(cwd, [".", ...exclusions], EXACT_PATHSPECS) &&
+    hiddenIndexChange(cwd, index) === null
+  );
 };
 
 // One `ls-files --stage -v -z` entry: its tag (`H` cached, `M` unmerged,
@@ -473,154 +497,435 @@ export const checkoutIsCleanOutside = (
 // ID, stage and name.
 const INDEX_ENTRY =
   /^([A-Za-z]) ([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t([\s\S]+)$/u;
+const OBJECT_FORMAT = /^(?:sha1|sha256)$/u;
+/** The mode of a sparse index's sparse directory entry. */
+export const SPARSE_DIRECTORY_MODE = "040000";
 
-/** One index entry as `ls-files --stage -v` lists it. */
+/**
+ * One index entry as `ls-files --stage -v` lists it, with the flags and the
+ * exact name the index file stores. In a sparse checkout Git clears
+ * skip-worktree, as it reads the index, from each file present on disk, so
+ * a stored skip-worktree entry may list as cached (`H`).
+ */
 export interface IndexEntry {
+  /** Stored as assume-unchanged. */
+  assumeUnchanged: boolean;
   mode: string;
+  /** The name as Git lists it, decoded as text. */
   name: string;
   objectId: string;
+  /** Stored as skip-worktree. */
+  skipWorktree: boolean;
   stage: number;
+  /** The name as the index stores it, byte for byte. */
+  storedName: Buffer;
   tag: string;
 }
 
-// The entries one listing of `paths`, each named literally, gives, or null
-// when it stops inside an entry, so it was cut short.
-const indexListing = (
-  cwd: string,
-  paths: readonly string[]
-): IndexEntry[] | null => {
-  const entries = nulEntries(
-    runGit(
-      cwd,
-      [
-        "--literal-pathspecs",
+/** A checkout's whole index, or why it cannot be read whole. */
+export type CompleteIndex = { entries: IndexEntry[] } | { unreadable: string };
+
+// The tag `ls-files -v` lists a stored entry with.
+const listedTag = (
+  entry: StoredIndexEntry,
+  skipWorktree = entry.skipWorktree
+): string => {
+  let tag = "H";
+  if (entry.stage > 0) {
+    tag = "M";
+  } else if (skipWorktree) {
+    tag = "S";
+  }
+  return entry.assumeUnchanged ? tag.toLowerCase() : tag;
+};
+
+// Whether a listed entry is the stored one (see `IndexEntry`).
+const listsStored = (
+  listed: RegExpExecArray,
+  stored: StoredIndexEntry
+): boolean =>
+  listed[2] === stored.mode &&
+  listed[3] === stored.objectId &&
+  Number(listed[4]) === stored.stage &&
+  listed[5] === textDecoder.decode(stored.name) &&
+  (listed[1] === listedTag(stored) ||
+    (stored.stage === 0 && listed[1] === listedTag(stored, false)));
+
+// lstat with nanosecond times, or null only when nothing is at the path.
+// Any other failure, such as a file where a directory should be, throws.
+const lstatOrAbsent = (path: Buffer): BigIntStats | null => {
+  try {
+    return lstatSync(path, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+};
+
+const SLASH = 0x2f;
+const DOT = Buffer.from(".");
+const DOT_DOT = Buffer.from("..");
+
+// The names an index entry's name walks through, ending with its own; a
+// sparse directory's ends with a slash, which names the same directory.
+// Null for a name no checkout path can have.
+const walkedNames = (name: Buffer): Buffer[] | null => {
+  const names: Buffer[] = [];
+  let start = 0;
+  for (let at = 0; at <= name.length; at += 1) {
+    if (at === name.length || name[at] === SLASH) {
+      names.push(name.subarray(start, at));
+      start = at + 1;
+    }
+  }
+  if (names.length > 1 && names.at(-1)?.length === 0) {
+    names.pop();
+  }
+  return names.some(
+    (part) => part.length === 0 || part.equals(DOT) || part.equals(DOT_DOT)
+  )
+    ? null
+    : names;
+};
+
+/**
+ * What is at an index entry's path in the checkout `root`: null when
+ * nothing is, at it or at a directory above it, by lstat's "no such file";
+ * otherwise its lstat, when every directory above it is a real directory,
+ * never a symbolic link or a file. Anything else throws. `seen` holds each
+ * directory above already walked, so entries a sparse checkout leaves out
+ * share one lstat per directory.
+ */
+const entryStatus = (
+  root: string,
+  name: Buffer,
+  seen: Map<string, boolean>
+): BigIntStats | null => {
+  const names = walkedNames(name);
+  if (!names) {
+    throw new Error(
+      `index entry ${quoted(textDecoder.decode(name))} cannot be a checkout path`
+    );
+  }
+  let path = Buffer.from(root);
+  for (const [index, part] of names.entries()) {
+    path = Buffer.concat([path, Buffer.from("/"), part]);
+    if (index === names.length - 1) {
+      return lstatOrAbsent(path);
+    }
+    const key = path.toString("latin1");
+    let present = seen.get(key);
+    if (present === undefined) {
+      const status = lstatOrAbsent(path);
+      if (status && !status.isDirectory()) {
+        throw new Error(
+          `${quoted(textDecoder.decode(path))} is not a directory`
+        );
+      }
+      present = status !== null;
+      seen.set(key, present);
+    }
+    if (!present) {
+      return null;
+    }
+  }
+  return null;
+};
+
+// Whether nothing is at an index entry's path (see `entryStatus`); false
+// when that cannot be told.
+const absentFrom = (
+  root: string,
+  name: Buffer,
+  seen: Map<string, boolean>
+): boolean => {
+  try {
+    return entryStatus(root, name, seen) === null;
+  } catch {
+    return false;
+  }
+};
+
+// The index file Git uses for the checkout `cwd`, and how long its object
+// IDs are.
+const indexFileOf = (cwd: string): { hashBytes: 20 | 32; path: string } => {
+  const path = completeLine(cwd, ["rev-parse", "--git-path", "index"]);
+  const format = completeLine(
+    cwd,
+    ["rev-parse", "--show-object-format"],
+    OBJECT_FORMAT
+  );
+  const unanswered = (stderr: string) =>
+    new SimpleChangesError(
+      `Could not find the index Git keeps for ${cwd}: ${stderr.trim() || "Git failed"}`,
+      EXIT_CODES.inventory
+    );
+  if (path.line === null) {
+    throw unanswered(path.stderr);
+  }
+  if (format.line === null) {
+    throw unanswered(format.stderr);
+  }
+  return {
+    hashBytes: format.line === "sha256" ? 32 : 20,
+    path: resolve(cwd, path.line),
+  };
+};
+
+// The index as its file stores it. No file is an empty index, as Git reads
+// it.
+const storedIndexAt = (path: string, hashBytes: 20 | 32): StoredIndex => {
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { entries: [], sparse: false };
+    }
+    throw error;
+  }
+  return parseIndexFile(bytes, hashBytes);
+};
+
+/**
+ * A checkout's whole index, checked entry by entry against the index file
+ * Git keeps for it (`rev-parse --git-path index`), which does not travel
+ * through a pipe: `ls-files --stage -v -z`, with `--sparse` for a sparse
+ * index so its sparse directory entries list as stored, must list exactly
+ * as many entries as the file's header counts, each with the name, mode,
+ * object ID, stage and tag the file stores (see `IndexEntry`), so a listing
+ * cut short, even at an entry's end, never reads as the whole index. A
+ * mismatch, as when the answer was lost or cut short or the index changed
+ * while it was read, is asked once more and then refused. The file must be
+ * a form read whole (`parseIndexFile`); one that is not, such as a split
+ * index, and a sparse directory entry present on disk, which Git expands as
+ * it reads the index, are `unreadable`. `cwd` is the checkout's top level.
+ */
+export const completeIndex = (cwd: string): CompleteIndex => {
+  const { hashBytes, path } = indexFileOf(cwd);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const stored = storedIndexAt(path, hashBytes);
+    if ("unreadable" in stored) {
+      return {
+        unreadable: `the index ${path} cannot be read whole: ${stored.unreadable}`,
+      };
+    }
+    const seen = new Map<string, boolean>();
+    const expanded = stored.entries.find(
+      (entry) =>
+        entry.mode === SPARSE_DIRECTORY_MODE &&
+        !absentFrom(cwd, entry.name, seen)
+    );
+    if (expanded) {
+      return {
+        unreadable: `the sparse directory ${quoted(textDecoder.decode(expanded.name))} may be present on disk, so Git may read the index ${path} otherwise than it is stored`,
+      };
+    }
+    const listed = nulEntries(
+      runGit(cwd, [
         "ls-files",
         "--stage",
         "-v",
         "-z",
-        "--",
-        ...paths,
-      ],
-      false,
-      EXACT_PATHSPECS
-    ).stdout
-  )?.map((entry) => INDEX_ENTRY.exec(entry));
-  if (!entries || entries.some((entry) => !entry)) {
-    return null;
-  }
-  return entries.map((entry) => ({
-    mode: entry?.[2] ?? "",
-    name: entry?.[5] ?? "",
-    objectId: entry?.[3] ?? "",
-    stage: Number(entry?.[4]),
-    tag: entry?.[1] ?? "",
-  }));
-};
-
-/**
- * The index entries Git lists for one exact path (`ls-files --stage -v
- * -z`), each with its tag, mode, name, stage and object ID, checked whole:
- * every entry must end with a NUL and parse. An empty listing counts as no
- * entry only when `ls-files --error-unmatch` exits 1, which a lost answer
- * cannot fake. A path names everything under it, so a caller compares the
- * names. Anything else is asked once more and then refused.
- */
-export const completeIndexEntries = (
-  cwd: string,
-  path: string
-): IndexEntry[] => {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const entries = indexListing(cwd, [path]);
-    if (entries === null) {
-      continue;
-    }
-    if (entries.length > 0) {
-      return entries;
-    }
+        ...(stored.sparse ? ["--sparse"] : []),
+      ]).stdout
+    )?.map((entry) => INDEX_ENTRY.exec(entry));
     if (
-      !exitCodeFound(
-        cwd,
-        ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", path],
-        0,
-        EXACT_PATHSPECS
-      )
+      listed?.length === stored.entries.length &&
+      stored.entries.every((entry, index) => {
+        const match = listed[index];
+        return match ? listsStored(match, entry) : false;
+      })
     ) {
-      return [];
+      return {
+        entries: stored.entries.map((entry, index) => ({
+          assumeUnchanged: entry.assumeUnchanged,
+          mode: entry.mode,
+          name: listed[index]?.[5] ?? "",
+          objectId: entry.objectId,
+          skipWorktree: entry.skipWorktree,
+          stage: entry.stage,
+          storedName: entry.name,
+          tag: listed[index]?.[1] ?? "",
+        })),
+      };
     }
   }
   throw new LostGitAnswerError(
-    `git ls-files --stage ${quoted(path)} twice gave an index listing that was cut short or that its exit code did not confirm ${LOST_IN_TRANSIT}`
+    `git ls-files --stage twice listed an index that did not match the index file Git keeps for ${cwd} entry for entry, so the answer was lost or cut short ${LOST_IN_TRANSIT}`
   );
 };
 
-// Beyond this many bytes of paths, one listing may not fit on a command line.
-const INDEX_LISTING_LIMIT_BYTES = 64 * 1024;
-
-const byteOrder = (left: string, right: string): number =>
-  Buffer.compare(Buffer.from(left), Buffer.from(right));
-
-/**
- * The index entries Git lists for each of `paths`, keyed by the exact name
- * Git lists, read whole with as few questions as the answer allows. One
- * listing names every path. Git lists entries by name, byte for byte, then
- * by stage, and an answer lost or cut short is a prefix of the true one, so
- * it can leave out only entries after the last one it lists: a path that
- * sorts after that entry, or that entry's own path while a later stage may
- * follow it, is asked again on its own (`completeIndexEntries`), unless
- * `untracked` holds it, since its status, which a cut cannot rewrite, says
- * it has no entry. A path names everything under it, so names under a path
- * come back as their own keys for a caller to refuse. Null when the paths
- * are too long to name on one command line.
- */
-export const completeIndexEntriesOf = (
-  cwd: string,
-  paths: readonly string[],
-  untracked: ReadonlySet<string>
-): Map<string, IndexEntry[]> | null => {
-  const entries = new Map<string, IndexEntry[]>();
-  if (paths.length === 0) {
-    return entries;
-  }
-  if (
-    paths.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 1, 0) >
-    INDEX_LISTING_LIMIT_BYTES
-  ) {
-    return null;
-  }
-  let listed = indexListing(cwd, paths);
-  if (listed === null) {
-    listed = indexListing(cwd, paths) ?? [];
-  }
-  for (const entry of listed) {
-    entries.set(entry.name, [...(entries.get(entry.name) ?? []), entry]);
-  }
-  const last = listed.at(-1);
-  const uncertain = paths.filter((path) => {
-    if (untracked.has(path)) {
-      return false;
-    }
-    if (!last) {
-      return true;
-    }
-    const order = byteOrder(path, last.name);
-    return order > 0 || (order === 0 && last.stage > 0 && last.stage < 3);
-  });
-  for (const path of uncertain) {
-    entries.delete(path);
-    for (const entry of completeIndexEntries(cwd, path)) {
-      entries.set(entry.name, [
-        ...(entries.get(entry.name) ?? []).filter(
-          (item) => item.stage !== entry.stage
-        ),
-        entry,
-      ]);
+// A name as Git's C-style quoting writes it, which `--stdin-paths` reads
+// back byte for byte, whatever bytes it holds.
+const cQuoted = (name: Buffer): string => {
+  let quotedName = '"';
+  for (const byte of name) {
+    if (byte === 0x22 || byte === 0x5c) {
+      quotedName += `\\${String.fromCharCode(byte)}`;
+    } else if (byte < 0x20 || byte >= 0x7f) {
+      quotedName += `\\${byte.toString(8).padStart(3, "0")}`;
+    } else {
+      quotedName += String.fromCharCode(byte);
     }
   }
-  return entries;
+  return `${quotedName}"`;
 };
 
-const textDecoder = new TextDecoder();
-const textEncoder = new TextEncoder();
+// The object each named file's bytes would be, filtered as `git add` would
+// filter them at that path (`hash-object --stdin-paths`), checked whole:
+// one full object ID per name, each line ended. Asked once more, then
+// refused.
+const fileObjectIds = (cwd: string, names: readonly Buffer[]): string[] => {
+  const input = names.map((name) => `${cQuoted(name)}\n`).join("");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const lines = runGitWithInput(
+      cwd,
+      ["hash-object", "--stdin-paths"],
+      input
+    ).stdout.split("\n");
+    if (
+      lines.pop() === "" &&
+      lines.length === names.length &&
+      lines.every((line) => OBJECT_ID.test(line))
+    ) {
+      return lines;
+    }
+  }
+  throw new LostGitAnswerError(
+    `git hash-object --stdin-paths twice gave fewer whole object IDs than the ${names.length} files it was asked about, so its answer was lost or cut short ${LOST_IN_TRANSIT}`
+  );
+};
+
+// The blob object a symbolic link's raw target bytes are, as Git stores a
+// link, in the hash the object ID's length names.
+const linkObjectId = (target: Buffer, objectId: string): string =>
+  createHash(objectId.length === 64 ? "sha256" : "sha1")
+    .update(`blob ${target.length}\0`)
+    .update(target)
+    .digest("hex");
+
+// Whether two lstat calls saw the same object, unchanged.
+const sameObject = (before: BigIntStats, after: BigIntStats | null): boolean =>
+  after !== null &&
+  before.dev === after.dev &&
+  before.ino === after.ino &&
+  before.mode === after.mode &&
+  before.size === after.size &&
+  before.mtimeNs === after.mtimeNs &&
+  before.ctimeNs === after.ctimeNs;
+
+const EXECUTABLE_BY_OWNER = 0o100n;
+
+// A regular file whose bytes must still be hashed, as lstat saw it.
+interface FileToHash {
+  before: BigIntStats;
+  entry: IndexEntry;
+  path: Buffer;
+}
+
+// Whether an entry marked assume-unchanged or skip-worktree is proven to
+// hide nothing (see `hiddenIndexChange`): true when it is, the regular file
+// whose bytes must still match it, or null when it is not proven.
+const flaggedEntryProof = (
+  cwd: string,
+  entry: IndexEntry,
+  seen: Map<string, boolean>
+): FileToHash | true | null => {
+  let status: BigIntStats | null;
+  try {
+    status = entryStatus(cwd, entry.storedName, seen);
+  } catch {
+    return null;
+  }
+  if (entry.stage !== 0) {
+    return null;
+  }
+  if (status === null) {
+    return entry.skipWorktree ? true : null;
+  }
+  const path = Buffer.concat([Buffer.from(`${cwd}/`), entry.storedName]);
+  if (entry.mode === "120000" && status.isSymbolicLink()) {
+    try {
+      const target = readlinkSync(path, { encoding: "buffer" });
+      return linkObjectId(target, entry.objectId) === entry.objectId &&
+        sameObject(status, lstatOrAbsent(path))
+        ? true
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  const executable = (status.mode / EXECUTABLE_BY_OWNER) % 2n === 1n;
+  return status.isFile() &&
+    ((entry.mode === "100644" && !executable) ||
+      (entry.mode === "100755" && executable))
+    ? { before: status, entry, path }
+    : null;
+};
+
+/**
+ * Why a checkout's index may hide a change from status and diff, or null
+ * when it cannot: the reason its index cannot be read whole
+ * (`completeIndex`), or the name of an entry Git is told not to compare
+ * with its file, by `update-index --assume-unchanged` or by skip-worktree as
+ * a sparse checkout sets it, that is not proven to match it. Status, diff
+ * and their exit codes all look away from such an entry, so each one stored
+ * is proven here: it is at stage 0, and either its path is absent and it is
+ * skip-worktree, which is how a sparse checkout leaves a path out, or its
+ * path holds what the entry records: a regular file with the entry's
+ * executable bit whose bytes, filtered as `git add` would filter them at
+ * that path (`hash-object --stdin-paths`), are the entry's object, or a
+ * symbolic link whose raw target bytes are, read between two lstat calls
+ * that agree. A sparse directory entry, a gitlink, or anything else present
+ * is not proven. A file that cannot be read is not proven; a failed Git
+ * question throws. `cwd` is the checkout's top level.
+ */
+export const hiddenIndexChange = (
+  cwd: string,
+  index: CompleteIndex = completeIndex(cwd)
+): string | null => {
+  if ("unreadable" in index) {
+    return index.unreadable;
+  }
+  const seen = new Map<string, boolean>();
+  const files: FileToHash[] = [];
+  for (const entry of index.entries) {
+    if (entry.assumeUnchanged || entry.skipWorktree) {
+      const proof = flaggedEntryProof(cwd, entry, seen);
+      if (proof === null) {
+        return entry.name;
+      }
+      if (proof !== true) {
+        files.push(proof);
+      }
+    }
+  }
+  if (files.length === 0) {
+    return null;
+  }
+  const objectIds = fileObjectIds(
+    cwd,
+    files.map((file) => file.entry.storedName)
+  );
+  for (const [position, file] of files.entries()) {
+    let after: BigIntStats | null = null;
+    try {
+      after = lstatOrAbsent(file.path);
+    } catch {
+      // A path that cannot be read again is not proven.
+    }
+    if (
+      objectIds[position] !== file.entry.objectId ||
+      !sameObject(file.before, after)
+    ) {
+      return file.entry.name;
+    }
+  }
+  return null;
+};
 
 // Git with bytes in and out, for diffs that must reach patch-id unchanged.
 const binaryGit = (

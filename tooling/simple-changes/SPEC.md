@@ -126,9 +126,12 @@
   or an approved override recorded for its baseline, in a per-run file
   beside the lease, never in it, that ends with the run. Finalization never
   records it, and a run an older runtime started has none, so such a
-  checkout stays unproven. When anything still blocks, the receipt's
-  `nextStep` names one next step, by blocker kind, with its plain-language
-  summary and command.
+  checkout stays unproven. A checkout counts as clean or unchanged only
+  when its whole index, listed once and checked entry by entry against the
+  index file Git keeps for it, is proven to hide no change behind an
+  assume-unchanged or skip-worktree mark, which a split index never is.
+  When anything still blocks, the receipt's `nextStep` names one next step,
+  by blocker kind, with its plain-language summary and command.
 - A controller records the harness session that started, resumed, or last
   commanded it, when the harness exports one. That binding and any paused
   questions live in a file beside the lease, never in it, so runtimes that

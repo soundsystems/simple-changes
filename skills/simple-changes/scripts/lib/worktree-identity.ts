@@ -17,9 +17,12 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import {
+  type CompleteIndex,
   checkoutIsCleanOutside,
-  completeIndexEntriesOf,
+  completeIndex,
+  hiddenIndexChange,
   type IndexEntry,
+  SPARSE_DIRECTORY_MODE,
 } from "./git-complete.ts";
 import { ensureStateDirectory } from "./git-location.ts";
 import { sha256 } from "./hash.ts";
@@ -261,34 +264,76 @@ const COMPARABLE_INDEX_MODES = new Set(["100644", "100755", "120000"]);
 // A cached entry at stage 0 or an unmerged one at stages 1 to 3, holding a
 // file or a symbolic link. Skip-worktree and assume-unchanged entries tell
 // Git to look away from the file, and a gitlink records only a nested HEAD.
+// A stored skip-worktree entry Git lists as cached is a file a sparse
+// checkout left out that is back on disk, which Git compares again.
 const comparableEntry = (entry: IndexEntry): boolean =>
   COMPARABLE_INDEX_MODES.has(entry.mode) &&
+  !entry.assumeUnchanged &&
   ((entry.tag === "H" && entry.stage === 0) ||
-    (entry.tag === "M" && entry.stage > 0));
+    (entry.tag === "M" && entry.stage > 0 && !entry.skipWorktree));
 
 const entryText = (entry: IndexEntry): string =>
   `${entry.tag} ${entry.mode} ${entry.objectId} ${entry.stage}`;
 
-/** Why a checkout's identity could not be read. */
-export type IdentityReadFailure = "incomparable" | "unlisted";
+/** Why a checkout's identity could not be read (see `UnchangedProofFailure`). */
+export type IdentityReadFailure = "incomparable" | "index" | "listing";
 
 /** A checkout's identity evidence and the change digest its reads give. */
 export type IdentityRead =
   | { changeDigest: string; paths: PathIdentity[] }
   | { failure: IdentityReadFailure; path: string | null };
 
+// Whether `name` is under one of `paths`: a path names everything under it.
+const underAny = (name: string, paths: ReadonlySet<string>): boolean => {
+  for (let at = name.indexOf("/"); at >= 0; at = name.indexOf("/", at + 1)) {
+    const directory = name.slice(0, at);
+    if (paths.has(directory) || paths.has(`${directory}/`)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+// Each of `paths`' entries, every stage, from the whole index, or the first
+// name that keeps them from being compared: an entry under one of them, or
+// one of them under a sparse directory, whose own entries are not stored.
+const entriesOfPaths = (
+  index: readonly IndexEntry[],
+  paths: readonly string[]
+): { entries: Map<string, IndexEntry[]> } | { foreign: string } => {
+  const wanted = new Set(paths);
+  const entries = new Map<string, IndexEntry[]>();
+  const sparseDirectories = new Set<string>();
+  for (const entry of index) {
+    if (entry.mode === SPARSE_DIRECTORY_MODE) {
+      sparseDirectories.add(entry.name);
+    }
+    if (wanted.has(entry.name)) {
+      entries.set(entry.name, [...(entries.get(entry.name) ?? []), entry]);
+    } else if (underAny(entry.name, wanted)) {
+      return { foreign: entry.name };
+    }
+  }
+  const sparse = paths.find((path) => underAny(path, sparseDirectories));
+  return sparse === undefined ? { entries } : { foreign: sparse };
+};
+
 /**
  * The identity of every path a captured checkout's status listed, and of
  * each rename original it does not list, with the change digest those same
- * reads give. Each path's index entries are read whole
- * (`completeIndexEntriesOf`) and each file by `pathIdentity`. A path that
- * cannot be compared, a name under a listed path in the index, or an entry
- * other than a cached or unmerged file or symbolic link is `incomparable`;
- * a rename original still in the index or on disk means the listing left
- * something out (`unlisted`).
+ * reads give. Each path's index entries, every stage of them, come from the
+ * checkout's whole index read once and checked entry by entry
+ * (`completeIndex`), or from `index` when the caller read it, and each file
+ * from `pathIdentity`. A path that cannot be compared, a name in the index
+ * under a listed path or a sparse directory above one, or an entry other
+ * than a cached or unmerged file or symbolic link is `incomparable`; an
+ * index that cannot be read whole is `index`; a rename original still in
+ * the index or on disk means the listing left something out, and an index
+ * answer lost twice may have, so both are `listing`.
  */
 export const readWorktreeIdentity = (
-  worktree: WorktreeInventory
+  worktree: WorktreeInventory,
+  index?: CompleteIndex
 ): IdentityRead => {
   const listed = new Set(worktree.changes.map((change) => change.path));
   const originals = new Set(
@@ -303,50 +348,48 @@ export const readWorktreeIdentity = (
   if (lossy !== undefined) {
     return { failure: "incomparable", path: lossy };
   }
-  let entries: Map<string, IndexEntry[]> | null = null;
-  try {
-    entries = completeIndexEntriesOf(
-      worktree.path,
-      paths,
-      new Set(
-        worktree.changes
-          .filter((change) => change.untracked)
-          .map((change) => change.path)
-      )
-    );
-  } catch {
-    // A twice-lost index answer is unknown.
+  let whole = index;
+  if (!whole) {
+    try {
+      whole = completeIndex(worktree.path);
+    } catch {
+      // A twice-lost index answer is unknown.
+      return { failure: "listing", path: null };
+    }
   }
-  const foreign = entries
-    ? [...entries.keys()].find(
-        (name) => !(listed.has(name) || originals.has(name))
-      )
-    : null;
-  if (!entries || foreign !== undefined) {
-    return { failure: "incomparable", path: foreign ?? null };
+  if ("unreadable" in whole) {
+    return { failure: "index", path: null };
+  }
+  const entries = entriesOfPaths(whole.entries, paths);
+  if ("foreign" in entries) {
+    return { failure: "incomparable", path: entries.foreign };
   }
   const listings = new Map<string, Uint8Array[]>();
   const identities = new Map<string, string>();
   const objectIds = new Map<string, string | null>();
   const read: PathIdentity[] = [];
   for (const path of paths) {
-    const index = entries.get(path) ?? [];
+    const pathEntries = entries.entries.get(path) ?? [];
     const file = pathIdentity(worktree.path, path, listings);
-    if (!file || index.some((entry) => !comparableEntry(entry))) {
+    if (!file || pathEntries.some((entry) => !comparableEntry(entry))) {
       return { failure: "incomparable", path };
     }
     if (
       originals.has(path) &&
-      (index.length > 0 || file.worktree !== ABSENT.worktree)
+      (pathEntries.length > 0 || file.worktree !== ABSENT.worktree)
     ) {
-      return { failure: "unlisted", path };
+      return { failure: "listing", path };
     }
     identities.set(path, file.legacy);
     objectIds.set(
       path,
-      index.find((entry) => entry.stage === 0)?.objectId ?? null
+      pathEntries.find((entry) => entry.stage === 0)?.objectId ?? null
     );
-    read.push({ index: index.map(entryText), path, worktree: file.worktree });
+    read.push({
+      index: pathEntries.map(entryText),
+      path,
+      worktree: file.worktree,
+    });
   }
   return {
     changeDigest: changeDigestOf(
@@ -596,15 +639,19 @@ export const removeIdentityBaselines = (lease: RunState): void => {
 /**
  * Why a dirty checkout is not proven unchanged from its baseline:
  * `baseline` when it differs from it (its change digest or its identity
- * evidence), `listing` when Git found a change its status left out or a
- * listed path changed after the status was read, `unrecorded` when the run
- * recorded no identity evidence for that baseline, as for a run an older
- * runtime started, and `incomparable` when it holds a path whose identity
- * cannot be compared.
+ * evidence), `listing` when Git found a change its status left out, a
+ * listed path changed after the status was read, or Git's index answer was
+ * lost, `unrecorded` when the run recorded no identity evidence for that
+ * baseline, as for a run an older runtime started, `incomparable` when it
+ * holds a listed path whose identity cannot be compared, and `index` when
+ * its index cannot be read whole or holds an entry marked assume-unchanged
+ * or skip-worktree, which status and diff look away from, that is not
+ * proven to match its file (`hiddenIndexChange`).
  */
 export type UnchangedProofFailure =
   | "baseline"
   | "incomparable"
+  | "index"
   | "listing"
   | "unrecorded";
 
@@ -631,12 +678,17 @@ const unchangedProof = (
   ) {
     return NOT_FROM_BASELINE;
   }
-  const read = readWorktreeIdentity(worktree);
+  // One whole read of the index gives every listed path's entries and
+  // every entry the clean proof outside them must audit.
+  let index: CompleteIndex;
+  try {
+    index = completeIndex(worktree.path);
+  } catch {
+    return { proven: false, reason: "listing" };
+  }
+  const read = readWorktreeIdentity(worktree, index);
   if ("failure" in read) {
-    return {
-      proven: false,
-      reason: read.failure === "incomparable" ? "incomparable" : "listing",
-    };
+    return { proven: false, reason: read.failure };
   }
   let whole = false;
   try {
@@ -644,13 +696,17 @@ const unchangedProof = (
       read.changeDigest === worktree.changeDigest &&
       checkoutIsCleanOutside(
         worktree.path,
-        read.paths.map((item) => item.path)
+        read.paths.map((item) => item.path),
+        index
       );
   } catch {
     whole = false;
   }
   if (!whole) {
-    return { proven: false, reason: "listing" };
+    return {
+      proven: false,
+      reason: indexHidesChange(worktree.path, index) ? "index" : "listing",
+    };
   }
   const baseline = readIdentityBaselines(lease)?.worktrees.find(
     (item) =>
@@ -665,18 +721,37 @@ const unchangedProof = (
     : NOT_FROM_BASELINE;
 };
 
+/**
+ * Whether the checkout `cwd`'s index, read whole, may hide a change from
+ * status and diff (`hiddenIndexChange`), to say why a proof failed. A
+ * failed question reads as false: the proof then says only that it cannot
+ * tell.
+ */
+export const indexHidesChange = (
+  cwd: string,
+  index?: CompleteIndex
+): boolean => {
+  try {
+    return hiddenIndexChange(cwd, index) !== null;
+  } catch {
+    return false;
+  }
+};
+
 const proofs = new WeakMap<WorktreeInventory, Map<string, UnchangedProof>>();
 
 /**
  * Whether a captured dirty checkout is proven unchanged from the baseline
  * whose change digest is `baselineDigest`: its change digest still is that
- * digest; its listed paths' identities, read again, give that digest again;
- * Git's exit codes find nothing staged, unstaged or untracked outside them
- * (`checkoutIsCleanOutside`), so no status listing cut at an entry's end
- * decides it; and the run recorded identity evidence when it set that
- * baseline, bound to that digest, which those identities equal exactly.
- * Anything else is not proven, with the reason. Finalization never records
- * evidence, so a proof asks each checkout once per capture and baseline.
+ * digest; its listed paths' identities, read again with every index entry
+ * from one whole read of its index, give that digest again; Git's exit
+ * codes find nothing staged, unstaged or untracked outside them, and that
+ * index hides no change (`checkoutIsCleanOutside`), so no status listing cut
+ * at an entry's end decides it; and the run recorded identity evidence when
+ * it set that baseline, bound to that digest, which those identities equal
+ * exactly. Anything else is not proven, with the reason. Finalization never
+ * records evidence, so a proof asks each checkout once per capture and
+ * baseline.
  */
 export const provenUnchangedFrom = (
   lease: RunState,

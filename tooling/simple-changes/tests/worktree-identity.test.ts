@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import {
@@ -26,6 +27,7 @@ import {
   readWorktreeIdentity,
   recordIdentityBaselines,
 } from "../../../skills/simple-changes/scripts/lib/worktree-identity.ts";
+import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
 import {
   createTestRepository,
   git,
@@ -38,7 +40,12 @@ setDefaultTimeout(
 );
 
 let fixtures: TestRepository[] = [];
+let cleanups: (() => void)[] = [];
 afterEach(() => {
+  for (const cleanup of cleanups.reverse()) {
+    cleanup();
+  }
+  cleanups = [];
   for (const fixture of fixtures) {
     fixture.cleanup();
   }
@@ -542,5 +549,157 @@ describe("the run's identity evidence file", () => {
     expect(provenUnchangedFrom(run, approved(), current.changeDigest)).toEqual(
       NOT_FROM_BASELINE
     );
+  });
+});
+
+describe("an edit Git is told to look away from, outside the listed paths", () => {
+  // personal.txt is the listed change; README.md is tracked and clean until
+  // it is marked and then edited, which status, diff and their exit codes
+  // never see.
+  for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+    test(`a ${flag} edit outside the listed paths is never proven unchanged`, () => {
+      const { root } = repository();
+      writeFixture(root, "personal.txt", "kept\n");
+
+      expect(proveAfter(root, () => undefined).proof).toEqual({
+        proven: true,
+      });
+      const { digestKept, proof } = proveAfter(root, () => {
+        git(root, ["update-index", flag, "README.md"]);
+        writeFixture(root, "README.md", "hidden edit\n");
+      });
+      expect(primaryOf(root).changes.map((change) => change.path)).toEqual([
+        "personal.txt",
+      ]);
+      expect({ digestKept, proof }).toEqual({
+        digestKept: true,
+        proof: { proven: false, reason: "index" },
+      });
+      expect(readFileSync(join(root, "README.md"), "utf8")).toBe(
+        "hidden edit\n"
+      );
+    });
+  }
+});
+
+const libraryPath = (name: string): string =>
+  fileURLToPath(
+    new URL(
+      `../../../skills/simple-changes/scripts/lib/${name}`,
+      import.meta.url
+    )
+  );
+
+describe("a conflicted path's stages with every index listing cut at a stage boundary", () => {
+  // 0-conflict.txt is unmerged at stages 1, 2 and 3 and sorts before
+  // README.md, so a listing cut after its first or second stage still ends
+  // with a NUL and parses, whether it names that path or the whole index.
+  // Each child records the primary's evidence as loop start does, or proves
+  // it unchanged, with every `ls-files --stage -v -z` answer cut by `cut`.
+  const CUTS: FakeGitLoss[] = ["nul:1", "nul:2"];
+  const blob = (root: string, content: string) =>
+    gitWithInput(root, ["hash-object", "-w", "--stdin"], content);
+  const conflicted = () => {
+    const { root } = repository();
+    writeFixture(root, "0-conflict.txt", "working\n");
+    gitWithInput(
+      root,
+      ["update-index", "--index-info"],
+      ["base", "ours", "theirs"]
+        .map(
+          (side, at) =>
+            `100644 ${blob(root, `${side}\n`)} ${at + 1}\t0-conflict.txt\n`
+        )
+        .join("")
+    );
+    return root;
+  };
+  // Stage 3 changes; the file's bytes and the change digest do not.
+  const changeStageThree = (root: string) => {
+    const before = primaryOf(root).changeDigest;
+    gitWithInput(
+      root,
+      ["update-index", "--index-info"],
+      `100644 ${blob(root, "replaced theirs\n")} 3\t0-conflict.txt\n`
+    );
+    expect(primaryOf(root).changeDigest).toBe(before);
+    expect(readFileSync(join(root, "0-conflict.txt"), "utf8")).toBe(
+      "working\n"
+    );
+  };
+  const inChild = (root: string, body: string, cut: FakeGitLoss | null) =>
+    runWithFakeGit(
+      {
+        body: `import { captureInventory } from ${JSON.stringify(libraryPath("inventory.ts"))};
+import { provenUnchangedFrom, readIdentityBaselines, recordIdentityBaselines } from ${JSON.stringify(libraryPath("worktree-identity.ts"))};
+const inventory = captureInventory(${JSON.stringify(root)});
+const worktree = inventory.worktrees.find((item) => item.isPrimary);
+const run = { commonGitDirectory: inventory.repository.commonGitDirectory, runId: ${JSON.stringify(RUN_ID)} };
+${body}
+`,
+        flag: "--stage -v -z",
+        lost: cut ? 40 : 0,
+        mode: cut ?? "empty",
+      },
+      (cleanup) => cleanups.push(cleanup)
+    ).reply;
+  // Records the primary's evidence as loop start does.
+  const record = (root: string, cut: FakeGitLoss | null) =>
+    inChild(
+      root,
+      `recordIdentityBaselines(run, [{ changeDigest: worktree.changeDigest, worktree }]);
+console.log(JSON.stringify({ digest: worktree.changeDigest, evidence: readIdentityBaselines(run) }));`,
+      cut
+    ) as {
+      digest: string;
+      evidence: { worktrees: { paths: { index: string[] }[] }[] } | null;
+    };
+  const prove = (root: string, cut: FakeGitLoss | null, digest: string) =>
+    inChild(
+      root,
+      `console.log(JSON.stringify(provenUnchangedFrom(run, worktree, ${JSON.stringify(digest)})));`,
+      cut
+    );
+
+  test("with every listing whole, an unchanged conflict is proven and a changed stage 3 is not (control)", () => {
+    const root = conflicted();
+    const { digest, evidence } = record(root, null);
+    expect(evidence?.worktrees[0]?.paths[0]?.index).toHaveLength(3);
+    expect(prove(root, null, digest)).toEqual({ proven: true });
+    changeStageThree(root);
+    expect(prove(root, null, digest)).toEqual(NOT_FROM_BASELINE);
+  });
+
+  test("a capture whose listings are cut after a stage records no partial stage set", () => {
+    for (const cut of CUTS) {
+      const root = conflicted();
+      expect({ cut, evidence: record(root, cut).evidence }).toEqual({
+        cut,
+        evidence: null,
+      });
+    }
+  });
+
+  test("with the capture and the proof both cut, a changed stage 3 is never proven unchanged", () => {
+    for (const cut of CUTS) {
+      const root = conflicted();
+      const { digest } = record(root, cut);
+      changeStageThree(root);
+      expect({ cut, proof: prove(root, cut, digest) }).toEqual({
+        cut,
+        proof: expect.objectContaining({ proven: false }),
+      });
+    }
+  });
+
+  test("a whole capture proven with cut listings says the listing may be cut, never unchanged", () => {
+    for (const cut of CUTS) {
+      const root = conflicted();
+      const { digest } = record(root, null);
+      expect({ cut, proof: prove(root, cut, digest) }).toEqual({
+        cut,
+        proof: { proven: false, reason: "listing" },
+      });
+    }
   });
 });

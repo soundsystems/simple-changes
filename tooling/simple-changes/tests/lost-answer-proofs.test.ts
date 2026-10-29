@@ -449,6 +449,48 @@ console.log(JSON.stringify({ clean: checkoutIsClean(${JSON.stringify(root)}) }))
   });
 });
 
+describe("a checkout's cleanliness with its index listing cut short", () => {
+  // z.txt is marked assume-unchanged and then edited, which status, diff and
+  // their exit codes never see. A listing of the index cut after README.md
+  // still ends with a NUL and parses, and without z.txt's entry nothing
+  // would say the edit is there, so only the index file's own count and
+  // entries can refuse it.
+  const clean = (lost: number, mode: FakeGitLoss) => {
+    const { root } = repository();
+    writeFixture(root, "z.txt", "z\n");
+    git(root, ["add", "z.txt"]);
+    git(root, ["commit", "--quiet", "-m", "Track z"]);
+    git(root, ["update-index", "--assume-unchanged", "z.txt"]);
+    writeFixture(root, "z.txt", "hidden edit\n");
+    return runInChild(
+      `import { checkoutIsClean } from ${JSON.stringify(libraryPath("git-complete.ts"))};
+try {
+  console.log(JSON.stringify({ clean: checkoutIsClean(${JSON.stringify(root)}) }));
+} catch (error) {
+  console.log(JSON.stringify({ refused: error.constructor.name }));
+}
+`,
+      "--stage -v -z",
+      lost,
+      "",
+      mode
+    ).reply;
+  };
+
+  test("with every answer kept, the hidden edit keeps the checkout unclean (control)", () => {
+    expect(clean(0, "empty")).toEqual({ clean: false });
+  });
+
+  test("a listing cut at an entry's end or inside one every time is refused, never clean", () => {
+    for (const mode of ["nul:1", "bytes:20", "empty"] as const) {
+      expect([mode, clean(40, mode)]).toEqual([
+        mode,
+        { refused: "LostGitAnswerError" },
+      ]);
+    }
+  });
+});
+
 describe("a dirty checkout's listed changes with its status cut at an entry's end", () => {
   // A status cut at an entry's end still ends with a NUL and reads as whole,
   // so a checkout holds exactly its listed changes only when Git confirms it

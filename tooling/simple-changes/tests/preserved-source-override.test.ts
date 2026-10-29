@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "bun";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   captureInventory,
@@ -41,6 +43,7 @@ import {
   readWorktreeCoordination,
   withWorktreeCoordinationLock,
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
 import {
   createTestRepository,
   git,
@@ -319,7 +322,12 @@ test("rejects missing, stale, premature, or mismatched manual approval", () => {
 describe("loop record-outcome with a preserved-source override", () => {
   setDefaultTimeout(60_000);
   const repositories: TestRepository[] = [];
+  const cleanups: (() => void)[] = [];
   afterEach(() => {
+    for (const cleanup of cleanups.reverse()) {
+      cleanup();
+    }
+    cleanups.length = 0;
     for (const fixture of repositories) {
       fixture.cleanup();
     }
@@ -327,7 +335,15 @@ describe("loop record-outcome with a preserved-source override", () => {
   });
 
   // `staged` stages the source's change, with Git ignoring files' own modes.
-  const equivalentFixture = (staged = false) => {
+  // `options.source` adds to the source before the run starts, and
+  // `options.start` starts it.
+  const equivalentFixture = (
+    staged = false,
+    options: {
+      source?: (author: string) => void;
+      start?: (root: string) => LoopLease;
+    } = {}
+  ) => {
     const fixture = createTestRepository();
     repositories.push(fixture);
     const author = join(fixture.base, "author");
@@ -337,8 +353,11 @@ describe("loop record-outcome with a preserved-source override", () => {
       git(fixture.root, ["config", "core.fileMode", "false"]);
       git(author, ["add", "feature.ts"]);
     }
+    options.source?.(author);
     claimWorktree(author, "author", author, "codex");
-    const lease = startLoop(fixture.root, "controller", "ship");
+    const lease = (
+      options.start ?? ((root: string) => startLoop(root, "controller", "ship"))
+    )(fixture.root);
     const opening = captureInventory(fixture.root);
     const preview = buildPreviewPlan(
       opening,
@@ -374,7 +393,8 @@ describe("loop record-outcome with a preserved-source override", () => {
     const registered = stored?.worktrees.find((item) => item.path === author);
     const sourceEntry =
       stored?.shipmentScope?.openingChanges.find(
-        (change) => change.worktreePath === author
+        (change) =>
+          change.worktreePath === author && change.path === "feature.ts"
       )?.sourceEntry ?? null;
     const source = captureInventory(fixture.root).worktrees.find(
       (item) => item.path === author
@@ -536,6 +556,119 @@ describe("loop record-outcome with a preserved-source override", () => {
       "Index mode changed after approval."
     );
     expect(result.receipt.deliveryStatus).toBe("unverified");
+  });
+
+  describe("a source's conflict stages listed cut short", () => {
+    // The source also keeps 0-conflict.txt unmerged at stages 1, 2 and 3,
+    // which the plan preserves as unsafe. It sorts before every other entry
+    // in the source's index, so a listing cut after its second stage still
+    // ends with a NUL and parses, whether it names that path or the whole
+    // index; the primary's index holds at most two entries, so the same cut
+    // leaves its listings whole. Stage 3 then changes, with the file's bytes
+    // and the source's change digest kept.
+    const CUT: FakeGitLoss = "nul:2";
+    const INDEX_LISTING = "--stage -v -z";
+    const library = (name: string) =>
+      fileURLToPath(
+        new URL(
+          `../../../skills/simple-changes/scripts/lib/${name}`,
+          import.meta.url
+        )
+      );
+    const inCutChild = (body: string, lost: number) =>
+      runWithFakeGit(
+        { body, flag: INDEX_LISTING, lost, mode: CUT },
+        (cleanup) => cleanups.push(cleanup)
+      ).reply;
+    const stage = (author: string, side: string, at: number) => {
+      const written = spawnSync(
+        ["git", "-C", author, "hash-object", "-w", "--stdin"],
+        { stdin: Buffer.from(`${side}\n`), stdout: "pipe" }
+      );
+      return `100644 ${written.stdout.toString().trim()} ${at}\t0-conflict.txt\n`;
+    };
+    const indexInfo = (author: string, entries: string) => {
+      const result = spawnSync(
+        ["git", "-C", author, "update-index", "--index-info"],
+        { stdin: Buffer.from(entries) }
+      );
+      expect(result.exitCode).toBe(0);
+    };
+    const conflict = (author: string) => {
+      writeFixture(author, "0-conflict.txt", "working\n");
+      indexInfo(
+        author,
+        ["base", "ours", "theirs"]
+          .map((side, at) => stage(author, side, at + 1))
+          .join("")
+      );
+    };
+    const startCut = (root: string): LoopLease =>
+      inCutChild(
+        `import { startLoop } from ${JSON.stringify(library("loop-lease.ts"))};
+console.log(JSON.stringify(startLoop(${JSON.stringify(root)}, "controller", "ship")));
+`,
+        40
+      ) as LoopLease;
+    const finalized = (
+      fixture: ReturnType<typeof equivalentFixture>,
+      lost: number
+    ) =>
+      inCutChild(
+        `import { finalizeLoop } from ${JSON.stringify(library("loop-lease.ts"))};
+const result = finalizeLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(fixture.lease.runId)}, "controller", "Reviewed equivalent form shipped.");
+console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outcome: result.outcome, shipmentStatus: result.receipt.shipmentStatus }));
+`,
+        lost
+      );
+    const recorded = (cut: boolean) => {
+      const fixture = equivalentFixture(false, {
+        source: conflict,
+        ...(cut ? { start: startCut } : {}),
+      });
+      recordShipmentOutcome(
+        fixture.root,
+        fixture.lease.runId,
+        "controller",
+        fixture.outcome(true),
+        fixture.approval
+      );
+      return fixture;
+    };
+    const changeStageThree = (author: string) => {
+      const digest = () =>
+        captureInventory(author).worktrees.find((item) => item.path === author)
+          ?.changeDigest;
+      const before = digest();
+      indexInfo(author, stage(author, "replaced theirs", 3));
+      expect(digest()).toBe(before);
+    };
+
+    test("with every listing whole, the unchanged source closes verified (control)", () => {
+      expect(finalized(recorded(false), 0)).toEqual({
+        deliveryStatus: "verified",
+        outcome: "completed",
+        shipmentStatus: "closed",
+      });
+    });
+
+    // The approved outcome still ends the run, as for any source not proven
+    // unchanged; only a verified delivery says the source is the result.
+    test("a changed stage 3 never verifies delivery, cut at loop start, at finalize, or both", () => {
+      for (const phase of ["both", "loop start", "finalize"] as const) {
+        const fixture = recorded(phase !== "finalize");
+        changeStageThree(fixture.author);
+
+        const reply = finalized(fixture, phase === "loop start" ? 0 : 40);
+        expect({ phase, reply }).toEqual({
+          phase,
+          reply: expect.objectContaining({ deliveryStatus: "unverified" }),
+        });
+        expect(
+          readFileSync(join(fixture.author, "0-conflict.txt"), "utf8")
+        ).toBe("working\n");
+      }
+    });
   });
 
   test("a source whose baseline a run started without identity evidence never verifies delivery", () => {

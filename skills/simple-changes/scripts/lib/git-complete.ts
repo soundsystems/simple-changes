@@ -505,14 +505,15 @@ const exitCodeFound = (
  * --others --exclude-standard --error-unmatch`, which fails only when no
  * untracked file matches. Status and diff look away from an entry marked
  * assume-unchanged or skip-worktree, so its whole index must also hide no
- * change (`hiddenIndexChange`). Submodules count, as the status shows them.
- * A failed question throws. `cwd` is the checkout's top level.
+ * change (`hiddenIndexChange`), read from `index` when the caller already
+ * read it whole. Submodules count, as the status shows them. A failed
+ * question throws. `cwd` is the checkout's top level.
  */
-export const checkoutIsClean = (cwd: string): boolean =>
+export const checkoutIsClean = (cwd: string, index?: CompleteIndex): boolean =>
   !changedByExitCodes(cwd, ["."]) &&
   runGit(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
     .stdout === "" &&
-  hiddenIndexChange(cwd) === null;
+  hiddenIndexChange(cwd, index) === null;
 
 // Whether anything the pathspecs match is staged, unstaged or untracked, by
 // three exit codes (see `checkoutIsClean`). A failed question throws.

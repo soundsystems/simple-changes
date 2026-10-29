@@ -19,7 +19,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "bun";
-import { readLoopLease } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import {
+  readLoopLease,
+  startLoop,
+} from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import {
   type FinalRemoteInventory,
   reconcileRemoteBranchesFromPages,
@@ -36,7 +39,12 @@ import {
   type ShipRun,
   supplied,
 } from "./gitlab-run-fixture.ts";
-import { git, type TestRepository } from "./helpers.ts";
+import {
+  createTestRepository,
+  git,
+  type TestRepository,
+  writeFixture,
+} from "./helpers.ts";
 
 /**
  * Tests 25 to 27 of the reconcile-in-finalize design: the real 0.33.0 CLI,
@@ -455,5 +463,120 @@ describe("27. schema compatibility", () => {
       expect(() => validateSchema("loop-lease", lease)).not.toThrow();
     }
     expect(readdirSync(archive)).toEqual(["skills"]);
+  });
+});
+
+/**
+ * An Integrate run whose origin/main holds an author's commit the local
+ * main lacks, while the primary keeps unrelated work on a branch of its
+ * own, so no checkout holds main and the run stays open for the primary.
+ */
+const behindRun = () => {
+  const fixture = createTestRepository();
+  repositories.push(fixture);
+  const { base, root } = fixture;
+  git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+  const opening = git(root, ["rev-parse", "HEAD"]);
+  const author = join(base, "author");
+  git(root, ["worktree", "add", "-q", "-b", "author", author]);
+  writeFixture(author, "delivered.txt", "Delivered\n");
+  git(author, ["add", "."]);
+  git(author, ["commit", "-q", "-m", "Delivered change"]);
+  const target = git(author, ["rev-parse", "HEAD"]);
+  git(root, ["update-ref", "refs/remotes/origin/main", target]);
+  git(root, [
+    "symbolic-ref",
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+  ]);
+  git(root, ["switch", "-q", "-c", "side"]);
+  writeFixture(root, "personal.txt", "Unrelated work\n");
+  const { runId } = startLoop(author, "controller", "integrate");
+  return { author, opening, root, runId, target };
+};
+
+const BEHIND_LINE = "Update local target branch main";
+
+describe("28. the local target sync under mixed runtimes", () => {
+  test("this runtime moves main and relinquishes; the 0.33.0 schema and CLI accept what it left", async () => {
+    const run = behindRun();
+    const finalized = cliFinalize(
+      { root: run.author, runId: run.runId },
+      null,
+      ["--no-remote-fetch"]
+    );
+    expect(finalized.exitCode).toBe(5);
+    const first = finalizationRecord(run.root, run.runId).value;
+    expect(first.receipt.cleanup.localTarget).toEqual({
+      branch: "main",
+      from: run.opening,
+      method: "update-ref",
+      result: "fast-forwarded",
+      to: run.target,
+    });
+    expect(git(run.root, ["rev-parse", "main"])).toBe(run.target);
+
+    const { validateSchema } = (await import(
+      join(archive, "skills/simple-changes/scripts/lib/schema.ts")
+    )) as { validateSchema: (name: string, value: unknown) => unknown };
+    expect(() =>
+      validateSchema("loop-lease", readLoopLease(run.author))
+    ).not.toThrow();
+    expect(() => validateSchema("loop-lease", first.lease)).not.toThrow();
+
+    const resumed = old(run.author, [
+      "loop",
+      "start",
+      "--mode",
+      "resume",
+      "--agent-id",
+      "controller",
+    ]);
+    expect(resumed.stderr).toBe("");
+    expect(resumed.exitCode).toBe(0);
+    const again = old(
+      run.author,
+      runArgs(run, "finalize", ["--reason", "Mixed runtimes.", "--json"])
+    );
+    expect(again.exitCode).toBe(5);
+    const second = finalizationRecord(run.root, run.runId).value.receipt;
+    expect(second.controllerStatus).toBe("relinquished");
+    expect(second.blockers.join("\n")).not.toContain(BEHIND_LINE);
+    expect(second.cleanup).not.toHaveProperty("localTarget");
+    expect(git(run.root, ["rev-parse", "main"])).toBe(run.target);
+  });
+
+  test("the 0.33.0 CLI leaves main behind; this runtime resumes the run and moves it", () => {
+    const run = behindRun();
+    const before = old(
+      run.author,
+      runArgs(run, "finalize", ["--reason", "Mixed runtimes.", "--json"])
+    );
+    expect(before.exitCode).toBe(5);
+    const first = finalizationRecord(run.root, run.runId).value.receipt;
+    expect(first.blockers).toContain(
+      `${BEHIND_LINE} from ${run.opening} to ${run.target} before ending the loop.`
+    );
+    expect(git(run.root, ["rev-parse", "main"])).toBe(run.opening);
+
+    const resumed = runCli(run.author, [
+      "loop",
+      "start",
+      "--mode",
+      "resume",
+      "--agent-id",
+      "controller",
+    ]);
+    expect(resumed.exitCode).toBe(0);
+    const finalized = cliFinalize(
+      { root: run.author, runId: run.runId },
+      null,
+      ["--no-remote-fetch"]
+    );
+    expect(finalized.exitCode).toBe(5);
+    const second = finalizationRecord(run.root, run.runId).value.receipt;
+    expect(second.cleanup.localTarget?.result).toBe("fast-forwarded");
+    expect(second.blockers.join("\n")).not.toContain(BEHIND_LINE);
+    expect(git(run.root, ["rev-parse", "main"])).toBe(run.target);
   });
 });

@@ -17,6 +17,7 @@ import {
   captureInventory,
   compareSnapshots,
 } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
+import type { FinalizationLocalTarget } from "../../../skills/simple-changes/scripts/lib/local-target-sync.ts";
 import {
   finalizeLoop,
   grantLoopOverride,
@@ -451,6 +452,270 @@ describe("the next step", () => {
     expect(elsewhere?.command).toBe(
       `git -C ${PRIMARY} fetch . ${REVISION}:refs/heads/main`
     );
+  });
+
+  test("says why finalize left a behind or missing target, and never runs Git in another checkout", () => {
+    const left = (
+      kind: "checked-out" | "primary-unproven" | "symbolic",
+      reason: string,
+      from: string | null = "b"
+    ) =>
+      context({
+        localTarget: {
+          branch: "main",
+          from,
+          left: { kind, reason },
+          result: "left",
+          to: REVISION,
+        },
+      });
+    const dirty = finalizationNextStep(
+      lease,
+      [BLOCKERS["target-behind"]],
+      left("primary-unproven", "it is checked out in the primary checkout")
+    );
+    expect(dirty?.summary).toContain(
+      "Finalize left it: it is checked out in the primary checkout."
+    );
+    expect(dirty?.command).toBe(
+      `git -C ${PRIMARY} merge --ff-only ${REVISION}`
+    );
+    const other = finalizationNextStep(
+      lease,
+      [BLOCKERS["target-behind"]],
+      left("checked-out", "it is checked out in /work/other")
+    );
+    expect(other?.summary).toContain(
+      "Finalize left it: it is checked out in /work/other. Ask that checkout's owner"
+    );
+    expect(other?.command).toBe(
+      `simple-changes inventory --json --repo ${PRIMARY}`
+    );
+    const unborn = finalizationNextStep(
+      lease,
+      [BLOCKERS["target-missing"]],
+      left("checked-out", "it is checked out in /work/orphan", null)
+    );
+    expect(unborn?.summary).toContain(
+      "does not exist. Finalize left it: it is checked out in /work/orphan."
+    );
+    expect(unborn?.command).toBe(
+      `simple-changes inventory --json --repo ${PRIMARY}`
+    );
+    // A Git command run through a symbolic ref would move the ref it names.
+    for (const [blocker, from] of [
+      ["target-behind", "b"],
+      ["target-missing", null],
+    ] as const) {
+      const symbolic = finalizationNextStep(
+        lease,
+        [BLOCKERS[blocker]],
+        left(
+          "symbolic",
+          "refs/heads/main is a symbolic ref to refs/heads/side",
+          from
+        )
+      );
+      expect(symbolic?.summary).toContain(
+        "Finalize left it: refs/heads/main is a symbolic ref to refs/heads/side. Git commands follow a symbolic ref"
+      );
+      expect(symbolic?.command).toBe(
+        `simple-changes inventory --json --repo ${PRIMARY}`
+      );
+    }
+    // A record for another target says nothing about this one.
+    const stale = finalizationNextStep(lease, [BLOCKERS["target-behind"]], {
+      ...left("checked-out", "it is checked out in /work/other"),
+      targetRevision: "f".repeat(40),
+    });
+    expect(stale?.summary).not.toContain("Finalize left it");
+  });
+
+  test("a target finalize could not settle, from a lost or failed Git answer: retry by resuming and finalizing again", () => {
+    for (const [blocker, from] of [
+      ["target-behind", "b"],
+      ["target-missing", null],
+    ] as const) {
+      const step = finalizationNextStep(
+        lease,
+        [BLOCKERS[blocker]],
+        context({
+          localTarget: {
+            branch: "main",
+            from,
+            left: {
+              kind: "unknown",
+              reason:
+                "a Git answer or record it rests on was lost, failed, or could not be read whole (retry the command)",
+            },
+            result: "left",
+            to: REVISION,
+          },
+        })
+      );
+      expect(step?.summary).toContain(
+        "Finalize left it: a Git answer or record it rests on was lost, failed, or could not be read whole (retry the command). Resume the run and finalize again to retry; if it is left again, settle what the reason names first."
+      );
+      expect(step?.command).toBe(
+        `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`
+      );
+    }
+  });
+
+  describe("the step for a local target branch finalize left, shared by the switch, the fast-forward, and the creation", () => {
+    const INVENTORY = `simple-changes inventory --json --repo ${PRIMARY}`;
+    const RESUME = `simple-changes loop start --mode resume --agent-id controller --repo ${PRIMARY}`;
+    const REPLAN = `simple-changes loop replan-status --json --repo ${PRIMARY}`;
+    const RESERVED =
+      "it is reserved by a rebase --update-refs that will move refs/heads/main (rebase-merge/update-refs) in /work/other, which is not the run's primary checkout, and finalize never changes another checkout";
+
+    // Each blocker, the context finalize writes it in, how its step leads,
+    // and the command it names without a refusal.
+    const SITUATIONS = [
+      {
+        blocker: "primary-off-target",
+        command: `git -C ${PRIMARY} switch main`,
+        from: "b",
+        lead: "The primary checkout is not on main. Finalize left main:",
+        primaryBranch: "side",
+      },
+      {
+        blocker: "target-behind",
+        command: `git -C ${PRIMARY} merge --ff-only ${REVISION}`,
+        from: "b",
+        lead: "The local target branch main is behind the target. Finalize left it:",
+        primaryBranch: "main",
+      },
+      {
+        blocker: "target-missing",
+        command: `git -C ${PRIMARY} branch main ${REVISION}`,
+        from: null,
+        lead: "The local target branch main does not exist. Finalize left it:",
+        primaryBranch: "side",
+      },
+    ] as const;
+
+    // Each refusal no Git command here may override, and what its step
+    // says next and names instead.
+    const REFUSALS = [
+      {
+        command: INVENTORY,
+        kind: "checked-out",
+        next: "Ask that checkout's owner to finish or abort the rebase or bisect that reserves it, or to switch off it, then finalize again. The inventory shows who holds it.",
+        reason: RESERVED,
+      },
+      {
+        command: INVENTORY,
+        kind: "symbolic",
+        next: "Git commands follow a symbolic ref to the ref it names",
+        reason: "refs/heads/main is a symbolic ref to refs/heads/side",
+      },
+      {
+        command: REPLAN,
+        kind: "held",
+        next: "The held-unit rules keep it where it is, so only the user can decide it moves",
+        reason:
+          "main is a held unit's source branch, which keeps its commit as held",
+      },
+      {
+        command: RESUME,
+        kind: "unknown",
+        next: "Resume the run and finalize again to retry",
+        reason:
+          "a Git answer or record it rests on was lost, failed, or could not be read whole (retry the command)",
+      },
+    ] as const;
+
+    const stepWith = (
+      situation: (typeof SITUATIONS)[number],
+      localTarget?: Partial<FinalizationLocalTarget>
+    ) =>
+      finalizationNextStep(
+        lease,
+        [BLOCKERS[situation.blocker]],
+        context({
+          primaryBranch: situation.primaryBranch,
+          ...(localTarget
+            ? {
+                localTarget: {
+                  branch: "main",
+                  from: situation.from,
+                  result: "left",
+                  to: REVISION,
+                  ...localTarget,
+                } as FinalizationLocalTarget,
+              }
+            : {}),
+        })
+      );
+
+    for (const situation of SITUATIONS) {
+      for (const refusal of REFUSALS) {
+        test(`${situation.blocker}, left as ${refusal.kind}: the refusal's step, never a Git command`, () => {
+          const step = stepWith(situation, {
+            left: { kind: refusal.kind, reason: refusal.reason },
+          });
+          expect(step?.kind).toBe(situation.blocker);
+          expect(step?.summary).toContain(
+            `${situation.lead} ${refusal.reason}. ${refusal.next}`
+          );
+          expect(step?.command).toBe(refusal.command);
+          expect(step?.command?.startsWith("git ")).toBe(false);
+        });
+      }
+
+      test(`${situation.blocker}: a record of another target revision, another branch, or a move says nothing, and the step is as before`, () => {
+        for (const stale of [
+          {
+            left: { kind: "checked-out", reason: RESERVED },
+            to: "f".repeat(40),
+          },
+          { branch: "trunk", left: { kind: "held", reason: "held" } },
+          {
+            left: { kind: "unknown", reason: "lost" },
+            method: "update-ref",
+            result: "fast-forwarded",
+          },
+        ] as const) {
+          const step = stepWith(
+            situation,
+            stale as Partial<FinalizationLocalTarget>
+          );
+          expect(step?.summary).not.toContain("Finalize left");
+          expect(step?.command).toBe(situation.command);
+        }
+      });
+
+      test(`${situation.blocker}: a 0.33.0 receipt without the record keeps its step`, () => {
+        const step = stepWith(situation);
+        expect(step?.summary).not.toContain("Finalize left");
+        expect(step?.command).toBe(situation.command);
+      });
+    }
+
+    test("a reason no command overrides, such as a branch ahead of the target, keeps the switch", () => {
+      const [offTarget] = SITUATIONS;
+      const step = stepWith(offTarget, {
+        left: {
+          kind: "not-behind",
+          reason: "its commit b is not an ancestor of the target",
+        },
+      });
+      expect(step?.command).toBe(offTarget.command);
+    });
+  });
+
+  test("a line finalize appended its reason to keeps its kind", () => {
+    expect(
+      finalizationBlockerKind(
+        `${BLOCKERS["target-behind"]} Finalize did not fast-forward it: it is checked out in /work/other.`
+      )
+    ).toBe("target-behind");
+    expect(
+      finalizationBlockerKind(
+        `${BLOCKERS["target-missing"]} Finalize did not create it: it is checked out in /work/orphan.`
+      )
+    ).toBe("target-missing");
   });
 
   test("a GitLab run without a current reconciliation resumes, since finalize records it itself", () => {

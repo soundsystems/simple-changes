@@ -950,6 +950,131 @@ the lease when another blocker keeps the run open, so the next finalization
 does not record it again. If the target moves afterward, draft and record
 the outcome again.
 
+### The local target branch
+
+Finalization moves the local target branch, such as `main`, to the target
+it resolved for the run, such as `origin/main`, only when that is proven
+safe, and otherwise leaves it with today's blocker. It never fetches, so
+the destination is the remote-tracking revision the run's receipts were
+checked against, and moving the local branch never changes that target. A
+branch behind the target moves only when all of these hold:
+
+- its commit is a strict ancestor of the target on real history:
+  `merge-base --is-ancestor` exit codes with replacement refs and grafts
+  ignored, every revision read whole, so equal, ahead, diverged, or a Git
+  answer lost or failed leaves it;
+- no held unit's source branch is the target branch, and the run did not
+  hold every unit while the target moved, since such a run closes only at
+  its pinned target; one check states both for every path that would move
+  or create the branch, the clean primary's switch included;
+- `refs/heads/<branch>` is a real ref, not a symbolic ref, which any update,
+  switch, or merge would follow to the ref it names, such as another
+  agent's branch: Git's `symbolic-ref -q` exit code must say so and, where
+  the repository keeps its refs as files (`rev-parse --show-ref-format`,
+  read whole; a Git older than 2.45 knows no other backend), so must the
+  loose ref file. Reftable keeps no loose ref files, and a regular file
+  where `refs/heads` would be, so there Git's answer is the whole answer;
+- no checkout holds it, by every source Git's own `branch.c` counts as a
+  branch in use: each checkout's HEAD, asked of Git in its Git directory,
+  never read from the HEAD file, which reftable leaves as a placeholder;
+  and, from Git's worktree records on disk, which stay files under either
+  backend, the branch a rebase (`rebase-merge/head-name`,
+  `rebase-apply/head-name`) or a bisect (`BISECT_START`) started from, and
+  every ref a `rebase --update-refs` reserves (`rebase-merge/update-refs`).
+  A bare repository's HEAD names no checkout and does not count, as in
+  Git, when Git's `rev-parse --is-bare-repository`, asked of the common
+  Git directory and read whole, says the repository is bare; a lost or
+  failed answer proves neither, so the scan leaves the branch as `unknown`
+  with that failure, never as checked out in the bare directory. Each
+  record must be whole and in the format Git writes it in: a head-name is
+  one line, `refs/heads/<branch>` or `detached HEAD`; `BISECT_START` is one
+  line, a branch's short name or a detached HEAD's object ID; each ends
+  with its line break and is UTF-8; and `update-refs` is whole records of a
+  full ref name and two object IDs of one kind. Every name must pass Git's
+  own ref-name rules (those of `git check-ref-format`). A record that
+  cannot be read, is empty, is cut short before its line break, holds
+  extra lines, or names what those rules refuse leaves the branch as
+  `unknown` with the record and what is wrong with it, where Git would
+  ignore it. Every record of every checkout is read and checked before any
+  is compared, whatever its HEAD names, so a match never hides a malformed
+  record. A holder's reason says what holds the branch: `checked out in
+  <checkout>` by its HEAD, or `reserved by <the rebase or bisect and its
+  record> in <checkout>`. This scan runs
+  immediately before every move, whichever path makes it: the clean
+  primary's `git switch` to the branch or `git switch -c` to a new one,
+  which in Git count no update-refs reservation and, for a new branch, no
+  checkout at all, its fast-forward, and the compare-and-swap. A clean
+  primary is never switched to a branch that is a symbolic ref, that
+  another checkout holds or its own rebase or bisect reserves, or, unless
+  the branch is already at the target, that the held-unit rules keep where
+  it is. A note says so, or an error when a check could not be settled,
+  and the primary stays where it was. The branch then moves by
+  compare-and-swap that never follows a symbolic ref (`git update-ref
+  --no-deref refs/heads/<branch> <target> <old>`), so a branch changed
+  after the checks keeps its commit; or the only checkout holding it is the
+  run's primary, which the primary synchronization above fast-forwards with
+  its files (`git merge --ff-only`) only when it is
+  [proven clean](#complete-and-finalize), whole-index proof included, not a
+  held unit's source, not changed from its baseline, and its HEAD names the
+  branch itself rather than through a symbolic ref, then reads its HEAD and
+  the branch back at the target; a branch its switch creates is read back
+  the same way. A primary whose HEAD is detached (`symbolic-ref -q HEAD`
+  exit 1), or on another branch, while its own rebase or bisect reserves
+  the branch is left as `checked-out`, naming that reservation, never as
+  symbolic.
+
+A branch any other checkout holds, such as another agent's, is never
+touched, and neither is a primary with preserved changes. Finalize's
+deletion of target-contained branches passes the same scan first: a branch
+a checkout holds by a rebase, a bisect, or a `rebase --update-refs`, which
+Git's own `branch -d` refuses, is kept with a note and is not asked to be
+deleted, and a scan that cannot be read whole and valid, or whose bareness
+answer was lost or failed, deletes none, with a note giving why. A
+missing local target branch is created at the target the same way: by the
+clean primary's switch, or by compare-and-swap creation, which refuses if
+the ref appeared, when no checkout holds the name (a checkout on the
+unborn branch does) and the name is not a symbolic ref. The receipt's
+`cleanup.localTarget` says what finalization did: the `branch`, `from`
+(the commit it was read at, through a symbolic ref too; null when it was
+missing or unreadable), `to`, and `result`, `fast-forwarded` or `created`
+with the `method` (`update-ref`, `merge-ff-only`, or `switch-create`), or
+`left` with its `kind` and `reason`. Each kind comes only from its own
+evidence; a Git answer lost or failed on the way, or a record not read
+whole, is `unknown` with that failure as the reason. The branch is missing
+only when `rev-parse --verify --quiet` exits 1; any other failure, such as
+exit 128, or a read back after the compare-and-swap that fails, is
+`unknown`, never `changed`. Whenever finalize refuses the clean primary's
+switch to the target branch, by the holder scan or by the held-unit,
+symbolic, or `unknown` rules, `cleanup.localTarget` records that refusal
+as `left`, even when the branch is already at the target, with `from`
+equal to `to`, and the local target synchronization keeps that record.
+A primary left off the target branch without that switch, because it is
+not clean, changed from its baseline, or is a held unit's source, or
+because the switch failed, passes the same checks, read-only: the
+symbolic rule, the held-unit rules, and the holder scan. When one would
+refuse, `cleanup.localTarget` records that refusal the same way, with
+`from` as read, and nothing moves or is created; when none would, nothing
+is recorded for it and the step stays as before. The field is present for
+a move, or for a recorded refusal, including for a switch finalize did
+not attempt because the primary is not clean. It is absent when nothing
+was refused and nothing moved, or when automatic cleanup did not run. When the branch was left behind or
+missing, its blocker line ends with why, and the next step says it. The
+steps for the primary off the target branch, the branch behind, and the
+branch missing share how they treat a refusal, and use one only when
+`cleanup.localTarget` records `left` for this branch and target revision:
+a receipt for another branch or target, or a 0.33.0 receipt without the
+field, keeps the step as before. A branch a checkout holds or reserves
+(`checked-out`) names the reason and the inventory, and asks that
+checkout's owner to finish or abort the rebase or bisect that reserves it,
+or to switch off it; a symbolic ref names the inventory and asks that the
+branch, and the primary's HEAD, name the branch itself; a branch the
+held-unit rules keep (`held`) names replan status, since only the user can
+decide it moves; and `unknown` resumes the run to finalize again. None of
+these names a Git command that would switch to, move, or create the
+branch, even where Git itself would allow it. The field is new in 0.34.0
+and lives only in the finalization receipt, which no schema closes, so the
+lease an older runtime reads is unchanged.
+
 ### The next step
 
 When something still blocks, the finalization receipt's `nextStep` names the

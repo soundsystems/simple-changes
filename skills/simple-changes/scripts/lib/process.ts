@@ -767,6 +767,17 @@ const lostGitAnswer = (
 };
 
 /**
+ * Git sees real objects and history only: no replacement refs and no legacy
+ * graft file, either of which can show a commit with another tree or other
+ * parents than the ones it has. The environment the merge gate reads with
+ * (`REAL_HISTORY_ENVIRONMENT` in tooling/merge-gate/merge-gate.ts).
+ */
+export const REAL_HISTORY_ENVIRONMENT = {
+  GIT_GRAFT_FILE: "/dev/null/no-grafts",
+  GIT_NO_REPLACE_OBJECTS: "1",
+} as const;
+
+/**
  * Runs Git in `cwd`. A read-only question that Git always answers, but which
  * comes back with exit 0 and no output, is asked once more; a second empty
  * answer refuses with a retryable error instead of returning it, so no caller
@@ -812,11 +823,12 @@ export const runGit = (
  */
 export const runGitBytes = (
   cwd: string,
-  args: readonly string[]
+  args: readonly string[],
+  environment: Record<string, string> = {}
 ): { exitCode: number; stderr: string; stdout: Buffer } => {
   const result = spawnSync([gitExecutable(), "-C", cwd, ...args], {
     cwd,
-    env: { ...process.env, LC_ALL: "C" },
+    env: { ...process.env, ...environment, LC_ALL: "C" },
     stderr: "pipe",
     stdout: "pipe",
   });

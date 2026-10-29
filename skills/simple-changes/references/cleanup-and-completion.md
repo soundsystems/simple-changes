@@ -526,8 +526,9 @@ delivery `required` it, the current `repositoryKind` and the
 (delivery to the target alone), the tag, the install and receipt paths, a
 `reason`, and the receipt's `forkSyncs`. In a skill repository, `deliveryStatus` is `verified` only when
 `releaseInstall.status` is `verified`: the tag still names the recorded
-commit, that commit contains the run's shipment outcome and is on the target,
-and the installed copy still matches the receipt byte for byte. A missing or
+commit, whose `--skill-path` directory is still the recorded tree, that
+commit contains the run's shipment outcome and is on the target, and the
+installed copy still matches the receipt byte for byte. A missing or
 stale install never blocks closing and never keeps a delivered source's
 claim; report it so the user can finish it. Record the install before
 finalizing, because a closed run cannot record one. Each fork in

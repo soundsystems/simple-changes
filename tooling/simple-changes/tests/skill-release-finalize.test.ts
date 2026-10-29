@@ -2,6 +2,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   captureInventory,
   compareSnapshots,
@@ -13,9 +14,19 @@ import {
   recordShipmentScope,
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import {
+  recoveryHistoryDirectory,
+  writeImmutableRecoveryEvent,
+} from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
-import { recordReleaseInstall } from "../../../skills/simple-changes/scripts/lib/release-install.ts";
+import {
+  forkSyncFollowUps,
+  inspectInstalledCopy,
+  type ReleaseInstallReceipt,
+  recordReleaseInstall,
+} from "../../../skills/simple-changes/scripts/lib/release-install.ts";
+import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import type {
   ChangePlan,
   ShipmentOutcomeReceipt,
@@ -26,6 +37,7 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { runWithFakeGit } from "./fake-git.ts";
 import {
+  commitWithFile,
   createTestRepository,
   git,
   type TestRepository,
@@ -368,4 +380,170 @@ describe("skill release finalization", () => {
     expect(result.receipt.deliveryStatus).toBe("verified");
     expect("releaseInstall" in result.receipt).toBe(false);
   });
+});
+
+describe("skill release finalization reads real history", () => {
+  const REPLACED_GUIDE = "# Guide replaced\n";
+  type Delivered = ReturnType<typeof deliveredSkillRelease>;
+
+  // The delivered release's stand-in: its parent, with other skill bytes.
+  const standInFor = (fixture: Delivered): string =>
+    commitWithFile(
+      fixture.root,
+      fixture.base,
+      fixture.target,
+      GUIDE,
+      REPLACED_GUIDE,
+      [`${fixture.target}^`]
+    );
+
+  /**
+   * Writes the receipt `release-install` recorded before it read real
+   * history: `tag` with `commit`, installed as the skill tree of `source`.
+   */
+  const writeReceipt = (
+    fixture: Delivered,
+    tag: string,
+    commit: string,
+    source: string
+  ): void => {
+    const tree = git(fixture.root, ["rev-parse", `${source}:skills/demo`]);
+    const copy = inspectInstalledCopy(fixture.root, tree, fixture.install);
+    if ("reason" in copy) {
+      throw new Error(copy.reason);
+    }
+    const receipt = validateSchema<ReleaseInstallReceipt>(
+      "release-install-receipt",
+      {
+        agentId: "controller",
+        approvedBy: "user",
+        forkSyncs: forkSyncFollowUps(undefined, "simple-changes", commit),
+        install: { ...copy, path: fixture.install },
+        kind: "release-install",
+        recordedAt: new Date().toISOString(),
+        repositoryKind: "skill",
+        runId: fixture.lease.runId,
+        schemaVersion: 1,
+        skill: { name: "simple-changes", path: "skills/demo", tree },
+        smoke: { command: [process.execPath, "--version"], exitCode: 0 },
+        tag: { commit, name: tag },
+      }
+    );
+    writeImmutableRecoveryEvent(
+      join(
+        recoveryHistoryDirectory(
+          fixture.lease.commonGitDirectory,
+          fixture.lease.runId
+        ),
+        `release-install-${sha256Json(receipt)}.json`
+      ),
+      receipt
+    );
+  };
+
+  const installStatus = (fixture: Delivered) => {
+    const { receipt } = fixture.finalize();
+    return {
+      deliveryStatus: receipt.deliveryStatus,
+      reason: receipt.releaseInstall?.reason ?? "",
+      status: receipt.releaseInstall?.status,
+    };
+  };
+
+  test.each([false, true])(
+    "an install of a replaced tag's tree is never recorded or verified, the replace ref removed: %p",
+    async (removed) => {
+      const fixture = deliveredSkillRelease("skill");
+      git(fixture.root, ["replace", fixture.target, standInFor(fixture)]);
+      installSkill(fixture.install, REPLACED_GUIDE);
+      const recorded = await fixture.recordInstall("v1.0.0").then(
+        () => "recorded",
+        (error: Error) => error.message
+      );
+      expect(recorded).toContain("changed references/guide.md");
+      if (removed) {
+        git(fixture.root, ["replace", "-d", fixture.target]);
+      }
+      expect(installStatus(fixture)).toMatchObject({
+        deliveryStatus: "unverified",
+        status: "missing",
+      });
+    }
+  );
+
+  test.each([false, true])(
+    "a receipt whose skill tree is not the tag's never verifies, the replace ref removed: %p",
+    (removed) => {
+      const fixture = deliveredSkillRelease("skill");
+      const taggedTree = git(fixture.root, [
+        "rev-parse",
+        `${fixture.target}:skills/demo`,
+      ]);
+      const standIn = standInFor(fixture);
+      installSkill(fixture.install, REPLACED_GUIDE);
+      writeReceipt(fixture, "v1.0.0", fixture.target, standIn);
+      git(fixture.root, ["replace", fixture.target, standIn]);
+      if (removed) {
+        git(fixture.root, ["replace", "-d", fixture.target]);
+      }
+      expect(installStatus(fixture)).toMatchObject({
+        deliveryStatus: "unverified",
+        reason: expect.stringContaining(
+          `Tag v1.0.0 holds skills/demo as ${taggedTree}, not the recorded skill tree`
+        ),
+        status: "not-matching",
+      });
+    }
+  );
+
+  test.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    "a graft never verifies a release that does not contain the delivery, the graft removed: %p, the receipt written: %p",
+    async (removed, written) => {
+      const fixture = deliveredSkillRelease("skill");
+      // `main` moves on; a release beside it, from before the delivery, is
+      // grafted between the delivery and the new head.
+      git(fixture.root, ["commit", "--allow-empty", "-m", "After delivery"]);
+      const head = git(fixture.root, ["rev-parse", "HEAD"]);
+      const before = git(fixture.root, ["rev-parse", `${fixture.target}^`]);
+      const beside = commitWithFile(
+        fixture.root,
+        fixture.base,
+        fixture.target,
+        GUIDE,
+        REPLACED_GUIDE,
+        [before]
+      );
+      git(fixture.root, ["tag", "v1.1.0", beside]);
+      writeFixture(
+        fixture.lease.commonGitDirectory,
+        "info/grafts",
+        `${beside} ${fixture.target}\n${head} ${beside}\n`
+      );
+      installSkill(fixture.install, REPLACED_GUIDE);
+      if (written) {
+        writeReceipt(fixture, "v1.1.0", beside, beside);
+      } else {
+        const recorded = await fixture.recordInstall("v1.1.0").then(
+          () => "recorded",
+          (error: Error) => error.message
+        );
+        expect(recorded).toContain(`Tag v1.1.0 (${beside}) is not on`);
+      }
+      if (removed) {
+        rmSync(join(fixture.lease.commonGitDirectory, "info", "grafts"));
+      }
+      expect(installStatus(fixture)).toMatchObject({
+        deliveryStatus: "unverified",
+        reason: written
+          ? expect.stringContaining("does not contain this run's delivery")
+          : expect.any(String),
+        status: written ? "not-matching" : "missing",
+      });
+    }
+  );
 });

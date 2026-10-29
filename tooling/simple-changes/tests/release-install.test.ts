@@ -22,6 +22,7 @@ import {
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
 import {
+  commitWithFile,
   createTestRepository,
   git,
   type TestRepository,
@@ -1072,5 +1073,109 @@ console.log(JSON.stringify({ value: install.openingRepositoryKind(${JSON.stringi
       remaining: 0,
       reply: { value: "unknown" },
     });
+  });
+});
+
+describe("release install proofs read real history", () => {
+  // Git with replacement refs and grafts ignored, as the merge gate reads.
+  const realGit = (cwd: string, args: string[]) =>
+    decoder
+      .decode(
+        spawnSync(["git", "-C", cwd, ...args], {
+          env: {
+            ...process.env,
+            GIT_GRAFT_FILE: "/dev/null/no-grafts",
+            GIT_NO_REPLACE_OBJECTS: "1",
+          },
+          stderr: "pipe",
+          stdout: "pipe",
+        }).stdout
+      )
+      .trim();
+  const REPLACED_GUIDE = "# Replaced guide\n";
+
+  test("a replace ref never records another commit's tree as the tag's", async () => {
+    const fixture = skillReleaseFixture();
+    const taggedTree = git(fixture.root, [
+      "rev-parse",
+      `${fixture.release}:skills/demo`,
+    ]);
+    const standIn = commitWithFile(
+      fixture.root,
+      fixture.base,
+      fixture.release,
+      "skills/demo/references/guide.md",
+      REPLACED_GUIDE,
+      [`${fixture.release}^`]
+    );
+    git(fixture.root, ["replace", fixture.release, standIn]);
+    // An install of the stand-in's bytes is not the tagged release.
+    writeFixture(fixture.install, "references/guide.md", REPLACED_GUIDE);
+    await expect(record(fixture)).rejects.toThrow(
+      "is not byte for byte the tagged skill tree: changed references/guide.md"
+    );
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+    // The tagged bytes record the tagged tree, the replace ref still there.
+    installCopy(fixture.install);
+    const { receipt } = await record(fixture);
+    expect(receipt.tag.commit).toBe(fixture.release);
+    expect(receipt.skill.tree).toBe(taggedTree);
+    expect(
+      realGit(fixture.root, ["rev-parse", `${standIn}:skills/demo`])
+    ).not.toBe(taggedTree);
+  });
+
+  test("a graft never puts a tag off the target on it", async () => {
+    const fixture = skillReleaseFixture();
+    // A release commit beside `main`, tagged, whose skill bytes differ.
+    const side = commitWithFile(
+      fixture.root,
+      fixture.base,
+      fixture.release,
+      "skills/demo/references/guide.md",
+      REPLACED_GUIDE,
+      [`${fixture.release}^`]
+    );
+    git(fixture.root, ["tag", "v2.0.0", side]);
+    const parent = git(fixture.root, ["rev-parse", `${fixture.release}^`]);
+    writeFixture(
+      fixture.lease.commonGitDirectory,
+      "info/grafts",
+      `${fixture.release} ${parent} ${side}\n`
+    );
+    writeFixture(fixture.install, "references/guide.md", REPLACED_GUIDE);
+    await expect(record(fixture, { tag: "v2.0.0" })).rejects.toThrow(
+      `Tag v2.0.0 (${side}) is not on`
+    );
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+    // The tagged release on `main` still records, the graft still there.
+    installCopy(fixture.install);
+    const { receipt } = await record(fixture);
+    expect(receipt.tag.commit).toBe(fixture.release);
+  });
+
+  test("a replace ref never changes the kind a committed opening policy names", () => {
+    const fixture = skillReleaseFixture();
+    const keyless = `${JSON.stringify(DEFAULT_POLICY, null, 2)}\n`;
+    const kind = () =>
+      openingRepositoryKind({
+        commonGitDirectory: fixture.lease.commonGitDirectory,
+        primaryCheckout: fixture.root,
+        runId: "run-without-record",
+        targetRevision: fixture.release,
+      });
+    // A stand-in that drops the key, shown in the opening target's place.
+    const replaced = commitWithFile(
+      fixture.root,
+      fixture.base,
+      fixture.release,
+      ".simple-changes.json",
+      keyless,
+      [`${fixture.release}^`]
+    );
+    git(fixture.root, ["replace", fixture.release, replaced]);
+    expect(kind()).toBe("skill");
+    git(fixture.root, ["replace", "-d", fixture.release]);
+    expect(kind()).toBe("skill");
   });
 });

@@ -25,6 +25,7 @@ import {
   PROCESS_GROUP_CONTROL,
   type ProcessGroupControl,
   type ProcessGroupRunDependencies,
+  REAL_HISTORY_ENVIRONMENT,
   resolveGitExecutable,
   runGit,
   runGitConcurrently,
@@ -32,6 +33,7 @@ import {
   runInProcessGroup,
   unregisteredCommandCleanup,
 } from "../../../skills/simple-changes/scripts/lib/process.ts";
+import { REAL_HISTORY_ENVIRONMENT as MERGE_GATE_REAL_HISTORY } from "../../merge-gate/merge-gate.ts";
 import { createTestRepository, git, type TestRepository } from "./helpers.ts";
 
 const DEVELOPER_GIT = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
@@ -978,4 +980,8 @@ describe("bounded guarded output", () => {
       }
     }
   );
+
+  test("reads Git history as the merge gate does", () => {
+    expect(REAL_HISTORY_ENVIRONMENT).toEqual(MERGE_GATE_REAL_HISTORY);
+  });
 });

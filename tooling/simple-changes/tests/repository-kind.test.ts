@@ -220,6 +220,7 @@ describe("repository kind guidance", () => {
       "- at its start or right after a separator, a known credential prefix: `ghp`, `gho`, `ghu`, `ghs`, `ghr`, `github_pat`, `glpat`, `gldt`, `glrt`, `glptt`, `glcbt`, `xoxa`, `xoxb`, `xoxp`, `xoxr`, or `xoxs` followed by `_` or `-`; `sk`, `pk`, or `rk`, then `live` or `test`, each followed by `_` or `-`; `npm_`, `pypi-`, `hf_`, `AIza`, `ya29.`, or a JWT's `eyJ`; or `AKIA` or `ASIA` followed by a capital letter or digit.",
       "It cannot tell every credential from a word, so give the smoke command any credential it needs through the environment it inherits, never its argv.",
       "The smoke command's output is shown only redacted: it is captured, never passed through, a passing command's is not shown, and a failing command's refusal shows the first and last 8 KiB of each stream, in whole lines, with every redacted argument, URL credentials, and likely credentials replaced by `[REDACTED]`.",
+      "`release-install` reads the tag, its tree, and the target's history as Git stores them, ignoring replacement refs and any graft file, and so does finalization, so a `git replace` or graft left from local inspection never stands in for the tagged tree or its ancestry.",
       "The install, followed through any link, must lie outside every worktree of this repository and its Git directory, whose files are the repository's, not an install's; finalization checks that again.",
       "`--approved-by` names who approved the install; it records that approval and grants none.",
       "Forks pinned to an older release are follow-ups, not part of this delivery: each fork ships under its own repository's policy.",
@@ -262,7 +263,7 @@ describe("repository kind guidance", () => {
     for (const rule of [
       "the finalization receipt also carries `releaseInstall`.",
       "the current `repositoryKind` and the `openingRepositoryKind` (`unknown` when unreadable)",
-      "In a skill repository, `deliveryStatus` is `verified` only when `releaseInstall.status` is `verified`: the tag still names the recorded commit, that commit contains the run's shipment outcome and is on the target, and the installed copy still matches the receipt byte for byte.",
+      "In a skill repository, `deliveryStatus` is `verified` only when `releaseInstall.status` is `verified`: the tag still names the recorded commit, whose `--skill-path` directory is still the recorded tree, that commit contains the run's shipment outcome and is on the target, and the installed copy still matches the receipt byte for byte.",
       "A missing or stale install never blocks closing and never keeps a delivered source's claim; report it so the user can finish it.",
       "Record the install before finalizing, because a closed run cannot record one.",
       "Each fork in `forkSyncs.pending` is reported by path and pin as a follow-up and never counts against delivery.",

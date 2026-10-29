@@ -250,6 +250,10 @@ nothing, unless the local tag names a commit the run's target contains, the
 installed copy holds exactly the files of the tag's `--skill-path` directory,
 byte for byte, with no file missing or extra, and the `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves
 the copy unchanged. For example, `["bun","scripts/simple-changes.ts","skill","check"]`.
+`release-install` reads the tag, its tree, and the target's history as Git
+stores them, ignoring replacement refs and any graft file, and so does
+finalization, so a `git replace` or graft left from local inspection never
+stands in for the tagged tree or its ancestry.
 The command runs as given, but the receipt, the output, and any refusal
 show only its plainly safe arguments: the program, as given apart from any
 `password=`-style value or URL credentials in it, then bare flags such as

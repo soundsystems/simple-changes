@@ -246,14 +246,16 @@ export type LineAnswer =
  * answer lost or cut short is asked once more and then refused. A failure
  * is returned with its exit code for the caller to read, such as 1 for an
  * unset `config --get` key; a lost answer cannot fake an exit code.
+ * `environment` is added to Git's, such as `REAL_HISTORY_ENVIRONMENT`.
  */
 export const completeLine = (
   cwd: string,
   args: readonly string[],
-  form?: RegExp
+  form?: RegExp,
+  environment: Record<string, string> = {}
 ): LineAnswer => {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const result = runGit(cwd, args, true);
+    const result = runGit(cwd, args, true, environment);
     if (result.exitCode !== 0) {
       return { exitCode: result.exitCode, line: null, stderr: result.stderr };
     }
@@ -277,12 +279,14 @@ export const completeLine = (
 export const completeObjectId = (
   cwd: string,
   revision: string,
-  gitOptions: readonly string[] = []
+  gitOptions: readonly string[] = [],
+  environment: Record<string, string> = {}
 ): string | null => {
   const answer = completeLine(
     cwd,
     [...gitOptions, "rev-parse", "--verify", "--quiet", revision],
-    OBJECT_ID
+    OBJECT_ID,
+    environment
   );
   return answer.line;
 };
@@ -302,10 +306,11 @@ export const completeListing = (
   cwd: string,
   args: readonly string[],
   terminator: "\0" | "\n" | "\n\n",
-  allowFailure = true
+  allowFailure = true,
+  environment: Record<string, string> = {}
 ): { exitCode: number; stderr: string; stdout: string } => {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const result = runGit(cwd, args, allowFailure);
+    const result = runGit(cwd, args, allowFailure, environment);
     if (
       result.exitCode !== 0 ||
       result.stdout === "" ||

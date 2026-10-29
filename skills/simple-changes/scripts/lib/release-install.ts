@@ -31,6 +31,7 @@ import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { type LoadedPolicy, loadPolicy, repositoryKindOf } from "./policy.ts";
 import {
   type CommandResult,
+  REAL_HISTORY_ENVIRONMENT,
   runGit,
   runGitBytes,
   runInProcessGroup,
@@ -235,12 +236,16 @@ type ObjectHasher = (type: "blob" | "tree", bytes: Buffer) => string;
 
 // Every Git answer that decides a receipt or a delivery is read whole
 // (git-complete.ts): one lost or cut short is asked again, then refused, so
-// it never stands in for a tag, tree, or target it does not name.
+// it never stands in for a tag, tree, or target it does not name. Each is
+// read from real history (`REAL_HISTORY_ENVIRONMENT`), so a replacement ref
+// or graft left from local inspection never shows another commit's tree or
+// parents in place of the tag's.
 const objectHasher = (cwd: string): ObjectHasher => {
   const format = completeLine(
     cwd,
     ["rev-parse", "--show-object-format"],
-    OBJECT_FORMAT_PATTERN
+    OBJECT_FORMAT_PATTERN,
+    REAL_HISTORY_ENVIRONMENT
   ).line;
   if (!format) {
     throw refused(
@@ -305,7 +310,8 @@ const taggedFiles = (
     cwd,
     ["ls-tree", "-r", "-z", tree],
     "\0",
-    false
+    false,
+    REAL_HISTORY_ENVIRONMENT
   );
   const files = new Map<string, string>();
   const root: TreeNode = { directories: new Map(), files: new Map() };
@@ -523,12 +529,21 @@ const skillNameAt = (
   skillPath: string,
   hash: ObjectHasher
 ): string | null => {
-  const blob = completeObjectId(cwd, `${commit}:${skillPath}/SKILL.md`);
+  const blob = completeObjectId(
+    cwd,
+    `${commit}:${skillPath}/SKILL.md`,
+    [],
+    REAL_HISTORY_ENVIRONMENT
+  );
   if (!blob) {
     return null;
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const result = runGitBytes(cwd, ["cat-file", "blob", blob]);
+    const result = runGitBytes(
+      cwd,
+      ["cat-file", "blob", blob],
+      REAL_HISTORY_ENVIRONMENT
+    );
     if (result.exitCode !== 0) {
       return null;
     }
@@ -545,12 +560,22 @@ const skillNameAt = (
 
 /** The commit a release tag names, when the tag exists locally. */
 export const releaseTagCommit = (cwd: string, tag: string): string | null =>
-  completeObjectId(cwd, `refs/tags/${tag}^{commit}`);
+  completeObjectId(
+    cwd,
+    `refs/tags/${tag}^{commit}`,
+    [],
+    REAL_HISTORY_ENVIRONMENT
+  );
 
 // The run's target as it is now, each candidate ref read whole.
 const currentTarget = (lease: LoopLease): string | null => {
   for (const ref of targetFullRefs(lease)) {
-    const revision = completeObjectId(lease.primaryCheckout, `${ref}^{commit}`);
+    const revision = completeObjectId(
+      lease.primaryCheckout,
+      `${ref}^{commit}`,
+      [],
+      REAL_HISTORY_ENVIRONMENT
+    );
     if (revision) {
       return revision;
     }
@@ -558,15 +583,25 @@ const currentTarget = (lease: LoopLease): string | null => {
   return null;
 };
 
+// The tree a commit holds at `skillPath`, or null when it holds none.
 const skillTreeAt = (
   cwd: string,
   commit: string,
   skillPath: string
 ): string | null => {
-  const tree = completeObjectId(cwd, `${commit}:${skillPath}`);
+  const tree = completeObjectId(
+    cwd,
+    `${commit}:${skillPath}`,
+    [],
+    REAL_HISTORY_ENVIRONMENT
+  );
   return tree &&
-    completeLine(cwd, ["cat-file", "-t", tree], OBJECT_TYPE_PATTERN).line ===
-      "tree"
+    completeLine(
+      cwd,
+      ["cat-file", "-t", tree],
+      OBJECT_TYPE_PATTERN,
+      REAL_HISTORY_ENVIRONMENT
+    ).line === "tree"
     ? tree
     : null;
 };
@@ -727,7 +762,12 @@ export const recordReleaseInstall = async (
     );
   }
   const target = currentTarget(lease);
-  if (!(target && targetContainsRevision(cwd, target, commit))) {
+  if (
+    !(
+      target &&
+      targetContainsRevision(cwd, target, commit, REAL_HISTORY_ENVIRONMENT)
+    )
+  ) {
     throw refused(
       `Tag ${tag} (${commit}) is not on ${lease.targetRef}. Install only a release the target branch contains.`
     );
@@ -921,7 +961,8 @@ const committedOpeningKind = (
         "--quiet",
         `${lease.targetRevision}:.simple-changes.json`,
       ],
-      OBJECT_ID_PATTERN
+      OBJECT_ID_PATTERN,
+      REAL_HISTORY_ENVIRONMENT
     );
     if (found.line === null) {
       // Exit 1 says no such object, but so does a commit Git cannot read.
@@ -940,7 +981,9 @@ const committedOpeningKind = (
             "--",
             ".simple-changes.json",
           ],
-          "\0"
+          "\0",
+          true,
+          REAL_HISTORY_ENVIRONMENT
         );
       return listed && listed.exitCode === 0 && listed.stdout === ""
         ? null
@@ -949,7 +992,11 @@ const committedOpeningKind = (
     const blob = found.line;
     const hash = objectHasher(cwd);
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const result = runGitBytes(cwd, ["cat-file", "blob", blob]);
+      const result = runGitBytes(
+        cwd,
+        ["cat-file", "blob", blob],
+        REAL_HISTORY_ENVIRONMENT
+      );
       if (result.exitCode === 0 && hash("blob", result.stdout) === blob) {
         const policy = JSON.parse(result.stdout.toString("utf8")) as unknown;
         const kind = isRecord(policy) ? policy.repositoryKind : undefined;
@@ -1017,11 +1064,34 @@ const installMismatch = (
   if (releaseTagCommit(cwd, receipt.tag.name) !== receipt.tag.commit) {
     return `Tag ${receipt.tag.name} no longer names ${receipt.tag.commit}.`;
   }
-  if (!targetContainsRevision(cwd, receipt.tag.commit, delivered)) {
+  // The receipt's tree is checked against the tag, never trusted, so one
+  // recorded from anything but the tag's own tree proves nothing.
+  const tree = skillTreeAt(cwd, receipt.tag.commit, receipt.skill.path);
+  if (tree !== receipt.skill.tree) {
+    return `Tag ${receipt.tag.name} holds ${receipt.skill.path} as ${tree ?? "no directory"}, not the recorded skill tree ${receipt.skill.tree}.`;
+  }
+  if (
+    !targetContainsRevision(
+      cwd,
+      receipt.tag.commit,
+      delivered,
+      REAL_HISTORY_ENVIRONMENT
+    )
+  ) {
     return `The installed release ${receipt.tag.name} does not contain this run's delivery at ${delivered}; install a release tagged at or after it.`;
   }
   const target = currentTarget(lease);
-  if (!(target && targetContainsRevision(cwd, target, receipt.tag.commit))) {
+  if (
+    !(
+      target &&
+      targetContainsRevision(
+        cwd,
+        target,
+        receipt.tag.commit,
+        REAL_HISTORY_ENVIRONMENT
+      )
+    )
+  ) {
     return `Tag ${receipt.tag.name} is no longer on ${lease.targetRef}.`;
   }
   const inside = installInsideRepository(
@@ -1031,11 +1101,7 @@ const installMismatch = (
   if (inside) {
     return inside;
   }
-  const copy = inspectInstalledCopy(
-    cwd,
-    receipt.skill.tree,
-    receipt.install.path
-  );
+  const copy = inspectInstalledCopy(cwd, tree, receipt.install.path);
   if ("reason" in copy) {
     return copy.reason;
   }

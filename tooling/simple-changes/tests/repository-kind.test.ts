@@ -215,4 +215,19 @@ describe("repository kind guidance", () => {
       expect(deployments).toContain(rule);
     }
   });
+
+  test("cleanup and completion reports the install in the finalization receipt", () => {
+    const cleanup = normalized(
+      "skills/simple-changes/references/cleanup-and-completion.md"
+    );
+    for (const rule of [
+      "the finalization receipt also carries `releaseInstall`.",
+      "In a skill repository, `deliveryStatus` is `verified` only when `releaseInstall.status` is `verified`: the tag still names the recorded commit, that commit contains the run's shipment outcome and is on the target, and the installed copy still matches the receipt byte for byte.",
+      "A missing or stale install never blocks closing and never keeps a delivered source's claim; report it so the user can finish it.",
+      "Record the install before finalizing, because a closed run cannot record one.",
+      "Each fork in `forkSyncs.pending` is reported by path and pin as a follow-up and never counts against delivery.",
+    ]) {
+      expect(cleanup).toContain(rule);
+    }
+  });
 });

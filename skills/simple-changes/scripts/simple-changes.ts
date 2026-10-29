@@ -194,6 +194,7 @@ import {
   renderReleaseNotesPointer,
 } from "./lib/release-history.ts";
 import {
+  type ReleaseInstallDelivery,
   type ReleaseInstallResult,
   recordReleaseInstall,
 } from "./lib/release-install.ts";
@@ -4303,6 +4304,24 @@ const renderHeldUnits = (
     )
     .join("");
 
+// The release install a skill repository's delivery depends on, and the
+// forks still pinned to an older release, which never count against it.
+const renderReleaseInstallDelivery = (
+  install: ReleaseInstallDelivery | undefined
+): string => {
+  if (!install) {
+    return "";
+  }
+  const pending = install.forkSyncs?.pending ?? [];
+  return [
+    `Release install: ${install.status}${install.required ? "" : " (not required)"}. ${install.reason}\n`,
+    ...pending.map(
+      (fork) =>
+        `Follow-up, not counted against delivery: sync fork ${fork.path} (pinned ${fork.pin}) with update-local-forks.\n`
+    ),
+  ].join("");
+};
+
 // A cleanup's non-fatal notes, one per line.
 const renderCleanupNotes = (notes: readonly string[]): string =>
   notes.map((note) => `Note: ${note}\n`).join("");
@@ -4462,7 +4481,7 @@ const runLoopFinalizationAction = (
         removedWorkDirectories,
       },
       options.json,
-      `Completed and released ${runId}. Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
+      `Completed and released ${runId}. Normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es); pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s); released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s).\n${renderHeldUnits(result.receipt.heldUnits)}${renderReleaseInstallDelivery(result.receipt.releaseInstall)}${renderFinalizeArchivePruning(result.archivePruning)}${renderExpiredExternalDeletionPins(result.expiredExternalDeletionPins)}${renderCleanupNotes(result.cleanup.notes)}${renderRemoteBranchCleanup(result.receipt.remoteBranches)}${renderRemovedWorkDirectories(removedWorkDirectories)}`
     );
     return true;
   }

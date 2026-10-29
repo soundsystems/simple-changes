@@ -80,6 +80,11 @@ import {
 import { primaryDeliveryProof } from "./primary-delivery-proof.ts";
 import { runGit } from "./process.ts";
 import {
+  type ReleaseInstallDelivery,
+  releaseInstallDelivery,
+  targetDeliveryVerified,
+} from "./release-install.ts";
+import {
   type RemoteBranchCleanupReport,
   remoteBranchCleanupReport,
 } from "./remote-branch-prune.ts";
@@ -2309,6 +2314,12 @@ export interface LoopFinalizationReceipt {
   preservedWorktrees: string[];
   reason: string;
   /**
+   * The release install, when the repository's policy names `skill` or the
+   * run recorded one (see release-install.ts). In a `skill` repository,
+   * `deliveryStatus` is `verified` only when its status is `verified`.
+   */
+  releaseInstall?: ReleaseInstallDelivery;
+  /**
    * Preserved provider branches the evidence says are finished, when a
    * remote-branch reconciliation receipt was recorded, and branches deleted
    * outside the run. Any pending entry, branch deleted outside the run, or
@@ -2738,13 +2749,19 @@ const finalizationDecision = (
     (remoteBranches.remoteBranches?.deletedExternally?.length ?? 0) > 0 ||
     (remoteBranches.remoteBranches?.errors.length ?? 0) > 0;
   const now = new Date().toISOString();
+  // Skill repositories: delivery is verified only with the release install.
+  const releaseInstall = releaseInstallDelivery(
+    lease,
+    finalInventory.policy,
+    verifiedDelivery
+  );
   const receipt: LoopFinalizationReceipt = {
     ...lifecycle,
     ...(awaitingUser ? { awaitingUser } : {}),
     blockers,
     cleanup,
     cleanupStatus: cleanupPending ? "pending" : "complete",
-    deliveryStatus: verifiedDelivery ? "verified" : "unverified",
+    deliveryStatus: releaseInstall.deliveryStatus,
     finalizedAt: now,
     ...heldUnitsField(lease, finalInventory),
     kind: "loop-finalization",
@@ -2753,6 +2770,7 @@ const finalizationDecision = (
       .map((worktree) => worktree.path)
       .sort((left, right) => left.localeCompare(right)),
     reason,
+    ...releaseInstall.field,
     ...remoteBranches,
     ...reviewAttemptsField(lease),
     runId: lease.runId,
@@ -2933,7 +2951,7 @@ const finalizeOwnedLoop = (
     awaitingUser
   );
   const now = receipt.finalizedAt;
-  if (blockers.length === 0 && receipt.deliveryStatus === "verified") {
+  if (blockers.length === 0 && targetDeliveryVerified(receipt)) {
     releaseDeliveredSourceClaims(
       lease,
       finalInventory,

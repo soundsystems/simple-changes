@@ -19,7 +19,7 @@ import {
   writeImmutableRecoveryEvent,
 } from "./loop-lease-core.ts";
 import { readControllerLease } from "./loop-lease-mutation.ts";
-import { loadPolicy, repositoryKindOf } from "./policy.ts";
+import { type LoadedPolicy, loadPolicy, repositoryKindOf } from "./policy.ts";
 import { runGit, runGuardInProcessGroup } from "./process.ts";
 import { validateSchema } from "./schema.ts";
 import type { LoopLease, RepositoryKind } from "./types.ts";
@@ -636,3 +636,143 @@ export const readReleaseInstallReceipts = (
     right.receipt.recordedAt.localeCompare(left.receipt.recordedAt)
   );
 };
+
+/**
+ * What a finalization reports about the release install. Present only when
+ * the repository's policy names `skill` or the run recorded an install.
+ */
+export interface ReleaseInstallDelivery {
+  /** The chosen receipt's fork follow-ups; never counted against delivery. */
+  forkSyncs: ReleaseInstallForkSyncs | null;
+  installPath: string | null;
+  reason: string;
+  receiptPath: string | null;
+  repositoryKind: RepositoryKind | null;
+  /** Whether verified delivery needs the install: a `skill` repository. */
+  required: boolean;
+  status: "verified" | "missing" | "not-matching";
+  tag: string | null;
+  /** Delivery to the target alone, as `deliveryStatus` reports it elsewhere. */
+  targetDelivery: "verified" | "unverified";
+}
+
+// Why a recorded install no longer proves this run's delivery, or null.
+const installMismatch = (
+  lease: LoopLease,
+  receipt: ReleaseInstallReceipt
+): string | null => {
+  const cwd = lease.primaryCheckout;
+  const delivered = lease.shipmentOutcome?.receipt.targetRevision;
+  if (!delivered) {
+    return "The run recorded no shipment outcome, so no install can contain its delivery.";
+  }
+  if (releaseTagCommit(cwd, receipt.tag.name) !== receipt.tag.commit) {
+    return `Tag ${receipt.tag.name} no longer names ${receipt.tag.commit}.`;
+  }
+  if (!targetContainsRevision(cwd, receipt.tag.commit, delivered)) {
+    return `The installed release ${receipt.tag.name} does not contain this run's delivery at ${delivered}; install a release tagged at or after it.`;
+  }
+  const target = resolvedCurrentTargetRevision(lease);
+  if (!(target && targetContainsRevision(cwd, target, receipt.tag.commit))) {
+    return `Tag ${receipt.tag.name} is no longer on ${lease.targetRef}.`;
+  }
+  const copy = inspectInstalledCopy(
+    cwd,
+    receipt.skill.tree,
+    receipt.install.path
+  );
+  if ("reason" in copy) {
+    return copy.reason;
+  }
+  return copy.digest === receipt.install.digest
+    ? null
+    : `The installed copy at ${receipt.install.path} changed after its receipt was recorded.`;
+};
+
+const MISSING_INSTALL_REASON =
+  "No release install receipt was recorded in this run. In a skill repository, delivery is verified only once a release containing this run's delivery is installed with the user's approval and recorded with `release-install` before finalizing. A merge that is not released and installed reaches no one yet.";
+
+/**
+ * The delivery status a finalization reports, and its `releaseInstall`
+ * field. In a `skill` repository, delivery to the target is reported
+ * `verified` only with a recorded install that still matches its tag and
+ * contains the run's delivery. Any other kind, or none, keeps today's
+ * status, and without an install receipt the receipt is unchanged. It
+ * never adds a blocker, and an error reads as no proof.
+ */
+export const releaseInstallDelivery = (
+  lease: LoopLease,
+  policy: Pick<LoadedPolicy, "source" | "value">,
+  targetDelivered: boolean
+): {
+  deliveryStatus: "verified" | "unverified";
+  field: { releaseInstall?: ReleaseInstallDelivery };
+} => {
+  const repositoryKind = repositoryKindOf(policy);
+  const required = repositoryKind === "skill";
+  let receipts: Array<{ path: string; receipt: ReleaseInstallReceipt }> = [];
+  try {
+    receipts = readReleaseInstallReceipts(lease);
+  } catch {
+    // An unreadable history proves no install.
+  }
+  const targetDelivery = targetDelivered ? "verified" : "unverified";
+  if (!required && receipts.length === 0) {
+    return { deliveryStatus: targetDelivery, field: {} };
+  }
+  const checked = receipts.map((entry) => {
+    let mismatch: string | null;
+    try {
+      mismatch = installMismatch(lease, entry.receipt);
+    } catch (error) {
+      mismatch = `The install could not be checked: ${(error as Error).message}`;
+    }
+    return { ...entry, mismatch };
+  });
+  const chosen =
+    checked.find((entry) => entry.mismatch === null) ?? checked[0] ?? null;
+  let status: ReleaseInstallDelivery["status"] = "missing";
+  if (chosen) {
+    status = chosen.mismatch === null ? "verified" : "not-matching";
+  }
+  let reason = MISSING_INSTALL_REASON;
+  if (chosen) {
+    reason =
+      chosen.mismatch ??
+      `The installed copy of ${chosen.receipt.tag.name} at ${chosen.receipt.install.path} matches the tag byte for byte and passed its smoke command.`;
+  }
+  if (!required) {
+    reason = `${reason} This repository's policy does not name repositoryKind "skill", so delivery does not depend on the install.`;
+  }
+  return {
+    deliveryStatus:
+      targetDelivered && (!required || status === "verified")
+        ? "verified"
+        : "unverified",
+    field: {
+      releaseInstall: {
+        forkSyncs: chosen?.receipt.forkSyncs ?? null,
+        installPath: chosen?.receipt.install.path ?? null,
+        reason,
+        receiptPath: chosen?.path ?? null,
+        repositoryKind,
+        required,
+        status,
+        tag: chosen?.receipt.tag.name ?? null,
+        targetDelivery,
+      },
+    },
+  };
+};
+
+/**
+ * Whether the run delivered to its target, whatever the install says: the
+ * finished source claims a verified delivery releases depend on the target
+ * alone.
+ */
+export const targetDeliveryVerified = (receipt: {
+  deliveryStatus: "verified" | "unverified";
+  releaseInstall?: Pick<ReleaseInstallDelivery, "targetDelivery">;
+}): boolean =>
+  receipt.deliveryStatus === "verified" ||
+  receipt.releaseInstall?.targetDelivery === "verified";

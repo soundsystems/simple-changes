@@ -366,7 +366,9 @@ saved value unchanged. `initialize --json` reports it as `repositoryKind`, or
 stricter of that kind and the current one, so a policy edit during the run,
 even one the run ships, never removes the `skill` rule. A run without that
 record, such as one opened before 0.34.0, uses the policy committed at its
-opening target, and a kind that cannot be read counts as `skill`. A kind
+opening target. Only a policy Git shows is absent there, or one without the
+key, names no kind; a policy or kind that cannot be read, including one whose
+lookup fails, counts as `skill`. A kind
 decides what counts as delivered. It never grants push, merge, tag, install, publish, or deploy
 authority, and it never skips review.
 

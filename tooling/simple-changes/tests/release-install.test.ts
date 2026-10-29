@@ -616,6 +616,57 @@ try {
     );
   });
 
+  test("a committed opening policy names no kind only when proven absent or without the key", () => {
+    const fixture = skillReleaseFixture();
+    const skill = fixture.release;
+    writeFixture(
+      fixture.root,
+      ".simple-changes.json",
+      `${JSON.stringify(DEFAULT_POLICY, null, 2)}\n`
+    );
+    git(fixture.root, ["commit", "-am", "Drop the kind"]);
+    const keyless = git(fixture.root, ["rev-parse", "HEAD"]);
+    git(fixture.root, ["rm", "-q", ".simple-changes.json"]);
+    git(fixture.root, ["commit", "-m", "Drop the policy"]);
+    const absent = git(fixture.root, ["rev-parse", "HEAD"]);
+    // The kind a run without an opening record reads, while Git fails every
+    // call naming `failFlag` with `exitCode`.
+    const kindAt = (targetRevision: string, failFlag = "", exitCode = 3) =>
+      runWithFakeGit(
+        {
+          body: `import * as install from ${JSON.stringify(releaseInstallModule)};
+console.log(JSON.stringify({ value: install.openingRepositoryKind(${JSON.stringify(
+            {
+              commonGitDirectory: fixture.lease.commonGitDirectory,
+              primaryCheckout: fixture.root,
+              runId: "run-without-record",
+              targetRevision,
+            }
+          )}) }));
+`,
+          failFlag,
+          failure: { exitCode, stderr: "error: simulated failure" },
+          flag: "no-such-flag",
+          lost: 0,
+        },
+        (cleanup) => cleanups.push(cleanup)
+      ).reply;
+    expect(kindAt(skill)).toEqual({ value: "skill" });
+    expect(kindAt(keyless)).toEqual({ value: null });
+    expect(kindAt(absent)).toEqual({ value: null });
+    // A failed lookup never reads as no kind, whatever the policy holds.
+    for (const revision of [skill, keyless, absent]) {
+      expect(kindAt(revision, `${revision}:.simple-changes.json`)).toEqual({
+        value: "unknown",
+      });
+    }
+    // Exit 1 alone is not absence: the tree must also list no policy.
+    expect(kindAt(skill, `${skill}:.simple-changes.json`, 1)).toEqual({
+      value: "unknown",
+    });
+    expect(kindAt(absent, "ls-tree")).toEqual({ value: "unknown" });
+  });
+
   test("the committed opening policy is read whole, or the kind is unknown", () => {
     const fixture = skillReleaseFixture();
     // A run with no opening record falls back to the committed policy.

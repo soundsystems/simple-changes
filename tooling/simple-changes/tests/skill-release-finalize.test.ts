@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   captureInventory,
   compareSnapshots,
@@ -23,6 +24,7 @@ import {
   claimWorktree,
   readWorktreeCoordination,
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import { runWithFakeGit } from "./fake-git.ts";
 import {
   createTestRepository,
   git,
@@ -32,12 +34,24 @@ import {
 
 setDefaultTimeout(60_000);
 const fixtures: TestRepository[] = [];
+let cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const fixture of fixtures) {
     fixture.cleanup();
   }
   fixtures.length = 0;
+  for (const cleanup of cleanups.reverse()) {
+    cleanup();
+  }
+  cleanups = [];
 });
+
+const loopLeaseModule = fileURLToPath(
+  new URL(
+    "../../../skills/simple-changes/scripts/lib/loop-lease.ts",
+    import.meta.url
+  )
+);
 
 const SKILL = "---\nname: simple-changes\ndescription: Demo skill.\n---\n";
 const GUIDE = "skills/demo/references/guide.md";
@@ -140,12 +154,43 @@ const deliveredSkillRelease = (
     });
   const finalize = () =>
     finalizeLoop(author, lease.runId, "controller", "Close the release.");
+  // Loses the kind `loop start` recorded, as a run opened before 0.34.0.
+  const loseOpeningRecord = () =>
+    rmSync(
+      join(
+        fixture.root,
+        ".git",
+        "simple-changes",
+        "opening-repository-kind",
+        `${lease.runId}.json`
+      )
+    );
+  // Finalizes in a child whose Git fails every call naming `failFlag`.
+  const finalizeWithFailingGit = (failFlag: string) =>
+    runWithFakeGit(
+      {
+        body: `import { finalizeLoop } from ${JSON.stringify(loopLeaseModule)};
+const result = finalizeLoop(${JSON.stringify(author)}, ${JSON.stringify(lease.runId)}, "controller", "Close the release.");
+console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outcome: result.outcome, releaseInstall: result.receipt.releaseInstall ?? null }));
+`,
+        failFlag,
+        flag: "no-such-flag",
+        lost: 0,
+      },
+      (cleanup) => cleanups.push(cleanup)
+    ).reply as {
+      deliveryStatus: string;
+      outcome: string;
+      releaseInstall: Record<string, unknown> | null;
+    };
   return {
     ...fixture,
     author,
     finalize,
+    finalizeWithFailingGit,
     install,
     lease,
+    loseOpeningRecord,
     recordInstall,
     target,
   };
@@ -290,15 +335,7 @@ describe("skill release finalization", () => {
 
   test("without its opening record, the policy committed at the opening target decides", () => {
     const fixture = deliveredSkillRelease("skill", { removeKind: true });
-    rmSync(
-      join(
-        fixture.root,
-        ".git",
-        "simple-changes",
-        "opening-repository-kind",
-        `${fixture.lease.runId}.json`
-      )
-    );
+    fixture.loseOpeningRecord();
     const result = fixture.finalize();
     expect(result.receipt.deliveryStatus).toBe("unverified");
     expect(result.receipt.releaseInstall).toMatchObject({
@@ -306,5 +343,29 @@ describe("skill release finalization", () => {
       repositoryKind: null,
       required: true,
     });
+  });
+  test("without its opening record, a failed read of the committed policy keeps the install rule", () => {
+    const fixture = deliveredSkillRelease("skill", { removeKind: true });
+    fixture.loseOpeningRecord();
+    const result = fixture.finalizeWithFailingGit(
+      `${fixture.lease.targetRevision}:.simple-changes.json`
+    );
+    expect(result.outcome).toBe("completed");
+    expect(result.deliveryStatus).toBe("unverified");
+    expect(result.releaseInstall).toMatchObject({
+      openingRepositoryKind: "unknown",
+      repositoryKind: null,
+      required: true,
+      status: "missing",
+      targetDelivery: "verified",
+    });
+  });
+
+  test("without its opening record, a committed policy without the key keeps today's receipt", () => {
+    const fixture = deliveredSkillRelease(null);
+    fixture.loseOpeningRecord();
+    const result = fixture.finalize();
+    expect(result.receipt.deliveryStatus).toBe("verified");
+    expect("releaseInstall" in result.receipt).toBe(false);
   });
 });

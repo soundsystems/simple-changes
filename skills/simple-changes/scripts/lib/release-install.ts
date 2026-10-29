@@ -103,6 +103,7 @@ const TRAILING_SLASHES_PATTERN = /\/+$/u;
 const LINE_END_PATTERN = /\r?\n$/u;
 const OBJECT_FORMAT_PATTERN = /^(?:sha1|sha256)$/u;
 const OBJECT_TYPE_PATTERN = /^(?:blob|tree|commit|tag)$/u;
+const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const FORKED_SKILL = "simple-changes";
 const LISTED_DIFFERENCES = 20;
 
@@ -851,19 +852,47 @@ const recordedOpeningKind = (
 // The kind the policy committed at the run's pinned opening target names,
 // its bytes checked against their blob ID. A runtime before 0.34.0 opens no
 // run under a policy that names a kind, so this decides only for a record
-// lost since; anything unreadable is `unknown`.
+// lost since. A policy proven absent, or one without the key, names none;
+// anything failed, lost, or unreadable is `unknown`.
 const committedOpeningKind = (
   lease: Pick<LoopLease, "primaryCheckout" | "targetRevision">
 ): OpeningRepositoryKind => {
   const cwd = lease.primaryCheckout;
   try {
-    const blob = completeObjectId(
+    const found = completeLine(
       cwd,
-      `${lease.targetRevision}:.simple-changes.json`
+      [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        `${lease.targetRevision}:.simple-changes.json`,
+      ],
+      OBJECT_ID_PATTERN
     );
-    if (!blob) {
-      return null;
+    if (found.line === null) {
+      // Exit 1 says no such object, but so does a commit Git cannot read.
+      // The policy is absent only when, besides, a listing of the commit's
+      // tree succeeds and names no policy file; anything else is unknown.
+      const listed =
+        found.exitCode === 1 &&
+        completeListing(
+          cwd,
+          [
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            "--name-only",
+            lease.targetRevision,
+            "--",
+            ".simple-changes.json",
+          ],
+          "\0"
+        );
+      return listed && listed.exitCode === 0 && listed.stdout === ""
+        ? null
+        : "unknown";
     }
+    const blob = found.line;
     const hash = objectHasher(cwd);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const result = runGitBytes(cwd, ["cat-file", "blob", blob]);

@@ -192,7 +192,8 @@ describe("repository kind guidance", () => {
       "Like `execGuard`, it is read only from the repository's `.simple-changes.json`: personal preferences and `--policy-request` never supply one, and setup and `acknowledge-update` keep a saved value unchanged.",
       "`initialize --json` reports it as `repositoryKind`, or `null` when the repository names none.",
       "A run keeps the kind it opened under: `loop start` records it beside the run's state, and finalization applies the stricter of that kind and the current one, so a policy edit during the run, even one the run ships, never removes the `skill` rule.",
-      "A run without that record, such as one opened before 0.34.0, uses the policy committed at its opening target, and a kind that cannot be read counts as `skill`.",
+      "A run without that record, such as one opened before 0.34.0, uses the policy committed at its opening target.",
+      "Only a policy Git shows is absent there, or one without the key, names no kind; a policy or kind that cannot be read, including one whose lookup fails, counts as `skill`.",
       "It never grants push, merge, tag, install, publish, or deploy authority, and it never skips review.",
       "Runtimes older than 0.34.0 reject a policy that names `repositoryKind` as an unknown field, because the policy schema is closed. Commit the key only after every Simple Changes copy that reads the repository, including repository forks, runs 0.34.0 or later.",
     ]) {

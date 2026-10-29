@@ -979,10 +979,11 @@ branch behind the target moves only when all of these hold:
   primary's `git switch` to the branch or `git switch -c` to a new one,
   which in Git count no update-refs reservation and, for a new branch, no
   checkout at all, its fast-forward, and the compare-and-swap. A clean
-  primary is not switched to a branch another checkout holds, nor to one
-  the held-unit rules keep where it is, unless the branch is already at the
-  target; a note says so, and a held branch is left as `held` with the
-  primary where it was. The branch then moves by
+  primary is never switched to a branch that is a symbolic ref, that
+  another checkout holds or its own rebase or bisect reserves, or, unless
+  the branch is already at the target, that the held-unit rules keep where
+  it is. A note says so, or an error when a check could not be settled,
+  and the primary stays where it was. The branch then moves by
   compare-and-swap that never follows a symbolic ref (`git update-ref
   --no-deref refs/heads/<branch> <target> <old>`), so a branch changed
   after the checks keeps its commit; or the only checkout holding it is the
@@ -992,10 +993,10 @@ branch behind the target moves only when all of these hold:
   held unit's source, not changed from its baseline, and its HEAD names the
   branch itself rather than through a symbolic ref, then reads its HEAD and
   the branch back at the target; a branch its switch creates is read back
-the same way. A primary whose HEAD is detached
-  (`symbolic-ref -q HEAD` exit 1), or on another branch, while its own
-  rebase or bisect reserves the branch is left as `checked-out`, naming
-  that reservation, never as symbolic.
+  the same way. A primary whose HEAD is detached (`symbolic-ref -q HEAD`
+  exit 1), or on another branch, while its own rebase or bisect reserves
+  the branch is left as `checked-out`, naming that reservation, never as
+  symbolic.
 
 A branch any other checkout holds, such as another agent's, is never
 touched, and neither is a primary with preserved changes. Finalize's
@@ -1003,22 +1004,28 @@ deletion of target-contained branches passes the same scan first: a branch
 a checkout holds by a rebase, a bisect, or a `rebase --update-refs`, which
 Git's own `branch -d` refuses, is kept with a note and is not asked to be
 deleted, and a scan that cannot be read whole and valid, or whose bareness
-answer was lost or failed, deletes none, with a note giving why. A missing local
-target branch is created at the target the same way: by the clean
-primary's switch, or by compare-and-swap creation, which refuses if the
-ref appeared, when no checkout holds the name (a checkout on the unborn
-branch does) and the name is not a symbolic ref. The receipt's `cleanup.localTarget` says what finalization
-did: the `branch`, `from` (the commit it was read at, through a symbolic
-ref too; null when it was missing or unreadable), `to`,
-and `result`, `fast-forwarded` or `created` with the `method`
-(`update-ref`, `merge-ff-only`, or `switch-create`), or `left` with its
-`kind` and `reason`. Each kind comes only from its own evidence; a Git
-answer lost or failed on the way, or a record not read whole, is `unknown`
-with that failure as the reason. The branch is missing only when `rev-parse
---verify --quiet` exits 1; any other failure, such as exit 128, or a read
-back after the compare-and-swap that fails, is `unknown`, never `changed`. The field is absent when the branch was
-already at the target or automatic cleanup did not run. When the branch
-was left, its blocker line ends with why, and the next step says it. The
+answer was lost or failed, deletes none, with a note giving why. A
+missing local target branch is created at the target the same way: by the
+clean primary's switch, or by compare-and-swap creation, which refuses if
+the ref appeared, when no checkout holds the name (a checkout on the
+unborn branch does) and the name is not a symbolic ref. The receipt's
+`cleanup.localTarget` says what finalization did: the `branch`, `from`
+(the commit it was read at, through a symbolic ref too; null when it was
+missing or unreadable), `to`, and `result`, `fast-forwarded` or `created`
+with the `method` (`update-ref`, `merge-ff-only`, or `switch-create`), or
+`left` with its `kind` and `reason`. Each kind comes only from its own
+evidence; a Git answer lost or failed on the way, or a record not read
+whole, is `unknown` with that failure as the reason. The branch is missing
+only when `rev-parse --verify --quiet` exits 1; any other failure, such as
+exit 128, or a read back after the compare-and-swap that fails, is
+`unknown`, never `changed`. Whenever finalize refuses the clean primary's
+switch to the target branch, by the holder scan or by the held-unit,
+symbolic, or `unknown` rules, `cleanup.localTarget` records that refusal
+as `left`, even when the branch is already at the target, with `from`
+equal to `to`, and the local target synchronization keeps that record.
+The field is absent when nothing was refused and nothing moved, or when
+automatic cleanup did not run. When the branch was left behind or
+missing, its blocker line ends with why, and the next step says it. The
 steps for the primary off the target branch, the branch behind, and the
 branch missing share how they treat a refusal, and use one only when
 `cleanup.localTarget` records `left` for this branch and target revision:

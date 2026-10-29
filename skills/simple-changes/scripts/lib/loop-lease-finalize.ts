@@ -201,8 +201,9 @@ export interface FinalizationCleanupResult {
   errors: string[];
   /**
    * What finalization did about a local target branch behind the target or
-   * missing: moved or created it, or left it and why. Absent when it was
-   * already at the target or automatic cleanup did not run.
+   * missing: moved or created it, or left it and why; and why it refused the
+   * clean primary's switch to it, even at the target. Absent when nothing
+   * was refused and nothing moved, or automatic cleanup did not run.
    */
   localTarget?: FinalizationLocalTarget;
   /** Non-fatal: unlike `errors`, a note never blocks completion. */
@@ -1250,6 +1251,28 @@ const heldLocalTargetLeft = (
     : null;
 };
 
+// Why the clean primary, which the inventory shows on another branch,
+// holds the local target branch all the same: by its own rebase or bisect,
+// or through a HEAD that reaches it only by a symbolic ref
+// (`primaryHeadRefusal`). A HEAD found naming the branch itself means the
+// primary changed while finalize looked, and a lost or failed answer is
+// `unknown` too.
+const primaryOffTargetHold = (
+  lease: LoopLease,
+  targetBranch: string
+): LocalTargetLeft => {
+  try {
+    return (
+      primaryHeadRefusal(lease, targetBranch) ?? {
+        kind: "unknown",
+        reason: `${inPrimary(lease)}, whose HEAD names ${targetBranch} though the inventory showed it on another branch, so the primary changed while finalize looked`,
+      }
+    );
+  } catch (error) {
+    return unsettledLocalTarget(error);
+  }
+};
+
 const switchCleanPrimaryToTarget = (
   lease: LoopLease,
   inventory: RepositoryInventory,
@@ -1268,8 +1291,25 @@ const switchCleanPrimaryToTarget = (
   ) {
     return;
   }
-  // The local target synchronization says why a symbolic target stayed; a
-  // check that could not be made stops the switch with its reason.
+  const existing = inventory.branches.find(
+    (branch) => branch.name === targetBranch
+  );
+  const targetExists = existing !== undefined;
+  // Every refusal of the switch is recorded, for a branch already at the
+  // target too (`from` equal to `to`), so the next step follows the refusal
+  // and never names the switch it refused. The local target
+  // synchronization then keeps the record.
+  const leave = (left: LocalTargetLeft): void => {
+    cleanup.localTarget = {
+      branch: targetBranch,
+      from: existing?.sha ?? null,
+      left,
+      result: "left",
+      to: targetRevision,
+    };
+  };
+  // A symbolic target stays; a check that could not be made stops the
+  // switch with its reason.
   const refusal = primaryTargetRefusal(lease, targetBranch, false);
   if (refusal) {
     if (refusal.kind === "unknown") {
@@ -1277,12 +1317,9 @@ const switchCleanPrimaryToTarget = (
         `Could not restore clean primary checkout to ${targetBranch}: ${refusal.reason}`
       );
     }
+    leave(refusal);
     return;
   }
-  const existing = inventory.branches.find(
-    (branch) => branch.name === targetBranch
-  );
-  const targetExists = existing !== undefined;
   // A switch that creates the branch, or one behind the target that the
   // fast-forward would then move, keeps the held-unit rules; the primary
   // stays where it is. A branch already at the target moves nowhere.
@@ -1294,37 +1331,30 @@ const switchCleanPrimaryToTarget = (
     cleanup.notes.push(
       `Did not switch primary checkout ${lease.primaryCheckout} to ${targetBranch}: ${held.reason}.`
     );
-    cleanup.localTarget = {
-      branch: targetBranch,
-      from: existing?.sha ?? null,
-      left: held,
-      result: "left",
-      to: targetRevision,
-    };
+    leave(held);
     return;
   }
   // Immediately before the switch: a branch another checkout holds stays,
-  // with a note, and the local target synchronization records why; a
-  // primary that holds it already, by its own rebase or bisect, is never
-  // switched, and that synchronization says why too.
+  // and so does one the primary holds already, by its own rebase or bisect,
+  // each with a note, or with an error when the scan could not settle it.
   const gate = localTargetGate(
     lease,
     inventory.repository.primaryCheckout,
     targetBranch
   );
-  if ("left" in gate) {
-    if (gate.left.kind === "unknown") {
+  if ("left" in gate || gate.primaryHolds) {
+    const left =
+      "left" in gate ? gate.left : primaryOffTargetHold(lease, targetBranch);
+    if (left.kind === "unknown") {
       cleanup.errors.push(
-        `Could not restore clean primary checkout to ${targetBranch}: ${gate.left.reason}`
+        `Could not restore clean primary checkout to ${targetBranch}: ${left.reason}`
       );
     } else {
       cleanup.notes.push(
-        `Did not switch primary checkout ${lease.primaryCheckout} to ${targetBranch}: ${gate.left.reason}.`
+        `Did not switch primary checkout ${lease.primaryCheckout} to ${targetBranch}: ${left.reason}.`
       );
     }
-    return;
-  }
-  if (gate.primaryHolds) {
+    leave(left);
     return;
   }
   const result = runGit(
@@ -2102,9 +2132,9 @@ const holderLeft = (
 /**
  * Moves the local target branch, behind the target or missing, to the
  * target finalize resolved for the run, only when that is proven safe (see
- * local-target-sync.ts). The clean primary's fast-forward runs before this
- * and records itself; a branch any checkout holds is left, and the receipt
- * says why.
+ * local-target-sync.ts). The clean primary's switch and fast-forward run
+ * before this, and a move or refusal either records stands; a branch any
+ * checkout holds is left, and the receipt says why.
  */
 const synchronizeLocalTarget = (
   lease: LoopLease,

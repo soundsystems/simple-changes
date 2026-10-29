@@ -177,23 +177,18 @@ const eachBackend = (
 };
 
 /**
- * Another agent's checkout, `other`, on a branch of its own off main, whose
- * real `git rebase --update-refs` onto a new root stopped at once on a
- * conflict: main, and every other branch no checkout holds at main's
- * commit, is reserved for an update, and HEAD is detached. Git's own
- * `branch -f` refuses to move main.
+ * Another agent's checkout, `other`, on a branch of its own off main, which
+ * is at `main` (the opening commit unless given), whose real `git rebase
+ * --update-refs` onto a new root stopped at once on a conflict: main, and
+ * every other branch no checkout holds at main's commit, is reserved for an
+ * update, and HEAD is detached. Git's own `branch -f` refuses to move main.
  */
-const stopRebaseReservingMain = (fixture: Omit<Run, "runId">): string => {
+const stopRebaseReservingMain = (
+  fixture: Omit<Run, "runId">,
+  main = fixture.opening
+): string => {
   const other = join(fixture.base, "other");
-  git(fixture.root, [
-    "worktree",
-    "add",
-    "-q",
-    "-b",
-    "feature",
-    other,
-    fixture.opening,
-  ]);
+  git(fixture.root, ["worktree", "add", "-q", "-b", "feature", other, main]);
   writeFixture(other, "feature.txt", "Feature\n");
   git(other, ["add", "feature.txt"]);
   git(other, ["commit", "-q", "-m", "Feature"]);
@@ -213,7 +208,7 @@ const stopRebaseReservingMain = (fixture: Omit<Run, "runId">): string => {
   const gitDirectory = git(other, ["rev-parse", "--absolute-git-dir"]);
   expect(
     readFileSync(join(gitDirectory, "rebase-merge/update-refs"), "utf8")
-  ).toContain(`refs/heads/main\n${fixture.opening}\n`);
+  ).toContain(`refs/heads/main\n${main}\n`);
   expect(gitExitCode(other, ["symbolic-ref", "-q", "HEAD"])).toBe(1);
   expect(
     gitExitCode(fixture.root, ["branch", "-f", "main", fixture.target])
@@ -664,6 +659,65 @@ describe("a symbolic local target", () => {
     );
     expect(branchAt(run.root, "linked")).toBe(run.target);
   });
+
+  eachBackend(
+    "main already at the target through a symbolic ref, and a clean primary on side: the refused switch is recorded, and the next step names no switch",
+    (initArguments) => {
+      let other = "";
+      const run = behindRun(
+        (fixture) => {
+          git(fixture.root, ["switch", "-q", "-c", "side"]);
+          other = join(fixture.base, "other");
+          git(fixture.root, [
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            other,
+            fixture.target,
+          ]);
+          // Work of its own keeps the checkout, and `linked`, through
+          // finalize's cleanup.
+          writeFixture(other, "untracked-work.txt", "Work in progress\n");
+          git(fixture.root, ["branch", "-q", "-D", "main"]);
+          git(fixture.root, [
+            "symbolic-ref",
+            "refs/heads/main",
+            "refs/heads/linked",
+          ]);
+        },
+        true,
+        initArguments
+      );
+      const result = finalize(run, run.root);
+      expect(result.cleanup.primaryUpdated).toBe(false);
+      expect(result.cleanup.localTarget).toMatchObject({
+        branch: "main",
+        from: run.target,
+        left: { kind: "symbolic" },
+        result: "left",
+        to: run.target,
+      });
+      expect(blockerFor(result.blockers, BEHIND)).toBeUndefined();
+      const step = result.receipt.nextStep;
+      expect(step?.kind).toBe("primary-off-target");
+      expect(step?.summary).toContain(
+        "The primary checkout is not on main. Finalize left main: refs/heads/main is a symbolic ref to refs/heads/linked"
+      );
+      expect(step?.summary).toContain(
+        "Git commands follow a symbolic ref to the ref it names"
+      );
+      expect(step?.command).toBe(
+        `simple-changes inventory --json --repo ${run.root}`
+      );
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
+        "refs/heads/linked"
+      );
+      expect(git(other, ["rev-parse", "HEAD"])).toBe(run.target);
+    }
+  );
 
   test("main naming a branch no checkout holds, with a clean primary elsewhere: neither switched to nor moved", () => {
     let parked = "";
@@ -1419,6 +1473,69 @@ describe("one holder scan before every move of a branch", () => {
       expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
       expect(branchAt(run.root)).toBe(run.opening);
       expect(finishRebase(other)).toBe(0);
+    }
+  );
+
+  eachBackend(
+    "main already at the target, a clean primary on side, and a real `rebase --update-refs` in another checkout reserving main: the refusal is recorded, and the next step names the reservation and its owner, never a switch",
+    (initArguments) => {
+      let other = "";
+      const run = behindRun(
+        (fixture) => {
+          git(fixture.root, ["switch", "-q", "-c", "side"]);
+          git(fixture.root, ["branch", "-f", "main", fixture.target]);
+          other = stopRebaseReservingMain(fixture, fixture.target);
+          // Git's own switch does not count the reservation.
+          expect(gitExitCode(fixture.root, ["switch", "-q", "main"])).toBe(0);
+          git(fixture.root, ["switch", "-q", "side"]);
+        },
+        true,
+        initArguments
+      );
+      const result = finalize(run, run.root);
+      expect(result.cleanup.primaryUpdated).toBe(false);
+      expect(result.cleanup.localTarget).toMatchObject({
+        branch: "main",
+        from: run.target,
+        left: { kind: "checked-out" },
+        result: "left",
+        to: run.target,
+      });
+      expect(result.cleanup.localTarget?.left?.reason).toContain(
+        `it is ${updateRefsHold("main", other)}, which is not the run's primary checkout`
+      );
+      expect(result.receipt.cleanup.localTarget).toEqual(
+        result.cleanup.localTarget
+      );
+      expect(
+        blockerFor(
+          result.blockers,
+          `Restore primary checkout ${run.root} to local target branch main`
+        )
+      ).toBeDefined();
+      expect(blockerFor(result.blockers, BEHIND)).toBeUndefined();
+      expect(blockerFor(result.blockers, MISSING)).toBeUndefined();
+      const step = result.receipt.nextStep;
+      expect(step?.kind).toBe("primary-off-target");
+      expect(step?.summary).toContain(
+        `The primary checkout is not on main. Finalize left main: it is ${updateRefsHold("main", other)}, which is not the run's primary checkout`
+      );
+      expect(step?.summary).toContain(
+        "Ask that checkout's owner to finish or abort the rebase or bisect that reserves it"
+      );
+      expect(step?.summary).not.toContain("switch it back");
+      expect(step?.command).toBe(
+        `simple-changes inventory --json --repo ${run.root}`
+      );
+      expect(step?.command).not.toContain("switch");
+      expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+      expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
+      expect(branchAt(run.root)).toBe(run.target);
+      // The rebase finishes, and moves main as it planned to. The target's
+      // own commit edits README.md too, so it stops once more on the way.
+      expect(finishRebase(other)).toBe(1);
+      expect(finishRebase(other)).toBe(0);
+      expect(branchAt(run.root)).not.toBe(run.target);
     }
   );
 

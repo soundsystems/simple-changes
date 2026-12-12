@@ -9,6 +9,7 @@ import {
   recoveryHistoryDirectory,
   retirementForRegistration,
 } from "./loop-lease-core.ts";
+import { runGit } from "./process.ts";
 import type {
   LoopLease,
   LoopWorktreeLease,
@@ -44,8 +45,22 @@ export const retainedProof = (
   ) {
     return null;
   }
+  // A same-named tag changes refname:short to heads/<name>. Only the
+  // full local branch name matches what the checkout recorded. A missing
+  // inventory entry alone is not evidence that the ref disappeared.
   const branchHeadSha =
-    inventory.branches.find((b) => b.name === branch)?.sha ?? null;
+    inventory.branches.find((b) => b.exactName === branch)?.sha ?? null;
+  if (
+    branch !== null &&
+    branchHeadSha === null &&
+    runGit(
+      lease.primaryCheckout,
+      ["show-ref", "--exists", `refs/heads/${branch}`],
+      true
+    ).exitCode !== 2
+  ) {
+    return null;
+  }
   if (
     !targetContainsRevision(
       lease.primaryCheckout,

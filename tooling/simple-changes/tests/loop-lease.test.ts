@@ -9674,6 +9674,9 @@ test("retained retirement batch checks all paths and follows current branch and 
   );
   git(fixture.root, ["worktree", "remove", second]);
   expect(() => retire("controller")).toThrow("independent");
+  // The tag makes Git display this branch as heads/second. Retire against
+  // the real tip, and refuse both verification and another approval if it moves.
+  git(fixture.root, ["tag", "second"]);
   const result = retire();
   expect(result.retirements).toHaveLength(2);
   expect(retire().retirements).toEqual(result.retirements);

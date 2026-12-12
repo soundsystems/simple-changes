@@ -40,6 +40,7 @@ import {
   type RecordExtensions,
   unknownKeyMessage,
 } from "./extensions.ts";
+import { completeRevisionList } from "./git-complete.ts";
 import {
   assertStateDestination,
   ensureStateDirectory,
@@ -4499,14 +4500,11 @@ const rangeCommits = (cwd: string, base: string, head: string): string[] => {
       { guard: "range-base-not-ancestor" }
     );
   }
-  const commits = runGit(cwd, [
-    "rev-list",
+  const commits = completeRevisionList(cwd, [
     "--reverse",
     "--topo-order",
     `${base}..${head}`,
-  ])
-    .stdout.split(LINE_SEPARATOR)
-    .filter(Boolean);
+  ]);
   if (commits.length > MAX_RANGE_COMMITS) {
     throw new SimpleChangesError(
       `The range holds ${commits.length} commits, more than ${MAX_RANGE_COMMITS}; check --base.`,
@@ -4562,7 +4560,19 @@ const reviewBase = (
       ? runGit(cwd, ["merge-base", "--all", revision, head], true)
       : null;
   const expected = roots?.stdout.trim();
-  if (roots?.exitCode !== 0 || !isCommitSha(expected)) {
+  // A successful --all listing can be cut after its first full line. Ask
+  // Git to expand A...B independently: B, A, every excluded merge base,
+  // then a literal -- sentinel. A partial prefix cannot prove uniqueness.
+  const expansion =
+    roots?.exitCode === 0 && isCommitSha(expected)
+      ? runGit(cwd, ["rev-parse", `${revision}...${head}`, "--"], true)
+      : null;
+  if (
+    !isCommitSha(expected) ||
+    roots?.stdout !== `${expected}\n` ||
+    expansion?.exitCode !== 0 ||
+    expansion.stdout !== `${head}\n${revision}\n^${expected}\n--\n`
+  ) {
     throw new SimpleChangesError(
       `Cannot prove one merge base for ${targetRef} and ${head}; fetch the proposal target and check its history.`,
       EXIT_CODES.validation,

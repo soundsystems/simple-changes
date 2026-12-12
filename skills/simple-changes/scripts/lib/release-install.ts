@@ -13,6 +13,7 @@ import {
   completeLine,
   completeListing,
   completeObjectId,
+  confirmedAbsent,
   LostGitAnswerError,
 } from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
@@ -907,20 +908,27 @@ export const recordOpeningRepositoryKind = (
   );
 };
 
-// The kind `loop start` recorded, or undefined when there is no intact
-// record: a run opened before 0.34.0, or a record lost since.
+// The kind `loop start` recorded, or undefined only for a missing
+// record. A present but unreadable record must keep the install requirement.
 const recordedOpeningKind = (
   lease: Pick<LoopLease, "commonGitDirectory" | "runId">
-): RepositoryKind | null | undefined => {
+): OpeningRepositoryKind | undefined => {
   try {
     const path = openingKindPath(lease);
-    if (!existsSync(path)) {
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) {
       return;
+    }
+    if (!info.isFile()) {
+      return "unknown";
     }
     const record =
       readImmutableRecoveryEvent<Partial<OpeningRepositoryKindRecord>>(path);
     if (
+      record.schemaVersion === 1 &&
       record.kind === "opening-repository-kind" &&
+      typeof record.recordedAt === "string" &&
+      Number.isFinite(Date.parse(record.recordedAt)) &&
       record.runId === lease.runId &&
       (record.repositoryKind === null ||
         REPOSITORY_KINDS.has(record.repositoryKind))
@@ -928,9 +936,9 @@ const recordedOpeningKind = (
       return record.repositoryKind;
     }
   } catch {
-    // An unreadable record is no record.
+    // Do not fall back to a target that may predate the saved policy.
   }
-  return undefined;
+  return "unknown";
 };
 
 // The kind the policy committed at the run's pinned opening target names,
@@ -975,7 +983,19 @@ const committedOpeningKind = (
           true,
           REAL_HISTORY_ENVIRONMENT
         );
-      return listed && listed.exitCode === 0 && listed.stdout === ""
+      // Empty output alone can be a lost listing. Require a direct miss
+      // and a complete, independently framed response for that exact path.
+      return listed &&
+        !found.stderr &&
+        listed.exitCode === 0 &&
+        !listed.stderr &&
+        listed.stdout === "" &&
+        confirmedAbsent(
+          cwd,
+          lease.targetRevision,
+          ".simple-changes.json",
+          REAL_HISTORY_ENVIRONMENT
+        )
         ? null
         : "unknown";
     }
@@ -989,7 +1009,10 @@ const committedOpeningKind = (
       );
       if (result.exitCode === 0 && hash("blob", result.stdout) === blob) {
         const policy = JSON.parse(result.stdout.toString("utf8")) as unknown;
-        const kind = isRecord(policy) ? policy.repositoryKind : undefined;
+        if (!isRecord(policy)) {
+          return "unknown";
+        }
+        const kind = policy.repositoryKind;
         if (kind === undefined) {
           return null;
         }

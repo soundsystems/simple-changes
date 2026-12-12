@@ -345,6 +345,41 @@ export const completeListing = (
   );
 };
 
+// A nonzero exit alone never proves absence. The direct lookup must
+// specifically report a miss (it resolves gitlinks even without a local
+// object), and a separate successful batch must name the missing path and
+// echo the exact target afterward. A truncated answer cannot include both.
+export const confirmedAbsent = (
+  root: string,
+  revision: string,
+  path: string,
+  environment: Record<string, string> = {}
+): boolean => {
+  const spec = `${revision}:${path}`;
+  const check = runGit(
+    root,
+    ["rev-parse", "--verify", "--quiet", spec],
+    true,
+    environment
+  );
+  if (check.exitCode !== 1 || check.stderr || check.stdout) {
+    return false;
+  }
+  // Use line mode on older Git, requiring -Z only for paths that
+  // cannot be unambiguously represented on a single line.
+  const multiline = path.includes("\n") || path.includes("\r");
+  const end = multiline ? "\0" : "\n";
+  const batch = runGitWithInput(
+    root,
+    ["cat-file", "--batch-check=%(objectname)", ...(multiline ? ["-Z"] : [])],
+    `${spec}${end}${revision}${end}`,
+    { ...environment, GIT_NO_LAZY_FETCH: "1" }
+  );
+  return (
+    !batch.stderr && batch.stdout === `${spec} missing${end}${revision}${end}`
+  );
+};
+
 const GLOB_CHARACTERS = /[*?[\\]/u;
 
 // The flag `refUnderPrefixExists` passes to `rev-parse`, which prints a flag

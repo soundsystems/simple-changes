@@ -1121,6 +1121,74 @@ try {
     );
   });
 
+  test("unreadable opening record cannot waive a required install", () => {
+    const fixture = skillReleaseFixture();
+    writeFixture(
+      fixture.root,
+      ".simple-changes.json",
+      JSON.stringify(DEFAULT_POLICY)
+    );
+    git(fixture.root, ["commit", "-am", "Keyless target"]);
+    // The opening policy differs from the pinned target policy. Fallback to
+    // the latter can never replace evidence we know existed but cannot read.
+    const lease = {
+      ...fixture.lease,
+      targetRevision: git(fixture.root, ["rev-parse", "HEAD"]),
+    };
+    const child = spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+const fs = require("node:fs");
+const open = fs.openSync;
+let hits = 0;
+fs.openSync = (path, ...args) => {
+  if (String(path).endsWith("/opening-repository-kind/${lease.runId}.json")) {
+    hits++;
+    throw Object.assign(new Error("simulated read failure"), {code:"EIO"});
+  }
+  return open(path, ...args);
+};
+const install = await import(${JSON.stringify(releaseInstallModule)});
+const result = install.releaseInstallDelivery(${JSON.stringify(lease)}, {source:"repository", value:{}}, true);
+console.log(JSON.stringify({hits, result}));
+`,
+      ],
+      { stderr: "pipe", stdout: "pipe" }
+    );
+    expect(child.exitCode).toBe(0);
+    const { hits, result } = JSON.parse(child.stdout.toString());
+    expect(hits).toBeGreaterThan(0);
+    expect(result.deliveryStatus).toBe("unverified");
+    expect(result.field.releaseInstall.openingRepositoryKind).toBe("unknown");
+  });
+
+  test("a failed policy lookup and lost listing cannot prove absence", () => {
+    const fixture = skillReleaseFixture();
+    const lease = {
+      ...fixture.lease,
+      runId: "run-without-record",
+      targetRevision: fixture.release,
+    };
+    const check = runWithFakeGit(
+      {
+        body: `import * as install from ${JSON.stringify(releaseInstallModule)};
+console.log(JSON.stringify(install.releaseInstallDelivery(${JSON.stringify(lease)}, {source:"repository", value:{}}, true)));`,
+        failFlag: `${fixture.release}:.simple-changes.json`,
+        failure: { exitCode: 1, stderr: "error: simulated failure" },
+        flag: "ls-tree",
+        lost: 2,
+        mode: "empty",
+      },
+      (cleanup) => cleanups.push(cleanup)
+    );
+    expect(check.reply).toMatchObject({
+      deliveryStatus: "unverified",
+      field: { releaseInstall: { openingRepositoryKind: "unknown" } },
+    });
+  });
+
   test("a committed opening policy names no kind only when proven absent or without the key", () => {
     const fixture = skillReleaseFixture();
     const skill = fixture.release;
@@ -1170,6 +1238,19 @@ console.log(JSON.stringify({ value: install.openingRepositoryKind(${JSON.stringi
       value: "unknown",
     });
     expect(kindAt(absent, "ls-tree")).toEqual({ value: "unknown" });
+    expect(kindAt(absent, "cat-file")).toEqual({ value: "unknown" });
+    const legacyLease = {
+      ...fixture.lease,
+      runId: "run-without-record",
+      targetRevision: absent,
+    };
+    const delivery = `install.releaseInstallDelivery(${JSON.stringify(legacyLease)}, {source:"repository", value:{}}, true).deliveryStatus`;
+    const proof = "cat-file --batch-check=%(objectname)";
+    expect(inChild(delivery, proof, 0).reply).toEqual({ value: "verified" });
+    expect(inChild(delivery, proof, 1, "first-line")).toEqual({
+      remaining: 0,
+      reply: { value: "unverified" },
+    });
   });
 
   test("the committed opening policy is read whole, or the kind is unknown", () => {

@@ -6,6 +6,7 @@ import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
   completeChangedPaths,
   completeLine,
+  confirmedAbsent,
   LostGitAnswerError,
 } from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
@@ -52,7 +53,7 @@ import {
   preservedSourceOverrideFailure,
   splitShipmentOutcomeInput,
 } from "./preserved-source-override.ts";
-import { runGit, runGitWithInput } from "./process.ts";
+import { runGit } from "./process.ts";
 import {
   boundInstancesRecord,
   type ControllerParty,
@@ -2054,35 +2055,6 @@ export const recordShipmentOutcome = (
 const ONE_LINE = /^[^\n]*\n$/u;
 
 const LS_TREE_DIRECTORY_PATTERN = /^040000 tree [0-9a-f]+\t/u;
-
-// A nonzero exit alone never proves absence. The direct lookup must
-// specifically report a miss (it resolves gitlinks even without a local
-// object), and a separate successful batch must name the missing path and
-// echo the exact target afterward. A truncated answer cannot include both.
-const confirmedAbsent = (
-  root: string,
-  revision: string,
-  path: string
-): boolean => {
-  const spec = `${revision}:${path}`;
-  const check = runGit(root, ["rev-parse", "--verify", "--quiet", spec], true);
-  if (check.exitCode !== 1 || check.stderr || check.stdout) {
-    return false;
-  }
-  // Use line mode on older Git, requiring -Z only for paths that
-  // cannot be unambiguously represented on a single line.
-  const multiline = path.includes("\n") || path.includes("\r");
-  const end = multiline ? "\0" : "\n";
-  const batch = runGitWithInput(
-    root,
-    ["cat-file", "--batch-check=%(objectname)", ...(multiline ? ["-Z"] : [])],
-    `${spec}${end}${revision}${end}`,
-    { GIT_NO_LAZY_FETCH: "1" }
-  );
-  return (
-    !batch.stderr && batch.stdout === `${spec} missing${end}${revision}${end}`
-  );
-};
 
 // Drafting, manual recording and automatic finalization share this proof.
 // Only a complete listing of a directory or a positively confirmed absent

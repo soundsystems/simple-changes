@@ -2069,13 +2069,19 @@ const confirmedAbsent = (
   if (check.exitCode !== 1 || check.stderr || check.stdout) {
     return false;
   }
+  // Use line mode on older Git, requiring -Z only for paths that
+  // cannot be unambiguously represented on a single line.
+  const multiline = path.includes("\n") || path.includes("\r");
+  const end = multiline ? "\0" : "\n";
   const batch = runGitWithInput(
     root,
-    ["cat-file", "--batch-check=%(objectname)", "-Z"],
-    `${spec}\0${revision}\0`,
+    ["cat-file", "--batch-check=%(objectname)", ...(multiline ? ["-Z"] : [])],
+    `${spec}${end}${revision}${end}`,
     { GIT_NO_LAZY_FETCH: "1" }
   );
-  return !batch.stderr && batch.stdout === `${spec} missing\0${revision}\0`;
+  return (
+    !batch.stderr && batch.stdout === `${spec} missing${end}${revision}${end}`
+  );
 };
 
 // Drafting, manual recording and automatic finalization share this proof.
@@ -2095,11 +2101,8 @@ export const targetTreeEntry = (
       true
     );
     if (result.exitCode !== 0) {
-      throw new SimpleChangesError(
-        `Cannot read ${path} at ${targetRevision}: git ls-tree exited ${result.exitCode}. Restore missing objects or repair the repository, then retry the command.`,
-        EXIT_CODES.unsafe,
-        { guard: "target-tree-unreadable" }
-      );
+      // Retry a failed listing once, but never infer a deletion from it.
+      continue;
     }
     if (result.stdout === "") {
       if (confirmedAbsent(repositoryPath, targetRevision, path)) {
@@ -2122,8 +2125,10 @@ export const targetTreeEntry = (
       );
     }
   }
-  throw new LostGitAnswerError(
-    `git ls-tree twice gave no whole entry for ${path} at ${targetRevision}, and the path could not be proven absent.`
+  throw new SimpleChangesError(
+    `Cannot read ${path} at ${targetRevision}: git ls-tree twice failed or its answer was lost; retry the command.`,
+    EXIT_CODES.inventory,
+    { guard: "git-answer-lost" }
   );
 };
 

@@ -573,15 +573,33 @@ describe("a local target behind the target", () => {
           );
         }
       });
-      // Without real history, Git would call the move a fast-forward.
+      // check:receipt intentionally forces real history for the full suite.
+      // Only this negative control on the fixture needs the alternate view.
+      // The production check below still inherits the guarded environment.
+      const {
+        GIT_GRAFT_FILE: _grafts,
+        GIT_NO_REPLACE_OBJECTS: _replacements,
+        ...alternateView
+      } = process.env;
+      const ancestry = ["merge-base", "--is-ancestor", local, run.target];
       expect(
-        gitExitCode(run.root, [
-          "merge-base",
-          "--is-ancestor",
-          local,
-          run.target,
-        ])
+        spawnSync(["git", "-C", run.root, ...ancestry], {
+          env: alternateView,
+          stderr: "pipe",
+          stdout: "pipe",
+        }).exitCode
       ).toBe(0);
+      expect(
+        spawnSync(["git", "-C", run.root, ...ancestry], {
+          env: {
+            ...process.env,
+            GIT_GRAFT_FILE: "/dev/null/no-grafts",
+            GIT_NO_REPLACE_OBJECTS: "1",
+          },
+          stderr: "pipe",
+          stdout: "pipe",
+        }).exitCode
+      ).toBe(1);
       const result = finalize(run);
       expect(result.cleanup.localTarget).toMatchObject({
         left: { kind: "not-behind" },

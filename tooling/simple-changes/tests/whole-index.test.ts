@@ -495,7 +495,46 @@ describe("an index entry Git is told not to compare with its file", () => {
     const { root } = repository();
     const name = Buffer.concat([Buffer.from("notes-"), Buffer.from([0x80])]);
     const path = Buffer.concat([Buffer.from(`${root}/`), name]);
-    writeFileSync(path, "notes\n");
+    try {
+      writeFileSync(path, "notes\n");
+    } catch (error) {
+      // APFS refuses invalid UTF-8 even when the Git index can hold it.
+      // A lookalike file containing the right bytes must not prove a match.
+      if ((error as NodeJS.ErrnoException).code !== "EILSEQ") {
+        throw error;
+      }
+      writeFixture(root, "notes-\uFFFD", "notes\n");
+      writeFixture(root, ".git/info/exclude", "notes-*\n");
+      const blob = gitWithInput(
+        root,
+        ["hash-object", "-w", "--stdin"],
+        Buffer.from("notes\n")
+      );
+      gitWithInput(
+        root,
+        ["update-index", "-z", "--index-info"],
+        Buffer.concat([
+          Buffer.from(`100644 ${blob} 0\t`),
+          name,
+          Buffer.from([0]),
+        ])
+      );
+      gitWithInput(
+        root,
+        ["update-index", "--assume-unchanged", "-z", "--stdin"],
+        Buffer.concat([name, Buffer.from([0])])
+      );
+      const index = completeIndex(root);
+      if ("unreadable" in index) {
+        throw new Error("Fixture index must remain readable", { cause: error });
+      }
+      expect(
+        index.entries.find((entry) => entry.assumeUnchanged)?.storedName
+      ).toEqual(name);
+      expect(hiddenIndexChange(root)).toBe("notes-\uFFFD");
+      expect(checkoutIsClean(root)).toBe(false);
+      return;
+    }
     for (const flag of ["--add", "--assume-unchanged"]) {
       gitWithInput(
         root,

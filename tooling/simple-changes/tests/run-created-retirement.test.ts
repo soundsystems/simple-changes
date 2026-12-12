@@ -309,7 +309,7 @@ describe("run-created author retirement", () => {
     expect(retirementRecords(fixture.root, runId)).toEqual([]);
   });
 
-  test("refuses a registration that is neither run-created nor preserved", () => {
+  test("retains the run-created boundary while accounting for a removed retained checkout", () => {
     const fixture = repository();
     withOrigin(fixture.root);
     const lease = startLoop(fixture.root, "controller", "integrate");
@@ -340,17 +340,44 @@ describe("run-created author retirement", () => {
       )
     ).toMatchObject({ createdByRun: false, role: "retained" });
     git(fixture.root, ["worktree", "remove", temporary]);
-    expect(() =>
+    const retire = (approvedBy: string) =>
       retireAbsentWorktree(
         fixture.root,
         lease.runId,
         "controller",
         temporary,
-        "user",
+        approvedBy,
         "Retained"
-      )
-    ).toThrow("must name a preserved registration");
+      );
+    expect(() => retire("controller")).toThrow("independent");
+    expect(readLoopLease(fixture.root)?.retirements ?? []).toEqual([]);
+    // Losing the local branch is safe only when the recorded head itself
+    // is target-contained. This never grants run-created cleanup authority.
+    git(fixture.root, ["branch", "-d", "temporary"]);
+    expect(retire("user").retirements).toHaveLength(1);
+    expect(verifyLoop(fixture.root).ok).toBe(true);
     expect(retirementRecords(fixture.root, lease.runId)).toEqual([]);
+    const history = join(
+      fixture.root,
+      ".git",
+      "simple-changes",
+      "history",
+      lease.runId
+    );
+    const event = readdirSync(history).find((name) =>
+      name.startsWith("worktree-retirement-")
+    );
+    if (!event) {
+      throw new Error("Missing immutable retained retirement event");
+    }
+    expect(
+      JSON.parse(readFileSync(join(history, event), "utf8")).proof
+    ).toMatchObject({
+      baselineHeadSha: current?.headSha,
+      branchHeadSha: null,
+      method: "target-contained",
+      targetRevision: git(fixture.root, ["rev-parse", "origin/main"]),
+    });
   });
   test("cleanup keeps the contained branch a legacy preserved author retirement relies on", () => {
     const fixture = repository();

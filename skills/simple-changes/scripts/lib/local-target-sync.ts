@@ -1,13 +1,10 @@
-import {
-  lstatSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  realpathSync,
-  type Stats,
-} from "node:fs";
+import { readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { completeLine, type LineAnswer } from "./git-complete.ts";
+import {
+  linkedCheckoutDirectories,
+  checkoutEntry as presence,
+} from "./managed-worktrees.ts";
 import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
 
 /**
@@ -192,20 +189,6 @@ export const localBranchCommit = (
 };
 
 const LINE_END = /\r?\n$/u;
-
-// A path's own status, or null only when it does not exist: any other
-// failure, such as a directory that cannot be searched, throws, so a record
-// that may be there never reads as absent.
-const presence = (path: string): Stats | null => {
-  try {
-    return lstatSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return null;
-    }
-    throw error;
-  }
-};
 
 /** How a repository keeps its refs. */
 export type RefStorageFormat = "files" | "reftable";
@@ -447,23 +430,8 @@ const checkoutDirectories = (
       headCounts: !bareness.bare,
     },
   ];
-  const records = join(commonGitDirectory, "worktrees");
-  if (presence(records) === null) {
-    return directories;
-  }
-  for (const name of readdirSync(records)) {
-    const gitDirectory = join(records, name);
-    const gitFile = join(gitDirectory, "gitdir");
-    // `gitdir` names the checkout's `.git` file, relative to the record when
-    // Git writes relative worktree paths.
-    const checkout = presence(gitFile)
-      ? resolve(
-          gitDirectory,
-          readFileSync(gitFile, "utf8").replace(LINE_END, ""),
-          ".."
-        )
-      : gitDirectory;
-    directories.push({ checkout, gitDirectory, headCounts: true });
+  for (const linked of linkedCheckoutDirectories(commonGitDirectory)) {
+    directories.push({ ...linked, headCounts: true });
   }
   return directories;
 };

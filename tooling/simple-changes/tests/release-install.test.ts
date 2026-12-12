@@ -5,12 +5,14 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
+import { checkoutsHoldingBranches } from "../../../skills/simple-changes/scripts/lib/local-target-sync.ts";
 import { startLoop } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
 import { redactArgv } from "../../../skills/simple-changes/scripts/lib/redact.ts";
@@ -19,6 +21,7 @@ import {
   openingRepositoryKind,
   readReleaseInstallReceipts,
   recordReleaseInstall,
+  releaseInstallDelivery,
 } from "../../../skills/simple-changes/scripts/lib/release-install.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
@@ -118,6 +121,21 @@ const record = (
     tag: "v1.0.0",
     ...overrides,
   });
+
+const deliveryLease = (fixture: ReturnType<typeof skillReleaseFixture>) => ({
+  ...fixture.lease,
+  shipmentOutcome: {
+    receipt: {
+      additionalPaths: [],
+      runId: fixture.lease.runId,
+      schemaVersion: 1 as const,
+      targetRevision: fixture.release,
+      units: [],
+    },
+    receiptDigest: "0".repeat(64),
+    recordedAt: fixture.lease.createdAt,
+  },
+});
 
 // Synthetic credential-shaped markers, joined here so that no
 // credential-shaped literal sits in this file. Each but the 64-character hex
@@ -1099,6 +1117,136 @@ try {
       error: expect.stringContaining(refusal),
     });
     expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+  });
+
+  test("a truncated worktree list plus an inspection error cannot certify a sibling install", async () => {
+    const fixture = skillReleaseFixture();
+    const sibling = join(fixture.base, "sibling");
+    const installPath = join(sibling, "skills", "demo");
+    installCopy(installPath);
+    await record(fixture, { installPath });
+    // The same bytes at the same path now belong to a checkout.
+    renameSync(sibling, join(fixture.base, "former-install"));
+    git(fixture.root, ["worktree", "add", "-q", "-b", "sibling", sibling]);
+    const records = join(fixture.lease.commonGitDirectory, "worktrees");
+    const backlink = join(records, "sibling", "gitdir");
+    const input = {
+      agentId: "controller",
+      approvedBy: "user",
+      installPath,
+      repositoryPath: fixture.root,
+      runId: fixture.lease.runId,
+      skillPath: "skills/demo",
+      smoke: passingSmoke,
+      tag: "v1.0.0",
+    };
+    for (const [target, method] of [
+      [records, "lstatSync"],
+      [backlink, "lstatSync"],
+      [records, "readdirSync"],
+      [backlink, "readFileSync"],
+      [sibling, "realpathSync"],
+    ]) {
+      const result = runWithFakeGit(
+        {
+          body: `
+const fs = require("node:fs");
+const method = ${JSON.stringify(method)};
+const target = ${JSON.stringify(target)};
+let hits=0;
+for (const fn of ["existsSync",method]) {
+ const original=fs[fn];
+ fs[fn]=(path,...args)=>{
+  if (String(path)===target) {
+   hits++;
+   if(fn==="existsSync") return false;
+   throw Object.assign(new Error("simulated inspection failure"),{code:"EIO"});
+  }
+  return original(path,...args);
+ };
+}
+const install = await import(${JSON.stringify(releaseInstallModule)});
+const record=await install.recordReleaseInstall(${JSON.stringify(input)}).then(()=>"recorded",error=>error.message);
+const delivery=install.releaseInstallDelivery(${JSON.stringify(deliveryLease(fixture))}, {source:"repository",value:{repositoryKind:"skill"}}, true);
+console.log(JSON.stringify({hits,record,status:delivery.deliveryStatus}));
+`,
+          flag: "list --porcelain",
+          lost: 20,
+          mode: "lines:4",
+        },
+        (cleanup) => cleanups.push(cleanup)
+      );
+      expect(result.remaining).toBeLessThan(20);
+      expect(result.reply).toMatchObject({
+        record: expect.stringContaining("checkout metadata"),
+        status: "unverified",
+      });
+      expect((result.reply as { hits: number }).hits).toBeGreaterThanOrEqual(2);
+    }
+    expect(readReleaseInstallReceipts(fixture.lease)).toHaveLength(1);
+  });
+
+  test("an incomplete worktree created during smoke prevents recording", async () => {
+    const fixture = skillReleaseFixture();
+    const incomplete = join(
+      fixture.lease.commonGitDirectory,
+      "worktrees",
+      "in-progress"
+    );
+    await expect(
+      record(fixture, {
+        smoke: [
+          process.execPath,
+          "-e",
+          'require("node:fs").mkdirSync(process.argv[1], {recursive:true})',
+          incomplete,
+        ],
+      })
+    ).rejects.toThrow("checkout metadata");
+    expect(existsSync(incomplete)).toBe(true);
+    expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+  });
+
+  test("only genuine absence of linked records permits skipping metadata checks", async () => {
+    const fixture = skillReleaseFixture();
+    await record(fixture);
+    const sibling = join(fixture.base, "sibling");
+    git(fixture.root, ["worktree", "add", "-q", "-b", "sibling", sibling]);
+    const dir = join(fixture.lease.commonGitDirectory, "worktrees", "sibling");
+    const file = join(dir, "gitdir");
+    const previous = readFileSync(file, "utf8");
+    const verify = () =>
+      releaseInstallDelivery(
+        deliveryLease(fixture),
+        {
+          source: "repository",
+          value: { ...DEFAULT_POLICY, repositoryKind: "skill" },
+        },
+        true
+      ).deliveryStatus;
+    const holders = () =>
+      checkoutsHoldingBranches(fixture.root, fixture.lease.commonGitDirectory, [
+        "sibling",
+      ]);
+    const uncertain = async () => {
+      expect(holders).toThrow();
+      expect(verify()).toBe("unverified");
+      await expect(record(fixture)).rejects.toThrow();
+    };
+    renameSync(file, join(dir, "original"));
+    await uncertain();
+    symlinkSync(join(dir, "missing"), file);
+    await uncertain();
+    renameSync(file, join(dir, "dangling"));
+    writeFixture(dir, "gitdir", "corrupted\n");
+    await uncertain();
+    writeFixture(dir, "gitdir", previous);
+    expect(verify()).toBe("verified");
+    expect(holders().get("sibling")?.[0]?.checkout).toBe(sibling);
+    writeFixture(dir, "gitdir", `${relative(dir, join(sibling, ".git"))}\n`);
+    expect(holders().get("sibling")?.[0]?.checkout).toBe(sibling);
+    expect(verify()).toBe("verified");
+    expect(readReleaseInstallReceipts(fixture.lease)).toHaveLength(1);
   });
 
   test("an install inside a bare common Git directory is refused", async () => {

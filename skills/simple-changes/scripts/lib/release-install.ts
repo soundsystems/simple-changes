@@ -28,6 +28,10 @@ import {
   writeImmutableRecoveryEvent,
 } from "./loop-lease-core.ts";
 import { readControllerLease } from "./loop-lease-mutation.ts";
+import {
+  checkoutEntry,
+  linkedCheckoutDirectories,
+} from "./managed-worktrees.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { type LoadedPolicy, loadPolicy, repositoryKindOf } from "./policy.ts";
 import {
@@ -111,7 +115,6 @@ const TREE_ENTRY_PATTERN =
 const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u;
 const SKILL_NAME_PATTERN = /^name:[ \t]*["']?([A-Za-z0-9._-]+)["']?[ \t]*$/mu;
 const TRAILING_SLASHES_PATTERN = /\/+$/u;
-const LINE_END_PATTERN = /\r?\n$/u;
 const OBJECT_FORMAT_PATTERN = /^(?:sha1|sha256)$/u;
 const OBJECT_TYPE_PATTERN = /^(?:blob|tree|commit|tag)$/u;
 const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
@@ -166,7 +169,7 @@ const isInside = (parent: string, child: string): boolean => {
 };
 
 const realOrResolved = (path: string): string =>
-  existsSync(path) ? realpathSync(path) : resolve(path);
+  checkoutEntry(path) ? realpathSync(path) : resolve(path);
 
 /**
  * Every place that holds this repository's files or Git data: its common
@@ -193,20 +196,10 @@ const repositoryPlaces = (
   for (const worktree of parseWorktreeList(listing.stdout)) {
     places.add(worktree.path);
   }
-  const records = join(lease.commonGitDirectory, "worktrees");
-  if (existsSync(records)) {
-    for (const name of readdirSync(records)) {
-      // `gitdir` names the checkout's `.git` file, relative to the record
-      // when Git writes relative worktree paths.
-      const gitFile = join(records, name, "gitdir");
-      if (existsSync(gitFile)) {
-        const link = readFileSync(gitFile, "utf8").replace(
-          LINE_END_PATTERN,
-          ""
-        );
-        places.add(realOrResolved(resolve(join(records, name), link, "..")));
-      }
-    }
+  for (const { checkout } of linkedCheckoutDirectories(
+    lease.commonGitDirectory
+  )) {
+    places.add(realOrResolved(checkout));
   }
   return [...places];
 };
@@ -221,9 +214,18 @@ const installInsideRepository = (
   installPath: string,
   invokedFrom: string[] = []
 ): string | null => {
-  const place = repositoryPlaces(lease, invokedFrom).find((path) =>
-    isInside(path, installPath)
-  );
+  let place: string | undefined;
+  try {
+    const canonical = realpathSync(installPath);
+    place = repositoryPlaces(lease, invokedFrom).find((path) =>
+      isInside(path, canonical)
+    );
+  } catch (error) {
+    if (error instanceof SimpleChangesError) {
+      throw error;
+    }
+    return "Could not verify checkout metadata and the install location. Check the worktree records and retry.";
+  }
   return place
     ? `The install ${installPath} is inside this repository's checkout or Git directory at ${place}, so comparing it with the tag would prove nothing about an install.`
     : null;
@@ -786,6 +788,14 @@ export const recordReleaseInstall = async (
       input.runId,
       input.agentId
     );
+    // Smoke can take long enough for the checkout set to change. Require
+    // current proof at the write boundary as well as before invoking it.
+    const changed = installInsideRepository(current, installPath, [
+      input.repositoryPath,
+    ]);
+    if (changed) {
+      throw refused(changed, "release-install-path-unsafe");
+    }
     const receipt = validateSchema<ReleaseInstallReceipt>(
       "release-install-receipt",
       {
@@ -1107,10 +1117,7 @@ const installMismatch = (
   ) {
     return `Tag ${receipt.tag.name} is no longer on ${lease.targetRef}.`;
   }
-  const inside = installInsideRepository(
-    lease,
-    realOrResolved(receipt.install.path)
-  );
+  const inside = installInsideRepository(lease, receipt.install.path);
   if (inside) {
     return inside;
   }

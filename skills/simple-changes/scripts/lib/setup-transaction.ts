@@ -67,6 +67,13 @@ const snapshot = (path: string): Snapshot | null => {
   if (!entry) {
     return null;
   }
+  if (entry.isSymbolicLink()) {
+    throw new SimpleChangesError(
+      `Refusing setup path with a symlink ancestor or leaf: ${path}`,
+      EXIT_CODES.unsafe,
+      { guard: "path-unsafe" }
+    );
+  }
   if (!entry.isFile()) {
     return refuse(`Setup requires a regular file: ${path}`);
   }

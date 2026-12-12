@@ -150,36 +150,54 @@ describe("proving a dirty checkout unchanged from its recorded identity", () => 
     ).toEqual({ digestKept: true, proof: NOT_FROM_BASELINE });
   });
 
-  test("link targets that differ only in bytes that are not UTF-8 stay apart, dangling or live", () => {
+  test("link targets stay apart by exact bytes, dangling or live", () => {
     const { base, root } = repository();
     const bytes = (last: number) =>
       Buffer.concat([Buffer.from("../out-"), Buffer.from([last])]);
-    // Dangling.
-    symlinkSync(bytes(0x80), join(root, "personal.txt"));
-    const dangling = proveAfter(root, () =>
-      retarget(root, "personal.txt", bytes(0x81))
-    );
-    expect(dangling).toEqual({ digestKept: true, proof: NOT_FROM_BASELINE });
-    // Live: both targets exist outside the checkout.
-    for (const last of [0x80, 0x81]) {
-      writeFileSync(
-        Buffer.concat([Buffer.from(`${base}/out-`), Buffer.from([last])]),
-        "outside\n"
-      );
+    const proveRetarget = (fromTarget: Buffer, toTarget: Buffer) => {
+      retarget(root, "personal.txt", fromTarget);
+      const before = readWorktreeIdentity(primaryOf(root));
+      expect(
+        proveAfter(root, () => retarget(root, "personal.txt", toTarget))
+      ).toEqual({
+        digestKept: fromTarget.toString() === toTarget.toString(),
+        proof: NOT_FROM_BASELINE,
+      });
+      const after = readWorktreeIdentity(primaryOf(root));
+      expect("paths" in before && "paths" in after).toBe(true);
+      if ("paths" in before && "paths" in after) {
+        expect(before.paths[0]?.worktree).not.toBe(after.paths[0]?.worktree);
+      }
+    };
+    const link = join(root, "personal.txt");
+    symlinkSync(bytes(0x80), link);
+    // A dangling target can always carry raw non-UTF-8 bytes.
+    proveRetarget(bytes(0x80), bytes(0x81));
+    let from = bytes(0x80);
+    let to = bytes(0x81);
+    try {
+      for (const last of [0x80, 0x81]) {
+        writeFileSync(
+          Buffer.concat([Buffer.from(`${base}/out-`), Buffer.from([last])]),
+          "outside\n"
+        );
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EILSEQ") {
+        throw error;
+      }
+      // APFS refuses non-UTF-8 filenames. The two live link spellings
+      // resolve to the same file there but must still have distinct proof.
+      for (const name of ["out-\u00e9", "out-e\u0301"]) {
+        writeFileSync(join(base, name), "outside\n");
+      }
+      from = Buffer.from("../out-\u00e9");
+      to = Buffer.from("../out-e\u0301");
     }
-    retarget(root, "personal.txt", bytes(0x80));
-    const live = proveAfter(root, () =>
-      retarget(root, "personal.txt", bytes(0x81))
-    );
-    expect(live).toEqual({ digestKept: true, proof: NOT_FROM_BASELINE });
-    // The evidence itself keeps them apart.
-    const read = readWorktreeIdentity(primaryOf(root));
-    retarget(root, "personal.txt", bytes(0x80));
-    const other = readWorktreeIdentity(primaryOf(root));
-    expect("paths" in read && "paths" in other).toBe(true);
-    if ("paths" in read && "paths" in other) {
-      expect(read.paths[0]?.worktree).not.toBe(other.paths[0]?.worktree);
-    }
+    retarget(root, "personal.txt", from);
+    expect(readFileSync(link, "utf8")).toBe("outside\n");
+    proveRetarget(from, to);
+    expect(readFileSync(link, "utf8")).toBe("outside\n");
   });
 
   test("dangling and live transitions are never unchanged", () => {

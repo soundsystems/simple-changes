@@ -495,43 +495,51 @@ export const remoteBranchNameHolds = (
     configuration ??= completeConfigListing(primaryCheckout);
     return configuration;
   };
-  for (const [branch, why] of live) {
-    const upstreams = targetRemote
-      ? trackedProviderBranches(
-          primaryCheckout,
-          branch,
-          targetRemote,
-          remotes,
-          entries
-        )
-      : [];
-    // Conditional includes and config.worktree are evaluated in the
-    // checkout that holds the branch. Preserve both views; never substitute
-    // the primary's response if this checkout cannot be read.
-    const checkout = inventory.worktrees.find((item) => item.branch === branch);
-    if (
-      targetRemote &&
-      checkout &&
-      checkout.path !== primaryCheckout &&
-      entries().some(
-        (entry) =>
-          entry.key === "extensions.worktreeconfig" ||
-          entry.key.startsWith("includeif.")
-      )
-    ) {
-      upstreams.push(
-        ...trackedProviderBranches(
-          checkout.path,
-          branch,
-          targetRemote,
-          () => completeRemoteNames(checkout.path, [targetRemote]),
-          () => completeConfigListing(checkout.path)
-        )
-      );
-    }
-    for (const upstream of new Set(upstreams)) {
+  if (!targetRemote || live.size === 0) {
+    return { byName, live };
+  }
+  const hold = (upstreams: string[], branch: string, why: string) => {
+    for (const upstream of upstreams) {
       if (upstream !== targetBranch) {
         addHold(byName, upstream, `upstream of ${branch}, ${why}`);
+      }
+    }
+  };
+  for (const [branch, why] of live) {
+    hold(
+      trackedProviderBranches(
+        primaryCheckout,
+        branch,
+        targetRemote,
+        remotes,
+        entries
+      ),
+      branch,
+      why
+    );
+  }
+  // One branch can be checked out more than once. Git evaluates conditional
+  // includes and worktree configuration separately at each location.
+  if (
+    entries().some(
+      (entry) =>
+        entry.key === "extensions.worktreeconfig" ||
+        entry.key.startsWith("includeif.")
+    )
+  ) {
+    for (const { branch, path } of inventory.worktrees) {
+      if (branch && path !== primaryCheckout) {
+        hold(
+          trackedProviderBranches(
+            path,
+            branch,
+            targetRemote,
+            () => completeRemoteNames(path, [targetRemote]),
+            () => completeConfigListing(path)
+          ),
+          branch,
+          `checked out in ${path}`
+        );
       }
     }
   }

@@ -1524,3 +1524,61 @@ describe("release install proofs read real history", () => {
     expect(kind()).toBe("skill");
   });
 });
+
+test("a moved linked checkout is not a release install even with a stale gitdir backlink", async () => {
+  const fixture = skillReleaseFixture();
+  const original = join(fixture.base, "registered");
+  const moved = join(fixture.base, "moved");
+  const installPath = join(moved, "skills", "demo");
+  installCopy(installPath);
+  await record(fixture, { installPath });
+  const status = () =>
+    releaseInstallDelivery(
+      deliveryLease(fixture),
+      {
+        source: "repository",
+        value: { ...DEFAULT_POLICY, repositoryKind: "skill" },
+      },
+      true
+    ).deliveryStatus;
+  expect(status()).toBe("verified");
+  renameSync(moved, join(fixture.base, "former-install"));
+  git(fixture.root, ["worktree", "add", "-q", "--detach", original, "v1.0.0"]);
+  renameSync(original, moved);
+  expect(git(moved, ["rev-parse", "--git-common-dir"])).toBe(
+    fixture.lease.commonGitDirectory
+  );
+  const attempt = await record(fixture, { installPath }).then(
+    () => "recorded",
+    () => "refused"
+  );
+  expect({ attempt, delivery: status() }).toEqual({
+    attempt: "refused",
+    delivery: "unverified",
+  });
+  expect(readReleaseInstallReceipts(fixture.lease)).toHaveLength(1);
+});
+
+test("a separate repository holding a real install remains eligible; unreadable identity does not", async () => {
+  const fixture = skillReleaseFixture();
+  const other = join(fixture.base, "another-repo");
+  const installPath = join(other, "skills", "demo");
+  git(fixture.root, ["init", "-q", other]);
+  installCopy(installPath);
+  await record(fixture, { installPath });
+  const verify = () =>
+    releaseInstallDelivery(
+      deliveryLease(fixture),
+      {
+        source: "repository",
+        value: { ...DEFAULT_POLICY, repositoryKind: "skill" },
+      },
+      true
+    ).deliveryStatus;
+  expect(verify()).toBe("verified");
+  renameSync(join(other, ".git"), join(other, "former-git"));
+  writeFixture(other, ".git", "gitdir: missing\n");
+  expect(verify()).toBe("unverified");
+  await expect(record(fixture, { installPath })).rejects.toThrow();
+  expect(readReleaseInstallReceipts(fixture.lease)).toHaveLength(1);
+});

@@ -6,7 +6,7 @@ import {
   readFileSync,
   realpathSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { targetContainsRevision } from "./cleanup-core.ts";
 import { EXIT_CODES, SimpleChangesError, wrappedRefusal } from "./errors.ts";
 import {
@@ -17,7 +17,7 @@ import {
   LostGitAnswerError,
 } from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
-import { parseWorktreeList } from "./inventory.ts";
+import { locateRepository, parseWorktreeList } from "./inventory.ts";
 import {
   readImmutableRecoveryEvent,
   recoveryHistoryDirectory,
@@ -204,6 +204,33 @@ const repositoryPlaces = (
   return [...places];
 };
 
+// A linked checkout moved outside Git still has a .git marker pointing to
+// the source even though the common directory's backlink names its old path.
+// Check every enclosing marker: a nested repository must not mask its parent.
+const sourceCheckoutOf = (
+  installPath: string,
+  common: string
+): string | undefined => {
+  const source = realpathSync(common);
+  let path = installPath;
+  for (;;) {
+    const marker = checkoutEntry(join(path, ".git"));
+    if (marker) {
+      if (!(marker.isDirectory() || marker.isFile())) {
+        throw new Error("Cannot verify the enclosing Git checkout.");
+      }
+      if (locateRepository(path).repository.commonGitDirectory === source) {
+        return path;
+      }
+    }
+    const parent = dirname(path);
+    if (path === parent) {
+      return;
+    }
+    path = parent;
+  }
+};
+
 /**
  * Why `installPath`, a real path, cannot be an install: it lies inside a
  * checkout or the Git directory of this repository, whose contents are
@@ -217,9 +244,10 @@ const installInsideRepository = (
   let place: string | undefined;
   try {
     const canonical = realpathSync(installPath);
-    place = repositoryPlaces(lease, invokedFrom).find((path) =>
-      isInside(path, canonical)
-    );
+    place =
+      repositoryPlaces(lease, invokedFrom).find((path) =>
+        isInside(path, canonical)
+      ) ?? sourceCheckoutOf(canonical, lease.commonGitDirectory);
   } catch (error) {
     if (error instanceof SimpleChangesError) {
       throw error;

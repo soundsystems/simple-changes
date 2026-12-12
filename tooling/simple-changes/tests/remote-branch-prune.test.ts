@@ -2195,3 +2195,25 @@ for (const kind of ["includeIf", "config.worktree"]) {
     });
   });
 }
+
+test("every checkout holding the same branch protects its own upstream from remote pruning", () => {
+  const fixture = repository();
+  const { root } = fixture;
+  git(root, ["remote", "add", "origin", "git@gitlab.com:group/project.git"]);
+  const heads = {
+    kept: providerOnlyBranch(root, "kept"),
+    untouched: providerOnlyBranch(root, "untouched"),
+  };
+  const path = join(fixture.base, "other-main");
+  git(root, ["worktree", "add", "--force", path, "main"]);
+  git(root, ["config", "extensions.worktreeConfig", "true"]);
+  git(path, ["config", "--worktree", "branch.main.remote", "origin"]);
+  git(path, ["config", "--worktree", "branch.main.merge", "refs/heads/kept"]);
+  const result = outcome(
+    mergedHeads(git(root, ["rev-parse", "HEAD"]), heads, localHolds(root))
+  );
+  expect(result).toEqual({
+    held: [["kept", `upstream of main, checked out in ${path}`]],
+    proposed: ["untouched"],
+  });
+});

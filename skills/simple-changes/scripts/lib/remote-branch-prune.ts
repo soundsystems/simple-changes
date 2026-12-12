@@ -5,15 +5,22 @@ import {
   type ConfigEntry,
   completeConfigListing,
   completeLine,
+  completeListing,
   completeMergeBase,
   completeRemoteNames,
   LostGitAnswerError,
+  refUnderPrefixExists,
 } from "./git-complete.ts";
 import { runGit } from "./process.ts";
-import { isExternalDeletionShape } from "./remote-branch-reconciliation.ts";
+import {
+  isBranchlessShape,
+  isExternalDeletionShape,
+} from "./remote-branch-reconciliation.ts";
 import { RUN_ID_PATTERN } from "./run-id.ts";
 import type {
   RemoteBranchOpenProposalTarget,
+  RemoteBranchOrphanedProposal,
+  RemoteBranchOrphanedProposalEntry,
   RemoteBranchReconciliationEntry,
   RemoteBranchReconciliationReceipt,
   RepositoryInventory,
@@ -498,7 +505,31 @@ export const remoteBranchNameHolds = (
           entries
         )
       : [];
-    for (const upstream of upstreams) {
+    // Conditional includes and config.worktree are evaluated in the
+    // checkout that holds the branch. Preserve both views; never substitute
+    // the primary's response if this checkout cannot be read.
+    const checkout = inventory.worktrees.find((item) => item.branch === branch);
+    if (
+      targetRemote &&
+      checkout &&
+      checkout.path !== primaryCheckout &&
+      entries().some(
+        (entry) =>
+          entry.key === "extensions.worktreeconfig" ||
+          entry.key.startsWith("includeif.")
+      )
+    ) {
+      upstreams.push(
+        ...trackedProviderBranches(
+          checkout.path,
+          branch,
+          targetRemote,
+          () => completeRemoteNames(checkout.path, [targetRemote]),
+          () => completeConfigListing(checkout.path)
+        )
+      );
+    }
+    for (const upstream of new Set(upstreams)) {
       if (upstream !== targetBranch) {
         addHold(byName, upstream, `upstream of ${branch}, ${why}`);
       }
@@ -589,8 +620,17 @@ export const EXTERNAL_DELETION_REF_PREFIX = "refs/simple-changes/external/";
  */
 export const EXTERNAL_DELETION_PIN_RETENTION_DAYS = 14;
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 export const EXTERNAL_DELETION_PIN_RETENTION_MS =
-  EXTERNAL_DELETION_PIN_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  EXTERNAL_DELETION_PIN_RETENTION_DAYS * DAY_MS;
+
+/**
+ * The retention in milliseconds: the policy's `archiveRetention.days` when
+ * given, else the default.
+ */
+export const retentionMs = (days?: number): number =>
+  (days ?? EXTERNAL_DELETION_PIN_RETENTION_DAYS) * DAY_MS;
 
 /**
  * The pin ref: `refs/simple-changes/external/<runId>/<head>/<ms>`. The time
@@ -640,29 +680,63 @@ export const parseExternalDeletionPin = (
 };
 
 /**
- * The pins under a prefix of `refs/simple-changes/external/`. It throws when
- * Git cannot list them, so a failed listing never reads as no pin.
+ * Every ref under a prefix of `refs/simple-changes/external/`, one
+ * `<refname> <objectname>` line each, read as a whole answer
+ * (lib/git-complete.ts). A listing cut inside a line is asked once more and
+ * then refused. Git gives no count of refs, so a listing lost entirely could
+ * read as no pin: an empty one counts only when a second, self-checking
+ * question (`refUnderPrefixExists`) finds no ref there either, whatever
+ * object each names, and is otherwise asked once more and then refused. A
+ * listing that names some refs can still leave others out, so a caller
+ * removes only a pin it lists, and any listed ref means the prefix still
+ * holds something. A failed listing throws, so it never reads as none.
+ */
+const refsUnderPinPrefix = (
+  repositoryPath: string,
+  prefix: string
+): string[] => {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const listed = completeListing(
+      repositoryPath,
+      ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+      "\n"
+    );
+    if (listed.exitCode !== 0) {
+      throw new Error(
+        `cannot list pins under ${prefix}: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`
+      );
+    }
+    const lines = listed.stdout.split("\n").filter(Boolean);
+    if (lines.length > 0 || !refUnderPrefixExists(repositoryPath, prefix)) {
+      return lines;
+    }
+  }
+  throw new LostGitAnswerError(
+    `git for-each-ref ${prefix} twice listed nothing while Git finds a ref there, so the listing was lost on its way to this process (seen under heavy load).`
+  );
+};
+
+/**
+ * The pins under a prefix of `refs/simple-changes/external/`, from a whole
+ * listing (see `refsUnderPinPrefix`): no pin means none is there, and a
+ * listing lost or cut short throws.
  */
 export const listExternalDeletionPins = (
   repositoryPath: string,
   prefix: string = EXTERNAL_DELETION_REF_PREFIX
-): ExternalDeletionPin[] => {
-  const listed = runGit(
-    repositoryPath,
-    ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
-    true
-  );
-  if (listed.exitCode !== 0) {
-    throw new Error(
-      `cannot list pins under ${prefix}: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`
-    );
-  }
-  return listed.stdout
-    .split("\n")
-    .filter(Boolean)
+): ExternalDeletionPin[] =>
+  refsUnderPinPrefix(repositoryPath, prefix)
     .map(parseExternalDeletionPin)
     .filter((pin): pin is ExternalDeletionPin => pin !== null);
-};
+
+/**
+ * Whether a run's pin prefix still holds any ref, one of its pins or not,
+ * from a whole listing. A run's records stay while this is true, and a
+ * listing that cannot be shown whole throws, so they stay then too.
+ */
+export const runPinsRemain = (repositoryPath: string, runId: string): boolean =>
+  refsUnderPinPrefix(repositoryPath, `${EXTERNAL_DELETION_REF_PREFIX}${runId}/`)
+    .length > 0;
 
 /** The newest pin that exists now for this run and head, if any. */
 export const liveExternalDeletionPin = (
@@ -690,10 +764,27 @@ export interface RemoteBranchExternallyDeletedItem {
   lastHeadRevision: string;
   name: string;
   note: string;
-  /** When a later finalization removes the pin, when it is known. */
+  /** When pruning removes the pin under the current policy; only with a pin. */
   pinExpiresAt?: string;
-  /** The ref that keeps the last head, or null when nothing pins it. */
+  /** The live ref that keeps the last head, or null when nothing pins it. */
   pinRef: string | null;
+}
+
+/**
+ * An opening branch deleted while an open merge request comes from it or
+ * goes into it. Never proven deleted; always pending; never blocks closing.
+ */
+export interface RemoteBranchDeletedWithOpenProposalItem
+  extends RemoteBranchExternallyDeletedItem {
+  openProposals: RemoteBranchOrphanedProposal[];
+}
+
+/** An open merge request whose source branch no inventory still lists. */
+export interface RemoteBranchBranchlessProposalItem {
+  headRevision: string | null;
+  note: string;
+  objectId: string;
+  sourceBranch: string;
 }
 
 export type RemoteBranchCleanupProof =
@@ -716,8 +807,12 @@ export interface RemoteBranchCleanupItem {
  * is still in use, so it is reported and never counted.
  */
 export interface RemoteBranchCleanupReport {
+  /** Present only when the receipt records an open MR whose branch is gone. */
+  branchlessProposals?: RemoteBranchBranchlessProposalItem[];
   /** Present only when the receipt records a branch deleted outside the run. */
   deletedExternally?: RemoteBranchExternallyDeletedItem[];
+  /** Present only when a deleted branch had an open MR from or into it. */
+  deletedWithOpenProposal?: RemoteBranchDeletedWithOpenProposalItem[];
   errors: string[];
   held: Array<RemoteBranchCleanupItem & { reasons: string[] }>;
   openProposalTargets: "recorded" | "unknown";
@@ -728,7 +823,23 @@ export interface RemoteBranchCleanupInput {
   claims: readonly WorktreeClaim[];
   inventory: Pick<RepositoryInventory, "branches" | "repository" | "worktrees">;
   openTargets: RemoteBranchOpenProposalTarget[] | null;
+  /**
+   * The receipt's orphaned-proposal record: its entries, `"missing"` when no
+   * file exists at the receipt's digest, or why one that exists does not
+   * re-join. Absent reads as missing.
+   */
+  orphaned?:
+    | RemoteBranchOrphanedProposalEntry[]
+    | "missing"
+    | { failure: string };
   receipt: RemoteBranchReconciliationReceipt;
+  /** `archiveRetention.days`, for `pinExpiresAt`; the default otherwise. */
+  retentionDays?: number;
+  /**
+   * Whether the run closes with this report. Its advice then names only
+   * what a closed run leaves possible, never a step that needs its lease.
+   */
+  runCloses?: boolean;
   /** The run whose pins to check; without it no pin is claimed. */
   runId?: string;
 }
@@ -737,61 +848,368 @@ const headIsLocal = (repositoryPath: string, head: string): boolean =>
   runGit(repositoryPath, ["cat-file", "-e", `${head}^{commit}`], true)
     .exitCode === 0;
 
-const keepNote = (
+type ProposalRecord = RemoteBranchReconciliationEntry["proposals"][number];
+
+/**
+ * Merge request head refs that may still hold a last head X: only merge
+ * requests from this branch whose final observation in this run is at
+ * exactly X. A record kept only as history (`observedFinally: false`) never
+ * qualifies, because GitLab's ref follows the merge request's current head.
+ * Open ones come first, then merged or closed ones, each by ascending IID.
+ */
+export const lastHeadRoutes = (
+  proposals: readonly ProposalRecord[],
+  head: string
+): ProposalRecord[] =>
+  proposals
+    .filter(
+      (proposal) =>
+        proposal.headRevision === head && proposal.observedFinally !== false
+    )
+    .sort(
+      (left, right) =>
+        Number(left.state !== "open") - Number(right.state !== "open") ||
+        Number(left.objectId) - Number(right.objectId)
+    );
+
+const MERGE_REQUEST_REF_EXPIRY =
+  "GitLab deletes a merge request's head ref 14 days after it merges or closes";
+
+/** A route to check, never a kept copy: the fetched commit must be exact. */
+export const routeSentence = (route: ProposalRecord, head: string): string =>
+  route.state === "open"
+    ? `Merge request !${route.objectId} from this branch was open at ${head} when this run last read it, so GitLab likely still has that head at refs/merge-requests/${route.objectId}/head. Fetch that ref, and restore the branch only if the fetched commit is exactly ${head}.`
+    : `Merge request !${route.objectId} from this branch was ${route.state} at ${head} when this run last read it. ${MERGE_REQUEST_REF_EXPIRY}, and this run did not check whether refs/merge-requests/${route.objectId}/head still exists. If it does, fetch it, and restore the branch only if the fetched commit is exactly ${head}; otherwise fetch ${head} from a clone that has it if the work is still needed.`;
+
+/** Whether a last head is kept, checked live, and the note's sentence. */
+export interface LastHeadKeep {
+  /** Present when the pin listing failed, which keeps cleanup pending. */
+  error?: string;
+  pinExpiresAt?: string;
+  pinRef: string | null;
+  /** Merge requests a route sentence already named. */
+  routed: string[];
+  sentence: string;
+  state: "pinned" | "unpinned" | "absent" | "unchecked";
+}
+
+/**
+ * One of four states for a deleted branch's last head X: pinned by a live
+ * pin of this run, in this clone but unpinned, not in this clone (with the
+ * routes to check), or unchecked because the pin listing failed. Nothing is
+ * inferred from a record: a pin is named only when it exists now.
+ */
+export const lastHeadKeep = (
   repositoryPath: string,
-  head: string,
-  pinRef: string | null,
-  pinExpiresAt: string | undefined
-): string => {
-  if (pinRef) {
-    return `Its last head is pinned at ${pinRef}${pinExpiresAt ? ` until ${pinExpiresAt}` : ""}, so the work stays recoverable; restore the branch from that ref if it is still needed.`;
+  item: { head: string; name: string; proposals: readonly ProposalRecord[] },
+  runId: string | undefined,
+  retentionDays?: number
+): LastHeadKeep => {
+  const { head, name } = item;
+  let pin: ExternalDeletionPin | null = null;
+  try {
+    pin =
+      runId === undefined
+        ? null
+        : liveExternalDeletionPin(repositoryPath, runId, head);
+  } catch (error) {
+    return {
+      error: `Whether a pin keeps the last head of ${name} could not be checked: ${error instanceof Error ? error.message : String(error)}.`,
+      pinRef: null,
+      routed: [],
+      sentence: `Whether a pin keeps its last head, ${head}, could not be checked.`,
+      state: "unchecked",
+    };
+  }
+  if (pin) {
+    const pinExpiresAt = new Date(
+      pin.pinnedAtMs + retentionMs(retentionDays)
+    ).toISOString();
+    return {
+      pinExpiresAt,
+      pinRef: pin.ref,
+      routed: [],
+      sentence: `Its last head this run observed, ${head}, is pinned at ${pin.ref} until ${pinExpiresAt}.`,
+      state: "pinned",
+    };
   }
   if (headIsLocal(repositoryPath, head)) {
-    return `Nothing pins its last head, so Git may remove it; create a branch or tag at ${head} if the work is still needed.`;
+    return {
+      pinRef: null,
+      routed: [],
+      sentence: `Its last head this run observed, ${head}, is in this clone, but nothing pins it, so Git may remove it; create a branch or tag at ${head} now if the work is still needed.`,
+      state: "unpinned",
+    };
   }
-  return "Its last head is not present locally, so nothing pins it; fetch it (GitLab keeps a merge request's head at refs/merge-requests/<iid>/head) if the work is still needed.";
+  const routes = lastHeadRoutes(item.proposals, head);
+  return {
+    pinRef: null,
+    routed: routes.map((route) => route.objectId),
+    sentence: [
+      `Its last head this run observed, ${head}, is not in this clone, so nothing pins it.`,
+      ...(routes.length > 0
+        ? routes.map((route) => routeSentence(route, head))
+        : [
+            "No merge request from this branch was at that head when this run last read it; fetch it from a clone that has it if the work is still needed.",
+          ]),
+    ].join(" "),
+    state: "absent",
+  };
+};
+
+const keptFields = (keep: LastHeadKeep) => ({
+  ...(keep.pinExpiresAt ? { pinExpiresAt: keep.pinExpiresAt } : {}),
+  pinRef: keep.pinRef,
+});
+
+const unexplainedDeletion = (runCloses: boolean): string =>
+  `No merged merge request, recorded decision, or approval in this run proves this deletion, so it is treated as deleted outside this run. ${runCloses ? "If this run deleted it under a decisions file, the run closed without that file, so the deletion stays recorded as outside the run." : "If this run deleted it under a decisions file, pass that file to `loop finalize --decisions`."}`;
+
+const finalRecords = (entry: RemoteBranchReconciliationEntry) =>
+  entry.proposals.filter((proposal) => proposal.observedFinally !== false);
+
+/** The relation-specific recovery for one dependent. */
+const recoverySentence = (
+  dependent: RemoteBranchOrphanedProposal,
+  head: string,
+  keep: LastHeadKeep
+): string => {
+  const id = dependent.objectId;
+  if (dependent.relation === "target") {
+    return `To give !${id} its target again, restore the branch from its last head above, or retarget or close !${id}.`;
+  }
+  const own = dependent.headRevision ?? null;
+  if (own === null) {
+    return `!${id} records no head, so restore the branch from its last head above, or close !${id}.`;
+  }
+  if (own === head && keep.routed.includes(id)) {
+    return `To let !${id} merge, restore the branch at that head, or close !${id}.`;
+  }
+  const at = own === head ? "at that head" : `at its head ${own}`;
+  return `To let !${id} merge, restore the branch ${at}. !${id} was open at ${own} when this run last read it, so GitLab likely still has that head at refs/merge-requests/${id}/head. Fetch that ref, and restore the branch only if the fetched commit is exactly ${own}. Or close !${id}.`;
+};
+
+const deletedWithOpenProposalNote = (
+  dependents: readonly RemoteBranchOrphanedProposal[],
+  head: string,
+  keep: LastHeadKeep
+): string =>
+  [
+    ...dependents.map((dependent) =>
+      dependent.relation === "source"
+        ? `This branch was deleted while merge request !${dependent.objectId} from it was still open, so that merge request cannot merge.`
+        : `This branch was deleted while merge request !${dependent.objectId} into it was still open, so that merge request has no target branch.`
+    ),
+    keep.sentence,
+    ...dependents.map((dependent) => recoverySentence(dependent, head, keep)),
+  ].join(" ");
+
+const branchlessNote = (
+  objectId: string,
+  sourceBranch: string,
+  head: string | null
+): string =>
+  `Merge request !${objectId} is open, but its source branch ${sourceBranch} no longer exists. ${
+    head === null
+      ? "GitLab records no head for it, so close it, or restore the branch from a clone that has its work."
+      : `It was open at ${head} when this run last read it, so GitLab likely still has that head at refs/merge-requests/${objectId}/head. Fetch that ref, and restore the branch only if the fetched commit is exactly ${head}. Or close the merge request.`
+  }`;
+
+/** The orphaned-proposal entries the report may use, by branch. */
+const orphanedEntries = (
+  input: RemoteBranchCleanupInput,
+  errors: string[]
+): Map<string, RemoteBranchOrphanedProposalEntry> => {
+  const { orphaned } = input;
+  if (orphaned === undefined || orphaned === "missing") {
+    return new Map();
+  }
+  if ("failure" in orphaned) {
+    errors.push(
+      `The orphaned-proposal record does not match this receipt, so the items below come from the receipt alone: ${orphaned.failure}`
+    );
+    return new Map();
+  }
+  return new Map(orphaned.map((entry) => [entry.branch, entry]));
+};
+
+const dependentsFromReceipt = (
+  entry: RemoteBranchReconciliationEntry,
+  openTargets: readonly RemoteBranchOpenProposalTarget[] | null
+): RemoteBranchOrphanedProposal[] =>
+  [
+    ...finalRecords(entry)
+      .filter((proposal) => proposal.state === "open")
+      .map((proposal) => ({
+        headRevision: proposal.headRevision,
+        objectId: proposal.objectId,
+        relation: "source" as const,
+      })),
+    ...(openTargets ?? [])
+      .filter((target) => target.targetBranch === entry.name)
+      .map((target) => ({
+        objectId: target.objectId,
+        relation: "target" as const,
+      })),
+  ].sort(
+    (left, right) =>
+      Number(left.objectId) - Number(right.objectId) ||
+      (left.relation < right.relation ? -1 : 1)
+  );
+
+const isDeletedEntry = (
+  entry: RemoteBranchReconciliationEntry
+): entry is RemoteBranchReconciliationEntry & { initialHeadRevision: string } =>
+  entry.initialHeadRevision !== null && entry.finalHeadRevision === null;
+
+interface DeletedItemsContext {
+  errors: string[];
+  input: RemoteBranchCleanupInput;
+  orphaned: Map<string, RemoteBranchOrphanedProposalEntry>;
+  recordMissing: boolean;
+  repositoryPath: string;
+}
+
+const keepOf = (
+  context: DeletedItemsContext,
+  entry: RemoteBranchReconciliationEntry,
+  head: string
+): LastHeadKeep => {
+  const keep = lastHeadKeep(
+    context.repositoryPath,
+    { head, name: entry.name, proposals: entry.proposals },
+    context.input.runId,
+    context.input.retentionDays
+  );
+  if (keep.error) {
+    context.errors.push(keep.error);
+  }
+  return keep;
+};
+
+// One item per open merge request of a branch in neither inventory.
+const branchlessItems = (
+  context: DeletedItemsContext,
+  entry: RemoteBranchReconciliationEntry
+): RemoteBranchBranchlessProposalItem[] => {
+  if (context.recordMissing) {
+    context.errors.push(
+      `${entry.name} is in neither inventory, but no orphaned-proposal record exists for this receipt.`
+    );
+  }
+  return finalRecords(entry)
+    .filter((proposal) => proposal.state === "open")
+    .map((proposal) => ({
+      headRevision: proposal.headRevision,
+      note: branchlessNote(
+        proposal.objectId,
+        entry.name,
+        proposal.headRevision
+      ),
+      objectId: proposal.objectId,
+      sourceBranch: entry.name,
+    }));
+};
+
+// A deleted branch an open merge request needs: from the record when it
+// names it, otherwise from the receipt's proposals and the open targets.
+const deletedWithOpenProposalItem = (
+  context: DeletedItemsContext,
+  entry: RemoteBranchReconciliationEntry & { initialHeadRevision: string },
+  dependents: readonly RemoteBranchOrphanedProposal[]
+): RemoteBranchDeletedWithOpenProposalItem => {
+  const head = entry.initialHeadRevision;
+  if (!isExternalDeletionShape(entry)) {
+    context.errors.push(
+      `${entry.name} is recorded as proven deleted, but open merge request ${dependents.map((item) => `!${item.objectId}`).join(", ")} targets it; a receipt recorded before this runtime checked open targets, so the deletion is not proven.`
+    );
+  } else if (
+    context.recordMissing &&
+    dependents.some((item) => item.relation === "source")
+  ) {
+    context.errors.push(
+      `${entry.name} was deleted while a merge request from it was open, but no orphaned-proposal record exists for this receipt.`
+    );
+  }
+  const keep = keepOf(context, entry, head);
+  return {
+    lastHeadRevision: head,
+    name: entry.name,
+    note: deletedWithOpenProposalNote(dependents, head, keep),
+    openProposals: dependents.map((item) =>
+      item.relation === "source"
+        ? {
+            headRevision: item.headRevision ?? null,
+            objectId: item.objectId,
+            relation: item.relation,
+          }
+        : { objectId: item.objectId, relation: item.relation }
+    ),
+    ...keptFields(keep),
+  };
 };
 
 /**
- * Branches the receipt records as deleted outside the run, with whether a pin
- * keeps each last head right now. The pin is checked live, so a pin that was
- * never made, failed, or was removed is never claimed.
+ * Deleted branches, with whether a pin keeps each last head right now:
+ * those an open merge request still needs, and the rest deleted outside the
+ * run. A failed pin listing keeps the item, with an error.
  */
-const externallyDeletedItems = (
+const deletedItems = (
   input: RemoteBranchCleanupInput,
-  repositoryPath: string
-): RemoteBranchExternallyDeletedItem[] =>
-  input.receipt.branches.flatMap((entry) => {
-    const head = entry.initialHeadRevision;
-    if (
-      !(
-        head &&
-        entry.finalHeadRevision === null &&
-        isExternalDeletionShape(entry)
-      )
-    ) {
-      return [];
+  repositoryPath: string,
+  errors: string[]
+): Pick<
+  RemoteBranchCleanupReport,
+  "branchlessProposals" | "deletedExternally" | "deletedWithOpenProposal"
+> => {
+  const { openTargets, receipt } = input;
+  const context: DeletedItemsContext = {
+    errors,
+    input,
+    orphaned: orphanedEntries(input, errors),
+    recordMissing: input.orphaned === undefined || input.orphaned === "missing",
+    repositoryPath,
+  };
+  const deletedExternally: RemoteBranchExternallyDeletedItem[] = [];
+  const deletedWithOpenProposal: RemoteBranchDeletedWithOpenProposalItem[] = [];
+  const branchlessProposals: RemoteBranchBranchlessProposalItem[] = [];
+  for (const entry of receipt.branches) {
+    if (isBranchlessShape(entry)) {
+      branchlessProposals.push(...branchlessItems(context, entry));
+      continue;
     }
-    const pin =
-      input.runId === undefined
-        ? null
-        : liveExternalDeletionPin(repositoryPath, input.runId, head);
-    const pinRef = pin?.ref ?? null;
-    const pinExpiresAt = pin
-      ? new Date(
-          pin.pinnedAtMs + EXTERNAL_DELETION_PIN_RETENTION_MS
-        ).toISOString()
-      : undefined;
-    return [
-      {
+    if (!isDeletedEntry(entry)) {
+      continue;
+    }
+    const dependents =
+      context.orphaned.get(entry.name)?.openProposals ??
+      dependentsFromReceipt(entry, openTargets);
+    if (dependents.length > 0) {
+      deletedWithOpenProposal.push(
+        deletedWithOpenProposalItem(context, entry, dependents)
+      );
+    } else if (isExternalDeletionShape(entry)) {
+      const head = entry.initialHeadRevision;
+      const keep = keepOf(context, entry, head);
+      deletedExternally.push({
         lastHeadRevision: head,
         name: entry.name,
-        note: `This branch was deleted outside this run; its last head was ${head}. It is not counted as delivered or obsolete. ${keepNote(repositoryPath, head, pinRef, pinExpiresAt)}`,
-        pinRef,
-        ...(pinExpiresAt ? { pinExpiresAt } : {}),
-      },
-    ];
-  });
+        note: `This branch was deleted outside this run; its last head was ${head}. It is not counted as delivered or obsolete. ${unexplainedDeletion(input.runCloses === true)} ${keep.sentence}`,
+        ...keptFields(keep),
+      });
+    }
+  }
+  if (openTargets === null && receipt.branches.some(isDeletedEntry)) {
+    errors.push(
+      "Open merge request targets were not recorded, so no deleted branch can be confirmed free of an open merge request into it."
+    );
+  }
+  return {
+    ...(branchlessProposals.length > 0 ? { branchlessProposals } : {}),
+    ...(deletedExternally.length > 0 ? { deletedExternally } : {}),
+    ...(deletedWithOpenProposal.length > 0 ? { deletedWithOpenProposal } : {}),
+  };
+};
 
 // The merge base the report hands the patch audit: a commit, null when the
 // head and the target share no history, or why Git could not settle it,
@@ -856,7 +1274,7 @@ const cleanupItem = (
   repositoryPath: string,
   patchIdCache: Map<string, Map<string, string>>,
   errors: string[],
-  shallow: boolean
+  { runCloses, shallow }: { runCloses: boolean; shallow: boolean }
 ): RemoteBranchCleanupItem | null => {
   const head = entry.finalHeadRevision;
   const moved =
@@ -883,7 +1301,7 @@ const cleanupItem = (
     shallow ? unsettled(`${SHALLOW_ADVICE}.`) : null;
   if (!headIsLocal(repositoryPath, head)) {
     return unsettled(
-      "the head is not present locally, so its containment could not be checked; fetch the branch and finalize again."
+      `the head is not present locally, so its containment could not be checked; ${runCloses ? "fetch the branch, and the next run's finalize checks it again." : "fetch the branch and finalize again."}`
     );
   }
   const commit = `${head}^{commit}`;
@@ -994,9 +1412,8 @@ export const remoteBranchCleanupReport = (
     }
   }
   const shallow = mayBeShallow(repositoryPath);
-  const deletedExternally = externallyDeletedItems(input, repositoryPath);
   const report: RemoteBranchCleanupReport = {
-    ...(deletedExternally.length > 0 ? { deletedExternally } : {}),
+    ...deletedItems(input, repositoryPath, errors),
     errors,
     held: [],
     openProposalTargets: openTargets === null ? "unknown" : "recorded",
@@ -1021,7 +1438,7 @@ export const remoteBranchCleanupReport = (
       repositoryPath,
       patchIdCache,
       reasons.length > 0 ? [] : errors,
-      shallow
+      { runCloses: input.runCloses === true, shallow }
     );
     if (!item) {
       continue;

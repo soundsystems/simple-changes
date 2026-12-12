@@ -96,6 +96,42 @@
   relinquishes even when nothing else blocks closure, records the questions
   beside the lease and in the receipt, exits zero, and hands them to the
   resuming controller. An untouched Ship run still closes instead.
+- Finalization records a missing shipment outcome itself only when Git proves
+  it: every scoped unit's final target entries are exactly the opening source
+  result its frozen scope recorded, rename originals included only when the
+  frozen scope recorded the source deleting each as a scoped change of its
+  own (a rename or copy pairing alone never counts); every other target
+  change has exactly its entry at a head of an author the run prepared that
+  the target contains, that the review ledger shows reviewed clean under the
+  gate resume applies with the run's `--authoring-request` (adversarial when
+  finalize is given none), whose reviewed range changed it, and whose
+  checkout is clean (recorded as an ordinary `additionalPaths` entry naming
+  that review);
+  something was delivered; and with that outcome each source shows its
+  shipped head in the target and verification passes as finalization judges
+  it. It uses the evidence of
+  `loop draft-outcome` and the checks of `loop record-outcome`, reads every
+  Git answer whole and records nothing on a lost one, writes facts
+  rather than placeholders, never replaces a recorded outcome, never records
+  while the run pauses for the user, and never records for a run that holds
+  a unit. Otherwise it records nothing and the receipt's `outcomeRecording`
+  says why, a reason naming an action first; when a retry with the run's
+  `--authoring-request` could record it, automatic cleanup keeps the author
+  checkouts that retry reads. Delivery is never verified while an author
+  checkout the run prepared, other than a scoped unit's source, has any
+  change, or while the primary is neither proven clean nor proven unchanged.
+  A dirty primary or user-approved preserved source counts as unchanged only
+  against identity evidence (each listed path's type, permissions, file or
+  link-target bytes, and index entries) that loop start, an accepted pause,
+  or an approved override recorded for its baseline, in a per-run file
+  beside the lease, never in it, that ends with the run. Finalization never
+  records it, and a run an older runtime started has none, so such a
+  checkout stays unproven. A checkout counts as clean or unchanged only
+  when its whole index, listed once and checked entry by entry against the
+  index file Git keeps for it, is proven to hide no change behind an
+  assume-unchanged or skip-worktree mark, which a split index never is.
+  When anything still blocks, the receipt's `nextStep` names one next step,
+  by blocker kind, with its plain-language summary and command.
 - A controller records the harness session that started, resumed, or last
   commanded it, when the harness exports one. That binding and any paused
   questions live in a file beside the lease, never in it, so runtimes that
@@ -434,6 +470,14 @@
   publication and tag automation is reviewed, to the run's single-URL target
   remote, read back before any local tag ref exists. It never moves, replaces,
   or deletes a tag.
+- A repository whose policy names `repositoryKind: "skill"` reports delivery
+  `verified` only with a `release-install` receipt recorded after an approved
+  install: the installed copy matches the tagged skill tree byte for byte, a
+  named smoke command passed against it, and the tag contains the run's
+  delivery. Finalization never installs and never blocks on the install, and
+  pending fork syncs are listed as follow-ups that never count against
+  delivery. The stricter of the kind a run opened under and the current one
+  applies. A policy without `repositoryKind` keeps today's behavior.
 - Public-version preferences remain exclusively owned by Simple Changelogs.
   Version direction is distinct from a blocker, approvals are digest- and
   revision-bound, and final deployment requires the verified reconciliation

@@ -1,7 +1,7 @@
 import type { AuthoringQuestionState, DetectedHarness } from "./authoring.ts";
 import type { ChangelogCoordination, RepoPolicy } from "./types.ts";
 
-export const CURRENT_GUIDANCE_VERSION = 33;
+export const CURRENT_GUIDANCE_VERSION = 34;
 
 export type GuidanceUpdateAction =
   | "review-settings"
@@ -76,17 +76,19 @@ export interface GuidanceUpdateContext {
 
 // A required answer that applies only while its predicate holds; its wording
 // comes from the context, so the notice asks it first when it is pending and
-// otherwise lists the capability without a question.
+// otherwise lists the capability without a question. The round-cap question
+// is in the context only while a valid sidecar keeps a round cap and records
+// no capDecision, so its presence there is its whole predicate.
 interface ConditionalGuidanceAnswer {
   id: string;
-  when: "authoring-question-pending";
+  when: "authoring-question-pending" | "cap-decision-question-pending";
 }
 
 const answerApplies = (
   answer: ConditionalGuidanceAnswer,
   context: GuidanceUpdateContext
 ): boolean =>
-  answer.when === "authoring-question-pending" &&
+  answer.when === "cap-decision-question-pending" ||
   context.authoringQuestion?.review === "pending";
 
 interface GuidanceUpdateDefinition {
@@ -1213,6 +1215,107 @@ const GUIDANCE_UPDATES: GuidanceUpdateDefinition[] = [
       },
     ],
     version: 33,
+  },
+  {
+    changelogReviewRelevant: false,
+    changes: [
+      {
+        kind: "behavior",
+        summary:
+          "When a run with a frozen shipment scope has no recorded outcome, `loop finalize` records the outcome itself when Git proves it, through the same checks as `loop record-outcome`: every scoped unit's final target entries are exactly the opening source result its frozen scope recorded, every other path that changed on the target is exactly its entry at the head of an author this run prepared, whose reviewed range changed it and whose clean review still passes the gate `loop start --mode resume` applies (pass the run's `--authoring-request` to `loop finalize` too), that author's checkout is proven clean, and verification passes with that outcome. It never replaces a recorded outcome and never records while the run pauses for the user or holds a unit; otherwise the receipt's new `outcomeRecording` says why it left the outcome for the agent. When something still blocks, the receipt's new `nextStep` names one step, with `kind`, a plain `summary`, and a filled-in `command`, in a fixed order from a pause for the user's answer to the provider's branches last, and `loop finalize` prints it.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
+          "Wherever finalization counts a checkout as clean, the exit codes of `git diff --cached --quiet`, `git diff --quiet`, and `git ls-files --others --exclude-standard --error-unmatch` must confirm its empty status, and its whole index, read once and checked entry by entry against the index file, must hide nothing: each assume-unchanged or skip-worktree entry is at stage 0, not intent-to-add, and either a skip-worktree path absent from disk, as a sparse checkout leaves it, or a present path holding exactly the entry's object. A split index, an index version other than 2 to 4, an unread required extension, or a sparse directory present on disk is never proven clean. A dirty primary or user-approved preserved source counts as unchanged only by identity evidence the run recorded when it set the baseline, in `<common Git directory>/simple-changes/worktree-identity/<run-id>.json`, and the same exit codes; a run an older runtime started has none, so its dirty primary stays open as `unrecorded` until those changes are shipped or moved out. Delivery is never verified while the primary is neither proven clean nor proven unchanged, or while an author checkout the run prepared, other than a scoped unit's source, has any change.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
+          "For a run whose target remote is GitLab, in Integrate, Ship, Reconcile, or Resume mode, `loop finalize` records the final remote-branch reconciliation itself: before any lock it reads one final snapshot with read-only `glab api --hostname <host>` GET calls, checked against GitLab's pagination headers, advertised totals, an independent open count, and a direct 404 for each missing branch, then builds and records the receipt through the same checks as `loop reconcile-remote-branches`, writing nothing when the recorded receipt is current and holds the same ledger and never replacing a newer one. It never deletes, creates, or moves a provider branch, runs no `git fetch`, and writes no decision. Pass `--decisions` again after deleting a present branch it proposed, `--final-remote-pages FILE` to use pages you fetched, or `--no-remote-fetch` to skip; `loop reconcile-remote-branches --fetch` does the same without finalizing. A run that closed prints its remaining deletion proposals as facts only and leads to a fresh Reconcile run, since `loop guard` and `loop verify` need the run's lease. Automatic reads need a target remote with exactly one `url`, of the form `https://HOST/GROUP/PROJECT` (no user, no port but 443), `git@HOST:GROUP/PROJECT`, or `ssh://git@HOST/GROUP/PROJECT` (no port but 22); any other remote records `provider-unavailable` and names the manual path. The standalone fetcher now requires `--hostname`, gitlab.com included, and a branch listing without GitLab's total is refused. An open merge request that lost a branch it needs is recorded and reported as pending instead of stopping the build, and external-deletion pins and their records expire together after `archiveRetention.days` (default 14) on every closing path.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
+          "`loop finalize` fast-forwards the local target branch, such as `main`, to the target it resolved for the run, never fetching, or creates it when it is missing, only when that is proven safe: its commit is a strict ancestor of the target on real history, the held-unit rules allow it, it is not a symbolic ref, and no checkout other than a proven-clean primary holds or reserves it. The holder scan asks Git for every checkout's HEAD and reads every rebase, bisect, and `rebase --update-refs` record whole, in the format Git writes it, with every name passing Git's ref-name rules; a record that is unreadable or malformed, or a lost or failed answer to whether the repository is bare, leaves the branch as `unknown`, and a bare repository's HEAD counts as no holder only once Git proves it bare. The scan runs immediately before every move, and before finalize deletes a target-contained branch: a branch a checkout's rebase, bisect, or update-refs reservation holds is kept with a note, and a scan that cannot be read whole deletes none. The branch moves by a compare-and-swap that never follows a symbolic ref (`git update-ref --no-deref`), or, when the clean primary is its only holder, by the primary's own switch or `merge --ff-only`. The receipt's new `cleanup.localTarget` records `fast-forwarded` or `created` with its `method`, or `left` with a kind (`checked-out`, `symbolic`, `held`, `unknown`, `changed`, `not-behind`, or `primary-unproven`) and its reason. A refused switch of the primary to the branch is recorded as `left` even when the branch is already at the target, and also when finalize never attempted the switch because the primary is not clean, changed from its baseline, or is a held unit's source. The next step follows a refusal recorded for this branch and target revision: `checked-out` asks that checkout's owner to finish or abort the rebase or bisect that reserves it, or to switch off it; `symbolic` asks that the branch and the primary's HEAD name the branch itself; `held` names `loop replan-status`; and `unknown` resumes the run to finalize again. None names a Git command that would switch to, move, or create the branch.",
+        version: 34,
+      },
+      {
+        kind: "onboarding",
+        summary:
+          "Who decides at the review round cap is a new choice in the authoring sidecar's review role `extensions`: `capDecision` `ask`, the default and what an absent or unreadable value means, asks the user as before, and `decide` has a fresh agent instance, `capDecider` (`{ harness, model, effort }`, `effort` `medium` by default, the model a model ID or the `fast-capable` or `most-capable` sentinel), decide by the rubric in the review reference, and the run continues. Findings inside the change's goal are fixed without asking at any round, and shipping with findings filed as issues applies only outside it. The controller records the decision with `proposal record-decision`, which refuses a decider that wrote the head, is the recording instance or the run's controller, or cannot be told apart from them, as well as a cap not reached, a stale head or round, shipping past a blocking or ungraded finding, and a second redesign; `initialize` reports `reviewer.capDecision`, `capDecider`, `capDecisions`, and `currentCapDecision`. Onboarding asks the question after the review-rounds answer when that answer keeps a cap, and an existing sidecar that keeps a cap and records no `capDecision` gets it from `initialize` as `authoringCapDecisionQuestion`. A decision never grants push, merge, deploy, migration, or install authority and never skips a review. Runtimes 0.32.0 and 0.33.0 ignore both members and ask, and a review-loop rule block written before 0.34.0 reads as `stale`.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
+          "A repository's own `.simple-changes.json` may name `repositoryKind`: `application` (today's behavior), `skill`, or `library` (reserved, behaving like `application`); a policy without it behaves exactly as before. In a `skill` repository, now or when the run opened, `loop finalize` reports delivery `verified` only with a receipt from the new `release-install` command, which the controller runs after the user approved installing a tagged release. It writes nothing to the install and records the receipt only when the tag's commit, read on real history, is on the target and contains the run's shipment outcome, the install, outside every worktree of the repository, holds the tag's skill directory byte for byte, and a JSON-argv `--smoke` command exits 0 there and leaves it unchanged. The receipt and every message show only the smoke argv's plainly safe arguments, the smoke command's output is never shown or kept, and forks pinned to an older release are listed as follow-ups that never count against delivery. A missing or stale install lowers the reported status and never blocks closing. Runtimes before 0.34.0 refuse a policy that names `repositoryKind`, so commit it only once every copy that reads the repository, forks included, runs 0.34.0 or later.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
+          "Every refused command that may write appends one JSON line to a local refusal log, `<common Git directory>/simple-changes/refusals.<n>.jsonl`, when that state directory already exists: the command words, the registered guard ID that refused, the time, the exit code, a run ID only when plainly safe, the runtime version, repository-relative paths, and for an unfinished `loop finalize` or `loop end` the blocker kinds that stood, never message text, file contents, environment values, or absolute paths. Logging is best effort, takes no lock, and never changes output or exit codes; no generation takes a line past 512 KiB, and only the two newest are kept. Read-only, preview, and dry-run commands never log. `report refusals` prints counts by guard ID, blocker, and command and writes nothing. The new optional policy key `refusalLog` (`on`, the default when absent, or `off`) is read only from the primary checkout's `.simple-changes.json`, and runtimes before 0.34.0 refuse a policy that names it.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
+          "Reviewer independence for a reviewed replacement-lineage removal and for a preserved-source override or handoff is judged per agent instance, as the review ledger judges it: pass `--reviewer-instance` with `--lineage-receipt`, and `reviewerInstance` on each override or handoff unit to `loop record-outcome`, with the identity the reviewer reported. The same instance as the controller, an attested author, or a session that held the source's claim, under any agent ID, refuses with `reviewer-not-independent`; evidence that cannot be compared refuses with `independence-unproven`; and the approver may not be the reviewer. The evidence goes in new create-only records, which `loop finalize` and `loop end` check again. An override or handoff outcome recorded before 0.34.0 blocks completion with `independence-unproven` until it gets a new review and approval and is recorded again. Runtimes before 0.34.0 refuse `--reviewer-instance` and `reviewerInstance`.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
+          "Quick Start previews setup before saving; optional Full Self-Drive pairs the skills for this clone only, preserving explicit permission limits. Paired Mobile requires a committed opt-in and matching release evidence; it never performs a store write. Use full proposal IDs with configured remotes, --target to check a stacked base, and independent approval to retire absent retained checkouts.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
+          "The final remote inventory reads a local branch's upstream as Git resolves it, from the first `branch.<name>.merge` value and only from Git's line for exactly that branch, and takes live branches from the worktree listing, the branch listing's own checkout paths, and unreleased claims together; when they disagree it holds every merged branch and proposes no deletion. A reviewed replacement-lineage removal keeps the checkout when the listing of its own refs does not match the ref and reflog files in its private Git directory, always keeps a checkout whose refs Git stores in the reftable format, and refuses, writing nothing, a `filter.<driver>.*` key whose driver name is empty, is not valid UTF-8, or holds a line break or `=`.",
+        version: 34,
+      },
+    ],
+    noticeBullets: [
+      {
+        priority: 190,
+        summary:
+          "Finishing a run now does more of its own bookkeeping: `loop finalize` records the shipment outcome when Git proves it and, for a GitLab target, the final reconciliation of branches on your Git host, and when something still blocks, it names the one next step to take. It still never deletes a branch on your Git host.",
+      },
+      {
+        priority: 185,
+        summary:
+          'Simple Changes now keeps a small local log of refused commands in `.git/simple-changes/`, so `report refusals` can show which safety checks fire; it never records message text or file contents. To turn it off, set `"refusalLog": "off"` in `.simple-changes.json`, but only once every copy that reads the repository runs 0.34.0, since older copies refuse that setting, as they refuse the new `repositoryKind`.',
+      },
+      {
+        priority: 185,
+        summary:
+          "If a script runs the standalone GitLab fetcher, add `--hostname`, gitlab.com included: it is now required. Finishing a run reads GitLab only through a target remote with exactly one URL in a plain `https://`, `git@`, or `ssh://git@` form; for any other remote it says so and gives the manual steps.",
+      },
+      {
+        priority: 180,
+        summary:
+          "A fresh agent can now make the call at the review round cap instead of stopping to ask you every time; until you answer that question, the agent keeps asking you. If you added the review-loop rule to your agent instruction file, it is now out of date, and `review-loop-rule refresh` rewrites only that block.",
+      },
+      {
+        priority: 180,
+        summary:
+          "Before finishing a run that an older copy of Simple Changes started while your main checkout had uncommitted changes, ship those changes or move them out: 0.34.0 cannot prove them unchanged, so the run stays open. A checkout that uses Git's split index is never proven clean either; turn the split index off so runs can finish.",
+      },
+      {
+        priority: 175,
+        summary:
+          "When it is safe, finishing a run now also moves your local target branch, such as `main`, forward to the target it shipped to, or creates it, and it never touches a branch another checkout is using, rebasing, or bisecting.",
+      },
+    ],
+    requiredAnswers: [
+      { id: "authoring-cap-decision", when: "cap-decision-question-pending" },
+    ],
+    version: 34,
   },
 ];
 

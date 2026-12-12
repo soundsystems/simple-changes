@@ -781,3 +781,50 @@ describe("stale loop-lease recovery", () => {
     expect(existsSync(merged.path)).toBe(false);
   });
 });
+
+test("prune plans and applies without dropping an ignored file, dirty checkout or unique ref", () => {
+  const fixture = repository();
+  const kept = addMergedWorktree(fixture, "ignored-only");
+  const dirty = addMergedWorktree(fixture, "dirty-unit");
+  const clean = addMergedWorktree(fixture, "clean-unit");
+  addUnmergedBranch(fixture, "unmerged-branch");
+  const before = git(fixture.root, ["rev-parse", "unmerged-branch"]);
+  writeFileSync(
+    join(fixture.root, ".git", "info", "exclude"),
+    "\n.env.local\n",
+    { flag: "a" }
+  );
+  writeFixture(kept.path, ".env.local", "Only copy\n");
+  writeFixture(dirty.path, ".env.local", "Mixed\n");
+  writeFixture(dirty.path, "new.txt", "Uncommitted\n");
+  for (const dryRun of [true, false]) {
+    const report = pruneRepository({
+      approvedBy: "the-user",
+      dryRun,
+      reason: "Review candidate cleanup.",
+      repositoryPath: fixture.root,
+    });
+    expect(report.plannedRemovals.map((unit) => unit.path)).toEqual([
+      clean.path,
+    ]);
+    expect(report.preserved).toContainEqual(
+      expect.objectContaining({
+        path: kept.path,
+        reason:
+          "The checkout contains ignored or untracked files that Git would remove.",
+      })
+    );
+    expect(existsSync(clean.path)).toBe(dryRun);
+    expect(readFileSync(join(kept.path, ".env.local"), "utf8")).toBe(
+      "Only copy\n"
+    );
+    expect(readFileSync(join(dirty.path, ".env.local"), "utf8")).toBe(
+      "Mixed\n"
+    );
+    expect(readFileSync(join(dirty.path, "new.txt"), "utf8")).toBe(
+      "Uncommitted\n"
+    );
+    expect(git(fixture.root, ["rev-parse", "unmerged-branch"])).toBe(before);
+    expect(branchExists(fixture.root, "ignored-only")).toBe(true);
+  }
+});

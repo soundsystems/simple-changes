@@ -61,6 +61,48 @@ export const createTestRepository = (
   };
 };
 
+/**
+ * A commit with `parents` whose tree is `commit`'s, except that `path` holds
+ * `contents`, written through an index of its own under `base`, so no
+ * branch, index, or checkout changes: what a `git replace` ref or a graft
+ * can show in place of a real commit.
+ */
+export const commitWithFile = (
+  root: string,
+  base: string,
+  commit: string,
+  path: string,
+  contents: string,
+  parents: string[]
+): string => {
+  const index = join(mkdtempSync(join(base, "index-")), "index");
+  const run = (args: string[], stdin?: string): string => {
+    const result = spawnSync(["git", "-C", root, ...args], {
+      env: { ...process.env, GIT_INDEX_FILE: index },
+      stderr: "pipe",
+      ...(stdin === undefined ? {} : { stdin: Buffer.from(stdin) }),
+      stdout: "pipe",
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `git ${args.join(" ")} failed: ${decoder.decode(result.stderr)}`
+      );
+    }
+    return decoder.decode(result.stdout).trim();
+  };
+  run(["read-tree", commit]);
+  const blob = run(["hash-object", "-w", "--stdin"], contents);
+  run(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
+  const tree = run(["write-tree"]);
+  return run([
+    "commit-tree",
+    tree,
+    ...parents.flatMap((parent) => ["-p", parent]),
+    "-m",
+    `Stand-in for ${commit}`,
+  ]);
+};
+
 export const writeFixture = (
   root: string,
   relativePath: string,

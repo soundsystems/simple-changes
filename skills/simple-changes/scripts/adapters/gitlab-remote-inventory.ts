@@ -1,288 +1,814 @@
 #!/usr/bin/env bun
 
 /**
- * Reference GitLab fetcher for `simple-changes remote-inventory build`. It
- * pages through every project branch and every open, merged, and closed merge
- * request with read-only `glab api` GET calls and writes the normalized pages
- * the core builder reads. It is the only part of the remote inventory that
- * talks to GitLab; nothing in the core calls a provider API.
+ * Reference GitLab fetcher for `simple-changes remote-inventory build`, and
+ * the fetcher `loop finalize` and `loop reconcile-remote-branches --fetch`
+ * run in-process. It pages through every project branch and every open,
+ * merged, and closed merge request with read-only `glab api` GET calls and
+ * writes the normalized pages the core builder reads. It is the only part of
+ * the remote inventory that talks to GitLab; nothing in the core calls a
+ * provider API.
+ *
+ * Nobody watches an automatic fetch, so completeness comes from GitLab's own
+ * headers and counts rather than from page length: every page is checked
+ * against its pagination headers, every listing against its advertised
+ * totals, the open merge requests against an independent count, and every
+ * raw row's identity fields against the project's own ID before anything
+ * filters, counts, or normalizes it. A branch the listing does not show is
+ * confirmed gone by a direct read. Each call has a time limit, the whole
+ * fetch has a deadline, and nothing can wait for a person.
  */
 
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "../lib/errors.ts";
-import type { RemoteInventoryPages } from "../lib/remote-inventory.ts";
+import { redactSecrets } from "../lib/redact.ts";
+import {
+  // Owner question A: one switch, in remote-inventory.ts.
+  BRANCH_LISTING_REQUIRES_TOTAL,
+  isGitLabHostname,
+  type RemoteInventoryAbsenceCheck,
+  type RemoteInventoryPages,
+  type RemoteInventorySetAsideProposal,
+} from "../lib/remote-inventory.ts";
+import { GIT_ENVIRONMENT_REDIRECTS } from "../lib/replacement-lineage.ts";
 import { validateSchema } from "../lib/schema.ts";
 
 const PER_PAGE = 100;
 const PAGE_LIMIT = 1000;
+const STABLE_READ_ATTEMPTS = 4;
 const decoder = new TextDecoder();
 
-const USAGE = `Usage: bun gitlab-remote-inventory.ts --project GROUP/PROJECT
-  --target-branch BRANCH --output PAGES_FILE [--raw-dir DIR] [--hostname HOST]
+/** Each `glab api` call's time limit, as `REMOTE_GIT_TIMEOUT_MS` is Git's. */
+export const GLAB_CALL_TIMEOUT_MS = 30_000;
+
+/** The whole fetch's deadline, absence checks included. */
+export const REMOTE_INVENTORY_FETCH_DEADLINE_MS = 180_000;
+
+const USAGE = `Usage: bun gitlab-remote-inventory.ts --hostname HOST
+  --project GROUP/PROJECT --target-branch BRANCH --output PAGES_FILE
+  [--raw-dir DIR] [--opening-remote-inventory FILE]
 
 Writes normalized remote-inventory pages for one complete GitLab snapshot.
---project is the project path from the target remote URL, not a local path or
-numeric ID. --raw-dir keeps every raw API page; each page's responseDigest is
-the SHA-256 of its saved bytes. Then run:
+--hostname and --project are the host and project path from the target remote
+URL (gitlab.com included), never a local path or numeric ID: glab is never
+left to choose a host from the current directory or its environment. The pages
+record the host, and loop finalize uses them only when it is the host the
+target remote's one URL names. --raw-dir
+keeps every raw API body; each page's responseDigest is the SHA-256 of its
+saved bytes. --opening-remote-inventory confirms, with a direct read, that
+each opening branch missing from the listing is gone. Then run:
   simple-changes remote-inventory build --pages PAGES_FILE --output FILE
 `;
 
+export type RemoteInventoryFetchFailureKind =
+  | "incomplete-listing"
+  | "provider-unavailable";
+
+/**
+ * Why a fetch produced no pages. `provider-unavailable`: GitLab or `glab`
+ * did not answer as required (missing, signed out, a status other than the
+ * one required, a timeout, or the deadline). `incomplete-listing`: GitLab
+ * answered, but the answer cannot be shown complete. The message is already
+ * redacted.
+ */
+export class RemoteInventoryFetchError extends SimpleChangesError {
+  readonly kind: RemoteInventoryFetchFailureKind;
+
+  constructor(kind: RemoteInventoryFetchFailureKind, message: string) {
+    super(redactSecrets(message), EXIT_CODES.inventory, {
+      guard: "gitlab-inventory-failed",
+    });
+    this.name = "RemoteInventoryFetchError";
+    this.kind = kind;
+  }
+}
+
+/**
+ * A check that a listing changing mid-read can fail. Such a read counts as
+ * an attempt but never as one of the two matching reads.
+ */
+class UnsettledRead extends Error {}
+
+const unavailable = (message: string): never => {
+  throw new RemoteInventoryFetchError("provider-unavailable", message);
+};
+
+const incomplete = (message: string): never => {
+  throw new RemoteInventoryFetchError("incomplete-listing", message);
+};
+
+const unsettled = (message: string): never => {
+  throw new UnsettledRead(message);
+};
+
 export interface FetchOptions {
+  /** Opening branch names to confirm gone when the listing lacks them. */
+  confirmAbsent?: readonly string[];
   /** The glab executable; tests pass a fake one. Defaults to `glab`. */
   glab?: string;
-  hostname?: string;
+  /** The target remote's GitLab host, gitlab.com included: every call names it. */
+  hostname: string;
+  limits?: { callTimeoutMs: number; deadlineMs: number };
   output: string;
   project: string;
   rawDirectory?: string;
   targetBranch: string;
+  /** Where glab runs: the target's own checkout for a run's fetch. */
+  workingDirectory?: string;
 }
 
-interface GitLabBranch {
-  commit?: { id?: unknown };
-  name?: unknown;
-  protected?: unknown;
+/** One HTTP response: its status, its headers by lowercase name, its body. */
+export interface GitLabResponse {
+  body: Uint8Array;
+  headers: ReadonlyMap<string, readonly string[]>;
+  status: number;
 }
 
-interface GitLabMergeRequest {
-  iid?: unknown;
-  sha?: unknown;
-  source_branch?: unknown;
-  source_project_id?: unknown;
-  state?: unknown;
-  target_branch?: unknown;
-  target_project_id?: unknown;
-}
+/** One GET. Tests inject this; the default runs `glab api --include`. */
+export type GitLabGet = (endpoint: string) => GitLabResponse;
 
-const fail = (message: string): never => {
-  throw new SimpleChangesError(message, EXIT_CODES.inventory);
-};
+const STATUS_LINE = /^HTTP\/[0-9.]+ ([0-9]{3})(?: .*)?$/u;
+const CARRIAGE_RETURN = /\r$/u;
+const SIGN_IN_STATUS = /\b40[13]\b/u;
+const DIGITS = /^[0-9]+$/u;
+const HEADER_LINE = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*?)[ \t]*$/u;
 
-const parseArguments = (args: readonly string[]): FetchOptions | null => {
-  const values = new Map<string, string>();
-  for (let index = 0; index < args.length; index += 1) {
-    const flag = args[index] ?? "";
-    if (flag === "--help" || flag === "-h") {
+/**
+ * Parses `glab api --include` output: a status line, header lines, a blank
+ * line (CRLF or LF), then the body bytes. Null when it is not one response.
+ */
+export const parseIncludedResponse = (
+  output: Uint8Array
+): GitLabResponse | null => {
+  let end = -1;
+  let bodyStart = -1;
+  for (let index = 0; index < output.length; index += 1) {
+    if (output[index] !== 10) {
+      continue;
+    }
+    if (output[index + 1] === 10) {
+      end = index;
+      bodyStart = index + 2;
+      break;
+    }
+    if (output[index + 1] === 13 && output[index + 2] === 10) {
+      end = index;
+      bodyStart = index + 3;
+      break;
+    }
+  }
+  if (end === -1) {
+    return null;
+  }
+  const [statusLine = "", ...headerLines] = decoder
+    .decode(output.subarray(0, end))
+    .split("\n")
+    .map((line) => line.replace(CARRIAGE_RETURN, ""));
+  const status = STATUS_LINE.exec(statusLine);
+  if (!status) {
+    return null;
+  }
+  const headers = new Map<string, string[]>();
+  for (const line of headerLines) {
+    const header = HEADER_LINE.exec(line);
+    if (!header) {
       return null;
     }
-    const value = args[index + 1];
-    if (
-      ![
-        "--project",
-        "--target-branch",
-        "--output",
-        "--raw-dir",
-        "--hostname",
-      ].includes(flag) ||
-      value === undefined
-    ) {
-      throw new SimpleChangesError(
-        `Unknown or incomplete option ${flag}.\n${USAGE}`,
-        EXIT_CODES.usage
-      );
-    }
-    values.set(flag, value);
-    index += 1;
+    const name = (header[1] ?? "").toLowerCase();
+    headers.set(name, [...(headers.get(name) ?? []), header[2] ?? ""]);
   }
-  const required = (flag: string): string =>
-    values.get(flag) ?? fail(`${flag} is required.\n${USAGE}`);
-  const hostname = values.get("--hostname");
-  const rawDirectory = values.get("--raw-dir");
   return {
-    ...(hostname ? { hostname } : {}),
-    output: resolve(required("--output")),
-    project: required("--project"),
-    ...(rawDirectory ? { rawDirectory: resolve(rawDirectory) } : {}),
-    targetBranch: required("--target-branch"),
+    body: output.subarray(bodyStart),
+    headers,
+    status: Number(status[1]),
   };
 };
 
-const glabGet = (options: FetchOptions, endpoint: string): Uint8Array => {
-  const result = spawnSync(
-    [
-      options.glab ?? "glab",
-      "api",
-      ...(options.hostname ? ["--hostname", options.hostname] : []),
-      endpoint,
-    ],
-    { stderr: "pipe", stdout: "pipe" }
+const excerpt = (bytes: Uint8Array): string => {
+  const text = decoder.decode(bytes).trim();
+  return text.length > 200 ? `${text.slice(0, 197)}...` : text;
+};
+
+const signInAdvice = (hostname: string): string =>
+  `install or sign in to \`glab\` for ${hostname} yourself; Simple Changes never handles credentials`;
+
+/** The fetch's limits, which tests may shorten through the environment. */
+export const fetchLimits = (): {
+  callTimeoutMs: number;
+  deadlineMs: number;
+} => {
+  const testValue = (name: string): number | null => {
+    const value = Number(process.env[name]);
+    return process.env.NODE_ENV === "test" && Number.isSafeInteger(value)
+      ? value
+      : null;
+  };
+  return {
+    callTimeoutMs:
+      testValue("SIMPLE_CHANGES_TEST_GLAB_CALL_TIMEOUT_MS") ??
+      GLAB_CALL_TIMEOUT_MS,
+    deadlineMs:
+      testValue("SIMPLE_CHANGES_TEST_REMOTE_INVENTORY_DEADLINE_MS") ??
+      REMOTE_INVENTORY_FETCH_DEADLINE_MS,
+  };
+};
+
+/**
+ * The only provider call: `glab api --hostname HOST --include ENDPOINT`, a
+ * GET, from a fixed argument array, with stdin closed and a time limit. The
+ * host is always named, gitlab.com included, and the endpoint names the
+ * project, so glab never picks either itself.
+ */
+export const glabArguments = (
+  options: Pick<FetchOptions, "glab" | "hostname">,
+  endpoint: string
+): string[] => [
+  options.glab ?? "glab",
+  "api",
+  "--hostname",
+  options.hostname,
+  "--include",
+  endpoint,
+];
+
+/**
+ * Variables glab or the Git it runs would read to choose a host, an API
+ * host, a project, or the checkout whose remotes name them. No call needs
+ * one, so none is passed on; the credentials glab reads stay the user's.
+ */
+export const GLAB_SELECTION_VARIABLES: readonly string[] = [
+  "GITLAB_HOST",
+  "GL_HOST",
+  "GITLAB_URI",
+  "GITLAB_API_HOST",
+  "GITLAB_REPO",
+  "REMOTE_ALIAS",
+  "GIT_REMOTE_URL_VAR",
+  ...GIT_ENVIRONMENT_REDIRECTS,
+];
+
+const glabEnvironment = (): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(process.env).filter(
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined && !GLAB_SELECTION_VARIABLES.includes(entry[0])
+    )
   );
-  if (result.exitCode !== 0) {
-    fail(
-      `glab api ${endpoint} failed: ${decoder.decode(result.stderr).trim() || `exit ${result.exitCode}`}`
+
+const glabGet =
+  (options: FetchOptions, deadline: number, callTimeoutMs: number): GitLabGet =>
+  (endpoint) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      unavailable(
+        `the GitLab fetch did not finish within its ${Math.round(REMOTE_INVENTORY_FETCH_DEADLINE_MS / 1000)}-second deadline`
+      );
+    }
+    let result: ReturnType<typeof spawnSync>;
+    try {
+      result = spawnSync(glabArguments(options, endpoint), {
+        ...(options.workingDirectory ? { cwd: options.workingDirectory } : {}),
+        env: glabEnvironment(),
+        stderr: "pipe",
+        stdin: "ignore",
+        stdout: "pipe",
+        timeout: Math.min(callTimeoutMs, remaining),
+      });
+    } catch (error) {
+      return unavailable(
+        `glab could not run (${error instanceof Error ? error.message : String(error)}); ${signInAdvice(options.hostname)}`
+      );
+    }
+    if (result.exitedDueToTimeout) {
+      return unavailable(
+        `glab api ${endpoint} did not answer within ${Math.round(Math.min(callTimeoutMs, remaining) / 1000)} seconds`
+      );
+    }
+    const parsed = parseIncludedResponse(result.stdout ?? new Uint8Array());
+    if (result.exitCode === 0 && !parsed) {
+      return unsettled(
+        `glab api ${endpoint} printed no complete HTTP response`
+      );
+    }
+    if (parsed && exitAgrees(result.exitCode, parsed.status)) {
+      return parsed;
+    }
+    return unavailable(glabFailure(options, endpoint, result, parsed));
+  };
+
+// Why a glab call is refused, with sign-in advice when glab asks for it.
+const glabFailure = (
+  options: Pick<FetchOptions, "hostname">,
+  endpoint: string,
+  result: ReturnType<typeof spawnSync>,
+  parsed: GitLabResponse | null
+): string => {
+  const stderr = decoder.decode(result.stderr ?? new Uint8Array()).trim();
+  return `glab api ${endpoint} failed: ${stderr || `exit ${result.exitCode}`}${parsed ? ` (GitLab answered ${parsed.status}, and glab exited ${result.exitCode})` : ""}${SIGN_IN_STATUS.test(stderr) ? `; ${signInAdvice(options.hostname)}` : ""}`;
+};
+
+// glab exits 0 for a success and 1 for a 4xx or 5xx answer. Only a 404
+// passes at exit 1, because only an absence check accepts one; any other
+// failure, or an exit that disagrees with the status, refuses.
+const exitAgrees = (exitCode: number | null, status: number): boolean =>
+  (exitCode === 0 && status < 400) || (exitCode === 1 && status === 404);
+
+const requireStatus = (
+  response: GitLabResponse,
+  endpoint: string,
+  status: number
+): void => {
+  if (response.status !== status) {
+    unavailable(
+      `GitLab answered ${response.status} for ${endpoint}, not ${status}${response.body.length > 0 ? `: ${excerpt(response.body)}` : ""}`
     );
   }
-  return result.stdout;
 };
 
-interface RawPage<T> {
-  bytes: Uint8Array;
-  cursorIn: string | null;
-  cursorOut: string | null;
-  responseDigest: string;
-  rows: T[];
+const parseJson = (body: Uint8Array, what: string): unknown => {
+  try {
+    return JSON.parse(decoder.decode(body)) as unknown;
+  } catch {
+    return unsettled(`GitLab returned ${what} that is not complete JSON`);
+  }
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isPositiveId = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+const HEAD_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+
+/** `GET projects/<project>`: the project's own ID, P. */
+const readProjectId = (get: GitLabGet, project: string): number => {
+  const endpoint = `projects/${project}`;
+  const response = get(endpoint);
+  requireStatus(response, endpoint, 200);
+  const value = parseJson(response.body, "a project");
+  if (!(isRecord(value) && isPositiveId(value.id))) {
+    incomplete(
+      "GitLab returned the project without a positive integer `id`, so no merge request can be shown to come from this project"
+    );
+  }
+  return (value as { id: number }).id;
+};
+
+interface CheckedBranch {
+  headRevision: string;
+  name: string;
+  protected: boolean;
 }
 
-const fetchPages = <T>(
-  get: (endpoint: string) => Uint8Array,
-  kind: "branches" | "merge-requests",
-  endpoint: (page: number) => string
-): RawPage<T>[] => {
-  const pages: RawPage<T>[] = [];
-  for (let page = 1; page <= PAGE_LIMIT; page += 1) {
-    const bytes = get(endpoint(page));
-    const rows = JSON.parse(decoder.decode(bytes)) as unknown;
-    if (!Array.isArray(rows)) {
-      fail(`GitLab returned a non-list ${kind} page ${page}.`);
-    }
-    const cursorOut =
-      (rows as unknown[]).length === PER_PAGE ? String(page + 1) : null;
-    pages.push({
-      bytes,
-      cursorIn: page === 1 ? null : String(page),
-      cursorOut,
-      responseDigest: createHash("sha256").update(bytes).digest("hex"),
-      rows: rows as T[],
-    });
-    if (cursorOut === null) {
-      return pages;
-    }
+/** A raw branch row, field by field, before anything reads it. */
+export const checkBranchRow = (row: unknown, page: number): CheckedBranch => {
+  const name =
+    isRecord(row) && typeof row.name === "string" && row.name.length > 0
+      ? row.name
+      : null;
+  const where = `on branch page ${page}`;
+  if (!(isRecord(row) && name)) {
+    return incomplete(
+      `GitLab returned a branch ${where} without a non-empty \`name\`, so it cannot be accounted`
+    );
   }
-  return fail(
-    `GitLab ${kind} pagination did not end within ${PAGE_LIMIT} pages.`
-  );
+  const commit = isRecord(row.commit) ? row.commit.id : undefined;
+  if (typeof commit !== "string" || !HEAD_PATTERN.test(commit)) {
+    return incomplete(
+      `GitLab returned branch ${name} ${where} without a full \`commit.id\`, so its head cannot be proven`
+    );
+  }
+  if (typeof row.protected !== "boolean") {
+    return incomplete(
+      `GitLab returned branch ${name} ${where} without a boolean \`protected\`, so its protection cannot be preserved`
+    );
+  }
+  return { headRevision: commit, name, protected: row.protected };
 };
 
-const PROPOSAL_STATES: Record<string, "open" | "merged" | "closed"> = {
+const PROPOSAL_STATES = {
   closed: "closed",
   // A locked merge request is mid-merge: count it as open, which preserves
   // its branch, until a later inventory sees it merged.
   locked: "open",
   merged: "merged",
   opened: "open",
-};
+} as const;
 
-const normalizeBranch = (branch: GitLabBranch) => {
-  if (
-    typeof branch.name !== "string" ||
-    typeof branch.commit?.id !== "string" ||
-    typeof branch.protected !== "boolean"
-  ) {
-    return fail(
-      "GitLab returned a branch without a name, commit, or protection flag."
+type RawState = keyof typeof PROPOSAL_STATES;
+
+export type ClassifiedMergeRequest =
+  | {
+      class: "same-project";
+      headRevision: string | null;
+      objectId: string;
+      rawState: RawState;
+      sourceBranch: string;
+      state: "open" | "merged" | "closed";
+      targetBranch: string | null;
+    }
+  | {
+      class: "fork" | "source-project-deleted";
+      objectId: string;
+      rawState: RawState;
+      state: "open" | "merged" | "closed";
+      targetBranch: string | null;
+    };
+
+/**
+ * A raw merge request row, forks included, checked in the order its fields
+ * decide anything: `iid`, `state`, `target_project_id` (exactly P),
+ * `source_project_id` (a positive integer, or `null` for a deleted source
+ * project), then `target_branch` on open rows and `source_branch` and `sha`
+ * on same-project rows. A missing key differs from `null`. A row that fails
+ * refuses the whole fetch at once.
+ */
+export const classifyMergeRequestRow = (
+  row: unknown,
+  projectId: number,
+  page: number
+): ClassifiedMergeRequest => {
+  const record = isRecord(row) ? row : {};
+  const where = `on merge request page ${page}`;
+  if (!isPositiveId(record.iid)) {
+    return incomplete(
+      `GitLab returned a merge request ${where} without a positive integer \`iid\`, so it cannot be told apart from another`
     );
   }
-  return {
-    headRevision: branch.commit.id,
-    name: branch.name,
-    protected: branch.protected,
-  };
-};
-
-const normalizeMergeRequest = (request: GitLabMergeRequest) => {
-  const state =
-    typeof request.state === "string"
-      ? PROPOSAL_STATES[request.state]
-      : undefined;
+  const name = `merge request !${record.iid}`;
+  const refuse = (field: string, why: string): never =>
+    incomplete(`GitLab returned ${name} ${where} without ${field}, so ${why}`);
+  const rawState = record.state;
   if (
-    typeof request.iid !== "number" ||
-    typeof request.source_branch !== "string" ||
-    !state
+    typeof rawState !== "string" ||
+    !Object.hasOwn(PROPOSAL_STATES, rawState)
   ) {
-    return fail(
-      `GitLab returned a merge request without an IID, source branch, or known state (${String(request.state)}).`
+    return refuse(
+      "a known `state`",
+      "finalize cannot tell whether it is open, and an open merge request keeps the branches it names"
     );
   }
-  return {
-    headRevision: typeof request.sha === "string" ? request.sha : null,
-    objectId: String(request.iid),
-    sourceBranch: request.source_branch,
+  if (record.target_project_id !== projectId) {
+    return refuse(
+      `\`target_project_id\` ${projectId}`,
+      "finalize cannot tell that it goes into this project, so its target may not be one of this project's branches"
+    );
+  }
+  const source = record.source_project_id;
+  if (!(source === null || isPositiveId(source))) {
+    return refuse(
+      "`source_project_id`",
+      "finalize cannot tell whether it comes from this project, and that decides whether a branch here is still needed"
+    );
+  }
+  const state = PROPOSAL_STATES[rawState as RawState];
+  const targetBranch =
+    typeof record.target_branch === "string" && record.target_branch.length > 0
+      ? record.target_branch
+      : null;
+  if (state === "open" && targetBranch === null) {
+    return refuse(
+      "a non-empty `target_branch`",
+      "the branch it needs cannot be kept"
+    );
+  }
+  const base = {
+    objectId: String(record.iid),
+    rawState: rawState as RawState,
     state,
+    targetBranch,
   };
+  if (source !== projectId) {
+    return {
+      ...base,
+      class: source === null ? "source-project-deleted" : "fork",
+    };
+  }
+  if (
+    typeof record.source_branch !== "string" ||
+    record.source_branch.length === 0
+  ) {
+    return refuse(
+      "a non-empty `source_branch`",
+      "the branch it comes from cannot be accounted"
+    );
+  }
+  const { sha } = record;
+  if (!(sha === null || (typeof sha === "string" && HEAD_PATTERN.test(sha)))) {
+    return refuse(
+      "a full `sha` or `null`",
+      "its head can neither prove nor rule out a merge"
+    );
+  }
+  return {
+    ...base,
+    class: "same-project",
+    headRevision: sha,
+    sourceBranch: record.source_branch,
+  };
+};
+
+interface RawPage<T> {
+  body: Uint8Array;
+  page: number;
+  rawItemCount: number;
+  responseDigest: string;
+  rows: T[];
+}
+
+interface ListingRead<T> {
+  advertisedTotal: number | null;
+  pages: RawPage<T>[];
+}
+
+/** One header that must appear exactly once; empty counts as present. */
+const singleHeader = (
+  response: GitLabResponse,
+  name: string,
+  where: string,
+  required: boolean
+): string | undefined => {
+  const values = response.headers.get(name);
+  if (values && values.length > 1) {
+    return unsettled(`GitLab repeated the ${name} header on ${where}`);
+  }
+  if (required && !values) {
+    return unsettled(`GitLab left the ${name} header out of ${where}`);
+  }
+  return values?.[0];
+};
+
+const totalsOf = (
+  response: GitLabResponse,
+  where: string
+): { pages: number; total: number } | null => {
+  const total = singleHeader(response, "x-total", where, false);
+  const pages = singleHeader(response, "x-total-pages", where, false);
+  if (total === undefined && pages === undefined) {
+    return null;
+  }
+  if (!(total && pages && DIGITS.test(total) && DIGITS.test(pages))) {
+    return unsettled(
+      `GitLab sent unreadable or partial totals (x-total ${total}, x-total-pages ${pages}) on ${where}`
+    );
+  }
+  return { pages: Number(pages), total: Number(total) };
+};
+
+/** The page checks: headers, row counts, and where the listing ends. */
+const checkPage = (
+  response: GitLabResponse,
+  page: number,
+  rowCount: number,
+  where: string
+): { last: boolean; totals: { pages: number; total: number } | null } => {
+  const header = (name: string) =>
+    singleHeader(response, name, where, true) as string;
+  if (header("x-page") !== String(page)) {
+    unsettled(`GitLab's x-page header on ${where} is not ${page}`);
+  }
+  if (header("x-per-page") !== String(PER_PAGE)) {
+    unsettled(`GitLab's x-per-page header on ${where} is not ${PER_PAGE}`);
+  }
+  if (header("x-prev-page") !== (page === 1 ? "" : String(page - 1))) {
+    unsettled(`GitLab's x-prev-page header on ${where} does not lead back`);
+  }
+  const next = header("x-next-page");
+  if (!(next === "" || next === String(page + 1))) {
+    unsettled(`GitLab's x-next-page header on ${where} skips a page`);
+  }
+  const last = next === "";
+  if (rowCount > PER_PAGE || (!last && rowCount !== PER_PAGE)) {
+    unsettled(
+      `${where} has ${rowCount} rows, but a page with a next page has exactly ${PER_PAGE}`
+    );
+  }
+  if (last && page > 1 && rowCount === 0) {
+    unsettled(`${where} is empty, so the listing shrank while it was read`);
+  }
+  return { last, totals: totalsOf(response, where) };
+};
+
+/** The listing checks: totals on every page or none, and they add up. */
+const checkTotals = (
+  kind: string,
+  pages: ReadonlyArray<{ rawItemCount: number }>,
+  totals: ReadonlyArray<{ pages: number; total: number } | null>
+): number | null => {
+  const [first] = totals;
+  if (
+    totals.some(
+      (each) =>
+        (each === null) !== (first === null) ||
+        (each &&
+          first &&
+          (each.total !== first.total || each.pages !== first.pages))
+    )
+  ) {
+    unsettled(`GitLab's ${kind} totals differ between pages of one read`);
+  }
+  if (!first) {
+    return null;
+  }
+  const lastPage = pages.length;
+  const rows = pages.reduce((sum, page) => sum + page.rawItemCount, 0);
+  const expectedPages = Math.ceil(first.total / PER_PAGE);
+  if (
+    !(
+      first.pages === expectedPages ||
+      (first.total === 0 && first.pages <= 1)
+    ) ||
+    lastPage !== Math.max(first.pages, 1) ||
+    rows !== first.total
+  ) {
+    unsettled(
+      `GitLab advertised ${first.total} ${kind} on ${first.pages} page(s), but the listing returned ${rows} on ${lastPage}`
+    );
+  }
+  return first.total;
+};
+
+const readListing = <T>(
+  get: GitLabGet,
+  kind: "branches" | "merge requests",
+  endpoint: (page: number) => string,
+  check: (row: unknown, page: number) => T
+): ListingRead<T> => {
+  const pages: RawPage<T>[] = [];
+  const totals: Array<{ pages: number; total: number } | null> = [];
+  for (let page = 1; page <= PAGE_LIMIT; page += 1) {
+    const where = `${kind} page ${page}`;
+    const path = endpoint(page);
+    const response = get(path);
+    requireStatus(response, path, 200);
+    const rows = parseJson(response.body, `a ${where}`);
+    if (!Array.isArray(rows)) {
+      unsettled(`GitLab returned a non-list ${where}`);
+    }
+    // Every raw row is checked before anything counts or filters it.
+    const checked = (rows as unknown[]).map((row) => check(row, page));
+    const result = checkPage(response, page, checked.length, where);
+    totals.push(result.totals);
+    pages.push({
+      body: response.body,
+      page,
+      rawItemCount: checked.length,
+      responseDigest: createHash("sha256").update(response.body).digest("hex"),
+      rows: checked,
+    });
+    if (result.last) {
+      return { advertisedTotal: checkTotals(kind, pages, totals), pages };
+    }
+  }
+  return unsettled(
+    `GitLab ${kind} pagination did not end within ${PAGE_LIMIT} pages`
+  );
 };
 
 /**
- * Every open merge request on a page, forks included: the project listing
- * returns merge requests into this project, so each target names one of this
- * project's branches, and a branch an open merge request targets is never
- * proposed for deletion.
+ * GitLab's own count of open merge requests: `opened` plus `locked`. Each
+ * count call needs `X-Total`. Without GitLab's source to show that `opened`
+ * already includes `locked`, both are asked; a double count can only refuse.
  */
-const openProposalTargets = (requests: readonly GitLabMergeRequest[]) =>
-  requests
-    .filter(
-      (request) =>
-        typeof request.state === "string" &&
-        PROPOSAL_STATES[request.state] === "open"
-    )
-    .map((request) => {
-      if (
-        typeof request.iid !== "number" ||
-        typeof request.target_branch !== "string" ||
-        request.target_branch.length === 0
-      ) {
-        return fail(
-          "GitLab returned an open merge request without an IID or target branch."
-        );
-      }
-      return {
-        objectId: String(request.iid),
-        targetBranch: request.target_branch,
-      };
-    });
+const openCount = (get: GitLabGet, project: string): number =>
+  (["opened", "locked"] as const).reduce((sum, state) => {
+    const endpoint = `projects/${project}/merge_requests?state=${state}&scope=all&per_page=1&page=1`;
+    const response = get(endpoint);
+    requireStatus(response, endpoint, 200);
+    const total = singleHeaderOrIncomplete(response, endpoint);
+    return sum + total;
+  }, 0);
+
+const singleHeaderOrIncomplete = (
+  response: GitLabResponse,
+  endpoint: string
+): number => {
+  const values = response.headers.get("x-total");
+  if (!(values && values.length === 1 && DIGITS.test(values[0] ?? ""))) {
+    return incomplete(
+      `GitLab did not report one x-total for ${endpoint}; it leaves totals out over 10,000 items, so the open merge requests cannot be counted`
+    );
+  }
+  return Number(values[0]);
+};
 
 interface Snapshot {
-  branches: RawPage<GitLabBranch>[];
-  normalized: Pick<RemoteInventoryPages, "branchPages" | "proposalPages">;
-  requests: RawPage<GitLabMergeRequest>[];
+  branches: ListingRead<CheckedBranch>;
+  normalized: Pick<
+    RemoteInventoryPages,
+    "branchPages" | "listing" | "proposalPages"
+  >;
+  requests: ListingRead<ClassifiedMergeRequest>;
 }
 
-const readSnapshot = (
-  get: (endpoint: string) => Uint8Array,
-  project: string
-): Snapshot => {
-  const branches = fetchPages<GitLabBranch>(
+const normalizeRequests = (pages: RawPage<ClassifiedMergeRequest>[]) =>
+  pages.map((page) => ({
+    cursorIn: page.page === 1 ? null : String(page.page),
+    cursorOut: null as string | null,
+    // Every open merge request on the raw page, forks included: the
+    // project listing returns merge requests into this project, so each
+    // target names one of this project's branches.
+    openProposalTargets: page.rows
+      .filter((row) => row.state === "open")
+      .map((row) => ({
+        objectId: row.objectId,
+        targetBranch: row.targetBranch as string,
+      })),
+    proposals: page.rows.flatMap((row) =>
+      row.class === "same-project"
+        ? [
+            {
+              headRevision: row.headRevision,
+              objectId: row.objectId,
+              sourceBranch: row.sourceBranch,
+              state: row.state,
+            },
+          ]
+        : []
+    ),
+    rawItemCount: page.rawItemCount,
+    responseDigest: page.responseDigest,
+    // Rows left out of `proposals`, each named with why.
+    setAside: page.rows.flatMap((row): RemoteInventorySetAsideProposal[] =>
+      row.class === "same-project"
+        ? []
+        : [{ objectId: row.objectId, reason: row.class, state: row.state }]
+    ),
+  }));
+
+const withCursors = <
+  T extends { cursorIn: string | null; cursorOut: string | null },
+>(
+  pages: T[]
+): T[] =>
+  pages.map((page, index) => ({
+    ...page,
+    cursorOut: index === pages.length - 1 ? null : String(index + 2),
+  }));
+
+const readSnapshot = (get: GitLabGet, project: string): Snapshot => {
+  const projectId = readProjectId(get, project);
+  const branches = readListing(
     get,
     "branches",
     (page) =>
-      `projects/${project}/repository/branches?per_page=${PER_PAGE}&page=${page}`
+      `projects/${project}/repository/branches?per_page=${PER_PAGE}&page=${page}`,
+    checkBranchRow
   );
+  if (branches.advertisedTotal === null && BRANCH_LISTING_REQUIRES_TOTAL) {
+    incomplete(
+      "GitLab does not report a total for listings over 10,000 items, so the branch listing cannot be checked for completeness"
+    );
+  }
   // Oldest first, so a merge request opened mid-listing lands on a later page
   // instead of shifting the pages already read.
-  const requests = fetchPages<GitLabMergeRequest>(
+  const requests = readListing(
     get,
-    "merge-requests",
+    "merge requests",
     (page) =>
-      `projects/${project}/merge_requests?state=all&scope=all&order_by=created_at&sort=asc&per_page=${PER_PAGE}&page=${page}`
+      `projects/${project}/merge_requests?state=all&scope=all&order_by=created_at&sort=asc&per_page=${PER_PAGE}&page=${page}`,
+    (row, page) => classifyMergeRequestRow(row, projectId, page)
   );
+  const counted = openCount(get, project);
+  const open = requests.pages.reduce(
+    (sum, page) =>
+      sum +
+      page.rows.filter(
+        (row) => row.rawState === "opened" || row.rawState === "locked"
+      ).length,
+    0
+  );
+  if (counted !== open) {
+    unsettled(
+      `GitLab counts ${counted} open merge request(s), but the listing returned ${open}`
+    );
+  }
   return {
     branches,
     normalized: {
-      branchPages: branches.map(
-        ({ cursorIn, cursorOut, responseDigest, rows }) => ({
-          branches: rows.map(normalizeBranch),
-          cursorIn,
-          cursorOut,
-          responseDigest,
-        })
+      branchPages: withCursors(
+        branches.pages.map((page) => ({
+          branches: page.rows,
+          cursorIn: page.page === 1 ? null : String(page.page),
+          cursorOut: null as string | null,
+          rawItemCount: page.rawItemCount,
+          responseDigest: page.responseDigest,
+        }))
       ),
-      // Merge requests from forks name the fork's branches, not this
-      // project's.
-      proposalPages: requests.map(
-        ({ cursorIn, cursorOut, responseDigest, rows }) => ({
-          cursorIn,
-          cursorOut,
-          openProposalTargets: openProposalTargets(rows),
-          proposals: rows
-            .filter(
-              (request) =>
-                request.source_project_id === request.target_project_id
-            )
-            .map(normalizeMergeRequest),
-          responseDigest,
-        })
-      ),
+      listing: {
+        branches: { advertisedTotal: branches.advertisedTotal as number },
+        perPage: PER_PAGE,
+        projectId,
+        proposals: {
+          advertisedTotal: requests.advertisedTotal,
+          openCount: open,
+        },
+      },
+      proposalPages: withCursors(normalizeRequests(requests.pages)),
     },
     requests,
   };
@@ -292,57 +818,165 @@ const readSnapshot = (
 const snapshotContent = (snapshot: Snapshot): string =>
   JSON.stringify({
     branches: snapshot.normalized.branchPages.map((page) => page.branches),
+    projectId: snapshot.normalized.listing?.projectId,
     proposals: snapshot.normalized.proposalPages.map((page) => page.proposals),
+    setAside: snapshot.normalized.proposalPages.map((page) => page.setAside),
     targets: snapshot.normalized.proposalPages.map(
       (page) => page.openProposalTargets
     ),
   });
 
-const STABLE_READ_ATTEMPTS = 4;
-
 /**
  * Offset pagination can skip or repeat an item when the listing changes
- * mid-read, so the fetcher reads the whole listing until two consecutive
- * reads normalize identically, and refuses when it never settles.
+ * mid-read, so the fetcher reads until two consecutive reads pass every
+ * check and normalize identically, and refuses after four. A read that
+ * fails a page or listing check counts as an attempt, never as a match.
+ * Transport, status, and raw-row failures refuse at once.
  */
-const stableSnapshot = (
-  get: (endpoint: string) => Uint8Array,
-  project: string
-): Snapshot => {
-  let previous = readSnapshot(get, project);
-  for (let attempt = 1; attempt < STABLE_READ_ATTEMPTS; attempt += 1) {
-    const current = readSnapshot(get, project);
-    if (snapshotContent(current) === snapshotContent(previous)) {
+const stableSnapshot = (get: GitLabGet, project: string): Snapshot => {
+  let previous: Snapshot | null = null;
+  let lastFailure: string | null = null;
+  for (let attempt = 1; attempt <= STABLE_READ_ATTEMPTS; attempt += 1) {
+    let current: Snapshot;
+    try {
+      current = readSnapshot(get, project);
+    } catch (error) {
+      if (!(error instanceof UnsettledRead)) {
+        throw error;
+      }
+      lastFailure = error.message;
+      previous = null;
+      continue;
+    }
+    if (previous && snapshotContent(current) === snapshotContent(previous)) {
       return current;
     }
+    lastFailure = null;
     previous = current;
   }
-  return fail(
-    `the GitLab branch or merge request listing changed between every one of ${STABLE_READ_ATTEMPTS} reads; wait for it to settle and fetch again.`
+  return incomplete(
+    lastFailure
+      ? `${lastFailure}, on the last of ${STABLE_READ_ATTEMPTS} reads; fetch again once GitLab's listing settles`
+      : `the GitLab branch or merge request listing changed between every one of ${STABLE_READ_ATTEMPTS} reads; wait for it to settle and fetch again.`
   );
+};
+
+/**
+ * A branch name in one path segment: Git's own name rules first, then
+ * `encodeURIComponent` with every `.` as `%2E`, so no segment is `.` or `..`.
+ */
+export const encodeBranchSegment = (name: string): string => {
+  const valid = spawnSync(["git", "check-ref-format", `refs/heads/${name}`], {
+    stderr: "ignore",
+    stdin: "ignore",
+    stdout: "ignore",
+  });
+  if (valid.exitCode !== 0) {
+    return incomplete(
+      `GitLab named branch ${JSON.stringify(name)}, which Git rejects as a branch name, so it is not read`
+    );
+  }
+  return encodeURIComponent(name).replaceAll(".", "%2E");
+};
+
+const BRANCH_NOT_FOUND = "404 Branch Not Found";
+
+const confirmAbsent = (
+  get: GitLabGet,
+  project: string,
+  name: string
+): RemoteInventoryAbsenceCheck => {
+  const endpoint = `projects/${project}/repository/branches/${encodeBranchSegment(name)}`;
+  const response = get(endpoint);
+  if (response.status === 200) {
+    return incomplete(
+      `the listing skipped branch ${name}, or it was just created; fetch again`
+    );
+  }
+  let message: unknown;
+  try {
+    const value = JSON.parse(decoder.decode(response.body)) as unknown;
+    message = isRecord(value) ? value.message : undefined;
+  } catch {
+    message = undefined;
+  }
+  if (!(response.status === 404 && message === BRANCH_NOT_FOUND)) {
+    return incomplete(
+      `GitLab answered ${response.status}${typeof message === "string" ? ` (${message})` : ""} when asked for branch ${name}, not ${BRANCH_NOT_FOUND}, so its absence is not confirmed`
+    );
+  }
+  return {
+    name,
+    observedAt: new Date().toISOString(),
+    responseDigest: createHash("sha256").update(response.body).digest("hex"),
+    status: 404,
+  };
+};
+
+/**
+ * The names to confirm gone with a direct read: same-project open merge
+ * request sources and open merge request targets the listing lacks, and the
+ * requested opening branches it lacks.
+ */
+const absenceNames = (
+  snapshot: Snapshot,
+  requested: readonly string[]
+): string[] => {
+  const listed = new Set(
+    snapshot.branches.pages.flatMap((page) => page.rows.map((row) => row.name))
+  );
+  const names = new Set<string>();
+  for (const row of snapshot.requests.pages.flatMap((page) => page.rows)) {
+    if (row.state !== "open") {
+      continue;
+    }
+    if (row.class === "same-project") {
+      names.add(row.sourceBranch);
+    }
+    names.add(row.targetBranch as string);
+  }
+  for (const name of requested) {
+    names.add(name);
+  }
+  return [...names]
+    .filter((name) => !listed.has(name))
+    .sort((left, right) => (left < right ? -1 : Number(left > right)));
 };
 
 export const fetchGitLabRemoteInventory = (
   options: FetchOptions,
-  get: (endpoint: string) => Uint8Array = (endpoint) =>
-    glabGet(options, endpoint)
+  injected?: GitLabGet
 ): RemoteInventoryPages => {
-  const snapshot = stableSnapshot(get, encodeURIComponent(options.project));
+  if (!isGitLabHostname(options.hostname)) {
+    unavailable(
+      `${JSON.stringify(options.hostname)} is not a GitLab host name, so no GitLab call was made`
+    );
+  }
+  const limits = options.limits ?? fetchLimits();
+  const get =
+    injected ??
+    glabGet(options, Date.now() + limits.deadlineMs, limits.callTimeoutMs);
+  const project = encodeURIComponent(options.project);
+  const snapshot = stableSnapshot(get, project);
+  const absenceChecks = absenceNames(snapshot, options.confirmAbsent ?? []).map(
+    (name) => confirmAbsent(get, project, name)
+  );
   if (options.rawDirectory) {
     mkdirSync(options.rawDirectory, { recursive: true });
     for (const [kind, pages] of [
-      ["branches", snapshot.branches],
-      ["merge-requests", snapshot.requests],
+      ["branches", snapshot.branches.pages],
+      ["merge-requests", snapshot.requests.pages],
     ] as const) {
-      for (const [index, page] of pages.entries()) {
+      for (const page of pages) {
         writeFileSync(
-          join(options.rawDirectory, `${kind}-${index + 1}.json`),
-          page.bytes
+          join(options.rawDirectory, `${kind}-${page.page}.json`),
+          page.body
         );
       }
     }
   }
   const pages: RemoteInventoryPages = {
+    ...(absenceChecks.length > 0 ? { absenceChecks } : {}),
     ...snapshot.normalized,
     ...(options.rawDirectory
       ? {
@@ -351,6 +985,7 @@ export const fetchGitLabRemoteInventory = (
           ],
         }
       : {}),
+    hostname: options.hostname,
     observedAt: new Date().toISOString(),
     project: options.project,
     provider: "gitlab",
@@ -358,6 +993,72 @@ export const fetchGitLabRemoteInventory = (
     targetBranch: options.targetBranch,
   };
   return validateSchema<RemoteInventoryPages>("remote-inventory-pages", pages);
+};
+
+const VALUED_FLAGS = [
+  "--project",
+  "--target-branch",
+  "--output",
+  "--raw-dir",
+  "--hostname",
+  "--opening-remote-inventory",
+];
+
+const parseArguments = (args: readonly string[]): FetchOptions | null => {
+  const values = new Map<string, string>();
+  for (let index = 0; index < args.length; index += 1) {
+    const flag = args[index] ?? "";
+    if (flag === "--help" || flag === "-h") {
+      return null;
+    }
+    const value = args[index + 1];
+    if (!VALUED_FLAGS.includes(flag) || value === undefined) {
+      throw new SimpleChangesError(
+        `Unknown or incomplete option ${flag}.\n${USAGE}`,
+        EXIT_CODES.usage
+      );
+    }
+    values.set(flag, value);
+    index += 1;
+  }
+  const required = (flag: string): string =>
+    values.get(flag) ??
+    (() => {
+      throw new SimpleChangesError(
+        `${flag} is required.\n${USAGE}`,
+        EXIT_CODES.usage
+      );
+    })();
+  const hostname = required("--hostname");
+  if (!isGitLabHostname(hostname)) {
+    throw new SimpleChangesError(
+      `--hostname ${JSON.stringify(hostname)} is not a GitLab host name; pass the host from the target remote URL, such as gitlab.com.\n${USAGE}`,
+      EXIT_CODES.usage
+    );
+  }
+  const rawDirectory = values.get("--raw-dir");
+  const openingPath = values.get("--opening-remote-inventory");
+  return {
+    ...(openingPath ? { confirmAbsent: openingBranchNames(openingPath) } : {}),
+    hostname,
+    output: resolve(required("--output")),
+    project: required("--project"),
+    ...(rawDirectory ? { rawDirectory: resolve(rawDirectory) } : {}),
+    targetBranch: required("--target-branch"),
+  };
+};
+
+const openingBranchNames = (path: string): string[] => {
+  const value = JSON.parse(readFileSync(resolve(path), "utf8")) as unknown;
+  if (!(isRecord(value) && Array.isArray(value.branches))) {
+    throw new SimpleChangesError(
+      `${path} is not an opening remote inventory receipt.`,
+      EXIT_CODES.usage
+    );
+  }
+  return value.branches.flatMap((branch: unknown) =>
+    isRecord(branch) && typeof branch.name === "string" ? [branch.name] : []
+  );
 };
 
 if (import.meta.main) {
@@ -378,7 +1079,7 @@ if (import.meta.main) {
         ? error.exitCode
         : EXIT_CODES.inventory;
     process.stderr.write(
-      `gitlab-remote-inventory: ${error instanceof Error ? error.message : String(error)}\n`
+      `gitlab-remote-inventory: ${redactSecrets(error instanceof Error ? error.message : String(error))}\n`
     );
     process.exitCode = exitCode;
   }

@@ -1090,3 +1090,36 @@ test("finalize never deletes a later branch named like a 0.33.0 opening name", (
   expect(git(root, ["branch", "--list", "heads/parked"])).not.toBe("");
   expect(git(root, ["branch", "--list", "parked"])).not.toBe("");
 });
+
+test.each([".env.local", "node_modules/pkg/generated.js"])(
+  "keeps an ignored file in a prepared author without reopening delivery: %s",
+  (file) => {
+    const fixture = deliveredFixture(false, true, true);
+    const author = fixture.prepared;
+    if (!author) {
+      throw new Error("Missing prepared author");
+    }
+    const exclude = join(fixture.root, ".git", "info", "exclude");
+    writeFileSync(exclude, "\n.env.local\nnode_modules/\n", { flag: "a" });
+    writeFixture(author.path, file, "Only copy\n");
+    expect(git(author.path, ["status", "--porcelain"])).toBe("");
+    const head = git(author.path, ["rev-parse", "HEAD"]);
+    const result = finalizeLoop(
+      fixture.root,
+      fixture.lease.runId,
+      "controller",
+      "Verify delivery and keep private files."
+    );
+    expect(result.outcome).toBe("completed");
+    expect(result.receipt.deliveryStatus).toBe("verified");
+    expect(result.receipt.blocksNextShipment).toBe(false);
+    expect(result.receipt.preservedWorktrees).toContain(author.path);
+    expect(result.cleanup.removedWorktrees).not.toContain(author.path);
+    expect(result.cleanup.notes).toContain(
+      `Kept ${author.path}: The checkout contains ignored or untracked files that Git would remove.`
+    );
+    expect(readFileSync(join(author.path, file), "utf8")).toBe("Only copy\n");
+    expect(git(fixture.root, ["rev-parse", author.branch])).toBe(head);
+    expect(readLoopLease(fixture.root)).toBeNull();
+  }
+);

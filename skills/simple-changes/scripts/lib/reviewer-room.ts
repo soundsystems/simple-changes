@@ -17,11 +17,11 @@ import {
   type CommitGaps,
   escalatedEffort,
   headCoverage,
-  isProposalId,
   latestRecordedHead,
   type ReviewAttempt,
   type ReviewLedgerState,
   readReviewLedger,
+  requireProposalId,
   targetDistinctness,
 } from "./review-ledger.ts";
 
@@ -560,11 +560,8 @@ const validateInput = (input: ReviewerRoomInput): void => {
       EXIT_CODES.usage
     );
   }
-  if (input.proposalId !== undefined && !isProposalId(input.proposalId)) {
-    throw new SimpleChangesError(
-      "--proposal must be the provider's stable proposal id (letters, digits, and . _ : / # ! @ + -, at most 200 characters).",
-      EXIT_CODES.usage
-    );
+  if (input.proposalId !== undefined) {
+    requireProposalId(input.proposalId, input.repositoryRoot);
   }
 };
 

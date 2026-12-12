@@ -1,5 +1,37 @@
 # Developer changelog
 
+## 0.34.0 - 2026-12-11
+
+- Reconcile the October 0.34 integration with the 0.33.3 release line.
+  Preserve the newer Queue and Sweep handoff checks, existing histories
+  and policy choices. The installed prior CLI still controls this release.
+- Finalization can record a proven frozen shipment outcome, reconcile
+  paginated GitLab branch and proposal inventories, and fast-forward a
+  proven local target. A kept or blocked checkout still needs evidence;
+  hidden index changes and incomplete Git answers are not clean proof.
+- Add local bounded refusal reporting, reviewed replacement and handoff
+  instance checks, optional round-cap delegation and skill delivery
+  evidence. Keep policy additions out of the repository defaults.
+- Stage Quick Start and Full Self-Drive through transaction-aware writers
+  with static output when native rendering is unavailable. Keep opt-in
+  local to the clone and separate from ordinary release consent.
+- Consume the committed Simple Changelogs paired-mobile-v1 sidecar
+  separately from pinned handoffs. Bind platform evidence and urgent split
+  plans to the source, public version and both builds, with no implicit
+  provider authority. Unpaired projects keep the prior protocol.
+- Add remote proposal identity checks and explicit stacked-base handling.
+  Resolve upstream configuration per holding checkout. Require fresh pause
+  evidence after recovering changed work; distinguish relinquished leases
+  in the missing-controller diagnostic.
+- Recheck branch ancestry, claims, disk and Git registration when accepting
+  vanished retained checkouts. Keep containment evidence in immutable
+  recovery records rather than extending the lease format. Document
+  remote CI wait-timeout behavior separately from acceptance.
+- Check for files outside the Git index before removing a prepared
+  checkout. Retain the stop-hook pointer when lease validation is
+  inconclusive so a later check can re-evaluate ownership.
+<!-- simple-changelogs-signature agent="GPT-6.3 Astra high" at="2026-12-11T18:22:27-06:00" -->
+
 ## 0.33.3 - 2026-11-19
 
 - Fresh Queue and Sweep starts move eligible worktrees kept by earlier

@@ -1,5 +1,10 @@
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { sha256Json } from "./hash.ts";
+import {
+  approverIsReviewerFailure,
+  parseReportedIdentity,
+} from "./receipt-instances.ts";
+import type { RuntimeIdentity } from "./review-ledger.ts";
 import { validateSchema } from "./schema.ts";
 import type {
   LoopOpeningWorktree,
@@ -44,7 +49,8 @@ const assertNamesOneUnit = (
   ) {
     throw new SimpleChangesError(
       `Invalid shipment outcome: each ${field} must name exactly one recorded unit, at most once.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
 };
@@ -68,7 +74,8 @@ export const composeShipmentOutcome = (
   if (handoffs.some((item) => byUnit.has(item.unitId))) {
     throw new SimpleChangesError(
       "Invalid shipment outcome: a unit may carry a preservedSourceOverride or a preservedSourceHandoff, not both.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   return {
@@ -85,6 +92,28 @@ export const composeShipmentOutcome = (
   };
 };
 
+const REVIEWER_INSTANCE_FIELD = "reviewerInstance";
+
+// Takes the reviewer's reported identity off a unit, which must also carry
+// the override or handoff it belongs to.
+const takeReviewerInstance = (
+  unit: Record<string, unknown>,
+  carriesEvidence: boolean
+): RuntimeIdentity | null => {
+  if (!(REVIEWER_INSTANCE_FIELD in unit)) {
+    return null;
+  }
+  const label = `${REVIEWER_INSTANCE_FIELD} on unit ${String(unit.unitId)}`;
+  if (!carriesEvidence) {
+    throw new SimpleChangesError(
+      `Invalid shipment outcome: ${label} belongs beside a preservedSourceOverride or preservedSourceHandoff, and that unit carries neither.`,
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
+    );
+  }
+  return parseReportedIdentity(unit[REVIEWER_INSTANCE_FIELD], label);
+};
+
 // Moves one structured field off a unit, which must name that unit.
 const takeUnitField = (
   unit: Record<string, unknown>,
@@ -97,7 +126,8 @@ const takeUnitField = (
   if (!isRecord(value) || value.unitId !== unit.unitId) {
     throw new SimpleChangesError(
       `Invalid shipment outcome: the ${field} on unit ${String(unit.unitId)} must be an object naming that unit.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "outcome-invalid" }
     );
   }
   return value;
@@ -114,13 +144,24 @@ export const splitShipmentOutcomeInput = (
 ): PreservedSourceEvidence & {
   receipt: ShipmentOutcomeReceipt;
   receiptDigest: string;
+  /**
+   * Each override or handoff unit's reviewer identity as reported, by unit.
+   * It is not stored with the outcome and not part of its digest.
+   */
+  reviewerInstances: Map<string, RuntimeIdentity>;
 } => {
+  const reviewerInstances = new Map<string, RuntimeIdentity>();
   if (!(isRecord(value) && Array.isArray(value.units))) {
     const receipt = validateSchema<ShipmentOutcomeReceipt>(
       "shipment-outcome",
       value
     );
-    return { ...NO_EVIDENCE, receipt, receiptDigest: sha256Json(receipt) };
+    return {
+      ...NO_EVIDENCE,
+      receipt,
+      receiptDigest: sha256Json(receipt),
+      reviewerInstances,
+    };
   }
   const rawOverrides: unknown[] = [];
   const rawHandoffs: unknown[] = [];
@@ -130,8 +171,12 @@ export const splitShipmentOutcomeInput = (
     }
     const override = takeUnitField(unit, "preservedSourceOverride");
     const handoff = takeUnitField(unit, "preservedSourceHandoff");
+    const reviewer = takeReviewerInstance(unit, Boolean(override || handoff));
     if (!(override || handoff)) {
       return unit;
+    }
+    if (reviewer) {
+      reviewerInstances.set(String(unit.unitId), reviewer);
     }
     // Their shapes are validated with the sidecar records below.
     if (override) {
@@ -143,6 +188,7 @@ export const splitShipmentOutcomeInput = (
     const {
       preservedSourceHandoff: _handoff,
       preservedSourceOverride: _override,
+      reviewerInstance: _reviewer,
       ...entry
     } = unit;
     return entry;
@@ -152,7 +198,12 @@ export const splitShipmentOutcomeInput = (
     units,
   });
   if (rawOverrides.length === 0 && rawHandoffs.length === 0) {
-    return { ...NO_EVIDENCE, receipt, receiptDigest: sha256Json(receipt) };
+    return {
+      ...NO_EVIDENCE,
+      receipt,
+      receiptDigest: sha256Json(receipt),
+      reviewerInstances,
+    };
   }
   const receiptDigest = sha256Json(
     composeShipmentOutcome(
@@ -185,7 +236,7 @@ export const splitShipmentOutcomeInput = (
             schemaVersion: 1,
           }
         ).handoffs;
-  return { handoffs, overrides, receipt, receiptDigest };
+  return { handoffs, overrides, receipt, receiptDigest, reviewerInstances };
 };
 
 /**
@@ -227,7 +278,8 @@ export const recordedPreservedSourceEvidence = (
     ) {
       throw new SimpleChangesError(
         `Shipment outcome for ${runId} was recorded with preserved-source overrides or handoffs whose sidecar is missing, or with held units that are missing or changed; record the outcome again.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "outcome-sidecar-missing" }
       );
     }
     return NO_EVIDENCE;
@@ -265,7 +317,9 @@ export const recordedPreservedSourceEvidence = (
     recomposed === null ||
     boundOutcomeDigest(recomposed, holdDigests) !== receiptDigest
   ) {
-    throw new SimpleChangesError(OVERRIDES_UNBOUND, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(OVERRIDES_UNBOUND, EXIT_CODES.unsafe, {
+      guard: "outcome-sidecar-missing",
+    });
   }
   return { handoffs, overrides };
 };
@@ -427,5 +481,8 @@ export const preservedSourceOverrideFailure = (
   ) {
     return "preserved-source override process evidence or exact run/source/target binding does not match";
   }
-  return preservedPathEvidenceFailure({ ...context, override });
+  return (
+    preservedPathEvidenceFailure({ ...context, override }) ??
+    approverIsReviewerFailure(override.approvedBy, override.reviewerAgentId)
+  );
 };

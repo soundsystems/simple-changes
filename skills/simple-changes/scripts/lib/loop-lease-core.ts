@@ -4,6 +4,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -17,6 +18,13 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  completeConfigListing,
+  completeLine,
+  completeObjectId,
+  LostGitAnswerError,
+  remoteIsConfigured,
+} from "./git-complete.ts";
 import {
   ensureStateDirectory,
   ensureStateDirectoryOf,
@@ -36,6 +44,11 @@ import {
 } from "./inventory.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { runGit } from "./process.ts";
+import {
+  type GitLabRemoteIdentity,
+  gitLabIdentityFromRemoteUrl,
+  UNSUPPORTED_GITLAB_REMOTE,
+} from "./remote-inventory.ts";
 import { RUN_ID_PATTERN } from "./run-id.ts";
 import { validateSchema } from "./schema.ts";
 import type {
@@ -74,11 +87,21 @@ const REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY = "remote-branch-open-targets";
 const REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY =
   "remote-branch-external-deletions";
 
+// One immutable record per receipt digest, like external deletions: open
+// merge requests that lost a branch. Older runtimes never open it.
+const REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY =
+  "remote-branch-orphaned-proposals";
+
 const PRESERVED_SOURCE_OVERRIDE_DIRECTORY = "preserved-source-override";
 
 // Its own sidecar, so an older runtime's strict override reader never sees a
 // handoff and an outcome carrying one fails closed there.
 const PRESERVED_SOURCE_HANDOFF_DIRECTORY = "preserved-source-handoff";
+
+// One immutable record per recorded outcome digest, outside that digest, so
+// older runtimes, which never open it, still read the lease and the override
+// and handoff sidecars exactly.
+const PRESERVED_SOURCE_INSTANCES_DIRECTORY = "preserved-source-instances";
 
 const CHANGELOG_AUTHOR_DIRECTORY = "changelog-author";
 
@@ -116,7 +139,8 @@ const permissionDeniedLoopStateError = (
   return SimpleChangesError.withCause(
     `Simple Changes could not write local controller state at ${lockPath} because the harness or filesystem denied permission (${code}). This is not lock contention: do not pause other authors or recover/delete controller state. Fix the exact local permission and retry.`,
     EXIT_CODES.unsafe,
-    error
+    error,
+    { guard: "state-permission-denied" }
   );
 };
 
@@ -148,14 +172,16 @@ const readImmutableRecoveryEvent = <T extends object>(path: string): T => {
     throw SimpleChangesError.withCause(
       `Recovery audit event must be an existing regular file, not a link or special file: ${path}`,
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "audit-event-not-regular" }
     );
   }
   try {
     if (!fstatSync(descriptor).isFile()) {
       throw new SimpleChangesError(
         `Recovery audit event must be a regular file: ${path}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "audit-event-not-regular" }
       );
     }
     return JSON.parse(readFileSync(descriptor, "utf8")) as T;
@@ -289,7 +315,8 @@ const acquireStateLock = (
       throw SimpleChangesError.withCause(
         `Active-loop state is busy at ${lockPath}.${detail} Retry after it finishes, or use loop recover only after proving the owner process is dead.`,
         EXIT_CODES.unsafe,
-        error
+        error,
+        { guard: "state-lock-busy" }
       );
     }
     const permissionError = permissionDeniedLoopStateError(lockPath, error);
@@ -331,7 +358,8 @@ const acquireStateLock = (
       if (currentOwner?.token !== owner.token) {
         throw new SimpleChangesError(
           "Active-loop lock ownership changed before it could be retained.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "state-lock-ownership-changed" }
         );
       }
       retained = true;
@@ -341,7 +369,8 @@ const acquireStateLock = (
       if (currentOwner?.token !== owner.token) {
         throw new SimpleChangesError(
           "Active-loop lock ownership changed during the guarded operation.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "state-lock-ownership-changed" }
         );
       }
       owner = { ...owner, ...updates };
@@ -464,7 +493,10 @@ export class LoopLockWaitError extends SimpleChangesError {
   readonly lockWait: LoopLockWaitReport;
 
   constructor(message: string, report: LoopLockWaitReport, cause: unknown) {
-    super(message, EXIT_CODES.unsafe, { cause });
+    super(message, EXIT_CODES.unsafe, {
+      cause,
+      guard: "state-lock-wait-ended",
+    });
     this.name = "LoopLockWaitError";
     this.lockWait = report;
   }
@@ -982,7 +1014,8 @@ const assertControllerActive = (lease: LoopLease): void => {
   if (controllerLifecycle(lease).status === "relinquished") {
     throw new SimpleChangesError(
       `Integration-controller loop ${lease.runId} was relinquished by ${lease.ownerAgentId}; resume it with a new controller before mutating it. Next: start the loop again in resume mode to continue its frozen shipment, or run \`simple-changes loop close-equivalent --run-id ${lease.runId} --approved-by <you> --reason <why>\` if the work is already contained in the target.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "loop-relinquished" }
     );
   }
 };
@@ -992,7 +1025,8 @@ const assertNewAuthorPreparationAllowed = (lease: LoopLease): void => {
   if (frozenAt) {
     throw new SimpleChangesError(
       `Shipment scope for ${lease.runId} froze when its controller relinquished at ${frozenAt}. A resumed controller may finish registered work, reconcile, deploy, clean up, and close this shipment, but cannot prepare a new author for a later shipment. Close this loop and start a fresh one. Next: if this work is already contained in the target, run \`simple-changes loop close-equivalent --run-id ${lease.runId} --approved-by <you> --reason <why>\`.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-frozen" }
     );
   }
 };
@@ -1009,7 +1043,8 @@ const transferController = (
   if (!lease.worktrees.some((worktree) => worktree.path === currentPath)) {
     throw new SimpleChangesError(
       `Controller transfer must run from a worktree registered in ${lease.runId}: ${currentPath}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "controller-transfer-unregistered" }
     );
   }
   const now = new Date().toISOString();
@@ -1028,7 +1063,8 @@ const transferController = (
   if (!(lease.remoteBindings || mayRebindLegacyDestinations)) {
     throw new SimpleChangesError(
       "Legacy controller transfer requires an explicit relinquished resume or user-authorized takeover before binding current remote destinations.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "legacy-controller-transfer" }
     );
   }
   forgetLeaseSession(lease);
@@ -1270,7 +1306,8 @@ const assertMatchingRun = (lease: LoopLease, runId: string): void => {
   if (lease.runId !== requiredRunId(runId)) {
     throw new SimpleChangesError(
       `Active loop is ${lease.runId}, not ${runId}. Refusing to act on a different lease.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "run-mismatch" }
     );
   }
 };
@@ -1312,17 +1349,19 @@ const targetFullRefs = (
     : [`refs/heads/${targetRef}`];
 };
 
+/**
+ * The commit the run's target names now, or null when no candidate ref
+ * resolves. Each candidate is read whole (`completeObjectId`): only Git's
+ * exit code, which a lost answer cannot fake, moves on to the next one, so
+ * an answer lost or cut short is asked again and then refused, never read
+ * as another ref's commit or a shortened ID.
+ */
 export const resolvedCurrentTargetRevision = (
   lease: LoopLease
 ): string | null => {
   for (const ref of targetFullRefs(lease)) {
-    const result = runGit(
-      lease.primaryCheckout,
-      ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-      true
-    );
-    const revision = result.stdout.trim();
-    if (result.exitCode === 0 && revision) {
+    const revision = completeObjectId(lease.primaryCheckout, `${ref}^{commit}`);
+    if (revision) {
       return revision;
     }
   }
@@ -1355,6 +1394,8 @@ const retirementForRegistration = (
       retirement.baselineHeadSha === registered.baselineHeadSha
   );
 
+const ONE_LINE_ANSWER = /^[^\n]*\n$/u;
+
 // Nothing at all may sit at the path: a dangling symlink is not absence.
 const nothingAtPath = (path: string): boolean => {
   try {
@@ -1368,33 +1409,71 @@ const nothingAtPath = (path: string): boolean => {
   }
 };
 
+// The full ref name `targetRef` stands for, "" when Git twice names none,
+// or null when Git fails. A whole name is one line; one cut short, or an
+// empty answer, which may be a name lost on its way, is asked once more,
+// and a name cut short twice is refused.
+const symbolicFullName = (
+  repositoryPath: string,
+  targetRef: string
+): string | null => {
+  let cut = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const resolved = runGit(
+      repositoryPath,
+      ["rev-parse", "--symbolic-full-name", targetRef],
+      true
+    );
+    if (resolved.exitCode !== 0) {
+      return null;
+    }
+    if (ONE_LINE_ANSWER.test(resolved.stdout)) {
+      return resolved.stdout.slice(0, -1);
+    }
+    cut = resolved.stdout !== "";
+  }
+  if (cut) {
+    throw new LostGitAnswerError(
+      `git rev-parse --symbolic-full-name ${targetRef} twice gave a name that is not one whole line, so it was cut short on its way to this process.`
+    );
+  }
+  return "";
+};
+
+// The branch part of a full `refs/heads/` or `refs/remotes/` name, or
+// undefined for any other name.
+const branchOfFullRef = (ref: string): string | null | undefined => {
+  if (ref.startsWith("refs/heads/")) {
+    return ref.slice("refs/heads/".length);
+  }
+  if (ref.startsWith("refs/remotes/")) {
+    const remoteAndBranch = ref.slice("refs/remotes/".length);
+    const separator = remoteAndBranch.indexOf("/");
+    return separator === -1 ? null : remoteAndBranch.slice(separator + 1);
+  }
+};
+
+// An empty name may be one lost twice, so a full `targetRef` is then read
+// as itself. Whether the part before a slash is a remote is answered by
+// Git's exit code, never a listing of remotes that a cut answer could leave
+// it out of.
 const targetBranchForRef = (
   repositoryPath: string,
   targetRef: string
 ): string | null => {
-  const resolved = runGit(
-    repositoryPath,
-    ["rev-parse", "--symbolic-full-name", targetRef],
-    true
-  );
-  const symbolicRef = resolved.exitCode === 0 ? resolved.stdout.trim() : "";
-  if (symbolicRef.startsWith("refs/heads/")) {
-    return symbolicRef.slice("refs/heads/".length);
-  }
-  if (symbolicRef.startsWith("refs/remotes/")) {
-    const remoteAndBranch = symbolicRef.slice("refs/remotes/".length);
-    const separator = remoteAndBranch.indexOf("/");
-    return separator === -1 ? null : remoteAndBranch.slice(separator + 1);
+  const symbolic = symbolicFullName(repositoryPath, targetRef);
+  const named =
+    branchOfFullRef(symbolic ?? "") ??
+    (symbolic === "" ? branchOfFullRef(targetRef) : undefined);
+  if (named !== undefined) {
+    return named;
   }
   const separator = targetRef.indexOf("/");
-  if (separator !== -1) {
-    const remote = targetRef.slice(0, separator);
-    const remotes = runGit(repositoryPath, ["remote"], true)
-      .stdout.split("\n")
-      .filter(Boolean);
-    if (remotes.includes(remote)) {
-      return targetRef.slice(separator + 1) || null;
-    }
+  if (
+    separator > 0 &&
+    remoteIsConfigured(repositoryPath, targetRef.slice(0, separator))
+  ) {
+    return targetRef.slice(separator + 1) || null;
   }
   return targetRef || null;
 };
@@ -1408,23 +1487,6 @@ const targetUsesGitLab = (inventory: RepositoryInventory): boolean => {
           binding.name === targetRemote && binding.provider === "gitlab"
       )
   );
-};
-
-const targetRemoteForRef = (
-  repositoryPath: string,
-  targetRef: string
-): string | null => {
-  const symbolicRef = runGit(repositoryPath, [
-    "rev-parse",
-    "--symbolic-full-name",
-    targetRef,
-  ]).stdout.trim();
-  if (!symbolicRef.startsWith("refs/remotes/")) {
-    return null;
-  }
-  const remoteAndBranch = symbolicRef.slice("refs/remotes/".length);
-  const separator = remoteAndBranch.indexOf("/");
-  return separator === -1 ? null : remoteAndBranch.slice(0, separator);
 };
 
 const projectPathFromRemoteUrl = (remoteUrl: string): string | null => {
@@ -1443,33 +1505,150 @@ const projectPathFromRemoteUrl = (remoteUrl: string): string | null => {
   return normalized.includes("/") ? normalized : null;
 };
 
+const REMOTE_URL_KEY = /^remote\.(.+)\.url$/u;
+
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+/**
+ * The remote the target ref tracks, or else the only remote with a URL that
+ * names GitLab, with every `url` value the configuration gives it, or why
+ * neither can be named. Every answer is read whole (lib/git-complete.ts):
+ * the configuration as one self-checking listing, so a remote or a URL left
+ * out of a lost or cut answer never makes another remote look like the only
+ * GitLab one, or a remote look like it has one URL.
+ */
+const targetRemoteUrls = (
+  repositoryPath: string,
+  targetRef: string
+): { remote: string; urls: (string | null)[] } | { failure: string } => {
+  let symbolic: string | null;
+  const urls = new Map<string, (string | null)[]>();
+  try {
+    symbolic = symbolicFullName(repositoryPath, targetRef);
+    for (const { key, value } of completeConfigListing(repositoryPath)) {
+      const remote = REMOTE_URL_KEY.exec(key)?.[1];
+      if (remote !== undefined) {
+        urls.set(remote, [...(urls.get(remote) ?? []), value]);
+      }
+    }
+  } catch (error) {
+    return {
+      failure: `the target remote could not be read (${errorText(error)})`,
+    };
+  }
+  if (symbolic === null) {
+    return { failure: `Git cannot resolve target ${targetRef}` };
+  }
+  const remoteAndBranch = symbolic.startsWith("refs/remotes/")
+    ? symbolic.slice("refs/remotes/".length)
+    : "";
+  const separator = remoteAndBranch.indexOf("/");
+  if (separator > 0) {
+    const remote = remoteAndBranch.slice(0, separator);
+    const configured = urls.get(remote);
+    return configured
+      ? { remote, urls: configured }
+      : {
+          failure: `target ${targetRef} tracks remote ${remote}, which has no URL`,
+        };
+  }
+  const gitLab = [...urls].filter(([, values]) =>
+    values.some((url) => url?.toLowerCase().includes("gitlab"))
+  );
+  const [only] = gitLab;
+  return gitLab.length === 1 && only
+    ? { remote: only[0], urls: only[1] }
+    : {
+        failure: `target ${targetRef} tracks no remote, and ${gitLab.length === 0 ? "no remote names" : `${gitLab.length} remotes name`} GitLab`,
+      };
+};
+
+/**
+ * The URL Git fetches the target remote from, as `git remote get-url` names
+ * it with `url.<base>.insteadOf` applied (one whole line), and how many
+ * `url` values the configuration gives that remote, or why neither can be
+ * read. A `pushurl` is never read, because nothing here pushes.
+ */
+const targetRemoteFetchUrl = (
+  repositoryPath: string,
+  targetRef: string
+): { remote: string; url: string; urlCount: number } | { failure: string } => {
+  const target = targetRemoteUrls(repositoryPath, targetRef);
+  if ("failure" in target) {
+    return target;
+  }
+  const { remote, urls } = target;
+  let answer: ReturnType<typeof completeLine>;
+  try {
+    // `remote get-url` exits 2 for a name that is not a remote, where
+    // `ls-remote --get-url` would print the name back as a URL.
+    answer = completeLine(repositoryPath, ["remote", "get-url", "--", remote]);
+  } catch (error) {
+    return {
+      failure: `the target remote could not be read (${errorText(error)})`,
+    };
+  }
+  return answer.line
+    ? { remote, url: answer.line, urlCount: urls.length }
+    : {
+        failure: `Git could not name the URL of the target remote ${remote} (exit ${answer.exitCode})`,
+      };
+};
+
+/**
+ * The project path a receipt binds: the project of the URL Git fetches the
+ * target remote from. For a remote automatic reconciliation reads, that is
+ * the project its calls name. Any other remote, such as one with a port,
+ * credentials, or a second URL, still binds that URL's path, so a receipt
+ * recorded by hand keeps the manual path open while nothing is read
+ * automatically.
+ */
 const gitLabProjectForTargetRef = (
   repositoryPath: string,
   targetRef: string
 ): string | null => {
-  const remote = targetRemoteForRef(repositoryPath, targetRef);
-  if (remote) {
-    const remoteUrl = runGit(repositoryPath, [
-      "config",
-      "--get",
-      `remote.${remote}.url`,
-    ]).stdout.trim();
-    return remoteUrl ? projectPathFromRemoteUrl(remoteUrl) : null;
+  const target = targetRemoteFetchUrl(repositoryPath, targetRef);
+  if ("failure" in target) {
+    return null;
   }
-  const gitLabProjects = runGit(repositoryPath, ["remote"])
-    .stdout.split("\n")
-    .filter(Boolean)
-    .map((candidate) =>
-      runGit(repositoryPath, [
-        "config",
-        "--get",
-        `remote.${candidate}.url`,
-      ]).stdout.trim()
-    )
-    .filter((remoteUrl) => remoteUrl.toLowerCase().includes("gitlab"))
-    .map(projectPathFromRemoteUrl)
-    .filter((project): project is string => project !== null);
-  return gitLabProjects.length === 1 ? (gitLabProjects[0] ?? null) : null;
+  const identity = gitLabIdentityFromRemoteUrl(target.url);
+  return "project" in identity
+    ? identity.project
+    : projectPathFromRemoteUrl(target.url);
+};
+
+/**
+ * The GitLab endpoint of the target remote, host and project, for
+ * everything automatic reconciliation does: every `glab api --hostname
+ * HOST` call, gitlab.com included, on `projects/<project>`; the check that
+ * pages came from that host and project; and the recovery command. The
+ * remote needs exactly one `url` value, whatever the order of several: Git
+ * fetches from the first and pushes to every one, and an empty value resets
+ * the list, so a second URL leaves no single endpoint. That URL must have a
+ * shape `gitLabIdentityFromRemoteUrl` reads. Otherwise this says why and no
+ * call is made, because glab would reach another endpoint or choose a host
+ * itself.
+ */
+const gitLabRemoteForTargetRef = (
+  repositoryPath: string,
+  targetRef: string
+): GitLabRemoteIdentity | { failure: string } => {
+  const target = targetRemoteFetchUrl(repositoryPath, targetRef);
+  if ("failure" in target) {
+    return target;
+  }
+  if (target.urlCount !== 1) {
+    return {
+      failure: `the target remote ${target.remote} has ${target.urlCount} URLs, so it names no GitLab host; ${UNSUPPORTED_GITLAB_REMOTE}`,
+    };
+  }
+  const identity = gitLabIdentityFromRemoteUrl(target.url);
+  return "shape" in identity
+    ? {
+        failure: `the target remote ${target.remote}'s URL is ${identity.shape}, so it names no GitLab host; ${UNSUPPORTED_GITLAB_REMOTE}`,
+      }
+    : identity;
 };
 
 const currentTargetRevision = (lease: LoopLease): string => {
@@ -1477,7 +1656,8 @@ const currentTargetRevision = (lease: LoopLease): string => {
   if (!revision) {
     throw new SimpleChangesError(
       `Cannot resolve current target ${lease.targetRef}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "target-unresolved" }
     );
   }
   return revision;
@@ -1487,11 +1667,13 @@ type ReceiptSidecarDirectory =
   | typeof CHANGELOG_AUTHOR_DIRECTORY
   | typeof HELD_UNITS_DIRECTORY
   | typeof PRESERVED_SOURCE_HANDOFF_DIRECTORY
+  | typeof PRESERVED_SOURCE_INSTANCES_DIRECTORY
   | typeof PRESERVED_SOURCE_OVERRIDE_DIRECTORY
   | typeof REMOTE_BRANCH_ANCESTRY_DIRECTORY
   | typeof REMOTE_BRANCH_SUPERSESSION_DIRECTORY
   | typeof REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY
-  | typeof REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY;
+  | typeof REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY
+  | typeof REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY;
 
 /**
  * A receipt sidecar's path: `<directory>/<runId>.json`, or, for a sidecar
@@ -1506,7 +1688,8 @@ const receiptSidecarPath = (
   if (receiptDigest !== undefined && !DIGEST_PATTERN.test(receiptDigest)) {
     throw new SimpleChangesError(
       `Invalid receipt digest for a ${directory} sidecar: ${receiptDigest}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "sidecar-invalid" }
     );
   }
   return assertNoSymlinkAncestors(
@@ -1538,6 +1721,84 @@ const readReceiptSidecar = (
     return null;
   }
   return readImmutableRecoveryEvent<object>(path);
+};
+
+/** A create-only sidecar as stored: absent, or whatever its file holds. */
+export type StoredReceiptSidecar =
+  | { present: false }
+  | { present: true; value: unknown };
+
+/**
+ * Reads a create-only receipt sidecar, telling a missing file apart from
+ * any content, JSON `null` included: only a missing file is absent. Content
+ * that is not JSON refuses.
+ */
+const readStoredReceiptSidecar = (
+  commonGitDirectory: string,
+  directory: ReceiptSidecarDirectory,
+  runId: string,
+  receiptDigest: string
+): StoredReceiptSidecar => {
+  const path = receiptSidecarPath(
+    commonGitDirectory,
+    directory,
+    runId,
+    receiptDigest
+  );
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
+    return { present: false };
+  }
+  try {
+    return { present: true, value: readImmutableRecoveryEvent<object>(path) };
+  } catch (error) {
+    if (error instanceof SimpleChangesError) {
+      throw error;
+    }
+    throw SimpleChangesError.withCause(
+      `The ${directory} sidecar ${path} is not JSON: ${error instanceof Error ? error.message : String(error)}`,
+      EXIT_CODES.unsafe,
+      error,
+      { guard: "sidecar-invalid" }
+    );
+  }
+};
+
+/**
+ * Publishes a receipt sidecar create-only: it is linked into place, so it
+ * never replaces a file, a link, or anything else already at its path.
+ * Returns false, writing nothing, when something is there. Callers hold the
+ * state lock.
+ */
+const createReceiptSidecar = (
+  lease: LoopLease,
+  directory: ReceiptSidecarDirectory,
+  record: object,
+  receiptDigest: string
+): boolean => {
+  const path = receiptSidecarPath(
+    lease.commonGitDirectory,
+    directory,
+    lease.runId,
+    receiptDigest
+  );
+  ensureStateDirectory(lease.commonGitDirectory, dirname(path));
+  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporaryPath, `${JSON.stringify(record, null, 2)}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  try {
+    linkSync(temporaryPath, path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      return false;
+    }
+    throw error;
+  } finally {
+    rmSync(temporaryPath, { force: true });
+  }
 };
 
 /**
@@ -1648,6 +1909,14 @@ const withConcurrentAuthorAdmissions = (
       continue;
     }
     const registered = registeredByPath.get(worktree.path);
+    // Do not convert a controller takeover of a stale adopted pause into
+    // concurrent work. A fresh pause and acceptance must bind the change.
+    if (
+      registered?.coordinationState === "adopted-preserved" &&
+      claim.owner.agentId === lease.ownerAgentId
+    ) {
+      continue;
+    }
     if (
       registered &&
       registered.role !== "preserved" &&
@@ -1689,7 +1958,8 @@ const requireLease = (inventory: RepositoryInventory): LoopLease => {
   if (!lease) {
     throw new SimpleChangesError(
       "No active Simple Changes integration loop was found.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "no-active-loop" }
     );
   }
   return withConcurrentAuthorAdmissions(lease, inventory);
@@ -1707,7 +1977,8 @@ const requireOwnedLease = (
   if (lease.ownerAgentId !== ownerAgentId) {
     throw new SimpleChangesError(
       `Only loop owner ${lease.ownerAgentId} may ${action}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "not-loop-owner" }
     );
   }
   return { inventory, lease };
@@ -1717,7 +1988,8 @@ const assertShipmentScopeRecorded = (lease: LoopLease): void => {
   if (lease.shipmentScopeRequired && !lease.shipmentScope) {
     throw new SimpleChangesError(
       "Record the comprehensive shipment scope before changing shared integration or worktree state.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "scope-missing" }
     );
   }
 };
@@ -1761,12 +2033,14 @@ export {
   CHANGELOG_AUTHOR_DIRECTORY,
   concurrentClaimFor,
   controllerLifecycle,
+  createReceiptSidecar,
   currentTargetRevision,
   DIGEST_PATTERN,
   effectiveShipmentScopeFrozenAt,
   exactWorktreeLease,
   forgetLeaseSession,
   gitLabProjectForTargetRef,
+  gitLabRemoteForTargetRef,
   HELD_UNITS_DIRECTORY,
   MISSING_OPENING_REMOTE_INVENTORY_BLOCKER,
   MISSING_REMOTE_RECONCILIATION_BLOCKER,
@@ -1775,6 +2049,7 @@ export {
   nothingAtPath,
   ownerProcessEvidence,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
+  PRESERVED_SOURCE_INSTANCES_DIRECTORY,
   PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
   processGroupIsAlive,
   processIsAlive,
@@ -1782,11 +2057,13 @@ export {
   REMOTE_BRANCH_ANCESTRY_DIRECTORY,
   REMOTE_BRANCH_EXTERNAL_DELETIONS_DIRECTORY,
   REMOTE_BRANCH_OPEN_TARGETS_DIRECTORY,
+  REMOTE_BRANCH_ORPHANED_PROPOSALS_DIRECTORY,
   REMOTE_BRANCH_SUPERSESSION_DIRECTORY,
   REMOTE_RECONCILIATION_MODES,
   readImmutableRecoveryEvent,
   readLockOwner,
   readReceiptSidecar,
+  readStoredReceiptSidecar,
   recoveryHistoryDirectory,
   recoveryHistoryPath,
   refreshControllerSession,
@@ -1801,6 +2078,7 @@ export {
   scopeInvariantDigest,
   staleLeaseRecoveryCommand,
   targetBranchForRef,
+  targetFullRefs,
   targetUsesGitLab,
   transferController,
   withAsyncStateLock,

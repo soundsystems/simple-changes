@@ -28,6 +28,7 @@ import {
   type PinnedUnitState,
 } from "./pinned-heads.ts";
 import { runGit } from "./process.ts";
+import { retiredRetainedCheckout } from "./retained-retirement.ts";
 import { retiredRunCreatedPaths } from "./run-created-retirement.ts";
 import type {
   LoopLease,
@@ -122,12 +123,13 @@ const retiredAbsentPaths = (
 ): Set<string> =>
   new Set([
     ...lease.worktrees
-      .filter(
-        (registered) =>
-          registered.role === "preserved" &&
-          !registered.createdByRun &&
-          retirementForRegistration(lease, registered) &&
-          worktreeIsAbsent(inventory, registered.path)
+      .filter((registered) =>
+        registered.role === "retained"
+          ? retiredRetainedCheckout(lease, inventory, registered)
+          : registered.role === "preserved" &&
+            !registered.createdByRun &&
+            retirementForRegistration(lease, registered) &&
+            worktreeIsAbsent(inventory, registered.path)
       )
       .map((registered) => registered.path),
     // A run-created registration retires only on exact-byte target proof.
@@ -737,7 +739,8 @@ const assertPinnedHeads = (
         facts,
         invocation
       ),
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "exec-pinned-refused" }
     );
   }
 };
@@ -832,6 +835,7 @@ const staleConcurrentClaimCause = (
 // accepted is no longer current.
 const staleAdoptedLinkCause = (
   registered: LoopWorktreeLease,
+  worktree: WorktreeInventory,
   { linkedClaim, liveClaim, releaseRecorded }: WorktreeClaimContext
 ): string => {
   const claimId = registered.claimId ?? "(none)";
@@ -851,6 +855,16 @@ const staleAdoptedLinkCause = (
     return releaseRecorded
       ? `This adopted worktree, the pause the run accepted, and the exact state ${linkedClaim.owner.agentId} released under claim ${claimId} (${reason}) no longer all match.`
       : `The accepted claim ${claimId} of this adopted worktree was released (${reason}) without recording the checkout's state at release, so no state is admitted.`;
+  }
+  if (linkedClaim) {
+    const changed = [
+      ...(worktree.headSha === registered.baselineHeadSha ? [] : ["HEAD"]),
+      ...(worktree.changeDigest === registered.baselineChangeDigest
+        ? []
+        : ["change digest"]),
+      ...(worktree.branch === registered.branch ? [] : ["branch"]),
+    ];
+    return `The accepted claim ${claimId} of ${linkedClaim.owner.agentId} was last updated at ${linkedClaim.updatedAt}. ${changed.length ? `${changed.join(" and ")} changed since acceptance.` : "Its pause receipt no longer matches."}`;
   }
   return "The adopted worktree claim or pause receipt no longer matches current coordination and Git evidence.";
 };
@@ -923,6 +937,19 @@ const retainedWorktreeViolations = (
   return violations;
 };
 
+const unregisteredHelp = (
+  lease: LoopLease,
+  worktree: WorktreeInventory
+): string => {
+  if (!worktree.branch) {
+    return "A worktree appeared after loop start without run registration. This checkout has no branch, so a claim cannot admit it. Preserve it, check with its owner, and use a separate archive for scratch tests.";
+  }
+  if (lease.concurrentWork === "allow-claimed") {
+    return `An unregistered checkout on ${worktree.branch} appeared after loop start. Its owner should use worktree claim on an independent branch before editing. Claims do not admit primary or target branches.`;
+  }
+  return "A worktree appeared after loop start without run registration. This run preserves concurrent work. Check with the owner before retaining it; use prepare-agent before creating another checkout.";
+};
+
 const unregisteredWorktreeViolations = (
   lease: LoopLease,
   worktree: WorktreeInventory,
@@ -944,8 +971,7 @@ const unregisteredWorktreeViolations = (
       changeDigest: worktree.changeDigest,
       code: "unregistered-worktree",
       headSha: worktree.headSha,
-      message:
-        "A worktree appeared after loop start without run registration. Preserve it and prepare an isolated agent worktree instead.",
+      message: unregisteredHelp(lease, worktree),
       path: worktree.path,
     },
   ];
@@ -1008,7 +1034,7 @@ const currentWorktreeViolations = (
       changeDigest: worktree.changeDigest,
       code: "coordination-claim-stale",
       headSha: worktree.headSha,
-      message: `${staleAdoptedLinkCause(registered, claims)} ${recovery.text}`,
+      message: `${staleAdoptedLinkCause(registered, worktree, claims)} ${recovery.text}`,
       nextCommands: recovery.commands,
       path: worktree.path,
     });
@@ -1181,6 +1207,7 @@ const verificationAgainst = (
     }
     if (
       registered.role === "retained" &&
+      !retired.has(registered.path) &&
       !currentByPath.has(registered.path) &&
       !removalDispositionForPath(lease, registered.path)
     ) {
@@ -1189,7 +1216,7 @@ const verificationAgainst = (
         code: "missing-retained-worktree",
         headSha: null,
         message:
-          "A retained excluded worktree disappeared. The loop cannot assume its removal was safe.",
+          "A retained excluded worktree disappeared. Verify containment, then with independent approval use loop retire-absent-worktree --worktree PATH or --file PATHS_FILE.",
         path: registered.path,
       });
     }
@@ -1364,6 +1391,7 @@ const unmutatedCloseReady = (
 export type { ReleaseContext };
 export {
   assertPinnedHeads,
+  commandWord,
   completedReleaseMatches,
   controllerRepo,
   emptyVerification,

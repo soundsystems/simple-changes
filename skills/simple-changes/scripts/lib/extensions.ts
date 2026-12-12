@@ -4,7 +4,10 @@
 // beside its own keys. A reader accepts any members in it without
 // interpreting them, and a writer keeps them byte for byte through a
 // read-modify-write, so a newer runtime can add a field without breaking an
-// older reader. Nothing writes `extensions` today, so a new file holds none.
+// older reader. A new file holds none. Two writers use the point: setup writes
+// the review role's `capDecision` and `capDecider`, and `proposal
+// record-decision` appends to the ledger root's `capDecisions`; each reader
+// that ignores them asks the user at the round cap, which is stricter.
 //
 // The rule for what may go there: a field whose absence, or a reader's
 // ignorance of it, can only make that reader stricter, never looser. For

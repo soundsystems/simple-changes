@@ -9627,3 +9627,71 @@ describe("first shipment scope after unrelated changes", () => {
     ).toBe(lease.baselineDigest);
   }, 60_000);
 });
+
+test("retained retirement batch checks all paths and follows current branch and claim evidence", () => {
+  const fixture = repository();
+  const lease = startLoop(fixture.root, "controller", "integrate");
+  const paths = ["first", "second"].map((name) => {
+    const path = join(fixture.base, name);
+    git(fixture.root, ["worktree", "add", "-b", name, path]);
+    const item = captureInventory(fixture.root).worktrees.find(
+      (w) => w.path === path
+    );
+    if (!item) {
+      throw new Error("Missing checkout");
+    }
+    retainExcludedWorktree(
+      fixture.root,
+      lease.runId,
+      "controller",
+      path,
+      item.changeDigest,
+      "owner",
+      "Keep outside this run"
+    );
+    return path;
+  });
+  const file = join(fixture.base, "retire.list");
+  writeFileSync(
+    file,
+    `# Only vanished retained paths\n\n${paths.join("\n")}\n`
+  );
+  const retire = (approvedBy = "owner") =>
+    retireAbsentWorktree(
+      fixture.root,
+      lease.runId,
+      "controller",
+      "",
+      approvedBy,
+      "Owner removed both",
+      file
+    );
+  const [first, second] = paths as [string, string];
+  git(fixture.root, ["worktree", "remove", first]);
+  expect(() => retire()).toThrow(second);
+  expect(verifyLoop(fixture.root).violations.map((v) => v.path)).toContain(
+    first
+  );
+  git(fixture.root, ["worktree", "remove", second]);
+  expect(() => retire("controller")).toThrow("independent");
+  const result = retire();
+  expect(result.retirements).toHaveLength(2);
+  expect(retire().retirements).toEqual(result.retirements);
+  expect(verifyLoop(fixture.root).ok).toBe(true);
+  const commit = git(fixture.root, [
+    "commit-tree",
+    "HEAD^{tree}",
+    "-p",
+    "HEAD",
+    "-m",
+    "Independent work",
+  ]);
+  git(fixture.root, ["branch", "-f", "second", commit]);
+  expect(verifyLoop(fixture.root).violations).toContainEqual(
+    expect.objectContaining({ code: "missing-retained-worktree", path: second })
+  );
+  expect(() => retire()).toThrow(second);
+  expect(git(fixture.root, ["rev-parse", "first"])).toBe(
+    git(fixture.root, ["rev-parse", "HEAD"])
+  );
+}, 30_000);

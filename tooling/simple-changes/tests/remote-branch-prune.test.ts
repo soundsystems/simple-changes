@@ -1025,7 +1025,9 @@ describe("branches deleted outside the run", () => {
       pinRef: null,
     });
     expect(items[0]?.pinExpiresAt).toBeUndefined();
-    expect(items[0]?.note).toContain("not present locally, so nothing pins it");
+    expect(items[0]?.note).toContain(
+      "is not in this clone, so nothing pins it"
+    );
     expect(
       renderRemoteBranchCleanup(finalized.receipt.remoteBranches)
     ).toContain(
@@ -2147,3 +2149,49 @@ describe("holds come from every source of checkouts, which must agree", () => {
     expect(linkedHolds.byName.has("main")).toBe(false);
   });
 });
+
+for (const kind of ["includeIf", "config.worktree"]) {
+  test(`keeps remote upstream visible only through the linked checkout's ${kind}`, () => {
+    const fixture = repository();
+    const { root } = fixture;
+    git(root, ["remote", "add", "origin", "git@gitlab.com:group/project.git"]);
+    const heads = { kept: providerOnlyBranch(root, "kept") };
+    const path = join(fixture.base, "sibling");
+    git(root, ["worktree", "add", "-b", "sibling", path]);
+    if (kind === "includeIf") {
+      const external = join(fixture.base, "conditional");
+      git(root, ["config", "includeIf.onbranch:sibling.path", external]);
+      git(path, [
+        "config",
+        "--file",
+        external,
+        "branch.sibling.remote",
+        "origin",
+      ]);
+      git(path, [
+        "config",
+        "--file",
+        external,
+        "branch.sibling.merge",
+        "refs/heads/kept",
+      ]);
+    } else {
+      git(root, ["config", "extensions.worktreeConfig", "true"]);
+      git(path, ["config", "--worktree", "branch.sibling.remote", "origin"]);
+      git(path, [
+        "config",
+        "--worktree",
+        "branch.sibling.merge",
+        "refs/heads/kept",
+      ]);
+    }
+    expect(
+      outcome(
+        mergedHeads(git(root, ["rev-parse", "HEAD"]), heads, localHolds(root))
+      )
+    ).toEqual({
+      held: [["kept", `upstream of sibling, checked out in ${path}`]],
+      proposed: [],
+    });
+  });
+}

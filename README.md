@@ -224,6 +224,12 @@ tooling/simple-changes/check-fork-sync.sh \
   on a run reaching `loop finalize`. It requires an approver and reason,
   supports `--dry-run`, names the containment method for each removal, and
   refuses to touch anything a lease that is not provably stale registers.
+- Fast-forwards the local target branch at `loop finalize` to the target the
+  run already resolved, without fetching, only when real history proves it is
+  behind, it is not a symbolic ref, no checkout other than a proven-clean
+  primary holds it or reserves it for a rebase, and a compare-and-swap that
+  never follows a symbolic ref still finds it unchanged; otherwise the
+  receipt says why it stayed.
 - Builds a deterministic preview plan for stable work and validates path
   conservation, authority, and closed JSON schemas.
 - Classifies database and data-system changes without prescribing a provider,
@@ -303,6 +309,7 @@ simple-changes acknowledge-update --guidance-decision accepted|reviewed|deferred
 simple-changes inventory [--json] [--repo PATH]
 simple-changes status [--all [--root DIR ...]] [--json] [--repo PATH]
 simple-changes preview [--json] [--repo PATH] [--settle-ms N]
+simple-changes report refusals [--json] [--repo PATH]
 simple-changes remote-inventory build --pages PAGES_FILE
   [--opening-remote-inventory FILE [--decisions FILE]] [--output FILE] [--json]
 simple-changes loop start --mode MODE --agent-id ID [--changelog-required]
@@ -339,7 +346,7 @@ simple-changes loop adopt-worktree --run-id ID --agent-id ID
 simple-changes loop accept-paused-change --run-id ID --agent-id ID
   --pause-receipt ID [--json] [--repo PATH]
 simple-changes loop reconcile-remote-branches --run-id ID --agent-id ID
-  --receipt FILE [--json] [--repo PATH]
+  (--receipt FILE | --fetch [--decisions FILE]) [--json] [--repo PATH]
 simple-changes loop recover-post-cleanup --run-id ID --agent-id ID
   --receipt FILE [--json] [--repo PATH]
 simple-changes loop close-equivalent --run-id ID --agent-id ID
@@ -355,7 +362,9 @@ simple-changes loop end --run-id ID --agent-id ID [--reason TEXT]
   [--json] [--repo PATH]
 simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT
   [--awaiting-user TEXT ...] [--queued-proposal BRANCH=ID ...]
-  [--no-proposal TEXT] [--json] [--repo PATH]
+  [--no-proposal TEXT] [--authoring-request JSON|@FILE]
+  [--decisions FILE] [--final-remote-pages FILE | --no-remote-fetch]
+  [--json] [--repo PATH]
 simple-changes worktree status [--json] [--repo PATH]
 simple-changes worktree observe [--json] [--repo PATH]
 simple-changes worktree request --claim-id ID --run-id ID
@@ -466,6 +475,17 @@ unchanged.
 Exit codes are stable: `0` success, `2` usage, `3` invalid input or contract,
 `4` inventory failure, `5` unsafe repository state, and `6` release notes
 older than the installed window (a link was printed instead; not an error).
+
+Every refused command that may write appends one line to the repository's
+local refusal log, `.git/simple-changes/refusals.<n>.jsonl`, when that state
+directory exists, naming the command,
+the stable ID of the guard that refused, the time, the run, and
+repository-relative paths, never message text. `report refusals` reads it,
+writes nothing, and prints counts by guard ID, by finalization blocker, and
+by command; `--json` prints the same counts as JSON. The
+[refusal log](skills/simple-changes/references/setup-and-policy.md#refusal-log)
+section says what each guard ID means, which commands never log, the size
+cap, and the `refusalLog` opt-out.
 
 `release-notes` renders the latest released section of the packaged Simple
 Changes `CHANGELOG.md` and omits pending `Unreleased` content and HTML comments.
@@ -771,6 +791,59 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   and again just before the copy, and a consumed authorization never runs
   again.
 
+**Release install receipts.**
+
+- Triggered by: `simple-changes release-install`, which the run's controller
+  runs after the user approved installing a tagged skill release, and `loop
+  finalize` in a run that recorded one or whose repository policy names
+  `repositoryKind: "skill"`, now or when the run opened.
+- Can touch: `release-install` reads every file of the installed copy named
+  by `--install`, outside every checkout and the Git directory, and runs the
+  `--smoke` argv once in that directory with the CLI's environment, so the
+  command reaches whatever the user's credentials reach. It writes only its receipt under
+  `.git/simple-changes/`, never the install, and records and prints only
+  the smoke argv's plainly safe arguments, redacting every other one. It
+  never shows or keeps the command's output. Finalization reads the
+  installed copy again to confirm it is unchanged.
+- Opt out: do not run `release-install`; without `repositoryKind: "skill"`,
+  delivery never depends on it.
+- Enforced by: `recordReleaseInstall` and `releaseInstallDelivery` in
+  `release-install.ts`. It refuses an install inside any worktree of the
+  repository or its Git directory, runs the smoke command without a shell
+  in its own process group, and records nothing unless the copy matched the
+  tag both before and after the smoke command.
+
+**Local refusal log.**
+
+- Triggered by: any refused command except `preview`, `initialize --mode
+  preview`, a `--dry-run`, `loop turn-check`, and the read-only commands the
+  [refusal log](skills/simple-changes/references/setup-and-policy.md#refusal-log)
+  section lists.
+- Can touch: when `.git/simple-changes/` already exists, it appends one line
+  to the newest `refusals.<n>.jsonl` there, never creating the directory.
+  When a line would take that file past 512 KiB, the refusal creates
+  `refusals.<n+1>.jsonl` for it and removes `refusals.<n-1>.jsonl`, so the
+  two newest stay within about 1 MiB; it never renames a file. A line holds
+  the command and subcommand words, the guard ID, the time, the exit code,
+  the run ID when `loop start` minted it or it is plainly safe, the runtime
+  version, and the paths the command named that lie inside its checkout,
+  made repository-relative. It never records message text, file contents,
+  environment values, or absolute paths. It reads the primary checkout's
+  `.simple-changes.json` and the active loop's run ID, and never starts Git.
+- Opt out: set `"refusalLog": "off"` in the repository's
+  `.simple-changes.json`, or delete the file at any time. Where the primary
+  checkout that holds that file cannot be located from `.git` entries, as
+  in a bare repository, nothing is logged.
+- Enforced by: `recordRefusal` in `refusal-log.ts`, which the CLI calls only
+  after it has written the refusal, swallowing every failure, so the output
+  and exit code never change. The guard ID is the one the refusal site
+  registered, never read from the message, and the command is recorded only
+  by its registered words. It runs each kept string through
+  `redactSecrets`, drops any path `redactArgv` would redact, writes into its
+  directory only when it is already a plain directory, and opens each
+  generation with `O_NOFOLLOW`, creating one only with `O_EXCL`, and refuses
+  a file with a second link.
+
 **Harness transcripts for subagent status.**
 
 - Triggered by: the installed Stop hook, only when the ending session still
@@ -848,17 +921,25 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   pushes it runs (both pass `--no-follow-tags`, so `push.followTags` never
   adds another tag), and its reference GitLab inventory
   adapter (`skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts`)
-  makes only read-only `glab api` GET calls.
+  makes only read-only `glab api` GET calls, each naming its host with
+  `--hostname`. `loop finalize` and `loop reconcile-remote-branches --fetch`
+  run that adapter themselves for a GitLab run, before taking any loop lock,
+  to record the final remote-branch reconciliation; they never delete,
+  create, or move a provider branch.
 - Can touch: every remote and project the user's Git credentials, SSH keys, and
   `glab` login can reach.
 - Opt out: with `gitPushAuthorization` set to `never`, agents stop with local
   work ready and the CLI refuses to push hold refs or release tags. Preview
   mode never pushes, opens, or merges anything, and Sync fetches but never
-  publishes local work.
+  publishes local work. `loop finalize --no-remote-fetch` makes no `glab`
+  call, and `--final-remote-pages FILE` uses pages you fetched instead.
 - Enforced by: `runGitRemote` in `process.ts` disables terminal credential
   prompts, runs SSH in batch mode unless the user configured their own SSH
   command, and stops after a bounded time; `redactSecrets` removes likely
-  credentials from the Git failure details the CLI reports; and
+  credentials from the Git failure details the CLI reports; the GitLab adapter
+  runs `glab api` only from a fixed GET argument array that names the target
+  remote's host, with stdin closed and a time limit, redacts glab's output, and
+  its tests check that no write flag ever appears; and
   `configure-harness` asks the harness only for its narrowest push rule for one
   verified remote, never for credentials or force-push (see
   [push authorization](skills/simple-changes/references/harness-push-authorization.md)).
@@ -894,6 +975,17 @@ bun run behavior --adapter tooling/simple-changes/adapters/grok-eval.ts
 
 See [tooling/simple-changes/EVAL.md](tooling/simple-changes/EVAL.md) for
 isolation, authentication, model selection, and case-filtering details.
+
+Measure how often runs finish with the read-only run scan. It finds
+repositories under the same roots as `simple-changes status --all`, reads
+only the recorded state under each Git directory's `simple-changes/` folder
+(no Git command, lock, or write), and reports finalized and complete runs,
+repeated finalizations, and blockers by kind:
+
+```sh
+bun tooling/simple-changes/run-scan.ts [--root DIR ...] [--since 2026-08-15] \
+  [--until 2026-10-21] [--json]
+```
 
 This repository is the production, open-source Simple Changes package. The
 portable skill, CLI, schemas, and references are tracked under

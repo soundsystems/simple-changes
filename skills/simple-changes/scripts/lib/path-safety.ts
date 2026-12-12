@@ -24,7 +24,8 @@ export const assertSafeRelativePath = (
   ) {
     throw new SimpleChangesError(
       `Unsafe repository path: ${JSON.stringify(candidate)}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "path-unsafe" }
     );
   }
 
@@ -38,7 +39,8 @@ export const assertSafeRelativePath = (
   ) {
     throw new SimpleChangesError(
       `Path escapes repository root: ${JSON.stringify(candidate)}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "path-unsafe" }
     );
   }
 
@@ -64,7 +66,8 @@ export const assertNoSymlinkAncestors = (
   if (safe.symlink) {
     throw new SimpleChangesError(
       `Refusing state path with a symlink ancestor: ${safe.absolutePath}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "path-unsafe" }
     );
   }
   return safe.absolutePath;

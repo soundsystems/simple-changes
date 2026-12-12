@@ -13,6 +13,10 @@ import { dirname, join, resolve } from "node:path";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { installWithoutReplacing } from "./path-safety.ts";
 import { resolvePersonalPolicyPath } from "./policy.ts";
+import {
+  installSetupFile,
+  setupTransactionActive,
+} from "./setup-transaction.ts";
 
 // How Simple Changes talks to a person: the words it uses and how often it
 // asks (references/ultra-simple-mode.md). It is a display preference, never
@@ -31,6 +35,7 @@ export type CommunicationStyle = (typeof COMMUNICATION_STYLES)[number];
 export type CommunicationSource =
   | "personal"
   | "repository"
+  | "full-self-drive"
   | "companion"
   | "default";
 
@@ -180,7 +185,8 @@ const replaceableCommunication = (path: string): FileState => {
   if (current.state === "malformed") {
     throw new SimpleChangesError(
       `Refusing to replace a communication setting that cannot be read (${current.error}); repair or remove it, then run setup again.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "sidecar-invalid" }
     );
   }
   return current;
@@ -191,6 +197,10 @@ const installCommunication = (
   path: string,
   replacing: boolean
 ): void => {
+  if (setupTransactionActive()) {
+    installSetupFile(stagedPath, path);
+    return;
+  }
   if (replacing) {
     renameSync(stagedPath, path);
     return;
@@ -200,7 +210,8 @@ const installCommunication = (
   if (!installWithoutReplacing(stagedPath, path)) {
     throw new SimpleChangesError(
       `A communication setting was saved at ${path} while this one was open, so it was not replaced. Run the command again to see it.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "sidecar-invalid" }
     );
   }
 };
@@ -224,7 +235,8 @@ export const writeCommunication = (
   if (current.state === "valid" && current.unknownMembers.length > 0) {
     throw new SimpleChangesError(
       `${path} holds settings this version cannot safely rewrite (${current.unknownMembers.join(", ")}), so it was left as it is. Edit "style" by hand, or change it with a version that knows them.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "sidecar-invalid" }
     );
   }
   const directory = dirname(path);
@@ -251,7 +263,8 @@ export const writeCommunication = (
   if (persisted.state !== "valid" || persisted.style !== style) {
     throw new SimpleChangesError(
       `Communication setting verification failed after writing: ${path}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "policy-verify-failed" }
     );
   }
   return { changed: true, path };

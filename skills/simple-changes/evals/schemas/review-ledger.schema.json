@@ -8,7 +8,7 @@
   "required": ["attestations", "proposals", "replays", "schemaVersion"],
   "properties": {
     "schemaVersion": { "const": 1 },
-    "extensions": { "$ref": "#/$defs/extensions" },
+    "extensions": { "$ref": "#/$defs/rootExtensions" },
     "attestations": {
       "type": "object",
       "propertyNames": { "$ref": "#/$defs/sha" },
@@ -42,6 +42,77 @@
     "extensions": {
       "description": "Optional, at the ledger root, an attestation, a completion and a review attempt: members a newer Simple Changes recorded beside the record. A reader accepts any members without interpreting them, and every write keeps them byte for byte; a ledger holding extensions spelled otherwise than JSON.stringify spells them, or not valid UTF-8, is malformed, one that differs only in spacing is never rewritten, and no write drops or changes one (checked by hand). A field belongs here only when a reader that ignores it, or finds it absent, can only be stricter, never looser; for example, an ungraded finding still escalates. A field that could loosen a gate goes outside extensions, where a reader that does not know it refuses the record, and its error says a newer Simple Changes may have written it. A new ledger writes no extensions key. Runtimes before 0.32.0 reject it.",
       "type": "object"
+    },
+    "rootExtensions": {
+      "description": "The ledger root's extensions. capDecisions is the one member Simple Changes 0.34.0 and later read and write: the round-cap decisions by proposal id, oldest first, only ever appended, each kept exactly; a reader that ignores it asks the user at the round cap, which is stricter. One that cannot read it counts no decision and records none. Every other member follows $defs.extensions.",
+      "allOf": [{ "$ref": "#/$defs/extensions" }],
+      "properties": {
+        "capDecisions": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/proposalId" },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/$defs/capDecision" }
+          }
+        }
+      }
+    },
+    "capDecision": {
+      "description": "One round-cap decision (references/review-and-merge.md, Review rounds). decider is the deciding instance as it reported itself, its agent the model ID that ran; recordedBy is the executing identity that recorded it; requested is the configured decider; roundAttemptId is the review round it answers. Checked by hand: the outcome is one its clause allows, decision ids are unique, and a round has at most one decision.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clause",
+        "decider",
+        "decisionId",
+        "effort",
+        "headRevision",
+        "outcome",
+        "reason",
+        "recordedAt",
+        "recordedBy",
+        "requested",
+        "roundAttemptId"
+      ],
+      "properties": {
+        "clause": {
+          "enum": [
+            "inside-goal",
+            "root-cause",
+            "outside-goal",
+            "blocking-open",
+            "wider-scope",
+            "redesign-failed",
+            "not-confident"
+          ]
+        },
+        "decider": { "$ref": "#/$defs/identity" },
+        "decisionId": { "$ref": "#/$defs/uuid" },
+        "effort": { "$ref": "#/$defs/effort" },
+        "extensions": { "$ref": "#/$defs/extensions" },
+        "headRevision": { "$ref": "#/$defs/sha" },
+        "outcome": {
+          "enum": ["fix", "redesign", "ship-with-issues", "ask-user"]
+        },
+        "reason": {
+          "allOf": [{ "$ref": "#/$defs/text" }],
+          "maxLength": 1000
+        },
+        "recordedAt": { "$ref": "#/$defs/timestamp" },
+        "recordedBy": { "$ref": "#/$defs/identity" },
+        "requested": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["effort", "harness", "model"],
+          "properties": {
+            "effort": { "$ref": "#/$defs/effort" },
+            "harness": { "$ref": "#/$defs/harnessId" },
+            "model": { "$ref": "#/$defs/modelName" }
+          }
+        },
+        "roundAttemptId": { "$ref": "#/$defs/uuid" }
+      }
     },
     "sha": {
       "type": "string",

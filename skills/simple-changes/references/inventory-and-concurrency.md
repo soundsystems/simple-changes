@@ -304,7 +304,8 @@ to wait for that holder instead:
 
 - `author attest`, `proposal record-authors`, `proposal record-review`, and
   `proposal waive-coverage`, the [review ledger
-  steps](change-requests.md#review-ledger-steps);
+  steps](change-requests.md#review-ledger-steps), and `proposal
+  record-decision` ([review rounds](review-and-merge.md#review-rounds));
 - `loop record-scope`, `loop refresh-scope`, and `loop record-outcome`;
 - `worktree release --ready-receipt`.
 

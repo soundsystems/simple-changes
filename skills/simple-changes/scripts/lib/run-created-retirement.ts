@@ -221,7 +221,12 @@ export const retirementBackedBranches = (
   const retired = retiredRunCreatedPaths(lease, inventory);
   return new Set(
     lease.worktrees
-      .filter((registered) => retired.has(registered.path))
+      .filter(
+        (registered) =>
+          retired.has(registered.path) ||
+          (registered.role === "retained" &&
+            lease.retirements?.some((event) => event.path === registered.path))
+      )
       .flatMap((registered) => (registered.branch ? [registered.branch] : []))
   );
 };

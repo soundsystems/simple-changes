@@ -73,7 +73,8 @@ export const assertApprovalFresh = (receipt: ProviderReceipt): void => {
   if (receipt.kind !== "forge") {
     throw new SimpleChangesError(
       "Approval freshness applies only to forge receipts",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "approval-stale" }
     );
   }
   if (
@@ -82,7 +83,8 @@ export const assertApprovalFresh = (receipt: ProviderReceipt): void => {
   ) {
     throw new SimpleChangesError(
       "Approval is missing or stale for the current proposal revision",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "approval-stale" }
     );
   }
 };

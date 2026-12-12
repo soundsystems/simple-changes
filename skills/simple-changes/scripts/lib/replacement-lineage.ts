@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   realpathSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -16,7 +18,11 @@ import {
   targetContainmentAudit,
   targetContainsRevision,
 } from "./cleanup-core.ts";
-import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  EXIT_CODES,
+  type RefusalArguments,
+  SimpleChangesError,
+} from "./errors.ts";
 import { proveExactByteTargetContainment } from "./exact-byte-proof.ts";
 import { decodeUtf8 } from "./extensions.ts";
 import {
@@ -31,11 +37,23 @@ import {
   archiveRetentionPolicy,
 } from "./policy.ts";
 import { runGit, runGitBytes } from "./process.ts";
-import { headCoverage, readReviewLedger } from "./review-ledger.ts";
+import {
+  type CommitAttestations,
+  commitAttestations,
+  type InstanceParties,
+  type InstanceSummary,
+  instanceIndependence,
+  instanceSummary,
+  REVIEWER_INSTANCE_OPTION,
+  replacementLineageInstancesRecord,
+} from "./receipt-instances.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
+import type { RuntimeIdentity } from "./review-ledger.ts";
 import { validateSchema } from "./schema.ts";
 import type {
   RepositoryInventory,
   WorktreeClaim,
+  WorktreeCoordinationEvent,
   WorktreeInventory,
 } from "./types.ts";
 import {
@@ -58,6 +76,7 @@ import {
   writeWorktreeArchiveManifest,
 } from "./worktree-archive.ts";
 import {
+  claimSessionMarks,
   readWorktreeTakeovers,
   repositoryIdFor,
 } from "./worktree-coordination.ts";
@@ -105,7 +124,8 @@ export const assertPlainGitEnvironment = (
   if (set.length > 0) {
     throw new SimpleChangesError(
       `The environment sets ${set.join(", ")}, which would make Git read or remove something other than the checkout itself. Unset ${set.length === 1 ? "it" : "them"} and run the command again. Nothing was written or removed.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "git-environment-redirect" }
     );
   }
 };
@@ -162,6 +182,12 @@ export interface VerifiedReplacementLineage {
   archive: ReplacementLineageArchivePlan;
   byteProof: ReplacementLineageByteProof;
   commonGitDirectory: string;
+  /** The identities the instance check compared, and what it read. */
+  instances: {
+    controller: RuntimeIdentity;
+    reviewer: RuntimeIdentity;
+    summary: InstanceSummary;
+  };
   now: Date;
   /** The primary checkout every removal Git command runs from. */
   primaryCheckout: string;
@@ -192,6 +218,11 @@ export interface ReplacementLineageOutcome {
   branchDeleted: boolean;
   byteProof: ReplacementLineageByteProof;
   headSha: string;
+  /**
+   * The agent instances the reviewer was compared with. Output only: the
+   * cleanup history, which older runtimes validate strictly, never holds it.
+   */
+  instances: InstanceSummary;
   method: typeof REVIEWED_REPLACEMENT_METHOD;
   path: string;
   /** The refs that keep the head and every object the checkout named. */
@@ -245,9 +276,13 @@ export const parseReplacementLineageReceipt = (
 
 export interface ReplacementLineageContext {
   approvedBy: string;
+  /** Every event in the coordination document, for its claim session marks. */
+  claimEvents: readonly WorktreeCoordinationEvent[];
   /** Every claim in the coordination document, released ones included. */
   claims: readonly WorktreeClaim[];
   controllerAgentId: string;
+  /** The controller's executing identity, resolved at command entry. */
+  controllerIdentity: RuntimeIdentity;
   inventory: RepositoryInventory;
   leaseBranches: ReadonlySet<string>;
   leasePaths: ReadonlyMap<string, string>;
@@ -255,6 +290,8 @@ export interface ReplacementLineageContext {
   maxArchiveBytes?: number | undefined;
   now: Date;
   receipt: ReplacementLineageReceipt;
+  /** The reviewer's identity as the controller relayed it, or null. */
+  reviewerInstance: RuntimeIdentity | null;
   targetRef: string;
   targetRevision: string;
 }
@@ -268,14 +305,14 @@ const commitExists = (repositoryPath: string, revision: string): boolean =>
   runGit(repositoryPath, ["cat-file", "-e", `${revision}^{commit}`], true)
     .exitCode === 0;
 
-type Refuse = (message: string, exitCode?: number) => never;
+type Refuse = (message: string, ...refusal: RefusalArguments) => never;
 
 const refusalFor =
   (path: string): Refuse =>
-  (message, exitCode = EXIT_CODES.unsafe) => {
+  (message, ...refusal) => {
     throw new SimpleChangesError(
       `Reviewed replacement lineage for ${path} is refused: ${message} Nothing was written or removed.`,
-      exitCode
+      ...refusal
     );
   };
 
@@ -288,26 +325,40 @@ const assertProcessEvidence = (
   const { approval, review } = context.receipt;
   if (!sameAgent(approval.approvedBy, context.approvedBy)) {
     refuse(
-      `the approval names ${approval.approvedBy}, but this command runs on approval from ${context.approvedBy}.`
+      `the approval names ${approval.approvedBy}, but this command runs on approval from ${context.approvedBy}.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-approval-invalid" }
     );
   }
   const reviewedAt = Date.parse(review.reviewedAt);
   const approvedAt = Date.parse(approval.approvedAt);
   const now = context.now.getTime();
   if (!(Number.isFinite(reviewedAt) && Number.isFinite(approvedAt))) {
-    refuse("the review or approval time is not a valid date-time.");
+    refuse(
+      "the review or approval time is not a valid date-time.",
+      EXIT_CODES.unsafe,
+      { guard: "lineage-approval-invalid" }
+    );
   }
   if (approvedAt < reviewedAt) {
     refuse(
-      `the approval (${approval.approvedAt}) predates the review (${review.reviewedAt}); the user must approve after the independent review.`
+      `the approval (${approval.approvedAt}) predates the review (${review.reviewedAt}); the user must approve after the independent review.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-approval-invalid" }
     );
   }
   if (reviewedAt > now || approvedAt > now) {
-    refuse("the review or approval is dated in the future.");
+    refuse(
+      "the review or approval is dated in the future.",
+      EXIT_CODES.unsafe,
+      { guard: "lineage-approval-invalid" }
+    );
   }
   if (now - approvedAt > REPLACEMENT_LINEAGE_APPROVAL_MAX_AGE_MS) {
     refuse(
-      `the approval (${approval.approvedAt}) is more than ${REPLACEMENT_LINEAGE_APPROVAL_MAX_AGE_MS / 3_600_000} hours old; ask the user to approve again.`
+      `the approval (${approval.approvedAt}) is more than ${REPLACEMENT_LINEAGE_APPROVAL_MAX_AGE_MS / 3_600_000} hours old; ask the user to approve again.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-approval-invalid" }
     );
   }
 };
@@ -325,34 +376,54 @@ const reviewedCheckout = (
     (candidate) => candidate.path === source.path
   );
   if (!worktree || worktree.prunable) {
-    return refuse("no live checkout is registered at that path.");
+    return refuse(
+      "no live checkout is registered at that path.",
+      EXIT_CODES.unsafe,
+      { guard: "lineage-source-not-live" }
+    );
   }
   if (worktree.isPrimary || worktree.bare) {
-    refuse("the primary checkout is never removed.");
+    refuse("the primary checkout is never removed.", EXIT_CODES.unsafe, {
+      guard: "lineage-source-not-live",
+    });
   }
   if (worktree.locked) {
-    refuse("the checkout is locked; its owner must unlock it first.");
+    refuse(
+      "the checkout is locked; its owner must unlock it first.",
+      EXIT_CODES.unsafe,
+      { guard: "lineage-source-not-live" }
+    );
   }
   const targetBranch = localBranchForTargetRef(primary, context.targetRef);
   if (worktree.branch !== null && worktree.branch === targetBranch) {
-    refuse(`the checkout is attached to target branch ${targetBranch}.`);
+    refuse(
+      `the checkout is attached to target branch ${targetBranch}.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-source-not-live" }
+    );
   }
   if (
     worktree.changes.length > 0 ||
     worktree.changeDigest !== source.changeDigest
   ) {
     refuse(
-      "the checkout has uncommitted changes or a status digest that differs from the reviewed one."
+      "the checkout has uncommitted changes or a status digest that differs from the reviewed one.",
+      EXIT_CODES.unsafe,
+      { guard: "lineage-source-dirty" }
     );
   }
   if (worktree.branch !== source.branch) {
     refuse(
-      `the checkout is on ${worktree.branch ?? "a detached HEAD"}, not the reviewed ${source.branch ?? "detached HEAD"}.`
+      `the checkout is on ${worktree.branch ?? "a detached HEAD"}, not the reviewed ${source.branch ?? "detached HEAD"}.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-source-moved" }
     );
   }
   if (worktree.headSha !== source.headRevision) {
     refuse(
-      `the checkout's head is ${worktree.headSha ?? "unresolved"}, not the reviewed ${source.headRevision}; it moved after the review.`
+      `the checkout's head is ${worktree.headSha ?? "unresolved"}, not the reviewed ${source.headRevision}; it moved after the review.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-source-moved" }
     );
   }
   const sharing = inventory.worktrees.find(
@@ -364,7 +435,9 @@ const reviewedCheckout = (
   );
   if (sharing) {
     refuse(
-      `checkout ${sharing.path} also has branch ${source.branch} checked out, so deleting the branch would break it.`
+      `checkout ${sharing.path} also has branch ${source.branch} checked out, so deleting the branch would break it.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-branch-shared" }
     );
   }
   const claim = context.claims.find(
@@ -375,7 +448,9 @@ const reviewedCheckout = (
   );
   if (claim) {
     refuse(
-      `claim ${claim.claimId} (${claim.state}, owned by ${claim.owner.agentId}) still covers the checkout; only its owner or an approved takeover may release it.`
+      `claim ${claim.claimId} (${claim.state}, owned by ${claim.owner.agentId}) still covers the checkout; only its owner or an approved takeover may release it.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-source-claimed" }
     );
   }
   if (
@@ -383,7 +458,9 @@ const reviewedCheckout = (
     (source.branch !== null && context.leaseBranches.has(source.branch))
   ) {
     refuse(
-      "an open loop lease registers the checkout or its branch; its controller owns that cleanup."
+      "an open loop lease registers the checkout or its branch; its controller owns that cleanup.",
+      EXIT_CODES.unsafe,
+      { guard: "lineage-source-leased" }
     );
   }
   return worktree as WorktreeInventory & { headSha: string };
@@ -399,7 +476,11 @@ const uniqueSourceCommits = (
   const primary = context.inventory.repository.primaryCheckout;
   const head = receipt.source.headRevision;
   if (!commitExists(primary, receipt.targetRevision)) {
-    refuse(`reviewed target ${receipt.targetRevision} is not present locally.`);
+    refuse(
+      `reviewed target ${receipt.targetRevision} is not present locally.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-target-mismatch" }
+    );
   }
   if (
     !targetContainsRevision(
@@ -409,7 +490,9 @@ const uniqueSourceCommits = (
     )
   ) {
     refuse(
-      `the current target ${context.targetRevision} does not contain the reviewed target ${receipt.targetRevision}; review again against the current target.`
+      `the current target ${context.targetRevision} does not contain the reviewed target ${receipt.targetRevision}; review again against the current target.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-target-mismatch" }
     );
   }
   const containment = targetContainmentAudit(
@@ -420,7 +503,8 @@ const uniqueSourceCommits = (
   if (containment) {
     refuse(
       `the target already contains head ${head} (${containment}), so cleanup removes it without a receipt. Run it again without --lineage-receipt.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "lineage-receipt-unneeded" }
     );
   }
   if (
@@ -428,7 +512,9 @@ const uniqueSourceCommits = (
       .exitCode !== 0
   ) {
     refuse(
-      `head ${head} shares no history with reviewed target ${receipt.targetRevision}.`
+      `head ${head} shares no history with reviewed target ${receipt.targetRevision}.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-history-unrelated" }
     );
   }
   // Checked whole against Git's count, so a listing cut short never leaves
@@ -439,7 +525,9 @@ const uniqueSourceCommits = (
   ]);
   if (unique.length > REPLACEMENT_LINEAGE_MAX_COMMITS) {
     refuse(
-      `the source has ${unique.length} commits outside the reviewed target, more than the ${REPLACEMENT_LINEAGE_MAX_COMMITS} one receipt may map.`
+      `the source has ${unique.length} commits outside the reviewed target, more than the ${REPLACEMENT_LINEAGE_MAX_COMMITS} one receipt may map.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-too-many-commits" }
     );
   }
   return unique;
@@ -457,7 +545,11 @@ const assertMapping = (
   const mapping = new Map<string, string[]>();
   for (const entry of receipt.commits) {
     if (mapping.has(entry.sourceCommit)) {
-      refuse(`source commit ${entry.sourceCommit} is mapped more than once.`);
+      refuse(
+        `source commit ${entry.sourceCommit} is mapped more than once.`,
+        EXIT_CODES.unsafe,
+        { guard: "lineage-mapping-invalid" }
+      );
     }
     mapping.set(entry.sourceCommit, entry.replacementCommits);
   }
@@ -465,13 +557,17 @@ const assertMapping = (
   const unmapped = unique.filter((commit) => !mapping.has(commit));
   if (unmapped.length > 0) {
     refuse(
-      `unique source commit(s) ${unmapped.join(", ")} have no reviewed replacement; that work stays outstanding.`
+      `unique source commit(s) ${unmapped.join(", ")} have no reviewed replacement; that work stays outstanding.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-mapping-invalid" }
     );
   }
   const extra = [...mapping.keys()].filter((commit) => !uniqueSet.has(commit));
   if (extra.length > 0) {
     refuse(
-      `the receipt maps ${extra.join(", ")}, which the source does not hold outside the reviewed target; the receipt does not describe this history.`
+      `the receipt maps ${extra.join(", ")}, which the source does not hold outside the reviewed target; the receipt does not describe this history.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-mapping-invalid" }
     );
   }
   for (const [sourceCommit, replacements] of mapping) {
@@ -483,7 +579,9 @@ const assertMapping = (
         )
       ) {
         refuse(
-          `replacement ${replacement} for ${sourceCommit} is not contained in reviewed target ${receipt.targetRevision} (or is missing locally).`
+          `replacement ${replacement} for ${sourceCommit} is not contained in reviewed target ${receipt.targetRevision} (or is missing locally).`,
+          EXIT_CODES.unsafe,
+          { guard: "lineage-replacement-invalid" }
         );
       }
       if (
@@ -494,7 +592,9 @@ const assertMapping = (
         )
       ) {
         refuse(
-          `replacement ${replacement} for ${sourceCommit} is already an ancestor of source head ${receipt.source.headRevision}, so it cannot be the work that replaced it.`
+          `replacement ${replacement} for ${sourceCommit} is already an ancestor of source head ${receipt.source.headRevision}, so it cannot be the work that replaced it.`,
+          EXIT_CODES.unsafe,
+          { guard: "lineage-replacement-invalid" }
         );
       }
     }
@@ -528,7 +628,7 @@ const claimsOnCheckout = (
 const claimOwners = (
   context: ReplacementLineageContext,
   refuse: Refuse
-): Set<string> => {
+): { claimIds: Set<string>; owners: Set<string> } => {
   const owners = new Set<string>();
   const claims = claimsOnCheckout(context);
   const claimIds = new Set(claims.map((claim) => claim.claimId));
@@ -546,6 +646,7 @@ const claimOwners = (
     if (takeover.action === "reassign") {
       owners.add(takeover.previousOwner.agentId.trim());
       owners.add(takeover.newAgentId.trim());
+      claimIds.add(takeover.claimId);
     }
   }
   for (const claim of claims) {
@@ -559,68 +660,111 @@ const claimOwners = (
       !hasReceipt("reassign")
     ) {
       refuse(
-        `claim ${claim.claimId} records that a takeover handed it to ${claim.owner.agentId} (owner reference ${claim.owner.ownerRef}), but the takeover history holds no reassign receipt for it, so its earlier owners cannot be read. Restore the takeover history, or, if the owner reference was given by hand, release the claim and claim the checkout again without it. The removal is reversible once it runs, but the reviewer must still be shown independent.`
+        `claim ${claim.claimId} records that a takeover handed it to ${claim.owner.agentId} (owner reference ${claim.owner.ownerRef}), but the takeover history holds no reassign receipt for it, so its earlier owners cannot be read. Restore the takeover history, or, if the owner reference was given by hand, release the claim and claim the checkout again without it. The removal is reversible once it runs, but the reviewer must still be shown independent.`,
+        EXIT_CODES.unsafe,
+        { guard: "lineage-takeover-history-incomplete" }
       );
     }
     if (claim.releaseReason === "takeover" && !hasReceipt("release")) {
       refuse(
-        `claim ${claim.claimId} records that a takeover released it, but the takeover history holds no release receipt for it, so the history is incomplete. Restore the takeover history and run the command again.`
+        `claim ${claim.claimId} records that a takeover released it, but the takeover history holds no release receipt for it, so the history is incomplete. Restore the takeover history and run the command again.`,
+        EXIT_CODES.unsafe,
+        { guard: "lineage-takeover-history-incomplete" }
       );
     }
   }
-  return owners;
+  return { claimIds, owners };
 };
 
-// Every agent the review ledger attests for a unique commit, directly,
+// Every attestation the review ledger holds for a unique commit, directly,
 // through a replay record's sources, or in a completion's records.
-const attestedAuthors = (
+const uniqueCommitAttestations = (
   context: ReplacementLineageContext,
   unique: readonly string[],
   refuse: Refuse
-): Set<string> => {
-  const ledger = readReviewLedger(
-    context.inventory.repository.commonGitDirectory
+): CommitAttestations => {
+  const attestations = commitAttestations(
+    context.inventory.repository.commonGitDirectory,
+    unique
   );
-  if (ledger.state === "malformed") {
-    refuse(
-      "the review ledger is malformed, so the source commits' attested authors cannot be read."
+  if (attestations === null) {
+    return refuse(
+      "the review ledger is malformed, so the source commits' attested authors cannot be read.",
+      EXIT_CODES.unsafe,
+      { guard: "ledger-malformed" }
     );
   }
+  return attestations;
+};
+
+// Every agent the review ledger attests for a unique commit.
+const attestedAuthors = (attestations: CommitAttestations): Set<string> => {
   const authors = new Set<string>();
-  const coverage = headCoverage(ledger.ledger, unique);
-  for (const commit of unique) {
-    for (const attestation of [
-      ...(coverage.authors[commit] ?? []),
-      ...(coverage.recordedAuthors[commit] ?? []),
-    ]) {
-      if (attestation.logicalId) {
-        authors.add(attestation.logicalId.trim());
-      }
+  for (const { attestation } of [
+    ...attestations.effective,
+    ...attestations.recorded,
+  ]) {
+    if (attestation.logicalId) {
+      authors.add(attestation.logicalId.trim());
     }
   }
   return authors;
 };
 
+// After every agent-ID rule, the reviewer must be shown to be another agent
+// instance than the controller, every attested author of a unique commit,
+// and every session that held a claim on the checkout. The declared author,
+// an unattested commit, and an unmarked claim carry no identity record and
+// stay under the agent-ID rule alone.
+const instanceParties = (
+  context: ReplacementLineageContext,
+  attestations: CommitAttestations,
+  claimIds: ReadonlySet<string>
+): InstanceParties => ({
+  attestations,
+  claimMarks: claimSessionMarks({ events: context.claimEvents }, claimIds),
+  controllers: [
+    {
+      agentId: context.controllerAgentId,
+      identity: context.controllerIdentity,
+      source: "executing",
+    },
+  ],
+  reviewer: {
+    agentId: context.receipt.review.reviewerAgentId,
+    identity: context.reviewerInstance,
+  },
+  reviewerInput: REVIEWER_INSTANCE_OPTION,
+  unshownAuthorStep:
+    "Ask that author to run `simple-changes author attest --commit <sha> --complete-identity` from its own session, or keep the checkout and remove it by hand once its work is safe.",
+});
+
 const assertIndependence = (
   context: ReplacementLineageContext,
   unique: readonly string[],
   refuse: Refuse
-): void => {
+): VerifiedReplacementLineage["instances"] => {
   const { approval, review, source } = context.receipt;
+  const claimed = claimOwners(context, refuse);
+  const attestations = uniqueCommitAttestations(context, unique, refuse);
   const authors = new Set<string>([
     source.authorAgentId.trim(),
-    ...claimOwners(context, refuse),
-    ...attestedAuthors(context, unique, refuse),
+    ...claimed.owners,
+    ...attestedAuthors(attestations),
   ]);
   const reviewer = review.reviewerAgentId;
   if (sameAgent(reviewer, context.controllerAgentId)) {
     refuse(
-      `reviewer ${reviewer} is the controller running this cleanup; the review must be independent.`
+      `reviewer ${reviewer} is the controller running this cleanup; the review must be independent.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-reviewer-not-independent" }
     );
   }
   if (authors.has(reviewer.trim())) {
     refuse(
-      `reviewer ${reviewer} is an author of the source; the review must be independent.`
+      `reviewer ${reviewer} is an author of the source; the review must be independent.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-reviewer-not-independent" }
     );
   }
   if (
@@ -629,9 +773,31 @@ const assertIndependence = (
     authors.has(approval.approvedBy.trim())
   ) {
     refuse(
-      `approver ${approval.approvedBy} is the reviewer, the controller, or an author; the approval must come from the user.`
+      `approver ${approval.approvedBy} is the reviewer, the controller, or an author; the approval must come from the user.`,
+      EXIT_CODES.unsafe,
+      { guard: "approver-is-reviewer" }
     );
   }
+  const parties = instanceParties(context, attestations, claimed.claimIds);
+  const failure = instanceIndependence(parties);
+  const reported = context.reviewerInstance;
+  if (failure || reported === null) {
+    return refuse(
+      failure?.message ?? "independence-unproven.",
+      EXIT_CODES.unsafe,
+      {
+        guard: failure?.code ?? "independence-unproven",
+      }
+    );
+  }
+  return {
+    controller: context.controllerIdentity,
+    reviewer: reported,
+    summary: instanceSummary({
+      ...parties,
+      reviewer: { ...parties.reviewer, identity: reported },
+    }),
+  };
 };
 
 const isInside = (child: string, parent: string): boolean =>
@@ -653,20 +819,26 @@ const sourcePrivateGitDirectory = (
   ]);
   if (listed.line === null) {
     return refuse(
-      `Git could not name the checkout's private directory: ${listed.stderr.trim()}`
+      `Git could not name the checkout's private directory: ${listed.stderr.trim()}`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-not-linked-checkout" }
     );
   }
   const directory = realpathSync(listed.line);
   const common = realpathSync(commonGitDirectory);
   if (dirname(directory) !== resolve(common, "worktrees")) {
     refuse(
-      `its private Git directory ${directory} is not under ${resolve(common, "worktrees")}, so it is not a linked checkout this command can archive.`
+      `its private Git directory ${directory} is not under ${resolve(common, "worktrees")}, so it is not a linked checkout this command can archive.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-not-linked-checkout" }
     );
   }
   const real = realpathSync(worktreePath);
   if (isInside(real, common) || isInside(real, worktreeArchivesRoot(common))) {
     refuse(
-      `the checkout ${worktreePath} lies inside the repository's Git directory or its archives, which an archive cannot hold.`
+      `the checkout ${worktreePath} lies inside the repository's Git directory or its archives, which an archive cannot hold.`,
+      EXIT_CODES.unsafe,
+      { guard: "lineage-not-linked-checkout" }
     );
   }
   return directory;
@@ -718,8 +890,9 @@ const archivePlan = (
  * once, each to replacement commits the reviewed target contains and the
  * source head does not, and the current target must still contain the
  * reviewed target. The reviewer must be neither an author nor the
- * controller, and the user's approval must follow the review, name the
- * approver this command runs for, and be fresh.
+ * controller, by agent ID and then by agent instance, and the user's
+ * approval must follow the review, name the approver this command runs for,
+ * and be fresh.
  *
  * Byte identity is recorded, not required: when the replacement kept the
  * source's bytes, the exact-byte proof says so; when review changed them,
@@ -755,13 +928,15 @@ export const verifyReplacementLineage = (
     ).stdout.trim() !== "false"
   ) {
     refuse(
-      "this is a shallow clone, where Git cannot prove a replacement came after the source forked. Run `git fetch --unshallow` first."
+      "this is a shallow clone, where Git cannot prove a replacement came after the source forked. Run `git fetch --unshallow` first.",
+      EXIT_CODES.unsafe,
+      { guard: "shallow-clone-unverifiable" }
     );
   }
   const worktree = reviewedCheckout(context, refuse);
   const unique = uniqueSourceCommits(context, refuse);
   assertMapping(context, unique, refuse);
-  assertIndependence(context, unique, refuse);
+  const instances = assertIndependence(context, unique, refuse);
   const proof = proveExactByteTargetContainment(primary, {
     sourceHead: receipt.source.headRevision,
     targetRevision: receipt.targetRevision,
@@ -784,6 +959,7 @@ export const verifyReplacementLineage = (
     archive: archivePlan(context, worktree.path, refuse),
     byteProof,
     commonGitDirectory,
+    instances,
     now: context.now,
     primaryCheckout: primary,
     receipt,
@@ -814,6 +990,7 @@ export const plannedReplacementLineage = (
   branchDeleted: false,
   byteProof: verified.byteProof,
   headSha: verified.worktree.headSha,
+  instances: verified.instances.summary,
   method: REVIEWED_REPLACEMENT_METHOD,
   path: verified.worktree.path,
   pinRefs: [],
@@ -850,6 +1027,40 @@ const writeRecord = (
   return path;
 };
 
+// The instance record, beside the intent record and written just before it:
+// created once, never replaced, read by no runtime.
+const writeInstancesRecord = (
+  commonGitDirectory: string,
+  verified: VerifiedReplacementLineage,
+  controllerAgentId: string,
+  removalId: string
+): string => {
+  const record = replacementLineageInstancesRecord({
+    controllerAgentId,
+    controllerIdentity: verified.instances.controller,
+    receiptDigest: verified.receiptDigest,
+    recordedAt: new Date().toISOString(),
+    removalId,
+    reviewerAgentId: verified.receipt.review.reviewerAgentId,
+    reviewerIdentity: verified.instances.reviewer,
+  });
+  const directory = replacementLineageDirectory(commonGitDirectory);
+  mkdirSync(directory, { mode: 0o700, recursive: true });
+  const path = resolve(directory, `${removalId}-instances.json`);
+  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporaryPath, `${JSON.stringify(record, null, 2)}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  try {
+    linkSync(temporaryPath, path);
+  } finally {
+    rmSync(temporaryPath, { force: true });
+  }
+  return path;
+};
+
 // The reviewed removal's own Git boundary. From the check before the pin
 // through branch deletion, every Git command runs with these options: no
 // pager, no lazy fetch, hooks and fsmonitor off, and every filter driver
@@ -878,10 +1089,15 @@ const FALSE_VALUES = new Set(["false", "no", "off", "0", ""]);
 const LINE_ENDS = /[\r\n]+$/u;
 const HEADS_PREFIX = /^refs\/heads\//u;
 
-const boundaryRefusal = (path: string, detail: string): SimpleChangesError =>
+const boundaryRefusal = (
+  path: string,
+  detail: string,
+  guard: RefusalGuardId
+): SimpleChangesError =>
   new SimpleChangesError(
     `Refusing the reviewed replacement removal of ${path}: ${detail} Nothing was written or removed.`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard }
   );
 
 // The boundary reads configuration as the bytes Git printed, held one
@@ -974,20 +1190,23 @@ const scanContext = (
   if (entries === null) {
     throw boundaryRefusal(
       source,
-      `Git could not list the configuration in ${context} whole, so the filter drivers it defines could not all be emptied.`
+      `Git could not list the configuration in ${context} whole, so the filter drivers it defines could not all be emptied.`,
+      "lineage-git-config-unsafe"
     );
   }
   for (const { key, value } of entries) {
     if (CONFIGURED_HOOK_PATTERN.test(key)) {
       throw boundaryRefusal(
         source,
-        `${context} configures a hook through ${readableKey(key)}, which hooks off cannot stop.`
+        `${context} configures a hook through ${readableKey(key)}, which hooks off cannot stop.`,
+        "lineage-git-config-unsafe"
       );
     }
     if (key === "core.virtualfilesystem" && value !== "") {
       throw boundaryRefusal(
         source,
-        `${context} sets core.virtualFilesystem, a program some Git builds run during status.`
+        `${context} sets core.virtualFilesystem, a program some Git builds run during status.`,
+        "lineage-git-config-unsafe"
       );
     }
     const promisor =
@@ -996,7 +1215,8 @@ const scanContext = (
     if (key === "extensions.partialclone" || promisor) {
       throw boundaryRefusal(
         source,
-        `${context} is a partial clone (${readableKey(key)}), where reading a missing object would start a fetch.`
+        `${context} is a partial clone (${readableKey(key)}), where reading a missing object would start a fetch.`,
+        "lineage-git-config-unsafe"
       );
     }
     const driver = filterDriverOf(key);
@@ -1007,7 +1227,8 @@ const scanContext = (
     if (reason !== null) {
       throw boundaryRefusal(
         source,
-        `filter configuration key "${readableKey(key)}" names a driver that ${reason}, so it cannot be overridden on the command line. Rename or remove that filter driver and run the command again.`
+        `filter configuration key "${readableKey(key)}" names a driver that ${reason}, so it cannot be overridden on the command line. Rename or remove that filter driver and run the command again.`,
+        "lineage-git-config-unsafe"
       );
     }
     drivers.add(driver);
@@ -1087,7 +1308,8 @@ const callbackFreeOverrides = (primary: string, source: string): string[] => {
   if (unconfirmed.length > 0) {
     throw boundaryRefusal(
       source,
-      `Git did not confirm the overrides that keep configured programs from running (${unconfirmed.join(", ")}).`
+      `Git did not confirm the overrides that keep configured programs from running (${unconfirmed.join(", ")}).`,
+      "lineage-git-config-unsafe"
     );
   }
   return overrides;
@@ -1344,7 +1566,8 @@ export const namedObjectsOf = (
   if (refs.exitCode !== 0) {
     throw boundaryRefusal(
       path,
-      `Git could not list the checkout's own refs (${refs.stderr.trim() || `exit ${refs.exitCode}`}), so the objects they name could not be pinned.`
+      `Git could not list the checkout's own refs (${refs.stderr.trim() || `exit ${refs.exitCode}`}), so the objects they name could not be pinned.`,
+      "lineage-pins-incomplete"
     );
   }
   for (const line of refs.stdout.split("\n")) {
@@ -1360,7 +1583,8 @@ export const namedObjectsOf = (
   if (unconfirmed !== null) {
     throw boundaryRefusal(
       path,
-      `the checkout's own refs could not be confirmed: ${unconfirmed}. A ref Git did not list would lose the older commits only its reflog keeps, so the checkout was kept. Run the command again; if it refuses again, look at those refs before removing the checkout yourself.`
+      `the checkout's own refs could not be confirmed: ${unconfirmed}. A ref Git did not list would lose the older commits only its reflog keeps, so the checkout was kept. Run the command again; if it refuses again, look at those refs before removing the checkout yourself.`,
+      "lineage-pins-incomplete"
     );
   }
   for (const name of PSEUDO_REFS) {
@@ -1374,7 +1598,8 @@ export const namedObjectsOf = (
     } else if (resolved.exitCode !== 1) {
       throw boundaryRefusal(
         path,
-        `Git could not read ${name} (${resolved.stderr.trim() || `exit ${resolved.exitCode}`}), so the object it may name could not be pinned.`
+        `Git could not read ${name} (${resolved.stderr.trim() || `exit ${resolved.exitCode}`}), so the object it may name could not be pinned.`,
+        "lineage-pins-incomplete"
       );
     }
   }
@@ -1434,7 +1659,8 @@ const reflogOnlyCommitsOf = (
   if ("failure" in walked) {
     throw boundaryRefusal(
       path,
-      `Git could not read the checkout's reflogs (${walked.failure}), so the commits only they keep could not be pinned.`
+      `Git could not read the checkout's reflogs (${walked.failure}), so the commits only they keep could not be pinned.`,
+      "lineage-pins-incomplete"
     );
   }
   const named = [...new Set(walked.commits)]
@@ -1458,7 +1684,8 @@ const reflogOnlyCommitsOf = (
   if ("failure" in unreached) {
     throw boundaryRefusal(
       path,
-      `Git could not tell which commits in the checkout's reflogs other refs keep (${unreached.failure}), so they could not be pinned.`
+      `Git could not tell which commits in the checkout's reflogs other refs keep (${unreached.failure}), so they could not be pinned.`,
+      "lineage-pins-incomplete"
     );
   }
   const unkept = new Set(unreached.commits);
@@ -1496,7 +1723,8 @@ const branchConfigurationOf = (
   if (listed.exitCode !== 0) {
     throw boundaryRefusal(
       primary,
-      `Git could not read the configuration of branch ${branch} (${listed.stderr.trim() || `exit ${listed.exitCode}`}), which the archive must keep.`
+      `Git could not read the configuration of branch ${branch} (${listed.stderr.trim() || `exit ${listed.exitCode}`}), which the archive must keep.`,
+      "lineage-pins-incomplete"
     );
   }
   return listed.stdout
@@ -1533,7 +1761,8 @@ export const assertReviewedReplacementUnchanged = (
   if (drift) {
     throw boundaryRefusal(
       verified.worktree.path,
-      `${drift}. Review the checkout again and write a new receipt.`
+      `${drift}. Review the checkout again and write a new receipt.`,
+      "lineage-source-drifted"
     );
   }
   const { branch, headSha, path } = verified.worktree;
@@ -1552,7 +1781,8 @@ export const assertReviewedReplacementUnchanged = (
   if (reflogCommits.length > REFLOG_PIN_LIMIT) {
     throw boundaryRefusal(
       path,
-      `its reflogs name ${reflogCommits.length} commits that no branch, tag, remote branch or other ref keeps, more than the ${REFLOG_PIN_LIMIT} one archive pins, so it was kept rather than archived with part of that history. Put the work you still need on a branch, or remove the checkout yourself if none of it is needed.`
+      `its reflogs name ${reflogCommits.length} commits that no branch, tag, remote branch or other ref keeps, more than the ${REFLOG_PIN_LIMIT} one archive pins, so it was kept rather than archived with part of that history. Put the work you still need on a branch, or remove the checkout yourself if none of it is needed.`,
+      "lineage-pins-incomplete"
     );
   }
   return {
@@ -1639,7 +1869,8 @@ const pinArchive = (
     ) {
       throw new SimpleChangesError(
         `Simulated lost answer while reading back ${ref}.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "test-injected-failure" }
       );
     }
     const readBack = runGit(
@@ -1704,7 +1935,8 @@ const throwOnPinReadBackForTests = (pins: readonly ArchivePinRef[]): void => {
   ) {
     throw new SimpleChangesError(
       `Simulated spawn failure while reading back the pins under ${suffix}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "test-injected-failure" }
     );
   }
 };
@@ -1848,7 +2080,8 @@ const finishArchive = (
   ) {
     throw new SimpleChangesError(
       "Simulated failure while writing the archive manifest.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "test-injected-failure" }
     );
   }
   const manifest: WorktreeArchiveManifest = {
@@ -1986,12 +2219,12 @@ const undoArchive = (
     );
   }
   const detail = error instanceof Error ? error.message : String(error);
-  throw SimpleChangesError.withCause(
+  throw SimpleChangesError.wrapping(
     leftovers.length === 0
       ? `${detail} The partial archive ${made.archiveId} and its ${made.pinRefs.length} pin(s) were removed.`
       : `${detail} The partial archive ${made.archiveId} could not be fully removed; still present: ${leftovers.join(", ")}. Remove them by hand.`,
-    error instanceof SimpleChangesError ? error.exitCode : EXIT_CODES.unsafe,
-    error
+    error,
+    "archive-io-failed"
   );
 };
 
@@ -2234,6 +2467,14 @@ export const removeReviewedReplacement = (
     uniqueCommits: verified.uniqueCommits,
   };
   outcome.removalId = removalId;
+  outcome.recordPaths.push(
+    writeInstancesRecord(
+      options.commonGitDirectory,
+      verified,
+      options.controllerAgentId,
+      removalId
+    )
+  );
   outcome.recordPaths.push(
     writeRecord(options.commonGitDirectory, {
       ...base,

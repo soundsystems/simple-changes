@@ -5,7 +5,6 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -18,7 +17,8 @@ import { CURRENT_GUIDANCE_VERSION } from "./guidance-updates.ts";
 import { sha256 } from "./hash.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { validateSchema } from "./schema.ts";
-import type { PolicySource, RepoPolicy } from "./types.ts";
+import { installSetupFile } from "./setup-transaction.ts";
+import type { PolicySource, RepoPolicy, RepositoryKind } from "./types.ts";
 
 export const DEFAULT_POLICY: RepoPolicy = {
   changelogHandling: "preserve-and-report",
@@ -229,7 +229,8 @@ const assertReadablePolicyFile = (path: string): void => {
   if (status.isSymbolicLink() || !status.isFile()) {
     throw new SimpleChangesError(
       `Refusing to load a policy that is not a regular file: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "policy-not-regular" }
     );
   }
 };
@@ -293,7 +294,8 @@ const assertWritablePolicyPath = (path: string): void => {
   if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
     throw new SimpleChangesError(
       `Refusing to replace a policy symlink: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "policy-not-regular" }
     );
   }
 };
@@ -319,7 +321,7 @@ const replacePolicyFileText = (
     mode: privateFile ? 0o600 : 0o644,
   });
   try {
-    renameSync(temporaryPath, path);
+    installSetupFile(temporaryPath, path);
   } catch (error) {
     if (existsSync(temporaryPath)) {
       unlinkSync(temporaryPath);
@@ -346,25 +348,42 @@ export const writePolicyFile = (
   if (JSON.stringify(persisted) !== JSON.stringify(validated)) {
     throw new SimpleChangesError(
       `Policy verification failed after writing: ${path}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "policy-verify-failed" }
     );
   }
 };
 
 /**
  * Setup rebuilds a policy from its answers and never asks about `execGuard`,
- * so a rewrite keeps the guard already saved in that same file, unchanged.
+ * `refusalLog`, or `repositoryKind`, so a rewrite keeps the values already
+ * saved in that same file, unchanged.
  */
-export const withSavedExecGuard = (
+export const withSavedUnaskedSettings = (
   path: string,
   policy: RepoPolicy
 ): RepoPolicy => {
   if (!existsSync(path)) {
     return policy;
   }
-  const { execGuard } = parsePolicyFile(path);
-  return execGuard ? { ...policy, execGuard } : policy;
+  const { execGuard, refusalLog, repositoryKind } = parsePolicyFile(path);
+  return {
+    ...policy,
+    ...(execGuard ? { execGuard } : {}),
+    ...(refusalLog ? { refusalLog } : {}),
+    ...(repositoryKind ? { repositoryKind } : {}),
+  };
 };
+
+/**
+ * The repository kind the repository's own `.simple-changes.json` names, or
+ * null when it names none or the policy came from anywhere else. Null keeps
+ * today's inferred behavior.
+ */
+export const repositoryKindOf = (
+  policy: Pick<LoadedPolicy, "source" | "value">
+): RepositoryKind | null =>
+  policy.source === "repository" ? (policy.value.repositoryKind ?? null) : null;
 
 const JSON_WHITESPACE = new Set([" ", "\t", "\n", "\r"]);
 const JSON_SCALAR_DELIMITERS = new Set([",", "}", "]", ...JSON_WHITESPACE]);
@@ -386,7 +405,8 @@ interface TextEdit {
 const unlocatedGuidance = (): SimpleChangesError =>
   new SimpleChangesError(
     "Cannot locate the guidance fields in the saved policy text; nothing was written.",
-    EXIT_CODES.validation
+    EXIT_CODES.validation,
+    { guard: "policy-text-unparsed" }
   );
 
 const skipJsonWhitespace = (text: string, start: number): number => {
@@ -671,7 +691,8 @@ export const writeRepositoryPolicyTrustReceipt = (
   if (!existsSync(policyPath)) {
     throw new SimpleChangesError(
       `Repository policy does not exist: ${policyPath}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "policy-missing" }
     );
   }
   assertReadablePolicyFile(policyPath);
@@ -691,7 +712,8 @@ export const writeRepositoryPolicyTrustReceipt = (
     if (status.isSymbolicLink() || !status.isFile()) {
       throw new SimpleChangesError(
         `Refusing to replace a policy trust receipt that is not a regular file: ${receiptPath}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "policy-not-regular" }
       );
     }
   }
@@ -705,7 +727,7 @@ export const writeRepositoryPolicyTrustReceipt = (
     mode: 0o600,
   });
   try {
-    renameSync(temporaryPath, receiptPath);
+    installSetupFile(temporaryPath, receiptPath);
   } catch (error) {
     if (existsSync(temporaryPath)) {
       unlinkSync(temporaryPath);
@@ -779,7 +801,8 @@ const assertPolicyUnchanged = (path: string, saved: Buffer): void => {
   if (!current?.equals(saved)) {
     throw new SimpleChangesError(
       `The policy changed while the guidance acknowledgement was being recorded; nothing was written: ${path}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "policy-changed" }
     );
   }
 };
@@ -805,7 +828,8 @@ export const writeGuidanceAcknowledgement = (
   if (!Buffer.from(text, "utf8").equals(saved)) {
     throw new SimpleChangesError(
       `Refusing to rewrite a policy that is not valid UTF-8: ${path}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "policy-not-utf8" }
     );
   }
   const edited = withAcknowledgedGuidanceText(text, guidance);
@@ -820,7 +844,8 @@ export const writeGuidanceAcknowledgement = (
   ) {
     throw new SimpleChangesError(
       `Refusing to acknowledge the guidance update in ${path}: the trust receipt for an earlier copy of this policy matches the result or cannot be read, so writing it could re-enable consequential settings without confirmation. Nothing was written. Run \`simple-changes setup\` to confirm this repository policy; setup also records the current guidance.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "policy-trust-unsafe" }
     );
   }
   assertPolicyUnchanged(path, saved);
@@ -828,7 +853,8 @@ export const writeGuidanceAcknowledgement = (
   if (readFileSync(path, "utf8") !== edited) {
     throw new SimpleChangesError(
       `Policy verification failed after writing: ${path}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "policy-verify-failed" }
     );
   }
   return true;
@@ -904,7 +930,8 @@ export const parsePolicyRequest = (text: string): RepoPolicy => {
       error
     );
   }
-  let validated: StoredRepoPolicy & Pick<RepoPolicy, "execGuard">;
+  let validated: StoredRepoPolicy &
+    Pick<RepoPolicy, "execGuard" | "refusalLog" | "repositoryKind">;
   try {
     validated = validateSchema<StoredRepoPolicy>("repo-policy", parsed);
   } catch (error) {
@@ -921,6 +948,14 @@ export const parsePolicyRequest = (text: string): RepoPolicy => {
   // The command guard belongs to a saved repository policy only.
   if (validated.execGuard !== undefined) {
     throw policyRequestError("execGuard can only be saved repository policy");
+  }
+  if (validated.repositoryKind !== undefined) {
+    throw policyRequestError(
+      "repositoryKind can only be saved repository policy"
+    );
+  }
+  if (validated.refusalLog !== undefined) {
+    throw policyRequestError("refusalLog can only be saved repository policy");
   }
   if (validated.guidance.version !== CURRENT_GUIDANCE_VERSION) {
     throw policyRequestError(

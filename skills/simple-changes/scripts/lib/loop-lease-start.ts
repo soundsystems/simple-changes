@@ -35,6 +35,7 @@ import {
   type QueuedRetirementReport,
   retireMergedQueuedWorktrees,
 } from "./queued-retirement.ts";
+import { recordOpeningRepositoryKind } from "./release-install.ts";
 import { validateOpeningRemoteInventory } from "./remote-branch-reconciliation.ts";
 import {
   heldLoopLock,
@@ -51,6 +52,7 @@ import {
   readCoordinationDocumentFromCommonDirectory,
   withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
+import { recordIdentityBaselines } from "./worktree-identity.ts";
 
 const LOOP_MODES = new Set<RequestMode>([
   "queue",
@@ -72,7 +74,8 @@ const openingRemoteInventoryForStart = (
   if (required && !receipt) {
     throw new SimpleChangesError(
       "Start this GitLab integration loop with a complete opening remote inventory; capture it before any provider mutation.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "opening-inventory-missing" }
     );
   }
   if (!receipt) {
@@ -89,7 +92,8 @@ const openingRemoteInventoryForStart = (
   ) {
     throw new SimpleChangesError(
       "Opening remote inventory must bind the exact GitLab project, target branch, and opening target revision.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "opening-inventory-mismatch" }
     );
   }
   return receipt;
@@ -129,18 +133,21 @@ const resolveExistingLoopStart = (
   if (lifecycle.status === "relinquished") {
     throw new SimpleChangesError(
       `Integration-controller loop ${existing.runId} was relinquished by ${existing.ownerAgentId}. Resume it explicitly to finish or close its frozen shipment; do not reuse it for a later ${mode} shipment. Next: start the loop again in resume mode to finish it, or run \`simple-changes loop close-equivalent --run-id ${existing.runId} --approved-by <you> --reason <why>\` if there is nothing left to ship.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "loop-relinquished" }
     );
   }
   if (leaseLiveness(existing).state === "stale") {
     throw new SimpleChangesError(
       `Integration-controller loop ${existing.runId} has no recent activity; this alone does not prove its agent has stopped. On existing user authority for stale bookkeeping recovery, run \`${staleLeaseRecoveryCommand(existing)}\`, then retry from fresh inventory.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "loop-already-active" }
     );
   }
   throw new SimpleChangesError(
     `Integration-controller loop ${existing.runId} is already active for ${existing.ownerAgentId}. Independent agents may continue in distinct actively claimed worktrees; start no second push/MR/merge/cleanup controller.`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "loop-already-active" }
   );
 };
 
@@ -493,7 +500,17 @@ export const startLoop = (
             target,
             options
           );
+          recordOpeningRepositoryKind(lease, validated.policy);
           const written = writeLease(lease);
+          // Each registration's baseline, in identity a change digest cannot
+          // tell apart, for proving a dirty checkout unchanged at finalize.
+          recordIdentityBaselines(
+            written,
+            validated.worktrees.map((worktree) => ({
+              changeDigest: worktree.changeDigest,
+              worktree,
+            }))
+          );
           writeControllerBinding(written, {
             awaitingUser: null,
             inheritedAwaitingUser: null,

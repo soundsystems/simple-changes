@@ -10,6 +10,7 @@ Contents:
 - Release tags
 - Operator-history entry handoff
 - Web production release gate
+- Paired mobile store delivery
 
 Simple Changes owns integration; a compatible changelog workflow owns release
 classification, wording, policy, signatures, version alignment, and edits to
@@ -519,3 +520,33 @@ An exact retry or promotion may reuse a release version only when the immutable
 target was already reconciled into that version. If production already happened
 without this gate, leave the deployment incomplete and prepare a forward
 release-reconciliation change; do not rewrite deployed history to hide the gap.
+
+## Paired mobile store delivery
+
+Only when the owner opted in to paired iOS and Android in Simple Changelogs:
+use one reviewed source commit and one public Mobile version. Web stays
+independent. Never switch a pre-existing repository, a single-platform app,
+or Web by inference. Missing support means stop this Mobile lane, not fall
+back to two unpaired releases. This policy does not order an OTA.
+
+1. From the exact clean target use the companion's read-only
+   `handoff.ts paired-mobile --repo <root> --findings <file>`. Check the
+   shared version against the verified version receipt. Capture that JSON.
+2. Run `simple-changes paired-mobile --repo <root> --changelog-receipt <json> --json`.
+   Keep its releaseId. Add `--provider-receipt <file>` with ios and android
+   entries, each containing sourceCommit, version, build (decimal string),
+   status (built, submitted, approved, live) and receipt (provider evidence
+   reference). Verify the evidence against the store immediately before
+   acting. This command only evaluates data: success is not permission.
+3. For submit-pair submit both within one window with manual release held.
+   For hold, submit only any missingSubmission and wait. For release-pair,
+   release only stores not already live. Investigate any unapproved split.
+   Require evidence from both stores before reporting completion.
+4. Only an explicit emergency decision can release one approved platform
+   early. Record exception alongside the two receipts with releaseId, platform,
+   urgent: true, approved: true, approvedBy, reason and catchUp. Retain the
+   approval and follow-up in the release record, re-check at each transition
+   and keep the lagging platform open until both are live. Any change to
+   either build, version or source invalidates the exception. Never treat
+   provider input as owner authorization. Review, CI, compatibility, rollback
+   and actual store permissions remain separate.

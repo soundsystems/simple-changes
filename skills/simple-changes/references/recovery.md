@@ -187,6 +187,16 @@ worktree the run's own finalization removed needs no retirement: its completed
 removal disposition keeps accepting the absence after a resume, even once a
 guarded fetch moves the target.
 
+For a retained checkout the run did not create, use the same command with
+`--worktree PATH` or `--file PATHS_FILE` for up to 500 unique absolute paths
+(one per line, ignoring blanks and comments starting with #). The controller
+cannot approve its own retirement. Every path must be gone from disk and Git,
+unclaimed and not held. Both the recorded commit and the local branch tip,
+if any, must be ancestors of the current target. The command validates the
+whole request before recording any entry and logs the retention proof and
+batch digest. It neither deletes anything nor proves delivery. A recreated
+checkout or changed branch loses that clearance.
+
 A run-created authoring checkout whose work reached the target inside a
 broader commit fails ancestry and patch-equivalence containment, so automatic
 cleanup keeps it. After the user approves removing that checkout, keep its
@@ -216,9 +226,14 @@ two matching zero-active-claim observations from `worktree observe --json`, and
 no remaining cleanup action. It holds the coordination lock from its final
 claim digest check through closure, archives the old lease plus both snapshots,
 retires only already-absent non-active claims, and removes the active ledger
-without authorizing any Git or provider mutation. It cannot push, merge,
-deploy, move refs, or remove anything. Afterward say: **Cleanup was already
-complete; Simple Changes repaired and closed its old bookkeeping record.**
+without authorizing any Git or provider mutation. Once closed, it prunes the
+expired pins and records of earlier runs, as `loop close-equivalent` (a fresh
+close, never a replay of an earlier one) and both of `loop end`'s closes also
+do (see
+[Branches deleted outside the run](cleanup-and-completion.md#branches-deleted-outside-the-run)).
+Beyond that, it cannot push, merge, deploy, move refs, or remove anything.
+Afterward say: **Cleanup was already complete; Simple Changes repaired and
+closed its old bookkeeping record.**
 
 ## Inherited or broken state
 

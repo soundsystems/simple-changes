@@ -6,3 +6,10 @@
  * directory or a sibling run's files.
  */
 export const RUN_ID_PATTERN = /^run-[a-z0-9-]+$/u;
+
+/**
+ * The exact shape `loop start` mints (`loop-lease-start.ts`): `run-`, the
+ * start time in milliseconds in base 36 (eight characters from 1972 to
+ * 2059), `-`, and the first eight hex digits of a random UUID.
+ */
+export const MINTED_RUN_ID_PATTERN = /^run-[0-9a-z]{8}-[0-9a-f]{8}$/u;

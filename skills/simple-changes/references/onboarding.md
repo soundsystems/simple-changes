@@ -2,6 +2,7 @@
 
 Contents:
 
+- First review or joint preset
 - Explain before asking
 - Question presentation contract
 - First screen
@@ -18,6 +19,22 @@ request without making the user repeat it.
 Preview, Pause, and guarded Sync do not block for setup. On a first run, finish
 their normal safe behavior and offer: **New to Simple Changes? I can give you a
 quick walkthrough of everything it can do.**
+
+## First review or joint preset
+
+For a first **Put it up** with no saved setup, preview
+`simple-changes setup --quick-start --json` first. If eligible, replace the
+usual walkthrough with **I'll check your change and give you a link to review.
+Nothing will go live.** Offer **Use this setup** or **Show options**. Only
+after agreement run `simple-changes setup --quick-start --confirm`. It saves
+safe review defaults and Ultra-Simple Mode in this repository, not permission
+to push. Report the saved changelog choice and continue the original request.
+Never retry a refused first save as an overwrite. Show existing choices if
+someone else finished setup. For other choices, use ordinary setup below.
+
+For an explicit joint automation request use
+[Full Self-Drive](full-self-drive.md) instead. It is never the quick-start
+default.
 
 ## Explain before asking
 
@@ -384,6 +401,31 @@ recommended answer records no `reviewLoop` key, so a file that keeps the
 recommendations stays readable by runtimes before 0.31.0; see
 [review rounds](review-and-merge.md#review-rounds).
 
+Only when that answer keeps a round cap (not **Never; review until clean**),
+ask **When reviews reach the round cap, who should decide what to do next?**
+
+1. **A fast model decides, then tells you (Recommended)**: records
+   `review.extensions.capDecision: "decide"` and a `capDecider` at
+   `fast-capable` and `medium`. With two or more recorded agents, recommend
+   one other than the author's (the running one), shown by display name, as
+   "`<agent>`, a fast model at medium effort": another vendor's model is
+   the least likely to share the author's blind spots, and it is not the
+   instance that wrote the code. With one recorded agent, recommend that
+   agent as a separate instance, and say that it may be the author's model
+   family, which is allowed because independence is per instance.
+2. **Ask me every time**: records `capDecision: "ask"`, today's behavior.
+3. **A specific model**: ask for the agent, the model ID (ask again for a
+   display name or an effort label, as the reviewer question does), and the
+   effort, `medium` recommended.
+
+With no agent identified, offer only options 2 and 3. Say: "This chooses who
+makes the call at the round cap. It grants no push, merge, deploy or
+migration authority and never skips a review. You see the decision and the
+reason before merge." The fields and the rubric are in
+[authoring preferences](setup-and-policy.md#authoring-preferences) and
+[review rounds](review-and-merge.md#review-rounds); setup writes these two
+`extensions` members itself.
+
 While `authoringQuestion.review` is `pending`, `initialize` also prints the
 question itself as `authoringReviewQuestion`; ask it once in each write-capable
 run before mutation, whatever the guidance version, because acknowledging an
@@ -395,6 +437,14 @@ one recorded agent and an unidentified running agent; the question stays
 pending until the owner records another agent. If no different reviewer model is named, ask R1 again
 rather than recording **Any independent reviewer**.
 
+An existing sidecar whose review role keeps a round cap and records no
+`review.extensions.capDecision` gets the round-cap question the same way:
+`initialize` prints it as `authoringCapDecisionQuestion` in each
+write-capable run, whatever the guidance version, and until it is answered
+the agent asks the user at the cap. Record the answer with `setup
+--authoring`, passing the whole current sidecar with the review role's two
+members added, since an answer replaces the file.
+
 Say: "This is a preference, not a permission. The agent still asks before
 launching another tool for the first time, and every proposal and review is
 signed by the model that actually wrote it." Save the answer with the chosen
@@ -403,8 +453,8 @@ asks but writes nothing, so a pending question returns next time. Terminal
 setup saves it with the policy and reports the confirmed answer as
 `authoringAnswer` and the file written, if any, as `authoring`; after
 run-only, apply `authoringAnswer` to the current request only: pass it as
-`--authoring-request` to every `initialize`, `proposal record-review`, and
-`loop start --mode resume` of the run, and save nothing; pass its `policy`
+`--authoring-request` to every `initialize`, `proposal record-review`,
+`loop start --mode resume`, and `loop finalize` of the run, and save nothing; pass its `policy`
 too, as [Run-only setup](#run-only-setup) describes. Otherwise, and
 for an existing repository, record it with `simple-changes setup --authoring
 '<json>' --scope <repository|personal> --confirm`, a transaction that writes
@@ -486,8 +536,8 @@ reports `onboardingRequired: true` and `mutationAllowed: false`. To continue
 the run, pass setup's `policy` object, unchanged, as
 `--policy-request '<json>'` (or `@<file>`) to every later `initialize` and
 `loop start` of that run, and its `authoringAnswer`, when not null, as
-`--authoring-request` to every `initialize`, `proposal record-review`, and
-`loop start --mode resume`. Setup prints both exact values as `runRequest`
+`--authoring-request` to every `initialize`, `proposal record-review`,
+`loop start --mode resume`, and `loop finalize`. Setup prints both exact values as `runRequest`
 (`policyRequest` and `authoringRequest`); the `initialize` hand-off also
 prints the resulting status as `initialization`. Never save them.
 

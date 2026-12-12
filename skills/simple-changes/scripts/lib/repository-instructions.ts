@@ -4,7 +4,6 @@ import {
   lstatSync,
   readFileSync,
   realpathSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -13,6 +12,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { installSetupFile } from "./setup-transaction.ts";
 import { runningSkillName } from "./skill-roots.ts";
 import type { HandoffTiming } from "./types.ts";
 
@@ -79,7 +79,8 @@ const assertExistingInstructionFile = (path: string): void => {
   if (metadata.isSymbolicLink()) {
     throw new SimpleChangesError(
       `Refusing to update an instruction symlink: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "instruction-path-unsafe" }
     );
   }
   if (!metadata.isFile()) {
@@ -103,13 +104,15 @@ const assertRepositoryTarget = (
   ) {
     throw new SimpleChangesError(
       `Instruction file escapes the primary checkout: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "instruction-path-unsafe" }
     );
   }
   if (realpathSync(path) !== resolve(path)) {
     throw new SimpleChangesError(
       `Refusing an instruction path that traverses a symlink: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "instruction-path-unsafe" }
     );
   }
 };
@@ -138,7 +141,8 @@ export const discoverInstructionTargets = (
       if (realpathSync(path) !== resolve(path)) {
         throw new SimpleChangesError(
           `Refusing an instruction path that traverses a symlink: ${path}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "instruction-path-unsafe" }
         );
       }
     }
@@ -298,9 +302,11 @@ const SCRATCH_FILE_RULE =
 
 // How Simple Changes runs review: the loop its runtime counts and the steps
 // it leaves to the agent. It names no agent or model; those come from the
-// authoring preferences.
+// authoring preferences. It says what happens at the round cap under either
+// round-cap setting, so one block serves both; a copy from before 0.34.0,
+// which always asks the user, reads as stale.
 const REVIEW_LOOP_RULE =
-  "In Simple Changes runs, review in rounds at the exact head, with the reviewer, efforts, and limits from the authoring preferences that `simple-changes initialize` reports. Have the reviewer grade each finding blocking, should-fix, or nit, and record the grades; which findings escalate later reviews follows the preferences (by default only blocking and should-fix ones). After the first round, review the fixes, the boundary they protect, and what they touched, then run one full review at the final head before merge. Tell the reviewer which findings the user deferred or accepted. When `initialize` says the convergence check is due and the findings sit in one area, stop patching and question the approach; when it says the round cap is reached, ask the user whether to ship with the open findings filed as issues, change the design, or keep reviewing.";
+  'In Simple Changes runs, review in rounds at the exact head, with the reviewer, efforts, and limits from the authoring preferences that `simple-changes initialize` reports. Have the reviewer grade each finding blocking, should-fix, or nit, and record the grades; which findings escalate later reviews follows the preferences (by default only blocking and should-fix ones). Findings inside the change\'s goal are part of the work: fix them without asking, at any round. After the first round, review the fixes, the boundary they protect, and what they touched, then run one full review at the final head before merge. Tell the reviewer which findings the user deferred or accepted. When `initialize` says the convergence check is due and the findings sit in one area, stop patching and question the approach. When it says the round cap is reached, follow its message: under the default round-cap setting, ask the user whether to ship with the open findings filed as issues, change the design, or keep reviewing; under `capDecision: "decide"`, have the fresh agent instance it names decide by the rubric, record the decision, carry it out in the same turn, and tell the user why with a one-line override. A decision never grants push, merge, deploy, migration, or install authority and never skips a review.';
 
 /** An optional rule setup can add to an instruction file as its own block. */
 export type InstructionRule = "review-loop" | "scratch-files";
@@ -338,7 +344,8 @@ const managedBlockSpans = (
   const invalid = () =>
     new SimpleChangesError(
       `Instruction file has an invalid Simple Changes managed block: ${path}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "instruction-block-invalid" }
     );
   const spans = new Map<ManagedBlockMarkers, { end: number; start: number }>();
   for (const markers of [
@@ -432,7 +439,7 @@ const writeManagedBlock = (
     mode: statSync(target.path).mode,
   });
   try {
-    renameSync(temporaryPath, target.path);
+    installSetupFile(temporaryPath, target.path);
   } catch (error) {
     if (existsSync(temporaryPath)) {
       unlinkSync(temporaryPath);
@@ -442,7 +449,8 @@ const writeManagedBlock = (
   if (readFileSync(target.path, "utf8") !== plan.contents) {
     throw new SimpleChangesError(
       `Instruction file verification failed after writing: ${target.path}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "instruction-verify-failed" }
     );
   }
   return {

@@ -1,5 +1,6 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "bun";
 import { auditProposalBody } from "../../../skills/simple-changes/scripts/lib/proposal-audit.ts";
@@ -233,9 +234,17 @@ describe("proposal audit", () => {
     });
 
     expect(runCli("proposal", "audit").exitCode).toBe(2);
-    expect(runCli("proposal", "review", "--file", "shaped.md").exitCode).toBe(
-      2
-    );
+    // An unknown subcommand may name one that writes, so its refusal is
+    // logged where --repo points: outside any repository, not in this one.
+    const outside = mkdtempSync(join(tmpdir(), "proposal-audit-"));
+    try {
+      expect(
+        runCli("proposal", "review", "--file", "shaped.md", "--repo", outside)
+          .exitCode
+      ).toBe(2);
+    } finally {
+      rmSync(outside, { force: true, recursive: true });
+    }
     expect(runCli("proposal", "audit", "--file", "absent.md").exitCode).toBe(3);
   });
 });

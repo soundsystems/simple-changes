@@ -14,6 +14,7 @@ import { dirname, relative, resolve } from "node:path";
 import { which } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
+  type ControllerSessionEntry,
   currentHarnessSession,
   forgetControllerSession,
   listControllerSessionEntries,
@@ -22,6 +23,7 @@ import {
   leaseLiveness,
   loopLeasePath,
   readControllerBinding,
+  readLeaseFromCommonDirectory,
   turnEndReminder,
 } from "./loop-lease.ts";
 import { declaredVersion, isOlderVersion } from "./runtime-freshness.ts";
@@ -103,15 +105,43 @@ const repositoryRoots = (lease: LoopLease): string[] => {
   return roots;
 };
 
-const readLease = (commonGitDirectory: string): LoopLease | null => {
+// An index entry identifies a candidate, not proof of ownership. Only prune
+// on a confirmed absence or handoff. In particular, existsSync alone cannot
+// distinguish a missing lease from a temporary failure to read its directory.
+const ownedLease = (
+  entry: ControllerSessionEntry,
+  sessionId: string
+): LoopLease | "gone" | "unknown" => {
   try {
-    return JSON.parse(
-      readFileSync(loopLeasePath(commonGitDirectory), "utf8")
-    ) as LoopLease;
+    lstatSync(loopLeasePath(entry.commonGitDirectory));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? "gone"
+      : "unknown";
+  }
+  try {
+    const lease = readLeaseFromCommonDirectory(entry.commonGitDirectory);
+    if (!lease || lease.commonGitDirectory !== entry.commonGitDirectory) {
+      return "unknown";
+    }
+    if (
+      lease.runId !== entry.runId ||
+      (lease.controller?.status ?? "active") !== "active"
+    ) {
+      return "gone";
+    }
+    const session = readControllerBinding(lease)?.session;
+    if (!session) {
+      return "unknown";
+    }
+    return session.sessionId === sessionId ? lease : "gone";
   } catch {
-    return null;
+    return "unknown";
   }
 };
+
+const UNVERIFIED =
+  "Simple Changes could not verify a recorded run. Retry simple-changes loop turn-check --json and check loop status in that repository before reporting completion. Do not finalize or take over based on this warning.";
 
 /**
  * Find the runs this harness session still actively controls. The session
@@ -154,14 +184,14 @@ export const turnCheck = (
     repositoryRoots: repositoryRoots(lease),
     runId: lease.runId,
   });
+  let uncertain = false;
   for (const entry of listControllerSessionEntries(sessionId, environment)) {
-    const lease = readLease(entry.commonGitDirectory);
-    if (
-      !lease ||
-      lease.runId !== entry.runId ||
-      (lease.controller?.status ?? "active") !== "active" ||
-      readControllerBinding(lease)?.session?.sessionId !== sessionId
-    ) {
+    const lease = ownedLease(entry, sessionId);
+    if (lease === "unknown") {
+      uncertain = true;
+      continue;
+    }
+    if (lease === "gone") {
       forgetControllerSession(sessionId, entry.runId, environment);
       continue;
     }
@@ -181,8 +211,11 @@ export const turnCheck = (
     });
   }
   if (runs.length === 0) {
-    return { decision: "allow", reason: null, runs, sessionId };
+    return uncertain
+      ? { decision: "warn", reason: UNVERIFIED, runs, sessionId }
+      : { decision: "allow", reason: null, runs, sessionId };
   }
+  const alerts = uncertain ? [UNVERIFIED] : [];
   const owned = runs.filter((run) => run.drivenBy === null);
   const delegated = runs.filter((run) => run.drivenBy !== null);
   const agentName = (run: TurnCheckRun): string =>
@@ -190,12 +223,13 @@ export const turnCheck = (
   if (owned.length === 0) {
     // A Stop hook's system message is shown to the user, not the agent.
     return {
-      decision: "advise",
+      decision: uncertain ? "warn" : "advise",
       reason: delegated
         .map(
           (run) =>
             `Simple Changes: run ${run.runId} in ${run.primaryCheckout} is being driven by ${agentName(run)}; that agent finalizes it when it finishes, and this session is asked to if it does not.`
         )
+        .concat(alerts)
         .join(" "),
       runs,
       sessionId,
@@ -206,6 +240,7 @@ export const turnCheck = (
       .map((run) => `${run.runId} in ${run.primaryCheckout}`)
       .join(", ")}.`,
     ...owned.map((run) => run.reminder),
+    ...alerts,
     ...owned.flatMap(({ runId, uncredited }) =>
       uncredited
         ? [
@@ -470,13 +505,15 @@ const readSettings = (path: string): HookSettings => {
         error instanceof Error ? error.message : String(error)
       }). Fix the file, then retry.`,
       EXIT_CODES.validation,
-      error
+      error,
+      { guard: "hook-settings-invalid" }
     );
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new SimpleChangesError(
       `Cannot install the turn-end hook: ${path} does not hold a JSON object.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "hook-settings-invalid" }
     );
   }
   return parsed as HookSettings;
@@ -562,13 +599,15 @@ export const stopHookStatus = (
   if (insideLinkedWorktree(scriptPath)) {
     throw new SimpleChangesError(
       `Refusing to point the user-level turn-end hook at ${scriptPath}: it lives in a linked Git worktree that is removed when its work ships. Install from the globally installed Simple Changes copy instead.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hook-target-unsafe" }
     );
   }
   if (isForkRuntime(scriptPath)) {
     throw new SimpleChangesError(
       `Refusing to point the user-level turn-end hook at ${scriptPath}: it is a repository fork's runtime, so every session in every repository would run that one copy. Install from the globally installed Simple Changes copy instead.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "hook-target-unsafe" }
     );
   }
   writeSettings(path, mergeTurnCheckHook(settings, command, installed));

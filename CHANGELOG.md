@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.34.0 - 2026-12-11
+
+### New Features
+
+- You can now preview a first-time setup with `setup --quick-start`. Review
+  the choices before saving. If a write fails, setup rolls back the files it
+  changed rather than leaving half a setup in place.
+- Full Self-Drive is optional. Run `setup --full-self-drive` to see what it
+  would do with Simple Changelogs, then confirm only if you want it in this
+  clone. It keeps your existing limits on pushes, migrations and production.
+  Use `setup --full-self-drive --disable` to switch it off.
+- Apps that opt in to Paired Mobile can plan one iOS and Android release
+  from the same commit and public version, with separate build numbers.
+  Submit together and wait for both stores. For an urgent split, record
+  approval, the reason and the catch-up plan. The check never publishes
+  anything, and Web can still ship on its own.
+- At the review round limit, you can choose to ask a fresh agent for a
+  decision. Without that choice, Simple Changes still asks you. A repository
+  publishing a skill can also require proof of its installed version and
+  fork updates instead of treating a tag as the whole delivery.
+
+### Bug Fixes & Improvements
+
+- Ship and cleanup keep checkouts with ignored files, including local
+  settings and generated directories. An installed stop hook warns and
+  checks again later if a run record is temporarily unreadable.
+
+- The final step can now record what reached the target when Git proves
+  the exact files match. It can reconcile GitLab branches and advance a
+  local target that is safe to fast-forward. When proof is missing, the
+  receipt explains what is still open. Uncommitted work stays protected.
+- For a stack of proposals, supply the actual target ref to check the
+  correct base. Use the full proposal ID with a configured remote. Reviews
+  of replacement and handoff work now check who performed the review,
+  not just the name supplied for that agent.
+- You can account for retained checkouts someone already removed, one
+  at a time or as a list. This needs independent approval, no remaining
+  claim, and proof the target contains their commits. It deletes nothing.
+  A missing author's stale claim can also be recovered after a prior pause,
+  without counting changed files as approved.
+- Remote branch checks now use the upstream from the checkout holding
+  each branch. A relinquished run is no longer described as active.
+- Run `report refusals` to see which checks stopped work. The local log
+  records guard names and counts, not command output or file contents.
+
+### Before updating
+
+- Guidance 34 leaves saved settings alone. Starting with this update,
+  automatic GitLab branch inventory reads use an explicit hostname. Only
+  add `repositoryKind` or `refusalLog` to a shared policy after all readers
+  support them. Set `refusalLog` to `off` to disable local logging.
+- Finish older runs with dirty primary checkouts before switching versions:
+  they lack the new proof that uncommitted files stayed unchanged. An older
+  handoff or override may also need fresh review evidence. The setup
+  notice asks about the review limit only when that choice is outstanding.
+<!-- simple-changelogs-signature agent="GPT-6.3 Astra high" at="2026-12-11T18:22:27-06:00" -->
+
 ## 0.33.3 - 2026-11-19
 
 ### Bug Fixes & Improvements

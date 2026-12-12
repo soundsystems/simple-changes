@@ -5,6 +5,7 @@ import {
   existsSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -102,13 +103,14 @@ const shipFixture = (
   seed?: (root: string) => void,
   edit?: (author: string) => void,
   personal = (root: string) =>
-    writeFixture(root, "personal.txt", "unrelated work\n")
+    writeFixture(root, "personal.txt", "unrelated work\n"),
+  authorName = "shipping"
 ) => {
   const fixture = repository();
   const { root } = fixture;
   seed?.(root);
   personal(root);
-  const author = join(fixture.base, "shipping");
+  const author = join(fixture.base, authorName);
   git(root, ["worktree", "add", "-q", "-b", "shipping", author]);
   writeFixture(author, "feature.txt", "shipped feature\n");
   edit?.(author);
@@ -2266,4 +2268,82 @@ describe("a sparse checkout still finishes", () => {
       "changed\n"
     );
   });
+});
+
+describe("proof a prepared checkout is gone", () => {
+  for (const state of [
+    "unreadable",
+    "dangling",
+    "absent",
+    "prunable link",
+  ] as const) {
+    test(`a prepared checkout omitted or prunable: ${state}`, () => {
+      // Sort the shipped source before the prepared checkout so Git's
+      // truncated listing ends cleanly after the two complete entries.
+      const { author, lease, root } = shipFixture(
+        undefined,
+        undefined,
+        undefined,
+        "!shipping"
+      );
+      const other = prepareAgentWorktree(author, lease.runId, "other", "other");
+      ship(root);
+      expect(
+        git(root, ["worktree", "list", "--porcelain"]).split("\n")[8]
+      ).toBe(`worktree ${other.path}`);
+      const saved = `${other.path}.saved`;
+      if (state === "unreadable") {
+        writeFixture(other.path, "unfinished.txt", "unfinished work\n");
+      } else {
+        renameSync(other.path, saved);
+        if (state !== "absent") {
+          symlinkSync(`${other.path}.missing`, other.path, "dir");
+        }
+      }
+      const { reply, remaining } = runWithFakeGit(
+        {
+          body: `import fs from "node:fs";
+import { mock } from "bun:test";
+const hidden = ${JSON.stringify(other.path)};
+// Simulate a failed existence query while the directory is still readable
+// by lstat. Also exercise the strict fallback when lstat itself fails.
+if (${state === "unreadable"}) {
+  mock.module("node:fs", () => ({
+    ...fs,
+    existsSync: path => path === hidden ? false : fs.existsSync(path),
+    lstatSync: (path, ...rest) => {
+      if (path === hidden + ".fault") throw Object.assign(new Error("read failed"), { code: "EIO" });
+      return fs.lstatSync(path, ...rest);
+    }
+  }));
+}
+const { finalizeLoop } = await import(${JSON.stringify(libraryPath("loop-lease.ts"))});
+if (${state === "unreadable"}) {
+  const { provenCheckoutAbsent } = await import(${JSON.stringify(libraryPath("managed-worktrees.ts"))});
+  if (provenCheckoutAbsent(hidden + ".fault")) throw new Error("EIO certified absence");
+}
+const result = finalizeLoop(${JSON.stringify(author)}, ${JSON.stringify(lease.runId)}, ${JSON.stringify(CONTROLLER)}, "Shipped.");
+console.log(JSON.stringify({ delivery: result.receipt.deliveryStatus, recording: result.receipt.outcomeRecording?.status }));
+`,
+          flag: "worktree list --porcelain",
+          lost: state === "prunable link" ? 0 : 40,
+          mode: "lines:8",
+        },
+        (cleanup) => cleanups.push(cleanup)
+      );
+      expect(remaining).toBeLessThan(40);
+      expect(reply).toEqual(
+        state === "absent"
+          ? { delivery: "verified", recording: "recorded" }
+          : { delivery: "unverified", recording: "not-recorded" }
+      );
+      if (state === "unreadable") {
+        expect(readFileSync(join(other.path, "unfinished.txt"), "utf8")).toBe(
+          "unfinished work\n"
+        );
+      } else if (state !== "absent") {
+        expect(readlinkSync(other.path)).toBe(`${other.path}.missing`);
+      }
+    });
+  }
 });

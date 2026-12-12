@@ -2,6 +2,18 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 
+// An omitted worktree record or prunable administrative entry does not
+// prove a checkout disappeared. Only ENOENT does. lstat also sees dangling
+// links. Inconclusive reads keep work and claims; they cannot certify delivery.
+export const provenCheckoutAbsent = (path: string): boolean => {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+};
+
 export const slug = (value: string, fallback: string): string => {
   const normalized = value
     .normalize("NFKD")

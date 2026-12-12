@@ -129,7 +129,10 @@ import {
   unmutatedCloseReady,
   verificationAgainst,
 } from "./loop-lease-verify.ts";
-import { emptyManagedWorktreeFolderNotes } from "./managed-worktrees.ts";
+import {
+  emptyManagedWorktreeFolderNotes,
+  provenCheckoutAbsent,
+} from "./managed-worktrees.ts";
 import { archiveRetentionPolicy, trustBoundPolicyPaths } from "./policy.ts";
 import {
   type PreservedSourceEvidence,
@@ -315,8 +318,9 @@ const emptyFinalizationCleanup = (): FinalizationCleanupResult => ({
 // A worktree holds no work when Git lists it as prunable and its directory
 // is gone, so there is nothing in it to lose, or when it is proven clean.
 const holdsNoWork = (worktree: WorktreeInventory): boolean =>
-  (worktree.prunable && !existsSync(worktree.path)) ||
-  provenCleanWorktree(worktree);
+  worktree.prunable
+    ? provenCheckoutAbsent(worktree.path)
+    : provenCleanWorktree(worktree);
 
 const completedHandoffContainment = (
   registered: LoopWorktreeLease,
@@ -354,7 +358,7 @@ const obsoleteClaimReleaseReason = (
     return null;
   }
   if (worktree.prunable) {
-    return "worktree-absent";
+    return provenCheckoutAbsent(worktree.path) ? "worktree-absent" : null;
   }
   return claim.owner.agentId === lease.ownerAgentId &&
     claim.headSha === worktree.headSha &&
@@ -706,6 +710,7 @@ const completeAbsentRemovalIntents = (
       (disposition) =>
         disposition.status !== "completed" &&
         !currentPaths.has(disposition.path) &&
+        provenCheckoutAbsent(disposition.path) &&
         disposition.targetRef === lease.targetRef &&
         disposition.targetRevision === targetRevision &&
         targetContainmentAudit(
@@ -750,6 +755,7 @@ const reconcileAbsentRetainedWorktrees = (
       retirementForRegistration(lease, worktree) ||
       !worktree.retention ||
       currentPaths.has(worktree.path) ||
+      !provenCheckoutAbsent(worktree.path) ||
       activelyClaimedPaths.has(worktree.path) ||
       !worktree.branch ||
       !worktree.baselineHeadSha ||
@@ -3280,7 +3286,7 @@ const runWorktreeBlockers = (
     (worktree) =>
       worktree.createdByRun &&
       (inventory.worktrees.some((current) => current.path === worktree.path) ||
-        existsSync(worktree.path))
+        !provenCheckoutAbsent(worktree.path))
   );
   return !scoped && liveRunWorktrees.length > 0
     ? [
@@ -3658,7 +3664,9 @@ const hasVerifiedDelivery = (
       const worktree = inventory.worktrees.find(
         (item) => item.path === registered.path
       );
-      return worktree ? !holdsNoWork(worktree) : existsSync(registered.path);
+      return worktree
+        ? !holdsNoWork(worktree)
+        : !provenCheckoutAbsent(registered.path);
     })
   ) {
     return false;
@@ -3677,11 +3685,14 @@ const hasVerifiedDelivery = (
       (worktree) => worktree.path === unit.sourceWorktree
     );
     if (!source) {
-      return (lease.dispositions ?? []).some(
-        (item) =>
-          item.path === unit.sourceWorktree &&
-          item.status === "completed" &&
-          item.targetRevision === target
+      return (
+        provenCheckoutAbsent(unit.sourceWorktree) &&
+        (lease.dispositions ?? []).some(
+          (item) =>
+            item.path === unit.sourceWorktree &&
+            item.status === "completed" &&
+            item.targetRevision === target
+        )
       );
     }
     if (source.isPrimary && preservesUnchangedPrimary(lease, inventory)) {

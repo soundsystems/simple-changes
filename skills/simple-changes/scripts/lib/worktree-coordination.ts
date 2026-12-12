@@ -23,6 +23,7 @@ import {
   isLossyName,
   locateRepository,
 } from "./inventory.ts";
+import { provenCheckoutAbsent } from "./managed-worktrees.ts";
 import { runGit } from "./process.ts";
 import { redactSecrets } from "./redact.ts";
 import { replannedRegistrations } from "./replan-history.ts";
@@ -1881,6 +1882,7 @@ export const releaseAbsentWorktreeClaimsUnderLock = (
       claim.commonGitDirectory !== commonGitDirectory ||
       !ABSENT_RELEASABLE_STATES.has(claim.state) ||
       presentPaths.has(claim.path) ||
+      !provenCheckoutAbsent(claim.path) ||
       keep.has(claim.claimId) ||
       keepPaths.has(claim.path)
     ) {

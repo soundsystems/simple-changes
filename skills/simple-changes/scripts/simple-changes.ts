@@ -307,6 +307,7 @@ import {
 import { SCHEMA_NAMES, validateSchema } from "./lib/schema.ts";
 import { refreshInstructionRule } from "./lib/scratch-file-rule.ts";
 import { runPresetSetup } from "./lib/setup-preset.ts";
+import { recoverSetup } from "./lib/setup-recovery.ts";
 import {
   setupHasRepository,
   withPersonalSetupLock,
@@ -445,6 +446,7 @@ Usage:
     [--proposal ID --head SHA] [--authoring-request JSON|@FILE]
     [--policy-request JSON|@FILE]
     [--agent-id ID] [--yes] [--json] [--repo PATH]
+  simple-changes setup-recovery [--attempt-id UUID --confirm] [--json]
   simple-changes setup --quick-start [--scope repository|personal] [--confirm]
   simple-changes setup --full-self-drive [--disable] [--confirm]
   simple-changes setup [--finish review|integrate|ship]
@@ -2969,9 +2971,7 @@ const performSetup = async (options: CliOptions): Promise<SetupRun> => {
         );
       }
       const save = () => withSetupTransaction(paths, saveChoices);
-      return selection.scope === "user"
-        ? withPersonalSetupLock(resolvePersonalPolicyPath(), save)
-        : save();
+      return withPersonalSetupLock(resolvePersonalPolicyPath(), save);
     };
     const activeLoop = context.primaryCheckout
       ? readLoopLease(options.repo)
@@ -8031,6 +8031,34 @@ export const runCli = async (args: string[]): Promise<number> => {
       throw line.refusal;
     }
     validatePresetOptions(command, line.options, rest);
+    if (command === "setup-recovery") {
+      const { yes, attemptId, json, positional } = line.options;
+      const allowed = new Set([
+        "--attempt-id",
+        "--confirm",
+        "--json",
+        "--repo",
+      ]);
+      if (
+        Boolean(yes) !== (attemptId !== undefined) ||
+        positional.length ||
+        rest.some((arg) => arg.startsWith("-") && !allowed.has(arg))
+      ) {
+        throw new SimpleChangesError(
+          "Use setup-recovery [--attempt-id UUID --confirm] [--json].",
+          EXIT_CODES.usage
+        );
+      }
+      const recovery = recoverSetup(resolvePersonalPolicyPath(), attemptId);
+      process.stdout.write(
+        `${
+          json
+            ? JSON.stringify(recovery)
+            : `${recovery.summary}\n${recovery.path}`
+        }\n`
+      );
+      return 0;
+    }
     const result = await executeCommand(command, line.options);
     if (typeof result === "number") {
       return result;

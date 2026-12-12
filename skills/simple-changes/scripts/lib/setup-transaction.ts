@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
-  mkdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -14,6 +13,9 @@ import { dirname, join } from "node:path";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { installWithoutReplacing } from "./path-safety.ts";
 import { runGit } from "./process.ts";
+import { saveSetupOriginals } from "./setup-recovery.ts";
+
+export { withPersonalSetupLock } from "./setup-recovery.ts";
 
 function refuse(message: string): never {
   const options = { cause: undefined, guard: "policy-changed" as const };
@@ -182,30 +184,6 @@ const undo = ({ after, before, path }: Save): void => {
   }
 };
 
-export const withPersonalSetupLock = <T>(
-  policyPath: string,
-  write: () => T
-): T => {
-  const lock = join(dirname(policyPath), "setup.lock");
-  mkdirSync(dirname(policyPath), { mode: 0o700, recursive: true });
-  try {
-    writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    const options = { guard: "policy-changed" as const };
-    const lockError = new SimpleChangesError(
-      `Cannot lock personal setup at ${lock}. Check for another writer and retry.`,
-      EXIT_CODES.unsafe,
-      { ...options, cause: error }
-    );
-    throw lockError;
-  }
-  try {
-    return write();
-  } finally {
-    unlinkSync(lock);
-  }
-};
-
 export const withSetupTransaction = <T>(
   paths: string[],
   write: () => T,
@@ -221,6 +199,7 @@ export const withSetupTransaction = <T>(
     }
     expected.set(path, entry);
   }
+  saveSetupOriginals(expected);
   const journal: Journal = { expected, saves: [] };
   try {
     const result = transaction.run(journal, write);
@@ -247,7 +226,7 @@ export const withSetupTransaction = <T>(
     if (failures.length) {
       const rollbackError = new AggregateError(
         [error, ...failures],
-        "Setup rollback could not restore externally changed files. Inspect the listed files before retrying.",
+        "Setup rollback could not restore externally changed files. Inspect the retained setup.recovered-* private backups before retrying.",
         { cause: error }
       );
       throw rollbackError;

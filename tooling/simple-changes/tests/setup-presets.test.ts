@@ -1,5 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "bun";
 import { writeCommunication } from "../../../skills/simple-changes/scripts/lib/communication.ts";
@@ -247,4 +253,119 @@ test("no animated host on CI, pipes, older Bun, limited terminals or reduced mot
   ]) {
     expect(animatedTerminal({ ...terminal, ...limit })).toBe(false);
   }
+});
+
+const interruptSetup = (path: string, destination?: string) => {
+  const source = join(
+    import.meta.dir,
+    "../../../skills/simple-changes/scripts/lib/setup-transaction.ts"
+  );
+  const result = spawnSync(
+    [
+      process.execPath,
+      "-e",
+      `
+ import {withPersonalSetupLock,withSetupTransaction,installSetupFile} from ${JSON.stringify(source)};
+ const target=${JSON.stringify(destination)};
+ withPersonalSetupLock(${JSON.stringify(path)},()=>{
+   if(!target) process.exit(17);
+   withSetupTransaction([target,target+".second"],()=>{
+     require('node:fs').writeFileSync(target+".stage","interrupted");
+     installSetupFile(target+".stage",target);
+     process.exit(17);
+   });
+ });`,
+    ],
+    { stderr: "pipe" }
+  );
+  expect(result.exitCode).toBe(17);
+};
+test("interrupted setup keeps a private preimage without reverting later edits", () => {
+  const { config, path, run } = fixture();
+  const personal = join(config, "simple-changes/preferences.json");
+  writeFileSync(path, "settings-fixture-nonpublic-before");
+  interruptSetup(personal, path);
+  expect(readFileSync(path, "utf8")).toBe("interrupted");
+  writeFileSync(path, "later user edit");
+  const preview = run(["setup-recovery"]);
+  expect(preview.code).toBe(0);
+  expect(preview.data.archived).toBe(false);
+  expect(JSON.stringify(preview)).not.toContain(
+    "settings-fixture-nonpublic-before"
+  );
+  const approval = ["setup-recovery", "--attempt-id", preview.data.attemptId];
+  expect(run(approval).code).not.toBe(0);
+  expect(run(["setup-recovery", "--confirm"]).code).not.toBe(0);
+  expect(run([...approval, "--confirm", "--dry-run"]).code).not.toBe(0);
+  expect(
+    run([...approval.slice(0, 2), crypto.randomUUID(), "--confirm"]).code
+  ).not.toBe(0);
+  const recovered = run([...approval, "--confirm"]);
+  expect(recovered.code).toBe(0);
+  expect(recovered.data.archived).toBe(true);
+  const dir = recovered.data.path;
+  const files = JSON.parse(readFileSync(join(dir, "originals.json"), "utf8"));
+  expect(files[0].path).toBe(path);
+  expect(readFileSync(join(dir, files[0].backup), "utf8")).toBe(
+    "settings-fixture-nonpublic-before"
+  );
+  expect(files[1]).toEqual({ backup: null, path: `${path}.second` });
+  expect(readFileSync(path, "utf8")).toBe("later user edit");
+  expect(withPersonalSetupLock(personal, () => true)).toBe(true);
+  interruptSetup(personal);
+  expect(run([...approval, "--confirm"]).code).not.toBe(0);
+  const next = run(["setup-recovery"]);
+  expect(next.data.attemptId).not.toBe(preview.data.attemptId);
+  expect(
+    run(["setup-recovery", "--confirm", "--attempt-id", next.data.attemptId])
+      .code
+  ).toBe(0);
+});
+
+test("live, foreign, and ambiguous setup locks are never displaced", () => {
+  const { config, run } = fixture();
+  const personal = join(config, "simple-changes/preferences.json");
+  withPersonalSetupLock(personal, () => {
+    const owner = join(config, "simple-changes/setup.lock/owner.json");
+    const details = JSON.parse(readFileSync(owner, "utf8"));
+    const args = ["setup-recovery", "--attempt-id", details.id, "--confirm"];
+    for (const contents of [
+      JSON.stringify(details),
+      JSON.stringify({ ...details, hostname: "other", pid: 2_147_483_647 }),
+      "{",
+    ]) {
+      writeFileSync(owner, contents);
+      expect(run(["setup-recovery"]).code).not.toBe(0);
+      expect(run(args).code).not.toBe(0);
+      expect(readFileSync(owner, "utf8")).toBe(contents);
+    }
+  });
+  const legacy = join(config, "simple-changes/setup.lock");
+  writeFileSync(legacy, "123");
+  expect(run(["setup-recovery"]).code).not.toBe(0);
+  expect(readFileSync(legacy, "utf8")).toBe("123");
+});
+test("failed rollback keeps both a newer edit and the original private bytes", () => {
+  const { config, path } = fixture();
+  const personal = join(config, "simple-changes/preferences.json");
+  writeFileSync(path, "first");
+  expect(() =>
+    withPersonalSetupLock(personal, () =>
+      withSetupTransaction([path], () => {
+        writePolicyFile(path, DEFAULT_POLICY);
+        writeFileSync(path, "someone else");
+        throw new Error("stop");
+      })
+    )
+  ).toThrow("rollback");
+  const directory = join(config, "simple-changes");
+  const archives = readdirSync(directory).filter((item) =>
+    item.startsWith("setup.recovered-")
+  );
+  expect(archives).toHaveLength(1);
+  expect(
+    readFileSync(join(directory, archives[0] ?? "", "before-0"), "utf8")
+  ).toBe("first");
+  expect(readFileSync(path, "utf8")).toBe("someone else");
+  expect(existsSync(join(directory, "setup.lock"))).toBe(false);
 });

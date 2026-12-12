@@ -558,3 +558,22 @@ In a non-TTY agent runtime, `initialize --json` is only the machine-readable
 handshake. The agent must present this same conversational flow in chat and pass
 the explicit answers to `setup`. Never expose the raw handshake as though it
 were the onboarding question.
+
+### If setup stops halfway
+
+If another setup is running, let it finish. If it stopped, run
+`simple-changes setup-recovery --json` from the same host and personal
+configuration directory. Inspection does not change any settings. It refuses
+live, foreign, unreadable and legacy owners. Never remove a lock by age.
+
+For a confirmed dead process, inspect the private directory first.
+`originals.json` maps each planned file to its pre-save bytes and mode;
+a null backup means the path did not exist. Before that index is finished,
+transactional writes have not started. A single-file save may have only an
+owner record. Keep backup contents private, including instruction files.
+With the user's agreement, `simple-changes setup-recovery --attempt-id UUID
+--confirm` archives just that interrupted attempt beside the lock and
+releases it. It never restores or deletes settings. Compare current files
+with the backups, preserve any newer edits and confirm any restoration
+separately before retrying setup. If ordinary rollback cannot safely undo
+a changed file, inspect the retained `setup.recovered-*` directory as well.

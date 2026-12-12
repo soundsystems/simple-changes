@@ -19,10 +19,10 @@ import {
   writeInstructionPointer,
   writeScratchFileRule,
 } from "../../../skills/simple-changes/scripts/lib/repository-instructions.ts";
+import { withPersonalSetupLock } from "../../../skills/simple-changes/scripts/lib/setup-recovery.ts";
 import { animatedTerminal } from "../../../skills/simple-changes/scripts/lib/setup-splash.ts";
 import {
   setupHasRepository,
-  withPersonalSetupLock,
   withSetupTransaction,
 } from "../../../skills/simple-changes/scripts/lib/setup-transaction.ts";
 import { createTestRepository, writeFixture } from "./helpers.ts";
@@ -265,7 +265,8 @@ const interruptSetup = (path: string, destination?: string) => {
       process.execPath,
       "-e",
       `
- import {withPersonalSetupLock,withSetupTransaction,installSetupFile} from ${JSON.stringify(source)};
+ import {withPersonalSetupLock} from ${JSON.stringify(join(source, "..", "setup-recovery.ts"))};
+ import {withSetupTransaction,installSetupFile} from ${JSON.stringify(source)};
  const target=${JSON.stringify(destination)};
  withPersonalSetupLock(${JSON.stringify(path)},()=>{
    if(!target) process.exit(17);

@@ -307,10 +307,9 @@ import {
 import { SCHEMA_NAMES, validateSchema } from "./lib/schema.ts";
 import { refreshInstructionRule } from "./lib/scratch-file-rule.ts";
 import { runPresetSetup } from "./lib/setup-preset.ts";
-import { recoverSetup } from "./lib/setup-recovery.ts";
+import { recoverSetup, withPersonalSetupLock } from "./lib/setup-recovery.ts";
 import {
   setupHasRepository,
-  withPersonalSetupLock,
   withSetupTransaction,
 } from "./lib/setup-transaction.ts";
 import {

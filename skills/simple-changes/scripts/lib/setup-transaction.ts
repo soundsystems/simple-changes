@@ -15,8 +15,6 @@ import { installWithoutReplacing } from "./path-safety.ts";
 import { runGit } from "./process.ts";
 import { saveSetupOriginals } from "./setup-recovery.ts";
 
-export { withPersonalSetupLock } from "./setup-recovery.ts";
-
 function refuse(message: string): never {
   const options = { cause: undefined, guard: "policy-changed" as const };
   throw new SimpleChangesError(message, EXIT_CODES.unsafe, options);

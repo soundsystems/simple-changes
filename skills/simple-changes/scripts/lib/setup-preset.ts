@@ -4,7 +4,6 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { spawn } from "bun";
 import { inspectChangelogCoordination } from "./changelog-coordination.ts";
-
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
   compatibleChangelogs,
@@ -23,12 +22,12 @@ import {
   writePolicyFile,
   writeRepositoryPolicyTrustReceipt,
 } from "./policy.ts";
+import { withPersonalSetupLock } from "./setup-recovery.ts";
 import { showSplash } from "./setup-splash.ts";
 import {
   installSetupFile,
   removeSetupFile,
   setupHasRepository,
-  withPersonalSetupLock,
   withSetupTransaction,
 } from "./setup-transaction.ts";
 

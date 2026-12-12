@@ -19,6 +19,7 @@ import {
   grantLoopOverride,
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { readLoopLease } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import type { WorktreeInventory } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import {
   pathIdentity,
@@ -608,6 +609,128 @@ const libraryPath = (name: string): string =>
     )
   );
 
+describe("accepting a baseline with a colliding checkout digest", () => {
+  for (const fault of [
+    "remove",
+    "lost removal",
+    "replace",
+    "read",
+    "lease",
+    "new proof",
+    "none",
+  ]) {
+    test(`identity barrier: ${fault}`, () => {
+      const { base, root } = repository();
+      const other = join(base, "other");
+      git(root, ["worktree", "add", "-q", "-b", "other", other]);
+      // One unrelated entry makes invalidation an atomic replacement
+      // rather than removal of the last proof.
+      if (fault === "replace") {
+        writeFixture(root, "retained", "unchanged\n");
+      }
+      const fresh = fault === "new proof";
+      if (!fresh) {
+        symlinkSync("missing-a", join(other, "notes"));
+      }
+      const lease = startLoop(root, "controller", "integrate");
+      const current = () => {
+        const item = captureInventory(root).worktrees.find(
+          (w) => w.path === other
+        );
+        if (!item) {
+          throw new Error("Missing checkout");
+        }
+        return item;
+      };
+      const digest = current().changeDigest;
+      if (fresh) {
+        symlinkSync("missing-b", join(other, "notes"));
+      } else {
+        retarget(other, "notes", "missing-b");
+      }
+      const second = current().changeDigest;
+      if (!fresh) {
+        expect(second).toBe(digest);
+      }
+      const result = spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `
+import fs from "node:fs";
+import { mock } from "bun:test";
+const original = { ...fs };
+const proof = ${JSON.stringify(identityFile(root, lease.runId))};
+const fault = ${JSON.stringify(fault)};
+let hit = false;
+function fail(kind, path) {
+  if (kind === fault && path === proof && !hit) {
+    hit = true;
+    throw new Error("simulated storage failure");
+  }
+}
+mock.module("node:fs", () => ({
+  ...original,
+  openSync(path, ...args) {
+    fail("read", path);
+    return original.openSync(path, ...args);
+  },
+  rmSync(path, ...args) {
+    if (fault === "lost removal" && path === proof) { hit = true; return; }
+    fail("remove", path);
+    return original.rmSync(path, ...args);
+  },
+  renameSync(source, target) {
+    if (target.endsWith("/active-loop.json")) fail("lease", proof);
+    fail("replace", target);
+    fail("new proof", target);
+    return original.renameSync(source, target);
+  }
+}));
+const { grantLoopOverride } = await import(${JSON.stringify(libraryPath("loop-lease.ts"))});
+let refused = false;
+try {
+  grantLoopOverride(${JSON.stringify(root)}, ${JSON.stringify(lease.runId)}, "controller",
+    ${JSON.stringify(other)}, ${JSON.stringify(second)}, "owner", "Approved the second state.");
+} catch {
+  refused = true;
+}
+console.log(JSON.stringify({ hit, refused }));
+`,
+        ],
+        { stderr: "pipe", stdout: "pipe" }
+      );
+      if (result.exitCode !== 0) {
+        throw new Error(result.stderr.toString());
+      }
+      const refused = !fresh && fault !== "none";
+      const accepted = readLoopLease(root)?.overrides;
+      if (!fresh) {
+        retarget(other, "notes", "missing-a");
+      }
+      const proof = provenUnchangedFrom(lease, current(), second);
+      expect({
+        ...JSON.parse(result.stdout.toString()),
+        accepted: accepted?.length,
+        proven: proof.proven,
+      }).toEqual({
+        accepted: refused ? 0 : 1,
+        hit: fault !== "none",
+        // Interrupted lease commit leaves neither proof. Failed
+        // invalidation keeps the original lease and its original proof.
+        proven: refused && fault !== "lease",
+        refused,
+      });
+      if (fault === "replace") {
+        const primary = primaryOf(root);
+        expect(
+          provenUnchangedFrom(lease, primary, primary.changeDigest)
+        ).toEqual({ proven: true });
+      }
+    });
+  }
+});
+
 describe("a conflicted path's stages with every index listing cut at a stage boundary", () => {
   // 0-conflict.txt is unmerged at stages 1, 2 and 3 and sorts before
   // README.md, so a listing cut after its first or second stage still ends
@@ -648,7 +771,8 @@ describe("a conflicted path's stages with every index listing cut at a stage bou
   const inChild = (root: string, body: string, cut: FakeGitLoss | null) =>
     runWithFakeGit(
       {
-        body: `import { captureInventory } from ${JSON.stringify(libraryPath("inventory.ts"))};
+        body: `import { readLoopLease } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
+import { captureInventory } from ${JSON.stringify(libraryPath("inventory.ts"))};
 import { provenUnchangedFrom, readIdentityBaselines, recordIdentityBaselines } from ${JSON.stringify(libraryPath("worktree-identity.ts"))};
 const inventory = captureInventory(${JSON.stringify(root)});
 const worktree = inventory.worktrees.find((item) => item.isPrimary);

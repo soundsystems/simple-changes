@@ -1126,23 +1126,27 @@ export const acceptPausedWorktreeChange = (
           { guard: "manifest-violations" }
         );
       }
-      markCoordinationAdopted(
-        lease.commonGitDirectory,
-        evidence.claimId,
-        evidence.pauseReceiptId,
-        ownerAgentId
+      // Retire stale proof before adopting the pause or its new baseline.
+      return recordIdentityBaselines(
+        candidate,
+        [
+          {
+            changeDigest: accepted.baselineChangeDigest,
+            worktree: evidence.current,
+          },
+        ],
+        () => {
+          markCoordinationAdopted(
+            lease.commonGitDirectory,
+            evidence.claimId,
+            evidence.pauseReceiptId,
+            ownerAgentId
+          );
+          return writeLease(
+            withMutationEvidence(candidate, candidate.updatedAt)
+          );
+        }
       );
-      const written = writeLease(
-        withMutationEvidence(candidate, candidate.updatedAt)
-      );
-      // The accepted state is the checkout's new baseline.
-      recordIdentityBaselines(written, [
-        {
-          changeDigest: accepted.baselineChangeDigest,
-          worktree: evidence.current,
-        },
-      ]);
-      return written;
     }
   );
 };

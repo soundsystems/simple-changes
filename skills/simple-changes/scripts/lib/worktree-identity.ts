@@ -582,6 +582,41 @@ const capturedPaths = (
   }
 };
 
+type Captures = readonly {
+  changeDigest: string;
+  worktree: WorktreeInventory;
+}[];
+
+// Do not publish additions with the removals. A failed commit would
+// otherwise give previously unproven checkouts proof for a different state.
+const stageBaselines = (
+  previous: WorktreeIdentityBaselines | null,
+  captures: Captures
+) => {
+  const retained = [...(previous?.worktrees ?? [])];
+  const additions: WorktreeIdentityBaseline[] = [];
+  for (const { changeDigest, worktree } of captures) {
+    if (worktree.changes.length === 0) {
+      continue;
+    }
+    const paths = capturedPaths(worktree, changeDigest);
+    const index = retained.findIndex(
+      (item) =>
+        item.worktreePath === worktree.path &&
+        item.changeDigest === changeDigest
+    );
+    const recorded = retained[index];
+    if (recorded) {
+      if (!(paths && sameIdentities(recorded.paths, paths))) {
+        retained.splice(index, 1);
+      }
+    } else if (paths) {
+      additions.push({ changeDigest, paths, worktreePath: worktree.path });
+    }
+  }
+  return { additions, retained };
+};
+
 /**
  * Records identity evidence for each dirty checkout whose baseline is set
  * now, bound to the change digest that baseline records: loop start's
@@ -590,39 +625,46 @@ const capturedPaths = (
  * those reads give that digest again; a clean checkout needs none. Evidence
  * already recorded for the same checkout and digest stays only while this
  * capture gives the same evidence, so one record never stands for two
- * states the digest cannot tell apart. Callers hold the state lock. A
- * failure records nothing, which leaves the checkout unproven, and never
- * stops the command.
+ * states the digest cannot tell apart. Callers hold the state lock. New proof is
+ * optional, but retiring conflicting proof is not. Do that before accepting
+ * the baseline: interruption on either side of the lease write can leave
+ * proof missing, never a new baseline paired with the old proof or vice versa.
  */
-export const recordIdentityBaselines = (
-  lease: RunState,
-  captures: readonly { changeDigest: string; worktree: WorktreeInventory }[]
-): void => {
-  try {
-    const worktrees = [...(readIdentityBaselines(lease)?.worktrees ?? [])];
-    for (const { changeDigest, worktree } of captures) {
-      if (worktree.changes.length === 0) {
-        continue;
-      }
-      const paths = capturedPaths(worktree, changeDigest);
-      const index = worktrees.findIndex(
-        (item) =>
-          item.worktreePath === worktree.path &&
-          item.changeDigest === changeDigest
-      );
-      const recorded = worktrees[index];
-      if (recorded) {
-        if (!(paths && sameIdentities(recorded.paths, paths))) {
-          worktrees.splice(index, 1);
-        }
-      } else if (paths) {
-        worktrees.push({ changeDigest, paths, worktreePath: worktree.path });
-      }
-    }
-    writeIdentityBaselines(lease, worktrees);
-  } catch {
-    // Without evidence, the checkout is never proven unchanged.
+export const recordIdentityBaselines = <T extends RunState>(
+  lease: T,
+  captures: Captures,
+  accept: () => T = () => lease
+): T => {
+  const path = identityBaselinesPath(lease.commonGitDirectory, lease.runId);
+  const previous = readIdentityBaselines(lease);
+  if (!previous && lstatOrAbsent(path)) {
+    throw new Error(
+      "Cannot verify existing checkout identity evidence before accepting a new baseline."
+    );
   }
+  const { retained, additions } = stageBaselines(previous, captures);
+  if (previous && retained.length !== previous.worktrees.length) {
+    writeIdentityBaselines(lease, retained);
+    const retired =
+      retained.length === 0
+        ? lstatOrAbsent(path) === null
+        : JSON.stringify(readIdentityBaselines(lease)?.worktrees) ===
+          JSON.stringify(retained);
+    if (!retired) {
+      throw new Error(
+        "Cannot verify retirement of conflicting checkout identity evidence."
+      );
+    }
+  }
+  const written = accept();
+  if (!previous || additions.length > 0) {
+    try {
+      writeIdentityBaselines(written, [...retained, ...additions]);
+    } catch {
+      // Missing new evidence only makes the checkout unproven.
+    }
+  }
+  return written;
 };
 
 /** Removes the run's identity evidence, with its other per-run state. */

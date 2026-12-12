@@ -1004,12 +1004,12 @@ export const grantLoopOverride = (
           { guard: "worktree-path-unsafe" }
         );
       }
-      const written = writeLease(
-        withMutationEvidence(candidate, candidate.updatedAt)
-      );
       // The approved state is the baseline `matchingOverride` names.
-      recordIdentityBaselines(written, [{ changeDigest, worktree: current }]);
-      return written;
+      return recordIdentityBaselines(
+        candidate,
+        [{ changeDigest, worktree: current }],
+        () => writeLease(withMutationEvidence(candidate, candidate.updatedAt))
+      );
     }
   );
 };

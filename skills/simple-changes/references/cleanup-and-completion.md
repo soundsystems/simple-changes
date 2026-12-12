@@ -946,7 +946,11 @@ identity evidence, so its dirty primary or approved preserved source is
 never proven unchanged, and finalization never builds evidence from present
 contents: such a run closes once its primary's changes are shipped or moved
 out, and a clean primary still proves as before. An evidence file that is
-missing, malformed, or another run's is no evidence, never an error.
+missing, malformed, or another run's never proves anything at finalization.
+Before accepting a new baseline, the controller must be able to read the
+existing record or prove it absent, and retire any conflicting proof. If
+either step fails, it refuses the change. New proof is written only after
+the baseline is accepted; a failure leaves that checkout unproven.
 Delivery is never verified, and an outcome never recorded automatically,
 while the primary is neither proven clean nor proven unchanged; the receipt
 names the primary and the reason, and says when the baseline has no identity

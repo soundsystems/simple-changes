@@ -501,15 +501,15 @@ export const startLoop = (
             options
           );
           recordOpeningRepositoryKind(lease, validated.policy);
-          const written = writeLease(lease);
           // Each registration's baseline, in identity a change digest cannot
           // tell apart, for proving a dirty checkout unchanged at finalize.
-          recordIdentityBaselines(
-            written,
+          const written = recordIdentityBaselines(
+            lease,
             validated.worktrees.map((worktree) => ({
               changeDigest: worktree.changeDigest,
               worktree,
-            }))
+            })),
+            () => writeLease(lease)
           );
           writeControllerBinding(written, {
             awaitingUser: null,

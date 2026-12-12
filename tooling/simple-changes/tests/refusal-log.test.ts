@@ -1573,6 +1573,19 @@ describe("read-only commands", () => {
 });
 
 describe("command classification", () => {
+  test("setup recovery inspection never logs, only an explicit write can", () => {
+    const command = "setup-recovery";
+    expect(refusalCommandLine(command, parseCommandLine([]).options)).toEqual({
+      logged: false,
+      name: command,
+    });
+    expect(
+      refusalCommandLine(
+        command,
+        parseCommandLine(["--attempt-id", "test", "--confirm"]).options
+      )
+    ).toEqual({ logged: true, name: command });
+  });
   const helpCommands = (): Set<string> => {
     const help = cli(["help"]).stdout;
     const names = new Set<string>();

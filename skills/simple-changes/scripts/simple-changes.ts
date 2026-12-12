@@ -7785,6 +7785,18 @@ const dispatchCommand = async (
   options: CliOptions
 ): Promise<CommandResult> => {
   switch (command) {
+    case "setup-recovery": {
+      const recovery = recoverSetup(
+        resolvePersonalPolicyPath(),
+        options.attemptId
+      );
+      writeOutput(
+        recovery,
+        options.json,
+        `${recovery.summary}\n${recovery.path}\n`
+      );
+      return EXIT_CODES.success;
+    }
     case "help":
     case "--help":
     case "-h":
@@ -8031,7 +8043,7 @@ export const runCli = async (args: string[]): Promise<number> => {
     }
     validatePresetOptions(command, line.options, rest);
     if (command === "setup-recovery") {
-      const { yes, attemptId, json, positional } = line.options;
+      const { yes, attemptId, positional } = line.options;
       const allowed = new Set([
         "--attempt-id",
         "--confirm",
@@ -8048,15 +8060,6 @@ export const runCli = async (args: string[]): Promise<number> => {
           EXIT_CODES.usage
         );
       }
-      const recovery = recoverSetup(resolvePersonalPolicyPath(), attemptId);
-      process.stdout.write(
-        `${
-          json
-            ? JSON.stringify(recovery)
-            : `${recovery.summary}\n${recovery.path}`
-        }\n`
-      );
-      return 0;
     }
     const result = await executeCommand(command, line.options);
     if (typeof result === "number") {

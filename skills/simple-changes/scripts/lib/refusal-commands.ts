@@ -87,6 +87,7 @@ export const REFUSAL_COMMANDS = {
   "reviewer room": "read-only",
   "scratch-file-rule refresh": "writes",
   setup: "writes",
+  "setup-recovery": "writes",
   "skill check": "read-only",
   status: "read-only",
   validate: "read-only",
@@ -136,6 +137,7 @@ export interface ParsedCommandWords {
   dryRun: boolean;
   mode?: string | undefined;
   positional: readonly string[];
+  yes?: boolean | undefined;
 }
 
 /** What the log records for a refused command line, when it records one. */
@@ -172,6 +174,7 @@ export const refusalCommandLine = (
     logged:
       kind !== "read-only" &&
       !parsed.dryRun &&
+      (name !== "setup-recovery" || parsed.yes === true) &&
       parsed.mode !== "preview" &&
       // A command whose every subcommand is read-only stays read-only.
       !(

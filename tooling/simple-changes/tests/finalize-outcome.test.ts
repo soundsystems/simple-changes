@@ -2175,7 +2175,7 @@ describe("finalize never closes over an edit Git is told to look away from", () 
       expect({
         marks,
         present,
-        recording: result.receipt.outcomeRecording,
+        recording: result.receipt.outcomeRecording?.status,
         ...summary(result),
       }).toEqual({ marks, present, recording: "not-recorded", ...OPEN });
       expect(

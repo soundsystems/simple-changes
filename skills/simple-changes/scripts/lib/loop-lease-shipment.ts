@@ -52,7 +52,7 @@ import {
   preservedSourceOverrideFailure,
   splitShipmentOutcomeInput,
 } from "./preserved-source-override.ts";
-import { runGit } from "./process.ts";
+import { runGit, runGitWithInput } from "./process.ts";
 import {
   boundInstancesRecord,
   type ControllerParty,
@@ -2053,46 +2053,77 @@ export const recordShipmentOutcome = (
 
 const ONE_LINE = /^[^\n]*\n$/u;
 
+const LS_TREE_DIRECTORY_PATTERN = /^040000 tree [0-9a-f]+\t/u;
+
+// A nonzero exit alone never proves absence. The direct lookup must
+// specifically report a miss (it resolves gitlinks even without a local
+// object), and a separate successful batch must name the missing path and
+// echo the exact target afterward. A truncated answer cannot include both.
+const confirmedAbsent = (
+  root: string,
+  revision: string,
+  path: string
+): boolean => {
+  const spec = `${revision}:${path}`;
+  const check = runGit(root, ["rev-parse", "--verify", "--quiet", spec], true);
+  if (check.exitCode !== 1 || check.stderr || check.stdout) {
+    return false;
+  }
+  const batch = runGitWithInput(
+    root,
+    ["cat-file", "--batch-check=%(objectname)", "-Z"],
+    `${spec}\0${revision}\0`,
+    { GIT_NO_LAZY_FETCH: "1" }
+  );
+  return !batch.stderr && batch.stdout === `${spec} missing\0${revision}\0`;
+};
+
+// Drafting, manual recording and automatic finalization share this proof.
+// Only a complete listing of a directory or a positively confirmed absent
+// path can stand in for a missing file.
 export const targetTreeEntry = (
   repositoryPath: string,
   targetRevision: string,
   path: string
 ): string | null => {
-  // A literal pathspec, so a file named like pathspec magic (`:README.md`)
-  // reads its own entry rather than another file's.
-  const listing = [
-    "--literal-pathspecs",
-    "ls-tree",
-    targetRevision,
-    "--",
-    path,
-  ];
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const listed = runGit(repositoryPath, listing, true);
-    // A whole entry is one line ending with a line break.
-    if (listed.exitCode === 0 && ONE_LINE.test(listed.stdout)) {
-      const match = LS_TREE_ENTRY_PATTERN.exec(listed.stdout);
-      return match ? `${match[1]}:${match[2]}:${match[3]}` : null;
+    const result = runGit(
+      repositoryPath,
+      // A literal pathspec, so a file named like pathspec magic (`:README.md`)
+      // reads its own entry rather than another file’s.
+      ["--literal-pathspecs", "ls-tree", targetRevision, "--", path],
+      true
+    );
+    if (result.exitCode !== 0) {
+      throw new SimpleChangesError(
+        `Cannot read ${path} at ${targetRevision}: git ls-tree exited ${result.exitCode}. Restore missing objects or repair the repository, then retry the command.`,
+        EXIT_CODES.unsafe,
+        { guard: "target-tree-unreadable" }
+      );
     }
-    // No whole entry means the path is absent, or that Git's answer was
-    // lost, cut short, or failed. The exit code of a direct tree lookup
-    // tells them apart: it fails only when the path is absent, so a success
-    // means the answer did not arrive whole, and it is asked once more. The
-    // lookup also resolves a submodule entry whose commit is not local.
-    if (
-      runGit(
-        repositoryPath,
-        ["rev-parse", "--verify", "--quiet", `${targetRevision}:${path}`],
-        true
-      ).exitCode !== 0
-    ) {
-      return null;
+    if (result.stdout === "") {
+      if (confirmedAbsent(repositoryPath, targetRevision, path)) {
+        return null;
+      }
+      continue;
+    }
+    if (ONE_LINE.test(result.stdout)) {
+      const match = LS_TREE_ENTRY_PATTERN.exec(result.stdout);
+      if (match) {
+        return `${match[1]}:${match[2]}:${match[3]}`;
+      }
+      if (LS_TREE_DIRECTORY_PATTERN.test(result.stdout)) {
+        return null;
+      }
+      throw new SimpleChangesError(
+        `Cannot read ${path} at ${targetRevision}: unexpected git ls-tree output.`,
+        EXIT_CODES.unsafe,
+        { guard: "target-tree-unreadable" }
+      );
     }
   }
-  throw new SimpleChangesError(
-    `git ls-tree twice gave no whole entry for ${path} at ${targetRevision}, but the path is there, so its answer was lost; retry the command.`,
-    EXIT_CODES.inventory,
-    { guard: "git-answer-lost" }
+  throw new LostGitAnswerError(
+    `git ls-tree twice gave no whole entry for ${path} at ${targetRevision}, and the path could not be proven absent.`
   );
 };
 

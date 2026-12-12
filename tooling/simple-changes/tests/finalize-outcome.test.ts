@@ -707,6 +707,63 @@ try {
     expect(readLoopLease(run.root)?.shipmentOutcome).toBeUndefined();
   });
 
+  test("a lost tree entry and failed direct lookup cannot prove a deletion", () => {
+    const run = shipFixture(
+      (seeded) => {
+        writeFixture(seeded, "old.txt", "original\n");
+        commitAll(seeded, "Track original");
+      },
+      (source) => rmSync(join(source, "old.txt"))
+    );
+    ship(run.root);
+    writeFixture(run.root, "old.txt", "restored\n");
+    git(run.root, ["add", "old.txt"]);
+    git(run.root, ["commit", "-q", "-m", "Restore the deleted path"]);
+    const target = git(run.root, ["rev-parse", "HEAD"]);
+    const { reply } = runWithFakeGit(
+      {
+        body: `import { finalizeLoop, readLoopLease } from ${JSON.stringify(libraryPath("loop-lease.ts"))};
+const result = finalizeLoop(${JSON.stringify(run.author)}, ${JSON.stringify(run.lease.runId)}, ${JSON.stringify(CONTROLLER)}, "Inspect.");
+console.log(JSON.stringify({
+  recording: result.receipt.outcomeRecording?.status,
+  stored: readLoopLease(${JSON.stringify(run.root)})?.shipmentOutcome != null,
+}));`,
+        failFlag: `rev-parse --verify --quiet ${target}:old.txt`,
+        failure: { exitCode: 128, stderr: "lookup failed" },
+        flag: `ls-tree ${target} -- old.txt`,
+        lost: 40,
+      },
+      (clean) => cleanups.push(clean)
+    );
+    expect(reply).toEqual({ recording: "not-recorded", stored: false });
+  });
+
+  test("only a complete absence reply can prove a missing path, even with a newline", () => {
+    const { root } = repository();
+    const revision = git(root, ["rev-parse", "HEAD"]);
+    const read = (lost: number) =>
+      runWithFakeGit(
+        {
+          body: `import { targetTreeEntry } from ${JSON.stringify(libraryPath("loop-lease-shipment.ts"))};
+try {
+  const entry = targetTreeEntry(${JSON.stringify(root)}, ${JSON.stringify(revision)}, "two\\nlines");
+  console.log(JSON.stringify({ entry }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.message }));
+}`,
+          flag: "cat-file --batch-check=%(objectname)",
+          lost,
+          mode: "nul:1",
+        },
+        (clean) => cleanups.push(clean)
+      );
+    expect(read(0).reply).toEqual({ entry: null });
+    expect(read(1)).toEqual({ remaining: 0, reply: { entry: null } });
+    expect(read(2).reply).toMatchObject({
+      error: expect.stringContaining("retry the command"),
+    });
+  });
+
   test("loop draft-outcome never drafts a present file as deleted from a lost tree entry", () => {
     const run = shipFixture();
     const target = ship(run.root);
@@ -2118,7 +2175,7 @@ describe("finalize never closes over an edit Git is told to look away from", () 
       expect({
         marks,
         present,
-        recording: result.receipt.outcomeRecording?.status,
+        recording: result.receipt.outcomeRecording,
         ...summary(result),
       }).toEqual({ marks, present, recording: "not-recorded", ...OPEN });
       expect(

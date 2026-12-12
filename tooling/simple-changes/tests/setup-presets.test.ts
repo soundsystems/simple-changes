@@ -370,3 +370,73 @@ test("failed rollback keeps both a newer edit and the original private bytes", (
   expect(readFileSync(path, "utf8")).toBe("someone else");
   expect(existsSync(join(directory, "setup.lock"))).toBe(false);
 });
+
+test.each(["once", "persistent", "copy"])(
+  "setup journals the installation before its first readback (%s)",
+  (scenario) => {
+    const { config, path } = fixture();
+    const personal = join(config, "simple-changes/preferences.json");
+    const lib = resolve(
+      import.meta.dir,
+      "../../../skills/simple-changes/scripts/lib"
+    );
+    const original = scenario === "copy" ? null : "original";
+    if (original) {
+      writeFileSync(path, original);
+    }
+    // Isolate the one-shot I/O failure so it cannot affect other writers.
+    const result = spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+const fs = require("node:fs");
+const file = ${JSON.stringify(path)};
+const stage = file + ".stage";
+const scenario = ${JSON.stringify(scenario)};
+fs.writeFileSync(stage, "installed");
+let hits = 0;
+const stat = fs.lstatSync;
+fs.lstatSync = (p, ...args) => {
+  if (p === file && !fs.existsSync(stage) && (hits === 0 || scenario === "persistent")) {
+    hits++;
+    throw Object.assign(new Error("readback failed"), { code: "EIO" });
+  }
+  return stat(p, ...args);
+};
+if (scenario === "copy") fs.linkSync = () => { throw new Error("no links"); };
+const { withPersonalSetupLock } = await import(${JSON.stringify(join(lib, "setup-recovery.ts"))});
+const { withSetupTransaction, installSetupFile } = await import(${JSON.stringify(join(lib, "setup-transaction.ts"))});
+try {
+  withPersonalSetupLock(${JSON.stringify(personal)}, () =>
+    withSetupTransaction([file], () => installSetupFile(stage, file)));
+} catch (e) {
+  console.log(JSON.stringify({hits, retained: e instanceof AggregateError}));
+}
+`,
+      ],
+      { stderr: "pipe", stdout: "pipe" }
+    );
+    expect(result.exitCode).toBe(0);
+    const failure = JSON.parse(result.stdout.toString());
+    expect(failure.hits).toBeGreaterThan(0);
+    const directory = join(config, "simple-changes");
+    expect(existsSync(join(directory, "setup.lock"))).toBe(false);
+    const archives = readdirSync(directory).filter((item) =>
+      item.startsWith("setup.recovered-")
+    );
+    if (scenario === "once") {
+      expect(readFileSync(path, "utf8")).toBe("original");
+      expect(archives).toHaveLength(0);
+    } else {
+      expect(failure.retained).toBe(true);
+      expect(archives).toHaveLength(1);
+      const archive = join(directory, archives[0] ?? "");
+      expect(existsSync(join(archive, "originals.json"))).toBe(true);
+      if (original) {
+        expect(readFileSync(join(archive, "before-0"), "utf8")).toBe(original);
+      }
+      expect(readFileSync(path, "utf8")).toBe("installed");
+    }
+  }
+);

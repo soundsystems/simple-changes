@@ -130,23 +130,26 @@ export const installSetupFile = (staged: string, path: string): void => {
     refuse(`Missing staged setup file: ${staged}`);
   }
   verify(path, before);
+  // Record intent before any fallible mutation or readback. A rename
+  // preserves the staged identity. Rollback must verify it, not adopt the
+  // identity of a file found later at the destination.
+  const save = { after: file, before, path };
+  journal.saves.push(save);
   if (before) {
     renameSync(staged, path);
-  } else if (!installWithoutReplacing(staged, path)) {
-    refuse(`Another save created ${path} before setup finished.`);
+  } else {
+    if (!installWithoutReplacing(staged, path)) {
+      // Exclusive creation lost a race. The existing file is not ours.
+      journal.saves.pop();
+      refuse(`Another save created ${path} before setup finished.`);
+    }
+    // COPYFILE_EXCL can assign a new inode. Until the first read succeeds,
+    // ambiguous identity fails rollback closed and keeps the private archive.
+    const { dev, ino, mode } = lstatSync(path);
+    save.after = { ...file, dev, ino, mode };
   }
-  // Save the expected bytes before readback so a failed verification can undo
-  // the installation. A filesystem falling back to COPYFILE_EXCL assigns a new inode.
-  const installed = lstatSync(path);
-  const after = {
-    ...file,
-    dev: installed.dev,
-    ino: installed.ino,
-    mode: installed.mode,
-  };
-  journal.saves.push({ after, before, path });
-  journal.expected.set(path, after);
-  verify(path, after);
+  journal.expected.set(path, save.after);
+  verify(path, save.after);
 };
 
 export const removeSetupFile = (path: string): void => {
@@ -156,8 +159,8 @@ export const removeSetupFile = (path: string): void => {
     refuse(`Unplanned removal during setup: ${path}`);
   }
   verify(path, before);
-  unlinkSync(path);
   journal.saves.push({ after: null, before, path });
+  unlinkSync(path);
   journal.expected.set(path, null);
 };
 
@@ -224,7 +227,7 @@ export const withSetupTransaction = <T>(
     if (failures.length) {
       const rollbackError = new AggregateError(
         [error, ...failures],
-        "Setup rollback could not restore externally changed files. Inspect the retained setup.recovered-* private backups before retrying.",
+        "Setup rollback could not safely restore every file. Inspect the retained setup.recovered-* private backups before retrying.",
         { cause: error }
       );
       throw rollbackError;

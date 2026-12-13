@@ -304,16 +304,19 @@ export const refusalLogSetting = (
     };
   }
   const path = join(primaryCheckout, ".simple-changes.json");
-  const entry = lstatOrNull(path);
-  if (entry === null) {
-    return { enabled: true, reason: "no repository policy" };
-  }
   const unknown: RefusalLogSetting = {
     enabled: false,
     reason: ".simple-changes.json cannot be read, so its refusalLog is unknown",
   };
-  if (!entry.isFile()) {
-    return unknown;
+  try {
+    if (!lstatSync(path).isFile()) {
+      return unknown;
+    }
+  } catch (error) {
+    // A failed inspection does not prove the opt-out policy is absent.
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? { enabled: true, reason: "no repository policy" }
+      : unknown;
   }
   try {
     const policy = JSON.parse(readFileSync(path, "utf8")) as unknown;

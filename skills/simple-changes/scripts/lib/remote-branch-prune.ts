@@ -11,6 +11,10 @@ import {
   LostGitAnswerError,
   refUnderPrefixExists,
 } from "./git-complete.ts";
+import {
+  linkedCheckoutDirectories,
+  provenCheckoutAbsent,
+} from "./managed-worktrees.ts";
 import { runGit } from "./process.ts";
 import {
   isBranchlessShape,
@@ -243,13 +247,14 @@ const branchExists = (repositoryPath: string, branch: string): boolean => {
  * unless Git confirms it does not exist (a branch with no commit yet, or a
  * claim's branch not created or already deleted). A claim may name a
  * checkout not made yet or already removed, so its path alone is not
- * compared. Both listings losing the same checkout cannot be seen here.
+ * compared. The linked checkout records independently show additional paths,
+ * including duplicate holders whose branch listing can only name one.
  * Branches are compared by `exactName`, the name the other two sources use;
  * the display name reads `heads/<name>` when a tag shares the name.
  */
 const checkoutDisagreements = (input: RemoteBranchHoldInput): string[] => {
   const { claims, inventory } = input;
-  const { primaryCheckout } = inventory.repository;
+  const { commonGitDirectory, primaryCheckout } = inventory.repository;
   if (inventory.worktrees.length === 0) {
     return ["the worktree listing names no checkout, not even the main one"];
   }
@@ -263,6 +268,17 @@ const checkoutDisagreements = (input: RemoteBranchHoldInput): string[] => {
       ]);
     }
   }
+  const listedPaths = new Set(inventory.worktrees.map(({ path }) => path));
+  const omitted = linkedCheckoutDirectories(commonGitDirectory).flatMap(
+    ({ checkout }) => {
+      const path = checkoutPath(checkout);
+      return listedPaths.has(path) || provenCheckoutAbsent(checkout)
+        ? []
+        : [
+            `a linked checkout record names ${path}, but the worktree listing omits it`,
+          ];
+    }
+  );
   const bare = bareCheckouts(inventory);
   const branches = new Map(
     inventory.branches.map((branch) => [branch.exactName, branch])
@@ -298,6 +314,7 @@ const checkoutDisagreements = (input: RemoteBranchHoldInput): string[] => {
           ]
         : []
     ),
+    ...omitted,
   ];
 };
 

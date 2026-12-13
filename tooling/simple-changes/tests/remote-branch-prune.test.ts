@@ -1995,6 +1995,42 @@ describe("holds come from every source of checkouts, which must agree", () => {
     ).toEqual(["done", "fix/live"]);
   });
 
+  test("an omitted duplicate worktree listing record does not lose the checkout upstream", () => {
+    const fixture = repository();
+    const { root } = fixture;
+    git(root, ["remote", "add", "origin", "git@gitlab.com:group/project.git"]);
+    const heads = {
+      kept: providerOnlyBranch(root, "kept"),
+      unrelated: providerOnlyBranch(root, "unrelated"),
+    };
+    const path = join(fixture.base, "other-main");
+    git(root, ["worktree", "add", "--force", path, "main"]);
+    git(root, ["config", "extensions.worktreeConfig", "true"]);
+    git(path, ["config", "--worktree", "branch.main.remote", "origin"]);
+    git(path, ["config", "--worktree", "branch.main.merge", "refs/heads/kept"]);
+    const head = git(root, ["rev-parse", "HEAD"]);
+    expect(outcome(mergedHeads(head, heads, localHolds(root)))).toEqual({
+      held: [["kept", `upstream of main, checked out in ${path}`]],
+      proposed: ["unrelated"],
+    });
+    const cut = holdsFrom(root, (inventory) => {
+      // Simulate a successful listing cut exactly between complete records.
+      // The separate branch listing still reports the primary holding main.
+      inventory.worktrees = inventory.worktrees.filter(
+        (worktree) => worktree.path !== path
+      );
+      // Git's branch listing reports only one path, and it may be the
+      // primary even when both checkouts hold the same ref.
+      inventory.branches = inventory.branches.map((branch) =>
+        branch.exactName === "main" ? { ...branch, worktreePath: root } : branch
+      );
+    });
+    const withheld = outcome(mergedHeads(head, heads, cut));
+    expect(withheld.proposed).toEqual([]);
+    expect(withheld.held.map(([name]) => name)).toEqual(["kept", "unrelated"]);
+    expect(withheld.held[0]?.[1]).toContain("linked checkout record");
+  });
+
   test("a branch listing that leaves out or misplaces a checkout's branch withholds every proposal", () => {
     const { fixture, head, heads, path } = liveCheckout();
     const { root } = fixture;

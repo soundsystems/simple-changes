@@ -1453,6 +1453,54 @@ describe("opt-out", () => {
     expect(logLines(repository.state)).toHaveLength(2);
   });
 
+  test("an unreadable opt-out policy cannot append a log entry", () => {
+    const repository = usedRepository();
+    writeFileSync(
+      join(repository.root, ".simple-changes.json"),
+      policyText({ refusalLog: "off" })
+    );
+    const script = join(repository.base, "policy-inspection-fault.ts");
+    writeFileSync(
+      script,
+      `import { mock } from "bun:test";
+import * as fs from "node:fs";
+import { join } from "node:path";
+const [repository, code] = process.argv.slice(2);
+const policyPath = join(repository, ".simple-changes.json");
+const real = { ...fs };
+mock.module("node:fs", () => ({
+  ...real,
+  lstatSync(path, ...args) {
+    if (path === policyPath) {
+      throw Object.assign(new Error("mock inspection failure"), { code });
+    }
+    return real.lstatSync(path, ...args);
+  }
+}));
+const { recordRefusal, refusalLogSetting } = await import(${JSON.stringify(refusalLogModule)});
+const setting = refusalLogSetting(repository);
+const outcome = recordRefusal({
+  command: "loop guard",
+  paths: [],
+  refusal: { blockers: [], exitCode: 5, guard: "state-lock-busy" },
+  repository,
+  runId: "run-policy-fault",
+  version: "0.0.0",
+});
+console.log(JSON.stringify({ setting, outcome }));
+`
+    );
+    for (const code of ["EIO", "EACCES"]) {
+      const run = spawnSync([process.execPath, script, repository.root, code]);
+      expect(run.exitCode).toBe(0);
+      expect(JSON.parse(decoder.decode(run.stdout))).toMatchObject({
+        outcome: "disabled",
+        setting: { enabled: false },
+      });
+      expect(logLines(repository.state)).toEqual([]);
+    }
+  });
+
   test("the policy schema accepts only on and off, setup keeps the saved value, and a run-only request cannot name it", () => {
     const policy = { ...DEFAULT_POLICY, refusalLog: "off" };
     expect(validateSchema("repo-policy", policy)).toMatchObject({

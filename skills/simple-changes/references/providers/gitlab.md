@@ -144,7 +144,13 @@ job. A verification deadline can cancel an owned queued or running attempt;
 it is not necessarily a local wait limit. Document a supported detach and
 resume command, bound to the same run, attempt, head and base, or state
 that verification is foreground-only. Do not shorten a deadline to detach.
-A detached, pending or canceled job is not a verified result.
+A detached, pending or canceled job is not a verified result. For example, a
+caller-side monitor timing out can stop observation while the job keeps
+running; a repository adapter's verification deadline might instead cancel
+that job. Check the adapter's documented behavior and the provider receipt
+before treating either as canceled. Resume observation of that same run,
+not a replacement attempt. A transient or inconclusive provider read leaves
+verification pending, never passed.
 
 A repository can refuse a merge whose hosted pipeline has not passed by
 declaring an [`execGuard`](../setup-and-policy.md) in `.simple-changes.json` and

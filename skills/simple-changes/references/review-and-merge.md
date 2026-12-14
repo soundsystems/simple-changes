@@ -4,6 +4,7 @@ Contents:
 
 - What an agent review examines
 - Review identity and the review ledger
+- Disputed historical review evidence
 - Review rounds
 - Signing reviews and merges
 

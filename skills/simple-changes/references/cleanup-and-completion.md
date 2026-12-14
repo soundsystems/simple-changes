@@ -335,6 +335,33 @@ a missing target, a branch an open proposal needs that the pages do not
 confirm gone with a direct read, and a branch whose protection changed during
 the run.
 
+### Intentionally keep a remote branch
+
+If the user explicitly wants to keep a present branch, run the final inventory
+build without a keep first. Copy its **Exact keep scope** (or
+`summary.keepScopes` in JSON) into a `keepBranches` entry in the existing
+`--decisions FILE`. The fields are `name`, `headRevision`, `protected`,
+`scopeDigest`, `approvedBy`, and `reason`. Use the approver and reason from
+the actual instruction. For a keep-only file, include `schemaVersion: 1` and
+`keepBranches`; put separately approved deletions in `deletedBranches`. Never
+name the same branch in both. A merged proposal's description or a comment
+does not establish a keep.
+
+Use the same file for the final inventory and `loop finalize --decisions FILE`.
+A fresh final snapshot must match the project and target branch, branch name,
+full head, protection and source/open target merge-request scope. You can
+also obtain a scope from `remoteBranches.keepScopes` in a prior finalization
+receipt when no merged MR supplied a deletion proposal. Never reconstruct
+the digest from partial provider results. A moved branch, protection change,
+or changed MR scope leaves the decision unmatched and lets the ordinary
+review rules apply; it does not authorize a deletion.
+
+A matching keep is listed under `remoteBranches.intentionalKeeps` with the
+approval and reason, not under pending cleanup or proposed deletions. It
+does not prove a merge or obsolescence. The final receipt records the
+decision for audit; replaying a run still requires the explicit decisions
+file and fresh evidence. It does not create a saved preference.
+
 ### Branches deleted outside the run
 
 An opening branch that is absent from the final inventory, with no merged

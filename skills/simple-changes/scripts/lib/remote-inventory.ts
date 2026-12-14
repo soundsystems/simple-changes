@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import type { RefusalGuardId } from "./refusal-guards.ts";
 import {
+  matchesRemoteKeepScope,
+  type RemoteBranchKeepDecision,
+  type RemoteBranchKeepScope,
+  remoteBranchKeepScope,
+} from "./remote-branch-keep.ts";
+import {
   holdReasons,
   mergedHeadDeletionCandidate,
   type RemoteBranchHolds,
@@ -247,7 +253,7 @@ export const gitLabIdentityFromRemoteUrl = (
 };
 
 export interface RemoteInventoryDecisions {
-  deletedBranches: Array<{
+  deletedBranches?: Array<{
     evidence: string[];
     name: string;
     obsoleteProof?: "target-contains-head" | "provider-diff-empty";
@@ -258,6 +264,7 @@ export interface RemoteInventoryDecisions {
       replacementRevisions: string[];
     };
   }>;
+  keepBranches?: RemoteBranchKeepDecision[];
   schemaVersion: 1;
 }
 
@@ -288,7 +295,9 @@ export type RemoteInventoryBranchEntry = RemoteBranchReconciliationEntry & {
     openProposals: RemoteBranchOrphanedProposal[];
   };
   supersession?: NonNullable<
-    RemoteInventoryDecisions["deletedBranches"][number]["supersession"]
+    NonNullable<
+      RemoteInventoryDecisions["deletedBranches"]
+    >[number]["supersession"]
   >;
 };
 
@@ -358,6 +367,9 @@ export interface RemoteInventoryBuild {
       name: string;
       reasons: string[];
     }>;
+    intentionalKeeps?: RemoteBranchKeepDecision[];
+    keepScopes?: RemoteBranchKeepScope[];
+    staleKeeps?: string[];
     movedBranches: string[];
     proposals: number;
     targetRevision: string;
@@ -1017,13 +1029,15 @@ const mergedProposalRecords = (
   return records;
 };
 
-type Decision = RemoteInventoryDecisions["deletedBranches"][number];
+type Decision = NonNullable<
+  RemoteInventoryDecisions["deletedBranches"]
+>[number];
 
 const decisionFor = (
   decisions: DecisionSet | null,
   name: string
 ): Decision | undefined =>
-  decisions?.value.deletedBranches.find((decision) => decision.name === name);
+  decisions?.value.deletedBranches?.find((decision) => decision.name === name);
 
 /**
  * Mechanical deletion proof from provider records alone: a final merged
@@ -1603,6 +1617,29 @@ const deletedOpeningEntry = (
   });
 };
 
+const explicitKeepDecisions = (
+  decisions: DecisionSet | null
+): RemoteBranchKeepDecision[] => {
+  // Do not carry a past approval from a receipt or arbitrary proposal prose.
+  const keeps = decisions?.carried ? [] : (decisions?.value.keepBranches ?? []);
+  const names = new Set(
+    (decisions?.value.deletedBranches ?? []).map(({ name }) => name)
+  );
+  for (const keep of keeps) {
+    if (
+      names.has(keep.name) ||
+      !(keep.approvedBy.trim() && keep.reason.trim())
+    ) {
+      fail(
+        `conflicting or incomplete remote keep decision for ${keep.name}`,
+        "remote-deletion-decision-invalid"
+      );
+    }
+    names.add(keep.name);
+  }
+  return keeps;
+};
+
 const buildFinal = (
   snapshot: Snapshot,
   openingValue: unknown,
@@ -1623,6 +1660,7 @@ const buildFinal = (
     );
   }
   assertRequirements(snapshot, requirements);
+  const keepDecisions = explicitKeepDecisions(decisions);
   const openingNames = new Set(opening.branches.map((branch) => branch.name));
   const deleted = new Set<string>();
   const moved: string[] = [];
@@ -1769,6 +1807,31 @@ const buildFinal = (
     decided,
     blockers
   );
+  const consideredNames = new Set([
+    ...merged.deletionProposals.map(({ name }) => name),
+    ...merged.heldBranches.map(({ name }) => name),
+    ...keepDecisions.map(({ name }) => name),
+  ]);
+  const keepScopes = branches.flatMap((branch) => {
+    if (
+      !consideredNames.has(branch.name) ||
+      branch.name === input.targetBranch
+    ) {
+      return [];
+    }
+    const scope = remoteBranchKeepScope(branch, receipt, snapshot.openTargets);
+    return scope ? [scope] : [];
+  });
+  const intentionalKeeps = keepDecisions.filter((keep) =>
+    matchesRemoteKeepScope(
+      keepScopes.find((scope) => scope.name === keep.name) ?? null,
+      keep
+    )
+  );
+  const keptNames = new Set(intentionalKeeps.map(({ name }) => name));
+  const staleKeeps = keepDecisions
+    .filter(({ name }) => !keptNames.has(name))
+    .map(({ name }) => name);
   const dependentNames = new Set(
     split.orphanedProposals.map((entry) => entry.branch)
   );
@@ -1806,7 +1869,13 @@ const buildFinal = (
       branchlessProposals: branchlessSummary(branchless),
       deletedBranches: [...deleted],
       deletedWithOpenProposal,
-      deletionProposals: [...merged.deletionProposals, ...approved],
+      deletionProposals: [
+        ...merged.deletionProposals.filter(({ name }) => !keptNames.has(name)),
+        ...approved,
+      ],
+      ...(intentionalKeeps.length > 0 ? { intentionalKeeps } : {}),
+      ...(keepScopes.length > 0 ? { keepScopes } : {}),
+      ...(staleKeeps.length > 0 ? { staleKeeps } : {}),
       externallyDeletedBranches: split.externalDeletions
         .filter((deletion) => !dependentNames.has(deletion.branch))
         .map((deletion) => ({
@@ -1849,7 +1918,9 @@ export const carriedRemoteInventoryDecisions = (
       ? recorded
       : [`Carried from the recorded reconciliation of ${name}.`];
   };
-  const deletedBranches: RemoteInventoryDecisions["deletedBranches"] = [
+  const deletedBranches: NonNullable<
+    RemoteInventoryDecisions["deletedBranches"]
+  > = [
     ...receipt.branches.flatMap((branch) =>
       branch.disposition === "deleted-proven-obsolete" &&
       (branch.obsoleteProof === "target-contains-head" ||
@@ -1902,7 +1973,7 @@ export const buildRemoteInventory = (
   if (options.opening === undefined) {
     if (options.decisions !== undefined) {
       fail(
-        "deletion decisions apply only to a final inventory",
+        "remote inventory decisions apply only to a final inventory",
         "remote-deletion-decision-invalid"
       );
     }

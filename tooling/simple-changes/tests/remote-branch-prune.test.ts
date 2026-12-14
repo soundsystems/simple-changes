@@ -768,6 +768,14 @@ describe("loop finalize never reports a surviving merged branch as clean", () =>
     expect(finalized.receipt.remoteBranches).toEqual({
       errors: [],
       held: [],
+      keepScopes: [
+        {
+          headRevision: releaseHead,
+          name: "release/1",
+          protected: false,
+          scopeDigest: expect.stringMatching(KEEP_SCOPE_DIGEST),
+        },
+      ],
       openProposalTargets: "recorded",
       pending: [
         {
@@ -814,6 +822,7 @@ describe("loop finalize never reports a surviving merged branch as clean", () =>
   }, 180_000);
 });
 
+const KEEP_SCOPE_DIGEST = /^[a-f0-9]{64}$/;
 const DAY = 24 * 60 * 60 * 1000;
 
 /** The pins under the external prefix, as `<ref> <value>` lines. */
@@ -1141,6 +1150,20 @@ describe("remote branch cleanup report never reads unknown as clean", () => {
     expect(report(root, receipt)).toEqual({
       errors: [],
       held: [],
+      keepScopes: [
+        {
+          headRevision: SHA.moved,
+          name: "release/1",
+          protected: false,
+          scopeDigest: expect.stringMatching(KEEP_SCOPE_DIGEST),
+        },
+        {
+          headRevision: SHA.feature,
+          name: "fix/late",
+          protected: false,
+          scopeDigest: expect.stringMatching(KEEP_SCOPE_DIGEST),
+        },
+      ],
       openProposalTargets: "recorded",
       pending: [
         {

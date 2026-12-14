@@ -194,6 +194,43 @@ describe("finalize records the final remote-branch reconciliation", () => {
     ]);
   });
 
+  test("an explicitly kept merged branch closes with no pending deletion", async () => {
+    const run = await shipRun();
+    const state = run.finalState({
+      branches: [
+        branchRow("main", run.target, true),
+        branchRow("release/1", run.releaseHead),
+      ],
+    });
+    const pages = run.pages(state);
+    const opening = readLoopLease(run.root)?.openingRemoteInventory;
+    if (!opening) {
+      throw new Error("fixture has no opening inventory");
+    }
+    const scope = buildRemoteInventory(pages, {
+      opening,
+    }).summary.keepScopes?.find(({ name }) => name === "release/1");
+    if (!scope) {
+      throw new Error("fixture has no complete keep scope");
+    }
+    const keep = {
+      ...scope,
+      approvedBy: "Owner",
+      reason: "Retain the proposal branch for handoff.",
+    };
+    const finalized = finalize(
+      run,
+      supplied(pages, { keepBranches: [keep], schemaVersion: 1 })
+    );
+    expect(finalized.outcome).toBe("completed");
+    expect(finalized.receipt.cleanupStatus).toBe("complete");
+    expect(
+      finalized.receipt.remoteReconciliation?.summary?.deletionProposals
+    ).toEqual([]);
+    expect(finalized.receipt.remoteBranches?.pending).toEqual([]);
+    expect(finalized.receipt.remoteBranches?.intentionalKeeps).toEqual([keep]);
+  });
+
   test("2b. a closed run's cleanup steps never need its lease: proposals lead to a fresh Reconcile run (R3-P1)", async () => {
     // release/1 survived its merge, and a preserved branch's head is not in
     // this clone, so finalize proposes one deletion and reports one error.

@@ -3459,7 +3459,10 @@ const heldUnitsField = (
 const remoteBranchesField = (
   lease: LoopLease,
   inventory: RepositoryInventory,
-  runCloses: boolean
+  runCloses: boolean,
+  intentionalKeeps: NonNullable<
+    RemoteReconciliationAttempt["summary"]
+  >["intentionalKeeps"]
 ): Pick<LoopFinalizationReceipt, "remoteBranches"> => {
   const receipt = lease.remoteBranchReconciliation;
   if (!receipt) {
@@ -3471,6 +3474,7 @@ const remoteBranchesField = (
         claims: readCoordinationDocumentFromCommonDirectory(
           lease.commonGitDirectory
         ).claims,
+        ...(intentionalKeeps ? { intentionalKeeps } : {}),
         inventory,
         openTargets: recordedOpenProposalTargets(lease),
         orphaned: recordedOrphanedProposals(lease),
@@ -4185,7 +4189,8 @@ const finalizationDecision = (
   const remoteBranches = remoteBranchesField(
     lease,
     finalInventory,
-    blockers.length === 0
+    blockers.length === 0,
+    remoteAttempt?.summary?.intentionalKeeps
   );
   const report = remoteBranches.remoteBranches;
   // A failed refresh keeps cleanup pending even on a receipt kept valid.

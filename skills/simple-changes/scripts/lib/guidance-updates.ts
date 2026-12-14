@@ -1222,6 +1222,12 @@ const GUIDANCE_UPDATES: GuidanceUpdateDefinition[] = [
       {
         kind: "behavior",
         summary:
+          "An active takeover can leave a Ship scope unfrozen. To keep every checkout, use `loop replan-status` and `loop replan` from the new controller checkout with separate archive approval from the user who approved takeover. The exact recorded observation must still match. Do not finalize just to freeze the scope.",
+        version: 34,
+      },
+      {
+        kind: "behavior",
+        summary:
           "When a run with a frozen shipment scope has no recorded outcome, `loop finalize` records the outcome itself when Git proves it, through the same checks as `loop record-outcome`: every scoped unit's final target entries are exactly the opening source result its frozen scope recorded, every other path that changed on the target is exactly its entry at the head of an author this run prepared, whose reviewed range changed it and whose clean review still passes the gate `loop start --mode resume` applies (pass the run's `--authoring-request` to `loop finalize` too), that author's checkout is proven clean, and verification passes with that outcome. It never replaces a recorded outcome and never records while the run pauses for the user or holds a unit; otherwise the receipt's new `outcomeRecording` says why it left the outcome for the agent. When something still blocks, the receipt's new `nextStep` names one step, with `kind`, a plain `summary`, and a filled-in `command`, in a fixed order from a pause for the user's answer to the provider's branches last, and `loop finalize` prints it.",
         version: 34,
       },

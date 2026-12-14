@@ -2,6 +2,11 @@
 
 ## 0.34.0 - 2026-12-11
 
+- Fix #53: allow a separately approved `loop replan` for an active scoped
+  Ship takeover. Recheck the exact recorded observation under both locks
+  on intent creation and retry. Preserve identity evidence, checkouts and
+  refs; use the existing archive format without counting delivery.
+
 - Reconcile the October 0.34 integration with the 0.33.3 release line.
   Preserve the newer Queue and Sweep handoff checks, existing histories
   and policy choices. The installed prior CLI still controls this release.

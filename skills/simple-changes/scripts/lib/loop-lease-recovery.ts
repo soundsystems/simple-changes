@@ -2927,6 +2927,81 @@ const assertArchivableRecordedOutcome = (lease: LoopLease): void => {
   }
 };
 
+// An active-to-active takeover deliberately leaves the scope unfrozen.
+// Finalizing just to freeze it can remove a clean checkout the user asked
+// to keep. Only the new controller, with separate named replan approval,
+// can archive this exact verified snapshot. Recheck even on intent retry.
+const assertTakenOverReplan = (
+  lease: LoopLease,
+  request: LoopReplanRequest,
+  inventory: RepositoryInventory,
+  current: ReplanObservation
+): void => {
+  const { controller } = lease;
+  const handoff = controller?.handoffs.at(-1);
+  if (
+    lease.mode !== "ship" ||
+    !lease.shipmentScopeRequired ||
+    !lease.shipmentScope ||
+    lease.shipmentScopeFrozenAt !== null ||
+    controller?.status !== "active" ||
+    controller.relinquishedAt !== null ||
+    handoff?.kind !== "takeover" ||
+    handoff.at !== controller.acquiredAt ||
+    handoff.toAgentId !== lease.ownerAgentId ||
+    handoff.fromAgentId === lease.ownerAgentId ||
+    handoff.approvedBy !== request.approvedBy ||
+    request.approvedBy === handoff.fromAgentId ||
+    request.approvedBy === lease.ownerAgentId ||
+    !lease.worktrees.some(
+      (entry) =>
+        entry.path === inventory.repository.currentCheckout &&
+        entry.role === "controller" &&
+        entry.agentId === lease.ownerAgentId &&
+        entry.mutationAllowed
+    )
+  ) {
+    throw new SimpleChangesError(
+      "Unfrozen replan requires a scoped Ship takeover, its exact owner in the controller checkout, and separate approval from the same named user.",
+      EXIT_CODES.unsafe,
+      { guard: "replan-not-allowed" }
+    );
+  }
+  if (
+    sha256Json(current) !== request.statusDigest ||
+    !storedStatusObservation(
+      lease.commonGitDirectory,
+      lease.runId,
+      request.statusDigest
+    )
+  ) {
+    throw new SimpleChangesError(
+      `${REPLAN_DIGEST_CHANGED} Active takeover needs the exact recorded observation. ${FRESH_APPROVAL_STEP}`,
+      EXIT_CODES.unsafe,
+      { guard: "replan-digest-changed" }
+    );
+  }
+  if (
+    request.archiveRecordedOutcome ||
+    lease.shipmentOutcome ||
+    lease.closeEquivalentOutcome ||
+    lease.emergencyShipping ||
+    lease.heldUnits ||
+    lease.preparations.length ||
+    lease.dispositions?.some((entry) => entry.status !== "completed") ||
+    replanPathExists(
+      recoveryHistoryPath(lease.commonGitDirectory, lease.runId, "intent")
+    ) ||
+    !verificationAgainst(lease, inventory).ok
+  ) {
+    throw new SimpleChangesError(
+      "Active takeover replan requires a verified run with no outcome, emergency, hold or pending worktree or recovery operation.",
+      EXIT_CODES.unsafe,
+      { guard: "replan-not-allowed" }
+    );
+  }
+};
+
 const createReplanIntent = (
   repositoryPath: string,
   request: LoopReplanRequest,
@@ -2938,19 +3013,23 @@ const createReplanIntent = (
   assertMatchingRun(lease, request.runId);
   if (
     lease.ownerAgentId !== request.agentId ||
-    !effectiveShipmentScopeFrozenAt(lease) ||
     (!request.archiveRecordedOutcome && lease.shipmentOutcome) ||
     lease.closeEquivalentOutcome ||
     lease.emergencyShipping ||
-    verificationAgainst(lease, inventory).violations.some(
-      (violation) => violation.code === "incomplete-worktree-preparation"
-    )
+    (effectiveShipmentScopeFrozenAt(lease) &&
+      verificationAgainst(lease, inventory).violations.some(
+        (violation) => violation.code === "incomplete-worktree-preparation"
+      ))
   ) {
     throw new SimpleChangesError(
-      "Replan requires the frozen loop's exact owner, no terminal outcome, and complete preparations.",
+      "Replan requires the exact owner, no terminal outcome, and complete preparations.",
       EXIT_CODES.unsafe,
       { guard: "replan-not-allowed" }
     );
+  }
+  const current = replanObservation(lease, inventory);
+  if (!effectiveShipmentScopeFrozenAt(lease)) {
+    assertTakenOverReplan(lease, request, inventory, current);
   }
   if (request.archiveRecordedOutcome) {
     assertArchivableRecordedOutcome(lease);
@@ -2965,7 +3044,7 @@ const createReplanIntent = (
   const observation = approvedReplanObservation(
     lease,
     request,
-    replanObservation(lease, inventory),
+    current,
     inventory
   );
   const bytes = readReplanLeaseBytes(activePath);
@@ -3018,6 +3097,10 @@ const archivePendingReplan = (
     });
   }
   const current = replanObservation(record.lease, inventory);
+  const frozen = effectiveShipmentScopeFrozenAt(record.lease);
+  if (!frozen) {
+    assertTakenOverReplan(record.lease, request, inventory, current);
+  }
   const deltaPath = join(dirname(archivePath), REPLAN_DELTA_FILENAME);
   let approvalDelta: LoopReplanDeltaRecord | undefined;
   if (sha256Json(current) === request.statusDigest) {
@@ -3063,7 +3146,9 @@ const archivePendingReplan = (
   syncReplanPath(archivePath);
   syncReplanPath(dirname(archivePath));
   syncReplanPath(dirname(activePath));
-  removeIdentityBaselines(record.lease);
+  if (frozen) {
+    removeIdentityBaselines(record.lease);
+  }
   return approvalDelta;
 };
 

@@ -23,6 +23,10 @@
 
 ### Bug Fixes & Improvements
 
+- After an approved takeover, you can archive an unfinished Ship run
+  without waiting for it to go stale or letting cleanup remove a checkout.
+  Review the current work and approve the archive separately.
+
 - Ship and cleanup keep checkouts with ignored files, including local
   settings and generated directories. An installed stop hook warns and
   checks again later if a run record is temporarily unreadable.

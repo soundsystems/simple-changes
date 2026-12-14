@@ -37,7 +37,7 @@ If an older relinquished run already finished cleanup but lacks opening remote
 evidence, never relabel later observations as its opening inventory; use the
 explicitly approved `loop recover-post-cleanup` path in
 [repair bookkeeping after cleanup](#repair-bookkeeping-after-cleanup).
-For a frozen shipment whose scope cannot cover later work, use the explicitly
+For a frozen shipment or a scoped Ship run after an active takeover, see the explicitly
 approved, owner-bound [replan recovery](#replan-a-frozen-shipment-without-cleanup).
 It archives the old run without cleanup; fresh inventory and normal authority
 checks still govern the next shipment. A run that already recorded its shipment
@@ -439,6 +439,18 @@ may use `loop replan` with explicit named user approval. This applies to active
 and relinquished frozen runs. A different agent must obtain the existing
 supported controller handoff or takeover first; replan never transfers authority.
 Do not edit the lease or widen its frozen scope by hand.
+
+**Keep every checkout after takeover.** Taking over an active Ship run can
+leave its recorded scope unfrozen. If the user wants the old run archived
+without cleanup, do not finalize just to freeze it. Stop guarded operations.
+From the new controller's registered checkout, use the steps below with
+separate approval to replan from the same named user who approved takeover,
+not either controller. Takeover alone is not consent to archive. No timer or
+stale lease is required. This exception needs a verified, scoped Ship run
+with no pending preparation, removal or recovery, hold, emergency or outcome.
+The recorded observation must still match exactly, even on retry: the
+owner-release exception below applies only to frozen runs. A changed
+observation requires a fresh review and approval.
 
 1. Stop guarded operations and observe with
    `simple-changes loop replan-status --repo <checkout> --json`.

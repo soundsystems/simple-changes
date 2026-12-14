@@ -80,6 +80,7 @@ import {
   type FinalizationCleanupResult,
   type LoopFinalizationResult,
   loopCompletionBlockers,
+  offerCleanup,
   reconcilePrimarySynchronization,
   recordedOutcomeIntact,
 } from "./loop-lease-finalize.ts";
@@ -2081,6 +2082,12 @@ export const closeLoopTargetEquivalent = (
           lease,
           captureInventory(repositoryPath),
           automaticCleanup.cleanup.errors
+        );
+        offerCleanup(
+          lease,
+          captureInventory(repositoryPath),
+          automaticCleanup.cleanup,
+          true
         );
         const record: LoopCloseEquivalentRecord = {
           approvedBy,

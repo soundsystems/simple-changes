@@ -100,6 +100,8 @@ export interface ReleaseInstallInput {
   runId: string;
   skillPath: string;
   smoke: string[];
+  /** A caller may shorten, never extend, the ten-minute smoke deadline. */
+  smokeTimeoutMs?: number;
   tag: string;
 }
 
@@ -686,12 +688,24 @@ const redactSmokeMessage = (
 const runSmoke = async (
   smoke: string[],
   recorded: string[],
-  installPath: string
+  installPath: string,
+  timeoutMs = 600_000
 ): Promise<void> => {
   const [command, ...args] = smoke as [string, ...string[]];
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > 600_000
+  ) {
+    throw new SimpleChangesError(
+      "Invalid release smoke deadline.",
+      EXIT_CODES.usage
+    );
+  }
   let exitCode: number;
+  let timedOut: boolean | undefined;
   try {
-    ({ exitCode } = await runInProcessGroup(
+    ({ exitCode, timedOut } = await runInProcessGroup(
       command,
       args,
       installPath,
@@ -700,6 +714,7 @@ const runSmoke = async (
         discardOutput: true,
         environment: {},
         streamOutputToStderr: false,
+        timeoutMs,
       }
     ));
   } catch (error) {
@@ -707,6 +722,12 @@ const runSmoke = async (
     throw new SimpleChangesError(
       `The smoke command ${JSON.stringify(recorded)} could not run in ${installPath}: ${redactSmokeMessage((error as Error).message, smoke, recorded)}`,
       ...wrappedRefusal(error, "release-smoke-failed")
+    );
+  }
+  if (timedOut) {
+    throw refused(
+      `Smoke check in ${installPath} did not finish within ${timeoutMs} ms; no install receipt was recorded. Check for processes that left the command group before retrying.`,
+      "release-smoke-failed"
     );
   }
   if (exitCode !== 0) {
@@ -802,7 +823,7 @@ export const recordReleaseInstall = async (
   }
   const skillName = skillNameAt(cwd, commit, skillPath, objectHasher(cwd));
   const forkSyncs = forkSyncFollowUps(input.forkDiscovery, skillName, commit);
-  await runSmoke(smoke, recordedSmoke, installPath);
+  await runSmoke(smoke, recordedSmoke, installPath, input.smokeTimeoutMs);
   const after = inspectInstalledCopy(cwd, tree, installPath);
   if ("reason" in after || after.digest !== before.digest) {
     throw refused(

@@ -203,7 +203,6 @@ import {
   buildProposalSignatureBlock,
   type ProposalSignatureRole,
 } from "./lib/proposal-signatures.ts";
-import type { QueuedRetirementReport } from "./lib/queued-retirement.ts";
 import { withReadOnlyGit } from "./lib/read-only-git.ts";
 import {
   parseReadyWorkInput,
@@ -403,7 +402,7 @@ import {
   standaloneWorktreeCleanup,
 } from "./lib/worktree-maintenance.ts";
 
-const VERSION = "0.34.0";
+const VERSION = "0.50.0";
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
 const PLAIN_SHELL_WORD_PATTERN = /^[\w./-]+$/u;
 const PACKAGE_ROOT = resolve(dirname(SCRIPT_FILE), "..");
@@ -2086,9 +2085,13 @@ const renderStatusRepository = (status: StatusRepository): string[] => {
     ),
     ...renderStatusGuidance(status.guidance),
   ];
+  const objectStore = (status.objectStore?.warnings ?? []).map(
+    (warning) => `  Warning: ${warning}`
+  );
   return [
     status.repository,
     ...(lines.length > 0 ? lines : ["  Nothing in flight."]),
+    ...objectStore,
   ];
 };
 
@@ -2149,7 +2152,9 @@ const runStatus = (options: CliOptions): void => {
 };
 
 const runInventory = (options: CliOptions): void => {
-  const inventory = captureInventory(options.repo);
+  const inventory = captureInventory(options.repo, {
+    includeObjectStore: true,
+  });
   writeOutput(inventory, options.json, renderInventory(inventory));
 };
 
@@ -5383,7 +5388,7 @@ const runLoopFinalize = (
   }
   if (result.outcome === "relinquished") {
     throw new SimpleChangesError(
-      `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Automatic cleanup normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}${remoteReconciliationSuffix(result.receipt.remoteReconciliation)}`,
+      `Relinquished ${runId} with durable state; the shipment is incomplete. ${renderOutcomeRecording(result.receipt.outcomeRecording)}Finalization normalized ${result.cleanup.cleanedPrimaryPaths.length} target-equivalent primary path(s), removed ${result.cleanup.removedWorktrees.length} worktree(s) and ${result.cleanup.removedBranches.length} branch(es), pruned ${result.cleanup.prunedWorktreeMetadata} stale worktree record(s), and released ${result.cleanup.releasedClaims.length} finished or orphaned worktree claim(s). Remaining: ${result.blockers.join(" ")}${renderNextStep(result.receipt.nextStep)}${remoteReconciliationSuffix(result.receipt.remoteReconciliation)}`,
       EXIT_CODES.unsafe,
       relinquishedGuard(result)
     );
@@ -5628,54 +5633,43 @@ const runLoopStart = (options: CliOptions): void => {
   let reviewLedger: ReviewLedgerResumeState | null = null;
   let workDir: string | null = null;
   let removedWorkDirectories: string[] = [];
-  let earlierQueuedWorktrees: QueuedRetirementReport | null = null;
-  const lease = sayingWhatMoved(
-    () => earlierQueuedWorktrees,
-    () =>
-      startLoop(
-        options.repo,
-        agentId,
-        options.mode as RequestMode,
-        openingRemoteInventory,
-        {
-          // A fresh Queue or Sweep start reports what it did with the worktrees
-          // earlier such runs kept, even when it moved none.
-          onQueuedRetirement: (report) => {
-            earlierQueuedWorktrees = report;
-          },
-          onReviewLedger: (state) => {
-            reviewLedger = state.state === "absent" ? null : state;
-          },
-          // Under the loop locks: only this run is live, so every other run's
-          // directories are finished and no close can race the sweep.
-          onStarted: (started) => {
-            try {
-              workDir = bindRunWorkDirectory(
-                workRepository,
-                started.runId,
-                agentId,
-                workDirectorySession("loop start"),
-                openingWorkDirectory
-              );
-            } catch (error) {
-              process.stderr.write(
-                `Warning: no work directory was bound: ${(error as Error).message}\n`
-              );
-            }
-            removedWorkDirectories = removeClosedRunWorkDirectories(() =>
-              removeFinishedRunWorkDirectories(workRepository, started.runId)
-            );
-          },
-          ...(request === undefined ? {} : { request }),
+  const lease = startLoop(
+    options.repo,
+    agentId,
+    options.mode as RequestMode,
+    openingRemoteInventory,
+    {
+      onReviewLedger: (state) => {
+        reviewLedger = state.state === "absent" ? null : state;
+      },
+      // Under the loop locks: only this run is live, so every other run's
+      // directories are finished and no close can race the sweep.
+      onStarted: (started) => {
+        try {
+          workDir = bindRunWorkDirectory(
+            workRepository,
+            started.runId,
+            agentId,
+            workDirectorySession("loop start"),
+            openingWorkDirectory
+          );
+        } catch (error) {
+          process.stderr.write(
+            `Warning: no work directory was bound: ${(error as Error).message}\n`
+          );
         }
-      )
+        removedWorkDirectories = removeClosedRunWorkDirectories(() =>
+          removeFinishedRunWorkDirectories(workRepository, started.runId)
+        );
+      },
+      ...(request === undefined ? {} : { request }),
+    }
   );
   const holds = informationalHolds(options.repo);
   const freshness = leaseRuntimeFreshness(lease);
   const resumedQuestions = resumedAwaitingUser(lease);
   writeOutput(
     {
-      ...(earlierQueuedWorktrees ? { earlierQueuedWorktrees } : {}),
       holds,
       inheritedAwaitingUser: resumedQuestions,
       lease,
@@ -5691,38 +5685,9 @@ const runLoopStart = (options: CliOptions): void => {
       resumedQuestions
         ? `The previous controller paused for the user's answer to: ${resumedQuestions.join(" | ")}. Confirm their answer before continuing.\n`
         : ""
-    }${renderResumedReviews(reviewLedger)}${renderFreshnessWarning(freshness)}${renderRecordedHolds(holds)}${renderQueuedRetirement(earlierQueuedWorktrees)}`
+    }${renderResumedReviews(reviewLedger)}${renderFreshnessWarning(freshness)}${renderRecordedHolds(holds)}`
   );
 };
-
-// A start that fails after it moved earlier copies to the Trash still says
-// what it moved, on stderr, before the failure is reported.
-const sayingWhatMoved = <T>(
-  report: () => QueuedRetirementReport | null,
-  start: () => T
-): T => {
-  try {
-    return start();
-  } catch (error) {
-    process.stderr.write(renderQueuedRetirement(report()));
-    throw error;
-  }
-};
-
-// What a fresh Queue or Sweep start did with earlier runs' kept worktrees:
-// one plain line for each one it moved to the Trash, with how to get it
-// back, and one for each merged one it left.
-export const renderQueuedRetirement = (
-  report: QueuedRetirementReport | null
-): string =>
-  [
-    ...(report?.movedToTrash ?? []).map(
-      ({ branch, path, restore }) =>
-        `Moved an earlier copy to the Trash, because its work is now in the project: ${path}. Nothing was deleted, and its branch ${branch} was kept. ${restore}\n`
-    ),
-    ...(report?.kept ?? []).map(({ reason }) => `${reason}\n`),
-    ...(report?.notes ?? []).map((note) => `Note: ${note}\n`),
-  ].join("");
 
 // Accepted reviews that no longer pass the gate on resume need a fresh review,
 // after any identity repair the reason calls for.
@@ -5844,7 +5809,7 @@ const runLoopCloseEquivalent = (options: CliOptions): void => {
   writeOutput(
     result,
     options.json,
-    `Closed ${result.runId} as target-equivalent: the registered work is already contained in the target, so nothing shipped and only proven-safe local cleanup ran.\n${renderExpiredRemoteBranchEvidence(result)}`
+    `Closed ${result.runId} as target-equivalent: the registered work is already contained in the target, so nothing shipped and all worktrees and branches were kept.\n${renderExpiredRemoteBranchEvidence(result)}`
   );
 };
 
@@ -8033,6 +7998,12 @@ const validatePresetOptions = (
   }
 };
 
+const NO_SPACE = /\bENOSPC\b|no space left on device/iu;
+export const diskSpaceAdvice = (message: string): string =>
+  NO_SPACE.test(message)
+    ? `${message} Check free disk space and run git count-objects -vH in the repository. Nothing is automatically deleted.`
+    : message;
+
 export const runCli = async (args: string[]): Promise<number> => {
   const [command = "help", ...rest] = args;
   let line: ParsedCommandLine | null = null;
@@ -8073,8 +8044,8 @@ export const runCli = async (args: string[]): Promise<number> => {
         ? error.exitCode
         : EXIT_CODES.validation;
     const wantsJson = args.includes("--json");
-    const message = redactSecrets(
-      error instanceof Error ? error.message : String(error)
+    const message = diskSpaceAdvice(
+      redactSecrets(error instanceof Error ? error.message : String(error))
     );
     // A bounded lock wait that ended without the lock adds its report.
     const lockWait =

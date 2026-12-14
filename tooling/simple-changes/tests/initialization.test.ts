@@ -79,7 +79,7 @@ describe("first-run initialization", () => {
       26, 26, 27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30,
       31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 32, 33,
       33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34, 34,
-      34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 35,
     ]);
     expect(
       from19.changes.filter((item) => item.version === 27).at(-1)?.summary
@@ -132,7 +132,7 @@ describe("first-run initialization", () => {
     expect(changesFrom34[1]?.summary).toContain(
       "`loop finalize` records the outcome itself when Git proves it"
     );
-    expect(from19.changes.at(-1)?.summary).toContain(
+    expect(changesFrom34.at(-1)?.summary).toContain(
       "reads a local branch's upstream as Git resolves it"
     );
     const from29 = inspectGuidanceUpdate(
@@ -145,7 +145,7 @@ describe("first-run initialization", () => {
     expect(from29.changes.map((item) => item.version)).toEqual([
       30, 30, 31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32,
       32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34,
-      34, 34, 34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 34, 34, 35,
     ]);
     expect(from29.summaryBullets.join(" ")).toContain(
       "`author attest --complete-identity`"
@@ -160,7 +160,7 @@ describe("first-run initialization", () => {
     expect(from30.changes.map((item) => item.version)).toEqual([
       31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 32, 33,
       33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34, 34,
-      34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 35,
     ]);
     expect(from30.requiredAnswers).toEqual([]);
     const from31 = inspectGuidanceUpdate(
@@ -172,7 +172,7 @@ describe("first-run initialization", () => {
     );
     expect(from31.changes.map((item) => item.version)).toEqual([
       32, 32, 32, 32, 32, 32, 32, 32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
-      33, 33, 33, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
+      33, 33, 33, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 35,
     ]);
     expect(from31.requiredAnswers).toEqual([]);
     expect(from31.summaryBullets.join(" ")).toContain(
@@ -187,14 +187,14 @@ describe("first-run initialization", () => {
     );
     expect(from32.changes.map((item) => item.version)).toEqual([
       33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34,
-      34, 34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 34, 35,
     ]);
     expect(from32.requiredAnswers).toEqual([]);
     expect(from32.summaryBullets).toHaveLength(3);
-    expect(from32.summaryBullets[0]).toContain("`--harness <id>`");
+    expect(from32.summaryBullets[1]).toContain("`--harness <id>`");
     expect(from32.summaryBullets.join(" ")).toContain("`loop hold-unit`");
-    expect(from32.summaryBullets.join(" ")).toContain(
-      "does more of its own bookkeeping"
+    expect(from32.summaryBullets[0]).toContain(
+      "Runs finish without deleting Git checkouts or branches"
     );
     expect(from32.summaryBullets.join(" ")).not.toContain("`reviewer room`");
     expect(guidanceNotice(33)).toHaveLength(5);
@@ -208,16 +208,23 @@ describe("first-run initialization", () => {
     };
     const from33 = inspectGuidanceUpdate(policy33, changelogCoordination);
     expect(from33.changes.map((item) => item.version)).toEqual([
-      34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 35,
     ]);
     expect(from33.requiredAnswers).toEqual([]);
     expect(from33.recommendedAction).toBe("keep-current-settings");
     expect(from33.summaryBullets).toHaveLength(3);
-    expect(from33.summaryBullets[0]).toContain(
+    expect(from33.summaryBullets[1]).toContain(
       "does more of its own bookkeeping"
     );
     expect(from33.summaryBullets.join(" ")).toContain("`report refusals`");
-    expect(from33.summaryBullets.join(" ")).toContain("add `--hostname`");
+    expect(guidanceNotice(34).join(" ")).toContain("add `--hostname`");
+    expect(guidanceNotice(35)).toHaveLength(1);
+    expect(guidanceNotice(35)[0]).toContain(
+      "Runs finish without deleting Git checkouts or branches"
+    );
+    expect(from33.changes.at(-1)?.summary).toContain(
+      "no answer keeps everything"
+    );
     expect(guidanceNotice(34)).toHaveLength(6);
     expect(guidanceNotice(34).at(-1)).toContain(
       "moves your local target branch"
@@ -270,7 +277,7 @@ describe("first-run initialization", () => {
     const acknowledged = inspectGuidanceUpdate(
       {
         ...DEFAULT_POLICY,
-        guidance: { disposition: "accepted", version: 34 },
+        guidance: { disposition: "accepted", version: 35 },
       },
       changelogCoordination,
       { questions: { "authoring-cap-decision": capQuestion } }
@@ -537,7 +544,7 @@ describe("first-run initialization", () => {
           available: true,
           owner: "simple-changelogs",
         },
-        currentVersion: 34,
+        currentVersion: 35,
         headline: "**Simple Changes has recently been updated.**",
         presentationOrder: [
           "required-answers",
@@ -562,8 +569,8 @@ describe("first-run initialization", () => {
     expect(status.guidanceUpdate.summaryBullets.join(" ")).toContain(
       "Reviews can now grade findings as blocking, should-fix, or nit"
     );
-    expect(status.guidanceUpdate.summaryBullets.join(" ")).toContain(
-      "A worktree claim now belongs to the session that made it"
+    expect(status.guidanceUpdate.summaryBullets[0]).toContain(
+      "Runs finish without deleting Git checkouts or branches"
     );
     expect(status.guidanceUpdate.recommendedChanges[0]).toMatchObject({
       question: "How should changelog work be handled?",

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.50.0 - 2026-12-13
+
+### Breaking Changes
+
+- Finished runs keep local Git checkouts and branches. You can choose
+  which merged copies to review, but that choice never deletes them.
+  Queue and Sweep no longer move earlier copies to the Trash. Update
+  older installations and forks before relying on this behavior.
+
+### Improvements
+
+- Restoring the main checkout stops rather than overwriting ignored files.
+- Inventory and JSON status reports show Git object storage. If the disk fills
+  up, the error points to a way to check usage without deleting anything.
+- A stuck installation check now fails after ten minutes rather than
+  waiting indefinitely. It never marks an unverified install as successful.
+
 ## 0.34.0 - 2026-12-11
 
 ### New Features
@@ -1076,90 +1093,3 @@
   behave is unchanged.
 - The guidance 30 update notice describes the new step and needs no answer.
 <!-- simple-changelogs-signature agent="Claude Opus 5.5 high" at="2026-10-16T11:26:43-05:00" -->
-
-## 0.29.2 - 2026-10-15
-
-- **Bug Fixes & Improvements**:
-  - The optional scratch-file rule that setup adds to AGENTS.md or
-    CLAUDE.md now gives each agent one scratch folder of its own and lets
-    it delete only that folder, never files matched by pattern in a folder
-    other agents share. An agent that starts another agent gives it a
-    folder inside its own, or the work directory a Simple Changes run made
-    for it, and a folder Simple Changes gave an agent during a run is left
-    for the run to delete. Before, the rule said only to delete scratch
-    files when the task ends, so a subagent could delete the files of the
-    agent that started it.
-  - `initialize` now tells you when the scratch-file rule in your
-    repository's AGENTS.md or CLAUDE.md, or in your global
-    `~/.codex/AGENTS.md` or `~/.claude/CLAUDE.md`, still has an earlier
-    release's text. Your agent offers once to run
-    `simple-changes scratch-file-rule refresh --instruction-file <path>`,
-    which rewrites just that rule and leaves the rest of the file alone. It
-    never adds the rule to a file without one.
-  - When Simple Changes runs agents in parallel, each agent's brief now
-    names the work directory `prepare-agent` made for it, tells the agent
-    to keep its scratch files there, and forbids deleting anything outside
-    it, even in a scratch folder it shares with the agent that started it.
-    The run deletes those directories when it finishes cleanly.
-  - During a run, `simple-changes workdir --agent-id <id>` now ties any
-    agent's work directory to the run, including a reviewer's or a check
-    runner's, so the run deletes it when it finishes cleanly. Before, only
-    the controller's and authors' directories were deleted with the run.
-<!-- simple-changelogs-signature agent="Claude Opus 5.5 xhigh" at="2026-10-14T17:15:30-05:00" -->
-
-## 0.29.1 - 2026-10-13
-
-- **Bug Fixes & Improvements**:
-  - While released or preserved worktrees wait to merge, `loop exec` now
-    also accepts glab's on/off merge flags with an explicit value, such as
-    `glab mr merge <iid> --sha <commit> --auto-merge=false`, which some
-    repositories' merge guards require. The merge still has to name its
-    commit.
-  - A repository fork that keeps the Simple Changes runtime in a `runtime/`
-    folder now finds the agent list it carries beside its SKILL.md
-    (`agents/harnesses.json`), so `initialize` detects your coding agents
-    without a second copy inside `runtime/`.
-  - update-local-forks can now move a fork's pin after you merge a
-    conflicting SKILL.md by hand. Apply the plan that conflicted, merge each
-    sidecar, then plan again with `--resolved <path>` for each merged file
-    and `--resolved-against <commit>` naming the installed release. That
-    plan keeps those files as they are and moves the pin, including where
-    the fork's own tests and notes name it.
-  - update-local-forks no longer reports the pin moving while SKILL.md
-    still waits on its sidecar. Before, apply rewrote the pin in the fork's
-    tests but left SKILL.md on the old pin.
-<!-- simple-changelogs-signature agent="Claude Opus 5.5 xhigh" at="2026-10-13T10:23:00-05:00" -->
-
-## 0.29.0 - 2026-10-12
-
-- Agents now keep the files they hand to Simple Changes, such as provider
-  pages, receipts, proposal bodies, and decision files, in a private
-  temporary work directory instead of folders beside your projects.
-  `loop start` and `prepare-agent` report it as `workDir`. A run that
-  finishes cleanly deletes it, and a blocked or preserved run keeps it for
-  recovery. `simple-changes workdir --agent-id <id>` prints the directory,
-  and `workdir remove <path>` deletes one by hand.
-- Setup can add an optional rule to AGENTS.md or CLAUDE.md that tells every
-  agent to keep scratch files, proof bundles, and handoff notes out of your
-  project folders and to delete them when the task ends. Choose it when
-  setup offers it, or pass `--scratch-file-rule add`; nothing changes unless
-  you add it.
-- Updating a fork no longer drops your change when upstream moves code you
-  edited into another file. `update-local-forks` now makes the old file a
-  conflict whenever upstream moved code out of it and your fork changed it,
-  even where the lines would merge cleanly, and names what moved where. The
-  new file is still written, with a note pointing back, and a fork that
-  never touched the old file gets the same plan as before.
-- When a fork's own checks, such as `scripts/test.sh`, search a file for
-  text that upstream moved elsewhere, the update plan adds a note naming the
-  file that holds it now. Notes never block an update.
-- `update-local-forks` refuses, before writing anything, a plan in which two
-  paths would name the same file on disk, so a conflict's saved merge is
-  never overwritten.
-- The loop runtime's largest file, `scripts/lib/loop-lease.ts`, is now ten
-  smaller files grouped by command. Commands, output, and stored files are
-  unchanged, and imports from `loop-lease.ts` keep working. Fork checks that
-  read its text should read `loop-lease*.ts`.
-- The guidance 29 update notice describes the work directory, the optional
-  rule, and the fork update change, and needs no answer.
-<!-- simple-changelogs-signature agent="Claude Opus 5.5 xhigh" at="2026-10-12T19:09:00-05:00" -->

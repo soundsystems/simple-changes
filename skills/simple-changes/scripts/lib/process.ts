@@ -16,6 +16,8 @@ export interface CommandResult {
   exitCode: number;
   stderr: string;
   stdout: string;
+  /** Set when the deadline passed; not proof that every descendant stopped. */
+  timedOut?: boolean;
 }
 
 export interface CommandProcess {
@@ -462,6 +464,11 @@ export interface ProcessGroupRunOptions {
   stdin?: string;
   /** Stream the child's output to this process's stderr instead of capturing it. */
   streamOutputToStderr: boolean;
+  /**
+   * Stop the command tree after this long and, only on proven cleanup, resolve with
+   * `timedOut`. A descendant that left the group (`setsid`) is not reached.
+   */
+  timeoutMs?: number;
 }
 
 /** The process boundary `runInProcessGroup` crosses; tests substitute it. */
@@ -594,7 +601,44 @@ export const runInProcessGroup = (
       );
       return;
     }
+    let timedOut = false;
+    const timer =
+      options.timeoutMs === undefined
+        ? null
+        : setTimeout(() => {
+            timedOut = true;
+            // Use the same bounded tree cleanup as failed registration,
+            // including taskkill /t /f on Windows. A leader's exit alone
+            // cannot settle the result while cleanup is in progress.
+            child.removeAllListeners("error");
+            child.on("error", () => undefined);
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            child.unref();
+            (async () =>
+              dependencies.cleanupUnregistered(command, childPid))().then(
+              (error) => {
+                if (error) {
+                  rejectPromise(error);
+                  return;
+                }
+                resolvePromise({ exitCode: 1, stderr, stdout, timedOut: true });
+              },
+              () =>
+                rejectPromise(
+                  new GuardedProcessGroupStillAliveError(command, childPid)
+                )
+            );
+          }, options.timeoutMs);
+    if (timer !== null) {
+      const cancel = () => clearTimeout(timer);
+      child.once("exit", cancel);
+      child.once("error", cancel);
+    }
     child.once(discarded ? "exit" : "close", async (code: number | null) => {
+      if (timedOut) {
+        return;
+      }
       const exitCode = code ?? 1;
       const processGroupError = await lingeringProcessGroupError(
         command,
@@ -612,7 +656,11 @@ export const runInProcessGroup = (
         rejectPromise(processGroupError);
         return;
       }
-      resolvePromise({ exitCode, stderr, stdout });
+      resolvePromise({
+        exitCode,
+        stderr,
+        stdout,
+      });
     });
   });
 

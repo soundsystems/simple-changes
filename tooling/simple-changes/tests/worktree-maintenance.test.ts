@@ -221,7 +221,7 @@ describe("rebaselined late arrivals and automatic cleanup", () => {
     return { fixture, late, lease, opening };
   };
 
-  test("finalize keeps a clean contained rebaselined checkout and removes the opening one", () => {
+  test("finalize keeps a clean contained rebaselined checkout and offers only the opening one", () => {
     const { fixture, late, lease, opening } = rebaselinedFixture();
 
     const finalized = finalizeLoop(
@@ -233,8 +233,11 @@ describe("rebaselined late arrivals and automatic cleanup", () => {
 
     expect(finalized.outcome).toBe("completed");
     expect(finalized.blockers).toEqual([]);
-    expect(finalized.cleanup.removedWorktrees).toContain(opening);
-    expect(existsSync(opening)).toBe(false);
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(finalized.cleanup.offer?.checkouts.map((item) => item.path)).toEqual(
+      [opening]
+    );
+    expect(existsSync(opening)).toBe(true);
     expect(finalized.cleanup.removedWorktrees).not.toContain(late);
     expect(existsSync(late)).toBe(true);
     expect(
@@ -242,7 +245,7 @@ describe("rebaselined late arrivals and automatic cleanup", () => {
     ).toContain(late);
   });
 
-  test("close-equivalent keeps a clean contained rebaselined checkout and removes the opening one", () => {
+  test("close-equivalent keeps a clean contained rebaselined checkout and offers only the opening one", () => {
     const { fixture, late, lease, opening } = rebaselinedFixture();
 
     const closed = closeLoopTargetEquivalent(
@@ -254,8 +257,11 @@ describe("rebaselined late arrivals and automatic cleanup", () => {
     );
 
     expect(closed.outcome).toBe("target-equivalent");
-    expect(closed.cleanup.removedWorktrees).toContain(opening);
-    expect(existsSync(opening)).toBe(false);
+    expect(closed.cleanup.removedWorktrees).toEqual([]);
+    expect(closed.cleanup.offer?.checkouts.map((item) => item.path)).toEqual([
+      opening,
+    ]);
+    expect(existsSync(opening)).toBe(true);
     expect(closed.cleanup.removedWorktrees).not.toContain(late);
     expect(existsSync(late)).toBe(true);
   });

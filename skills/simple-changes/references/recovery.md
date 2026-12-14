@@ -66,8 +66,8 @@ mismatched coordination owner fails closed. A live, remote-host, young,
 ownerless, malformed, unresolved, or still-running process-group lock remains a
 blocker.
 
-Finalization persists each automatic removal intent before the destructive
-Git operation, and records a preserved primary's baseline before synchronizing
+Older releases recorded removal intents. Finalization still reads them
+and records a preserved primary's baseline before synchronizing
 it; [cleanup and completion](cleanup-and-completion.md#complete-and-finalize)
 describes how `loop recover` and the next finalization attempt account for
 either after a process dies.
@@ -183,7 +183,7 @@ writes an immutable retirement receipt, and clears only the missing-worktree
 violation. It never deletes anything, never proves a scoped unit was
 delivered, never authorizes branch cleanup, and leaves branches and claims
 untouched; do not recreate a deleted checkout merely to satisfy the record. A
-worktree the run's own finalization removed needs no retirement: its completed
+worktree an older release removed needs no retirement: its completed
 removal disposition keeps accepting the absence after a resume, even once a
 guarded fetch moves the target.
 
@@ -209,7 +209,7 @@ shared branch, or a merge commit in that range refuses with nothing recorded.
 The proof goes in its own immutable recovery-history record, not the lease,
 and accounts for the checkout in verification, `loop close-equivalent`, and
 `loop recover-post-cleanup` only while the branch stays at the proven head, so
-automatic cleanup keeps that branch; a moved or deleted branch ends the
+keep that branch; a moved or deleted branch ends the
 retirement. It deletes nothing, forces no Git operation, and claims no
 ancestry or delivery.
 
@@ -347,8 +347,8 @@ as an audited re-baseline. Registered late arrivals stay owner-controlled and
 untouched; if one changes afterward, verification blocks again until its owner
 coordinates or an exact `loop allow` override is approved. Re-baseline grants
 no mutation, cleanup, or shipping authority over the registered worktrees and
-never obligates them in a later `close-equivalent` proof. Automatic cleanup in
-`loop end` and `loop close-equivalent` leaves them in place even when they are
+never obligates them in a later `close-equivalent` proof. Both
+`loop end` and `loop close-equivalent` leave them in place even when they are
 clean and the target contains them, and they do not block the run from ending.
 
 **Standalone cleanup.** When no loop record exists at all and orphaned
@@ -380,8 +380,8 @@ instead.
 
 ## Cleanup without a loop
 
-Cleanup is not tied to finalization. When work is merged but no loop will
-finalize it, run lease-less `prune` (add `--dry-run` to see the plan first).
+Use `prune --dry-run` for diagnosis only. Its output is not a scope-bound
+approval. Never use a batch selection to run a broad cleanup. Follow [ask before cleanup](cleanup-and-completion.md#ask-before-cleanup).
 
 **Lease-less prune.** Cleanup that only ever runs inside `loop finalize`
 leaves residue whenever an agent merges its work and stops, merges outside a

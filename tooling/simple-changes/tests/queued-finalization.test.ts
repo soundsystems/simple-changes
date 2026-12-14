@@ -234,7 +234,7 @@ describe("Queue and Sweep finalization", () => {
       "Queued for review, not merged"
     );
     expect(result.receipt.queued?.summary).toContain(
-      `The run's worktree was kept for now: ${unit.path}. A later Queue or Sweep run moves a kept worktree to the Trash by itself once the remote confirms its work is merged and nothing in it is unsaved.`
+      `The run's worktree was kept for now: ${unit.path}. Later runs keep these copies unless you separately approve cleanup.`
     );
     // The person's uncommitted source is exactly as they left it.
     expect(primaryState(run.root)).toEqual(before);
@@ -813,15 +813,13 @@ describe("Ship and Integrate finalization of the same situation", () => {
       expect(result.receipt.queued).toBeUndefined();
       const blockers = result.blockers.join("\n");
       expect(blockers).toContain(
-        `Remove run-created worktrees before ending the loop: ${unit.path}`
+        `Verify delivery of run-created worktrees before closing: ${unit.path}`
       );
       expect(blockers).toContain(`Clean primary checkout ${run.root}`);
-      // These modes clean up as before: the old branch the target already
-      // contains is deleted, which a Queue run never does.
-      expect(result.cleanup.removedBranches).toMatchObject([
-        { branch: "old-merged" },
-      ]);
-      expect(git(run.root, ["branch", "--list", "old-merged"])).toBe("");
+      expect(result.cleanup.removedBranches).toEqual([]);
+      expect(git(run.root, ["branch", "--list", "old-merged"])).toBe(
+        "old-merged"
+      );
       expect(existsSync(unit.path)).toBe(true);
       expect(primaryState(run.root)).toEqual(before);
       expect(() => startLoop(run.root, "second-agent", "queue")).toThrow(

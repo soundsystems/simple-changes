@@ -1944,17 +1944,16 @@ describe("loop worktree records and finalization name only exact branches", () =
       )
     );
     expect(
-      finalized.cleanup.errors.find((error) => error.includes(NOT_EXACT))
-    ).toContain(`the removal disposition of ${path}`);
+      finalized.cleanup.offer?.checkouts.some((item) => item.path === path)
+    ).toBe(false);
     expect(existsSync(path)).toBe(true);
     expect(
       readLoopLease(fixture.root)?.dispositions?.some(
         (item) => item.path === path
       ) ?? false
     ).toBe(false);
-    // Negative control: the UTF-8 checkout beside it is still removed.
-    expect(finalized.cleanup.removedWorktrees).toContain(kept);
-    expect(existsSync(kept)).toBe(false);
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(kept)).toBe(true);
   });
 
   test("finalization retires an absent retained record on such a branch without repeating its name", () => {
@@ -1997,7 +1996,11 @@ describe("loop worktree records and finalization name only exact branches", () =
     // The record is retired, so the absent checkout is no violation, but the
     // completed disposition names no branch, so none is deleted by that name.
     expect(
-      finalized.lease?.dispositions?.find((item) => item.path === path)
+      (
+        JSON.parse(readFileSync(finalized.receiptPath, "utf8")) as {
+          lease: LoopLease;
+        }
+      ).lease.dispositions?.find((item) => item.path === path)
     ).toMatchObject({ branch: null, status: "completed" });
     expect(finalized.verification.violations).not.toContainEqual(
       expect.objectContaining({ code: "missing-retained-worktree", path })
@@ -2066,7 +2069,11 @@ describe("loop worktree records and finalization name only exact branches", () =
       )
     );
     expect(
-      finalized.lease?.dispositions?.find((item) => item.path === path)
+      (
+        JSON.parse(readFileSync(finalized.receiptPath, "utf8")) as {
+          lease: LoopLease;
+        }
+      ).lease.dispositions?.find((item) => item.path === path)
     ).toMatchObject({ branch: null, status: "completed" });
     expect(finalized.cleanup.removedBranches).toEqual([]);
     const heads = git(fixture.root, [

@@ -82,6 +82,38 @@
       "type": "array",
       "items": { "$ref": "#/$defs/proposal" }
     },
+    "objectStore": {
+      "description": "git count-objects -v: loose objects, packs and garbage files, with warnings above the thresholds; null when Git could not answer whole. Left out of the baseline digest.",
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "count",
+            "garbage",
+            "inPack",
+            "packs",
+            "prunePackable",
+            "sizeGarbageKiB",
+            "sizeKiB",
+            "sizePackKiB",
+            "warnings"
+          ],
+          "properties": {
+            "count": { "type": "integer" },
+            "garbage": { "type": "integer" },
+            "inPack": { "type": "integer" },
+            "packs": { "type": "integer" },
+            "prunePackable": { "type": "integer" },
+            "sizeGarbageKiB": { "type": "integer" },
+            "sizeKiB": { "type": "integer" },
+            "sizePackKiB": { "type": "integer" },
+            "warnings": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      ]
+    },
     "capabilities": {
       "type": "array",
       "items": { "$ref": "#/$defs/capability" }

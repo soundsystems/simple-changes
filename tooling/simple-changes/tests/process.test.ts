@@ -1032,3 +1032,42 @@ describe("real Git history", () => {
     expect(REAL_HISTORY_ENVIRONMENT).toEqual(MERGE_GATE_REAL_HISTORY);
   });
 });
+
+test("a Windows smoke timeout uses bounded taskkill on the tree and refuses unverifiable cleanup", async () => {
+  const control = simulatedGroup("survives", { platform: "win32" });
+  const child = Object.assign(new EventEmitter(), {
+    pid: CHILD_PID,
+    unref: () => undefined,
+  });
+  const result = runInProcessGroup(
+    "smoke",
+    [],
+    tmpdir(),
+    () => undefined,
+    {
+      discardOutput: true,
+      environment: {},
+      streamOutputToStderr: false,
+      timeoutMs: 10,
+    },
+    {
+      cleanupUnregistered: (command, pid) => {
+        child.emit("exit", 0);
+        return unregisteredCommandCleanup(command, pid, control);
+      },
+      platform: "win32",
+      spawn: () => child as unknown as ChildProcess,
+    }
+  );
+  await expect(result).rejects.toBeInstanceOf(
+    GuardedProcessGroupStillAliveError
+  );
+  expect(control.taskkills[0]?.argv).toEqual([
+    "taskkill",
+    "/pid",
+    String(CHILD_PID),
+    "/t",
+    "/f",
+  ]);
+  expect(control.taskkills[0]?.timeoutMs).toBe(10_000);
+});

@@ -1,5 +1,28 @@
 # Developer changelog
 
+## 0.50.0 - 2026-12-13
+
+- Implement the ask-first portion of #33. Finalize and close-equivalent
+  keep local checkouts and branches, distinguish delivery from housekeeping,
+  and report an optional merged batch. Keep uncertain history and ignored
+  files. Remove automatic Queue and Sweep retirement. Retain historical
+  evidence and existing setup, review, deployment and paired mobile checks.
+  No state migration or new deletion command. The broader runtime budget,
+  legacy reader retirement and feature cuts remain separate work.
+- Keep the batch review-only. A broad prune cannot bind itself to selected
+  items. Skip the optional scan on blocked runs, bound Git work on close,
+  and collapse ignored directories. Skill-owned scratch retention is unchanged.
+- Keep queued worktrees in the immutable receipt, without writing legacy
+  retirement markers that older runtimes could use to move them. Queue and
+  Sweep starts no longer return the optional `earlierQueuedWorktrees` report.
+- Use `--no-overwrite-ignore` for switch and fast-forward. Check incoming
+  additions before switching to a stale branch so a later collision does not
+  leave the primary on another branch. Never retry a refusal as a ref move.
+- Add read-only Git object-store diagnostics from #30 and ENOSPC guidance.
+  Do not run gc or change inventory digests used by the controller.
+- Bound the install smoke subprocess to ten minutes. Timeout fails the check
+  without an installation receipt. No approval or release waiting period.
+
 ## 0.34.0 - 2026-12-11
 
 - Fix #53: allow a separately approved `loop replan` for an active scoped

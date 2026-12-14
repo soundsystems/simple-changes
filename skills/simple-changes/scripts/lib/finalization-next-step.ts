@@ -100,7 +100,10 @@ export const FINALIZATION_BLOCKER_PATTERNS: ReadonlyArray<
   ["emergency-shipping", /^Emergency Shipping remains incomplete/su],
   ["target-unresolved", /^Refresh unresolved target ref/su],
   ["legacy-remote-inventory", /^Cannot end a legacy GitLab loop/su],
-  ["run-created-worktrees", /^Remove run-created worktrees/su],
+  [
+    "run-created-worktrees",
+    /^(?:Remove|Verify delivery of) run-created worktrees/su,
+  ],
   ["primary-off-target", /^Restore primary checkout/su],
   ["primary-dirty", /^Clean primary checkout/su],
   ["target-missing", /^Create local target branch/su],
@@ -611,7 +614,7 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
     resume,
   ],
   "cleanup-error": ({ blocker, resume }) => [
-    `Automatic cleanup stopped: ${shortened(blocker)} Fix what it names if it happens again, then resume the run and finalize again.`,
+    `Required reconciliation stopped: ${shortened(blocker)} Fix what it names if it happens again, then resume the run and finalize again.`,
     resume,
   ],
   "contained-branches": ({ inventory }) => [
@@ -709,7 +712,7 @@ const STEPS: Record<FinalizationBlockerKind, (input: StepInput) => Step> = {
   "remote-reconciliation-unreadable": (input) =>
     remoteAttemptStep("incomplete-listing", input),
   "run-created-worktrees": ({ inventory }) => [
-    "Worktrees this run created are still there. Finalize removes each one once it is clean, the target contains its head, and no one else still claims it; the inventory shows which of those is missing.",
+    "Verify the work this run created is clean and accounted for in the target. Finalize keeps the copies; cleanup needs separate approval.",
     inventory,
   ],
   // Finalization froze the scope, so no resumed controller can record a

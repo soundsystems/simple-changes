@@ -70,13 +70,7 @@ describe("finalization record consistency", () => {
       expect(git(fixture.root, ["rev-parse", "unique"])).toBe(uniqueHead);
       if ("verification" in result) {
         expect(result.verification.ok).toBe(true);
-        closeLoopTargetEquivalent(
-          fixture.root,
-          lease.runId,
-          "controller",
-          "user",
-          "Close with protected registrations intact"
-        );
+        expect(result.outcome).toBe("completed");
       }
       expect(readLoopLease(fixture.root)).toBeNull();
     }
@@ -159,13 +153,15 @@ describe("finalization record consistency", () => {
           verification: { ok: true },
         });
       }
-      closeLoopTargetEquivalent(
-        author,
-        lease.runId,
-        "controller",
-        "user",
-        "Close after verified synchronization"
-      );
+      if (interrupted) {
+        closeLoopTargetEquivalent(
+          author,
+          lease.runId,
+          "controller",
+          "user",
+          "Close after verified synchronization"
+        );
+      }
       expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(
         git(author, ["rev-parse", "HEAD"])
       );
@@ -198,9 +194,8 @@ describe("finalization record consistency", () => {
     ).toThrow();
     const remaining = readLoopLease(fixture.root);
     expect(remaining?.closeEquivalentOutcome).toBeUndefined();
-    expect(remaining?.dispositions).toContainEqual(
-      expect.objectContaining({ path: merged, status: "completed" })
-    );
+    expect(remaining?.dispositions ?? []).toEqual([]);
+    expect(git(merged, ["rev-parse", "HEAD"])).toBe(lease.targetRevision);
     rmSync(archivePath, { recursive: true });
     expect(
       closeLoopTargetEquivalent(

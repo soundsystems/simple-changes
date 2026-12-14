@@ -130,6 +130,7 @@ export interface StatusRepository {
       }>
     | Unknown;
   lease: StatusLease | null | Unknown;
+  objectStore?: RepositoryInventory["objectStore"];
   readyWork:
     | Array<{
         branch: string;
@@ -849,7 +850,10 @@ const repositoryStatus = (
   commonGitDirectory: string
 ): StatusRepository => {
   const captured = section(() =>
-    captureInventory(directory, { skipWorktreeStatus: true })
+    captureInventory(directory, {
+      includeObjectStore: true,
+      skipWorktreeStatus: true,
+    })
   );
   const lease = stateSection(loopLeasePath(commonGitDirectory), () =>
     leaseStatus(commonGitDirectory)
@@ -890,6 +894,7 @@ const repositoryStatus = (
       }))
     ),
     lease,
+    objectStore: inventory.objectStore ?? null,
     readyWork: stateSection(readyReceiptsPath(commonGitDirectory), () =>
       readyStatus(inventory, target)
     ),

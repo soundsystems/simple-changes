@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.50.0 - 2026-12-13
+
+### Breaking Changes
+
+- Finished runs keep local Git checkouts and branches. You can choose
+  which merged copies to review, but that choice never deletes them.
+  Queue and Sweep no longer move earlier copies to the Trash. Update
+  older installations and forks before relying on this behavior.
+
+### Improvements
+
+- Restoring the main checkout stops rather than overwriting ignored files.
+- Inventory and JSON status reports show Git object storage. If the disk fills
+  up, the error points to a way to check usage without deleting anything.
+- A stuck installation check now fails after ten minutes rather than
+  waiting indefinitely. It never marks an unverified install as successful.
+
 ## 0.34.0 - 2026-12-11
 
 ### New Features

@@ -1582,3 +1582,36 @@ test("a separate repository holding a real install remains eligible; unreadable 
   await expect(record(fixture, { installPath })).rejects.toThrow();
   expect(readReleaseInstallReceipts(fixture.lease)).toHaveLength(1);
 });
+
+test("a stalled smoke check stops without revealing output or recording an install", async () => {
+  const fixture = skillReleaseFixture();
+  const started = Date.now();
+  let failure = "";
+  try {
+    await record(fixture, {
+      smoke: [
+        process.execPath,
+        "-e",
+        "console.log('unpublished-marker');setTimeout(()=>{},60_000)",
+      ],
+      smokeTimeoutMs: 1000,
+    });
+  } catch (error) {
+    failure = (error as Error).message;
+  }
+  expect(Date.now() - started).toBeLessThan(30_000);
+  expect(failure).toContain(
+    process.platform === "win32"
+      ? "could not run"
+      : "did not finish within 1000 ms"
+  );
+  expect(failure).not.toContain("unpublished-marker");
+  expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+});
+test("a caller cannot extend the release smoke deadline", async () => {
+  const fixture = skillReleaseFixture();
+  await expect(record(fixture, { smokeTimeoutMs: 600_001 })).rejects.toThrow(
+    "Invalid release smoke deadline"
+  );
+  expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
+});

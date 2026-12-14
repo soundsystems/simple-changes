@@ -3814,6 +3814,20 @@ describe("active integration-loop lease", () => {
       expect({ patch, stale: stale.length }).toEqual({ patch, stale: 1 });
       expect(stale[0]?.message).toContain(cause);
     }
+    withClaim({
+      branch: "another-branch",
+      changeDigest: "f".repeat(64),
+      headSha: "0".repeat(40),
+      state: "stale",
+    });
+    const stale = staleFor();
+    expect(stale).toHaveLength(1);
+    expect(stale[0]?.message).toContain(
+      `Its owner is fact-agent; last updated at ${released.updatedAt}.`
+    );
+    expect(stale[0]?.message).toContain(
+      "HEAD and change digest and branch changed since the claim was updated."
+    );
     writeFileSync(coordinationPath, original);
     expect(verifyLoop(fixture.root).ok).toBe(true);
     writeFixture(authorPath, "facts.ts", "export const facts = 2;\n");
@@ -9312,6 +9326,51 @@ describe("first shipment scope after unrelated changes", () => {
       true
     );
   }, 60_000);
+
+  test("allows active sibling authors through the frozen scope but still blocks detached scratch", () => {
+    const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();
+    recordShipmentScope(
+      fixture.root,
+      lease.runId,
+      "controller",
+      currentPlan(fixture.root, [authorPath])
+    );
+    expect(guardLoopMutation(fixture.root, lease.runId, "controller").ok).toBe(
+      true
+    );
+    expect(
+      finalizeLoop(
+        fixture.root,
+        lease.runId,
+        "controller",
+        "Pause the fixture."
+      )
+    ).toMatchObject({
+      lease: { shipmentScopeFrozenAt: expect.any(String) },
+      outcome: "relinquished",
+    });
+    startLoop(fixture.root, "next-controller", "resume");
+
+    commitFixture(authorPath, "late-commit.ts", "export const late = true;\n");
+    const latePath = join(fixture.base, "late-after-freeze");
+    git(fixture.root, ["worktree", "add", "-b", "late-after-freeze", latePath]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: latePath })
+    );
+    claimWorktree(fixture.root, "late-agent", latePath, "codex", "task-late");
+    commitFixture(latePath, "other.ts", "export const other = true;\n");
+    expect(verifyLoop(fixture.root).violations).toEqual([]);
+
+    const scratch = join(fixture.base, "detached-review-scratch");
+    git(fixture.root, ["worktree", "add", "--detach", scratch, "HEAD"]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({
+        code: "unregistered-worktree",
+        message: expect.stringContaining("This checkout has no branch"),
+        path: scratch,
+      })
+    );
+  });
 
   test("records scope after an unrelated branch commit and a stash", () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor(

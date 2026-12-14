@@ -64,11 +64,14 @@ match or bypass the guard with forced branch/worktree removal.
 ## Remove a reviewed replaced checkout
 
 A clean local checkout whose unique commits shipped through different
-replacement commits can be removed with a lineage receipt, passed as
-`--lineage-receipt <file>` to `prune` (with `--agent-id <you>`) or
-`worktree cleanup`, together with `--reviewer-instance` (below). Without the
-receipt, both commands behave as before. The
-removal is reversible: the checkout is archived before it is removed, and
+replacement commits stays by default. For one separately approved recovery,
+a lineage receipt supplies evidence for that exact checkout, not permission
+to run broad `prune` or `worktree cleanup`. Use it with `prune --dry-run`
+for diagnostic evidence. Only use the archive-backed removal path if the
+apply operation is enforceably limited to the separately approved item and
+its side effects under [ask before cleanup](cleanup-and-completion.md#ask-before-cleanup).
+If the available command cannot enforce that limit, keep the checkout.
+An authorized removal archives the checkout before removing it, and
 `worktree restore-archive` brings it back (below). The receipt
 (`evals/schemas/replacement-lineage-receipt.schema.json`) names:
 
@@ -94,8 +97,8 @@ live Git and refuses, writing nothing, when the checkout is dirty, locked,
 claimed (any claim not released), or registered by an open lease; another
 checkout has its branch checked out; its branch or head differs from the
 receipt (for example, it moved after the review); the clone is shallow; the
-target already contains the head (cleanup then removes it as
-`target-contained` or `patch-equivalent`, with no receipt); a unique commit is
+target already contains the head (the lineage path is unnecessary; ordinary
+containment is evidence, not removal authority); a unique commit is
 unmapped or the mapping names a commit that is not unique; a replacement is not
 in the reviewed target or is an ancestor of the head; the current target no
 longer contains the reviewed target; the archive would exceed
@@ -245,10 +248,9 @@ an archive that is kept, because a pin is blocked or its deletion fails
 when tried, frees nothing, so the next-oldest is chosen until the total is
 under the cap (a dry run plans from the pin values it reads, so it cannot
 foresee a deletion that fails only when tried).
-`prune`, `worktree cleanup` and `loop finalize` prune expired archives
-automatically, at the end of a run whose removals succeeded (never the
-archive that run made, and never on a run that refused), and report what
-they pruned and what they kept. A prune deletes the archive's pins first,
+A maintenance operation can also prune expired archives. Treat that as a
+separate side effect when reviewing the exact scope of an operation. Do not
+run broad cleanup to expire archives. An archive prune deletes its pins first,
 all in one Git transaction, and removes the folder only once every pin is
 gone; an archive with a pin that cannot be deleted (it moved, became a
 symbolic ref, or Git refused, as over a stale lock) keeps its folder,

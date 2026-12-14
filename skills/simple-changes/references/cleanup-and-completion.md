@@ -14,7 +14,7 @@ as unfinished or attempting another merge. Follow
 [replacement lineage](replacement-lineage.md) for discovery and independent
 review. Candidate evidence does not relax any cleanup gate below.
 
-Keep local checkouts, registrations and branches by default. Do not turn
+Keep local checkouts, registrations and branches, and remote branches by default. Do not turn
 a successful shipment into an incomplete run over optional housekeeping.
 Follow [ask before cleanup](#ask-before-cleanup) after closure. With separate
 approval, remove only objects proven:
@@ -132,16 +132,19 @@ discovered:
    any open MR, branches that arrive or move during reconciliation (except the
    merged-head ancestry case below), and any work whose ownership or
    obsolescence is ambiguous.
-4. Delete a merged-MR branch only when the branch's current head is the exact
+4. Consider deleting a merged-MR branch only with separate approval for the
+   exact remote, branch, current head, target revision and side effects.
+   Recheck immediately before acting. The current head must be the exact
    recorded head of that merged MR, no open MR uses it as its source or
    target, it is unprotected, and provider evidence proves there are no later
    commits. Record `merged-proposal-head` proof; an MR setting or branch name
    is not proof. The final `remote-inventory build` proposes these deletions
-   on its own (below), so a merged MR's surviving source branch is never left
-   behind by default.
+   as candidates (below). A candidate is not permission. Keep the branch
+   without exact approval; do not delegate deletion to an automatic forge option.
 5. Audit closed/unmerged branches separately from branches with no MR.
    Preserve either class unless exact Git/provider evidence proves the target
-   contains the head or the provider diff is empty. Only then may it be deleted
+   contains the head or the provider diff is empty and the same exact approval
+   applies. Only then may it be deleted
    as `deleted-proven-obsolete`. `loop reconcile-remote-branches` checks
    `target-contains-head` with Git: the deleted head must be present locally and
    the target must contain it by exact ancestry or full per-commit patch
@@ -265,8 +268,9 @@ builder computes cursors, accounted `itemCount`s, and ledger digests exactly as
 the receipt validator checks them, then validates its own result. `--output`
 never overwrites an input under any name or writes inside the Git common
 directory. Keep the pages and receipts in the agent's
-[work directory](inventory-and-concurrency.md#agent-work-directories), which a
-clean finalization removes:
+[work directory](inventory-and-concurrency.md#agent-work-directories). Keep
+user work and checkouts in place; see
+[ask before cleanup](#ask-before-cleanup):
 
 ```sh
 WORK_DIR=$(simple-changes workdir --agent-id "$AGENT_ID")
@@ -334,6 +338,33 @@ twice (the listing shifted while paging; fetch again), a broken cursor chain,
 a missing target, a branch an open proposal needs that the pages do not
 confirm gone with a direct read, and a branch whose protection changed during
 the run.
+
+### Intentionally keep a remote branch
+
+If the user explicitly wants to keep a present branch, run the final inventory
+build without a keep first. Copy its **Exact keep scope** (or
+`summary.keepScopes` in JSON) into a `keepBranches` entry in the existing
+`--decisions FILE`. The fields are `name`, `headRevision`, `protected`,
+`scopeDigest`, `approvedBy`, and `reason`. Use the approver and reason from
+the actual instruction. For a keep-only file, include `schemaVersion: 1` and
+`keepBranches`; put separately approved deletions in `deletedBranches`. Never
+name the same branch in both. A merged proposal's description or a comment
+does not establish a keep.
+
+Use the same file for the final inventory and `loop finalize --decisions FILE`.
+A fresh final snapshot must match the project and target branch, branch name,
+full head, protection and source/open target merge-request scope. You can
+also obtain a scope from `remoteBranches.keepScopes` in a prior finalization
+receipt when no merged MR supplied a deletion proposal. Never reconstruct
+the digest from partial provider results. A moved branch, protection change,
+or changed MR scope leaves the decision unmatched and lets the ordinary
+review rules apply; it does not authorize a deletion.
+
+A matching keep is listed under `remoteBranches.intentionalKeeps` with the
+approval and reason, not under pending cleanup or proposed deletions. It
+does not prove a merge or obsolescence. The final receipt records the
+decision for audit; replaying a run still requires the explicit decisions
+file and fresh evidence. It does not create a saved preference.
 
 ### Branches deleted outside the run
 

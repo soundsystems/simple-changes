@@ -4,6 +4,7 @@ Contents:
 
 - What an agent review examines
 - Review identity and the review ledger
+- Disputed historical review evidence
 - Review rounds
 - Signing reviews and merges
 
@@ -218,6 +219,26 @@ ledger holding a round-cap decision as malformed.
   "any"`; findings recorded without `severities` always escalate. It never
   lowers an effort and never reaches `max` by itself; a `max` the user asks
   for is recorded with `effortSource: "request"`.
+
+## Disputed historical review evidence
+
+A wrong finding count or author attribution is a dispute about evidence, not
+permission to rewrite the ledger. Keep the original review, author record,
+exact revision and verified source intact. Record the discrepancy separately
+in the owning tracker or proposal, including the affected identity and a
+pointer to the original evidence, without copying private transcripts or
+tokens into the tracker. An external annotation is not a review, a waiver,
+or an amendment the CLI can consume.
+
+Do not proceed on disputed proof. For an incorrect review receipt after the
+head moved, obtain and record a genuine new review of the current author
+range. If an author identity is disputed, independently establish the correct
+current attribution and reviewer independence first; a fresh review alone
+does not fix false author evidence. If that cannot be proved through a
+supported route, retain the evidence and report that exact merge blocker.
+Do not record a substitute under another agent's identity, reuse an old
+attempt ID with a different payload, edit the ledger bytes, or use a coverage
+waiver to hide a known attribution error.
 
 ## Review rounds
 

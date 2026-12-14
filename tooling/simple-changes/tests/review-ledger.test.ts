@@ -2522,6 +2522,59 @@ describe("proposal ledger commands", () => {
     });
   });
 
+  test("a disputed historical finding cannot replace its immutable receipt", () => {
+    const run = preparedRun();
+    const first = commitFile(run.author, "a.txt", "a\n");
+    attestAsA(run.author, [first]);
+    recordProposalAuthors({
+      base: run.base,
+      environment: ENV_A,
+      head: first,
+      proposalId: PROPOSAL,
+      repositoryPath: run.author,
+    });
+    const attemptId = randomUUID();
+    const original = reviewReceipt(REVIEWER_B, {
+      findingsCount: 1,
+      severities: { blocking: 0, nit: 0, shouldFix: 1 },
+      verdict: "findings",
+    });
+    const input = {
+      attemptId,
+      authoring: stubAuthoring({ adversarial: true }),
+      head: first,
+      proposalId: PROPOSAL,
+      repositoryPath: run.author,
+    };
+    recordReviewAttempt({ ...input, receipt: original });
+    const second = commitFile(run.author, "b.txt", "b\n");
+    attestAsA(run.author, [second]);
+    recordProposalAuthors({
+      base: run.base,
+      environment: ENV_A,
+      head: second,
+      proposalId: PROPOSAL,
+      repositoryPath: run.author,
+    });
+    const path = reviewLedgerPath(commonDirectory(run.root));
+    const unchanged = readFileSync(path, "utf8");
+    expect(() =>
+      recordReviewAttempt({
+        ...input,
+        receipt: {
+          ...original,
+          findingsCount: 2,
+          severities: { blocking: 0, nit: 0, shouldFix: 2 },
+        },
+      })
+    ).toThrow();
+    expect(readFileSync(path, "utf8")).toBe(unchanged);
+    expect(
+      recordReviewAttempt({ ...input, receipt: original }).currentValidity
+    ).toMatchObject({ reason: "stale-head", valid: false });
+    expect(readFileSync(path, "utf8")).toBe(unchanged);
+  });
+
   test("a nit-only review does not escalate the next one", () => {
     const run = preparedRun();
     const commit = commitFile(run.author, "a.txt", "a\n");

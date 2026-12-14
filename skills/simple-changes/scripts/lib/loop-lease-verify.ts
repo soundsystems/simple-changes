@@ -803,6 +803,7 @@ const registeredBranchViolations = (
 
 const staleConcurrentClaimCause = (
   registered: LoopWorktreeLease,
+  worktree: WorktreeInventory,
   { linkedClaim, liveClaim, releaseRecorded }: WorktreeClaimContext
 ): string => {
   const claimId = registered.claimId ?? "(none)";
@@ -826,7 +827,17 @@ const staleConcurrentClaimCause = (
       : `The registered claim ${claimId} of this concurrent author worktree was released (${reason}) without recording the checkout's state at release, so no state is admitted. ${never}`;
   }
   if (linkedClaim) {
-    return `The registered claim ${claimId} of this concurrent author worktree is ${linkedClaim.state} or records another branch.`;
+    const changed = [
+      ...(worktree.headSha === linkedClaim.headSha ? [] : ["HEAD"]),
+      ...(worktree.changeDigest === linkedClaim.changeDigest
+        ? []
+        : ["change digest"]),
+      ...(worktree.branch === linkedClaim.branch ? [] : ["branch"]),
+    ];
+    const drift = changed.length
+      ? `${changed.join(" and ")} changed since the claim was updated.`
+      : "The checkout still matches the claim's recorded Git state.";
+    return `The registered claim ${claimId} of this concurrent author worktree is ${linkedClaim.state} or records another branch. Its owner is ${linkedClaim.owner.agentId}; last updated at ${linkedClaim.updatedAt}. ${drift}`;
   }
   return `The registered claim ${claimId} of this concurrent author worktree no longer exists.`;
 };
@@ -891,7 +902,7 @@ const concurrentClaimViolations = (
       changeDigest: worktree.changeDigest,
       code: "coordination-claim-stale",
       headSha: worktree.headSha,
-      message: `${staleConcurrentClaimCause(registered, claims)} ${recovery.text}`,
+      message: `${staleConcurrentClaimCause(registered, worktree, claims)} ${recovery.text}`,
       nextCommands: recovery.commands,
       path: worktree.path,
     },

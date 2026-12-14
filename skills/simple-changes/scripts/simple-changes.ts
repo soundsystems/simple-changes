@@ -402,7 +402,7 @@ import {
   standaloneWorktreeCleanup,
 } from "./lib/worktree-maintenance.ts";
 
-const VERSION = "0.50.0";
+const VERSION = "0.51.0";
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
 const PLAIN_SHELL_WORD_PATTERN = /^[\w./-]+$/u;
 const PACKAGE_ROOT = resolve(dirname(SCRIPT_FILE), "..");
@@ -4935,9 +4935,17 @@ export const renderRemoteBranchCleanup = (
       (item) =>
         `Open merge request without its branch: !${item.objectId}. ${item.note}\n`
     ),
+    ...(report.intentionalKeeps ?? []).map(
+      (item) =>
+        `Remote branch intentionally kept: ${item.name} at ${item.headRevision}; approved by ${item.approvedBy}: ${item.reason}.\n`
+    ),
     ...report.pending.map(
       (item) =>
         `Remote branch pending cleanup: ${item.name} at ${item.headRevision}, ${remoteBranchProofText(item)}.\n`
+    ),
+    ...(report.keepScopes ?? []).map(
+      (scope) =>
+        `Exact keep scope: ${scope.name} at ${scope.headRevision}, ${scope.scopeDigest} (protected: ${scope.protected}).\n`
     ),
     ...report.held.map(
       (item) =>
@@ -5211,6 +5219,12 @@ const CLOSED_RUN_DECISIONS =
 
 // What finalize did about the final remote-branch reconciliation of a run
 // it closed.
+const renderStaleKeeps = (names: readonly string[]): string[] =>
+  names.map(
+    (name) =>
+      `Keep decision no longer matches the complete current scope: ${name}.`
+  );
+
 export const renderRemoteReconciliation = (
   field: FinalizationRemoteReconciliation | undefined
 ): string => {
@@ -5234,6 +5248,7 @@ export const renderRemoteReconciliation = (
       `Remote-branch reconciliation ${field.result} ${from}${field.observedAt ? ` observed at ${field.observedAt}` : ""}.`
     );
   }
+  lines.push(...renderStaleKeeps(field.summary?.staleKeeps ?? []));
   const proposals = field.summary?.deletionProposals ?? [];
   for (const proposal of proposals) {
     lines.push(
@@ -7102,6 +7117,23 @@ const emitDocument = (
   );
 };
 
+const renderKeepDecisionSummary = (
+  summary: Pick<
+    RemoteInventoryBuild["summary"],
+    "intentionalKeeps" | "keepScopes" | "staleKeeps"
+  >
+): string[] => [
+  ...(summary.intentionalKeeps ?? []).map(
+    (keep) =>
+      `Intentionally kept: ${keep.name} at ${keep.headRevision}; approved by ${keep.approvedBy}: ${keep.reason}.`
+  ),
+  ...renderStaleKeeps(summary.staleKeeps ?? []),
+  ...(summary.keepScopes ?? []).map(
+    (scope) =>
+      `Exact keep scope: ${scope.name} at ${scope.headRevision}, ${scope.scopeDigest} (protected: ${scope.protected}).`
+  ),
+];
+
 const renderRemoteInventoryBuild = (build: RemoteInventoryBuild): string => {
   const { receipt, summary } = build;
   const lines = [
@@ -7126,6 +7158,7 @@ const renderRemoteInventoryBuild = (build: RemoteInventoryBuild): string => {
         lines.push(`${label}: ${names.join(", ")}`);
       }
     }
+    lines.push(...renderKeepDecisionSummary(summary));
     if (summary.deletionProposals.length > 0) {
       lines.push(
         "Proposed deletions (for each: run `loop guard`, delete exactly that branch at that head, run `loop verify`; then fetch and build the final inventory again):",

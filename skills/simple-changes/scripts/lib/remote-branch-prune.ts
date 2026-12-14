@@ -17,6 +17,12 @@ import {
 } from "./managed-worktrees.ts";
 import { runGit } from "./process.ts";
 import {
+  matchesRemoteKeepScope,
+  type RemoteBranchKeepDecision,
+  type RemoteBranchKeepScope,
+  remoteBranchKeepScope,
+} from "./remote-branch-keep.ts";
+import {
   isBranchlessShape,
   isExternalDeletionShape,
 } from "./remote-branch-reconciliation.ts";
@@ -840,12 +846,15 @@ export interface RemoteBranchCleanupReport {
   deletedWithOpenProposal?: RemoteBranchDeletedWithOpenProposalItem[];
   errors: string[];
   held: Array<RemoteBranchCleanupItem & { reasons: string[] }>;
+  intentionalKeeps?: RemoteBranchKeepDecision[];
+  keepScopes?: RemoteBranchKeepScope[];
   openProposalTargets: "recorded" | "unknown";
   pending: RemoteBranchCleanupItem[];
 }
 
 export interface RemoteBranchCleanupInput {
   claims: readonly WorktreeClaim[];
+  intentionalKeeps?: readonly RemoteBranchKeepDecision[];
   inventory: Pick<RepositoryInventory, "branches" | "repository" | "worktrees">;
   openTargets: RemoteBranchOpenProposalTarget[] | null;
   /**
@@ -1446,6 +1455,15 @@ export const remoteBranchCleanupReport = (
   };
   const patchIdCache = new Map<string, Map<string, string>>();
   for (const entry of receipt.branches) {
+    const keepScope = remoteBranchKeepScope(entry, receipt, openTargets);
+    const keep = input.intentionalKeeps?.find((decision) =>
+      matchesRemoteKeepScope(keepScope, decision)
+    );
+    if (keep) {
+      report.intentionalKeeps ??= [];
+      report.intentionalKeeps.push(keep);
+      continue;
+    }
     if (!reportable(entry, receipt.targetBranch)) {
       continue;
     }
@@ -1472,6 +1490,10 @@ export const remoteBranchCleanupReport = (
       report.held.push({ ...item, reasons });
     } else {
       report.pending.push(item);
+      if (keepScope) {
+        report.keepScopes ??= [];
+        report.keepScopes.push(keepScope);
+      }
     }
   }
   return report;

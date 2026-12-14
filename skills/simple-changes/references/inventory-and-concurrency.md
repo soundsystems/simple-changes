@@ -887,27 +887,22 @@ and reason. It does not accept a wildcard, repository-wide permission, or stale
 digest. A later edit or commit changes the evidence and blocks the loop again.
 
 `loop end` is the strict non-mutating completed-run primitive. At the terminal
-boundary use `loop finalize` instead: it first performs the proven-safe
-cleanup in
-[complete and finalize](cleanup-and-completion.md#complete-and-finalize), then
-applies the same completion gates.
-
-The opening lease records exact local branch names and revisions. Automatic
-branch deletion accepts only an unchanged opening branch or a branch created by
-the current run; an unattached branch that appears or moves later is preserved.
+boundary use `loop finalize` instead. It verifies and records completion,
+lists kept worktrees and branches, and can offer eligible items for cleanup
+review. It does not delete local branches or remove checkouts, including ones
+created by the run or contained in the target. See
+[complete and finalize](cleanup-and-completion.md#complete-and-finalize).
 
 ## Opening-worktree dispositions
 
-Retain a clean unrelated checkout rather than removing it. An opening worktree
-that remains unchanged across the run, is clean, unclaimed, and unretained, and
-has an exact head already contained in the refreshed target is removed
-automatically at finalization; use `loop retain-worktree` when that checkout
-should stay. Do not reinterpret changed, dirty, claimed, retained,
-late-arriving, or unique opening work as cleanup. For exceptional changed
-opening work, and for a worktree adopted into the lease mid-run through
-`adopt-worktree` or `accept-paused-change`, `loop dispose-worktree` records a
-manual removal disposition under the active lease; never fall back to raw
-`git worktree remove` for lease-registered state. The command accepts only the
+Keep opening checkouts by default, even if unchanged, clean, unclaimed and
+contained in the refreshed target. Use `loop retain-worktree` to record an
+explicit exclusion. Changed, dirty, claimed, retained, late-arriving or unique
+opening work is not cleanup. For an exceptional, separately approved removal
+of one opening or adopted worktree, `loop dispose-worktree` records the
+manual removal disposition under the active lease. The approval must cover the
+exact path, branch, head, target revision and side effects. Never fall back to
+unguarded `git worktree remove` for lease-registered state. The command accepts only the
 exact current path and content-sensitive status digest, requires the loop
 owner and named approver, rejects the canonical primary checkout, and audits
 that the worktree is clean and its head has zero unique commits outside the
@@ -935,9 +930,12 @@ describes.
 
 Concurrent cleanup must preserve every path and branch registered by an open
 loop, including prepared authors, released claims, and stale or relinquished
-runs. Run `prune` to clean eligible unrelated state; its deferred items belong
-to the controller or a later pass after closure. Do not remove a registered
-checkout through raw Git, filesystem deletion, or editor cleanup. The
+runs. Use `prune --dry-run` only for diagnosis, never as approval to apply
+`prune` or `worktree cleanup`. A batch offer or selection is for review only.
+For an unrelated item, follow
+[ask before cleanup](cleanup-and-completion.md#ask-before-cleanup); defer
+registered items to the controller. Do not remove a registered checkout
+through unguarded Git, filesystem deletion, or editor cleanup. The
 controller's exact removal disposition, or an approved retirement record for
 a checkout its owner removed, already lets verification accept the absence
 without a separate repair. A missing path without either record still requires

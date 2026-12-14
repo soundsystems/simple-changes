@@ -1,13 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://simple-changes.dev/schemas/remote-inventory-decisions.schema.json",
-  "title": "Simple Changes remote inventory deletion decisions",
-  "description": "Judgments `simple-changes remote-inventory build` cannot make from provider data alone: for each opening branch deleted during the run with no merged-proposal proof, either a containment proof that `loop reconcile-remote-branches` checks (`target-contains-head` with Git; `provider-diff-empty` only from the provider's own compare result) or a user-approved supersession. An entry for a branch still present at its unchanged opening head approves deleting it: the build proposes that deletion, and the same entry records it once the branch is gone.",
+  "title": "Simple Changes remote inventory decisions",
+  "description": "Judgments `simple-changes remote-inventory build` cannot make from provider data alone: for each opening branch deleted during the run with no merged-proposal proof, either a containment proof that `loop reconcile-remote-branches` checks (`target-contains-head` with Git; `provider-diff-empty` only from the provider's own compare result) or a user-approved supersession. An entry for a branch still present at its unchanged opening head approves deleting it: the build proposes that deletion, and the same entry records it once the branch is gone. A keep is separate, binds the current exact branch/head/protection and MR scope digest printed in the build, and never authorizes deletion.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "deletedBranches"],
+  "required": ["schemaVersion"],
   "properties": {
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": {
+      "const": 1
+    },
     "deletedBranches": {
       "type": "array",
       "minItems": 1,
@@ -16,7 +18,10 @@
         "additionalProperties": false,
         "required": ["name", "evidence"],
         "properties": {
-          "name": { "type": "string", "minLength": 1 },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
           "obsoleteProof": {
             "enum": ["target-contains-head", "provider-diff-empty"]
           },
@@ -37,19 +42,84 @@
               "replacementRevisions": {
                 "type": "array",
                 "minItems": 1,
-                "items": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" }
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40,64}$"
+                }
               },
-              "approvedBy": { "type": "string", "minLength": 1 },
-              "reason": { "type": "string", "minLength": 1 }
+              "approvedBy": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           },
           "evidence": {
             "type": "array",
             "minItems": 1,
-            "items": { "type": "string", "minLength": 1 }
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "keepBranches": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "headRevision",
+          "protected",
+          "scopeDigest",
+          "approvedBy",
+          "reason"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "headRevision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40,64}$"
+          },
+          "protected": {
+            "type": "boolean"
+          },
+          "scopeDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "approvedBy": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
           }
         }
       }
     }
-  }
+  },
+  "anyOf": [
+    {
+      "required": ["deletedBranches"]
+    },
+    {
+      "required": ["keepBranches"]
+    }
+  ]
 }

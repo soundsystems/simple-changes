@@ -166,6 +166,159 @@ const finalPages = (): RemoteInventoryPages => ({
 });
 
 describe("remote-inventory build", () => {
+  test("keeps a named exact branch and preserves an unrelated approved deletion", () => {
+    const opening = buildRemoteInventory(openingPages()).receipt;
+    const resolveHolds = () => ({ byName: new Map(), byRevision: new Map() });
+    const final = finalPages();
+    final.branchPages[0]?.branches.push({
+      headRevision: SHA.merged,
+      name: "fix/merged",
+      protected: false,
+    });
+    if (final.proposalPages[0]) {
+      final.proposalPages[0].openProposalTargets = [
+        { objectId: "1", targetBranch: "main" },
+      ];
+    }
+    const scope = buildRemoteInventory(final, {
+      opening,
+      resolveHolds,
+    }).summary.keepScopes?.find(({ name }) => name === "fix/merged");
+    if (!scope) {
+      throw new Error("expected keep scope for merged proposal");
+    }
+    const keep = {
+      ...scope,
+      approvedBy: "Owner",
+      reason: "Keep this branch for handoff.",
+    };
+    const deletedBranches = [
+      {
+        evidence: ["Explicit separately approved containment."],
+        name: "old/closed",
+        obsoleteProof: "target-contains-head",
+      },
+    ];
+    const decisions = {
+      deletedBranches,
+      keepBranches: [keep],
+      schemaVersion: 1,
+    };
+    const kept = buildRemoteInventory(final, {
+      decisions,
+      opening,
+      resolveHolds,
+    });
+    expect(kept.summary.intentionalKeeps).toEqual([keep]);
+    expect(kept.summary.deletionProposals.map(({ name }) => name)).toEqual([
+      "old/closed",
+    ]);
+    expect(
+      kept.receipt.branches.find(({ name }) => name === keep.name)?.disposition
+    ).toBe("preserved-ambiguous");
+
+    // The ordinary unchanged-head target/MR checks, not mere presence, bind the keep.
+    const moved = structuredClone(final);
+    const branch = moved.branchPages[0]?.branches.find(
+      ({ name }) => name === keep.name
+    );
+    const merged = moved.proposalPages[0]?.proposals.find(
+      ({ objectId }) => objectId === "4"
+    );
+    if (!(branch && merged)) {
+      throw new Error("complete fixture");
+    }
+    branch.headRevision = SHA.newcomer;
+    merged.headRevision = SHA.newcomer;
+    const movedResult = buildRemoteInventory(moved, {
+      decisions,
+      opening,
+      resolveHolds,
+    });
+    expect(movedResult.summary.intentionalKeeps).toBeUndefined();
+    expect(movedResult.summary.staleKeeps).toEqual([keep.name]);
+
+    const newMr = structuredClone(final);
+    newMr.proposalPages[0]?.proposals.push({
+      headRevision: SHA.merged,
+      objectId: "6",
+      sourceBranch: keep.name,
+      state: "closed",
+    });
+    const newMrResult = buildRemoteInventory(newMr, {
+      decisions,
+      opening,
+      resolveHolds,
+    });
+    expect(newMrResult.summary.intentionalKeeps).toBeUndefined();
+    expect(newMrResult.summary.staleKeeps).toEqual([keep.name]);
+    expect(
+      newMrResult.summary.deletionProposals.some(
+        ({ name }) => name === keep.name
+      )
+    ).toBe(true);
+    const retargeted = structuredClone(final);
+    const currentTarget = retargeted.proposalPages[0]?.openProposalTargets?.[0];
+    if (!currentTarget) {
+      throw new Error("complete fixture");
+    }
+    currentTarget.targetBranch = keep.name;
+    const retargetedResult = buildRemoteInventory(retargeted, {
+      decisions,
+      opening,
+      resolveHolds,
+    });
+    expect(retargetedResult.summary.staleKeeps).toEqual([keep.name]);
+    expect(
+      retargetedResult.summary.heldBranches.some(
+        ({ name }) => name === keep.name
+      )
+    ).toBe(true);
+
+    const nowProtected = structuredClone(final);
+    const protectedOpening = openingPages();
+    for (const inventory of [nowProtected, protectedOpening]) {
+      const match = inventory.branchPages
+        .flatMap((page) => page.branches)
+        .find(({ name }) => name === keep.name);
+      if (match) {
+        match.protected = true;
+      }
+    }
+    expect(
+      buildRemoteInventory(nowProtected, {
+        decisions,
+        opening: buildRemoteInventory(protectedOpening).receipt,
+        resolveHolds,
+      }).summary.staleKeeps
+    ).toEqual([keep.name]);
+
+    const incomplete = {
+      ...final,
+      proposalPages: final.proposalPages.map(
+        ({ openProposalTargets: _, ...page }) => page
+      ),
+    };
+    expect(
+      buildRemoteInventory(incomplete, {
+        decisions: { keepBranches: [keep], schemaVersion: 1 },
+        opening,
+        resolveHolds,
+      }).summary.staleKeeps
+    ).toEqual([keep.name]);
+
+    expect(() =>
+      buildRemoteInventory(final, {
+        decisions: {
+          ...decisions,
+          deletedBranches: [{ ...deletedBranches[0], name: keep.name }],
+        },
+        opening,
+        resolveHolds,
+      })
+    ).toThrow("conflicting or incomplete remote keep decision");
+  });
+
   test("computes the opening cursors, accounted counts, and ledger digests the validator checks", () => {
     const { receipt, phase, summary } = buildRemoteInventory(openingPages());
 

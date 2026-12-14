@@ -393,7 +393,7 @@ describe("Simple Changes skill contract", () => {
       "loop close-equivalent",
       "loop rebaseline",
       "worktree cleanup",
-      "prune --approved-by",
+      "prune --dry-run",
       "worktree refresh-index",
       "loop recover-post-cleanup",
       "loop replan",

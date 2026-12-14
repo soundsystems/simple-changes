@@ -1162,6 +1162,8 @@ export type RemoteReconciliationSummary = Pick<
   | "deletionProposals"
   | "externallyDeletedBranches"
   | "heldBranches"
+  | "intentionalKeeps"
+  | "staleKeeps"
   | "movedBranches"
 >;
 
@@ -1185,6 +1187,10 @@ const summaryOf = (
   deletionProposals: build.summary.deletionProposals,
   externallyDeletedBranches: build.summary.externallyDeletedBranches,
   heldBranches: build.summary.heldBranches,
+  ...(build.summary.intentionalKeeps
+    ? { intentionalKeeps: build.summary.intentionalKeeps }
+    : {}),
+  ...(build.summary.staleKeeps ? { staleKeeps: build.summary.staleKeeps } : {}),
   movedBranches: build.summary.movedBranches,
 });
 

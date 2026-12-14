@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.51.0 - 2026-12-14
+
+### Improvements
+
+- Intentionally keep an exact merged remote branch without it showing up as
+  pending cleanup. If the head or its protection or proposal scope changes,
+  Simple Changes checks it again. Nothing is deleted by default.
+- See who owns a stale worktree claim, when it was last updated, and which
+  checkout details changed before choosing how to recover.
+- For deployment retries, compare the exact committed source using a read-only
+  manifest. It leaves local files out and does not build, upload, or deploy.
+- The guides now distinguish stopping a CI monitor from cancelling the run,
+  and explain what to do when historical review evidence is disputed.
+<!-- simple-changelogs-signature agent="Codex" at="2026-12-14T18:12:03Z" -->
+
 ## 0.50.0 - 2026-12-13
 
 ### Breaking Changes

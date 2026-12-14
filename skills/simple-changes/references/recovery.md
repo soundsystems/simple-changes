@@ -83,8 +83,9 @@ recover --stale-lease --run-id <id> --agent-id <you> --approved-by <who>
 --reason <why>` clears a stale lease on explicit user authority: it refuses a
 live lease, archives the cleared record into the run history like other
 terminal records, and preserves every worktree, branch, claim, and durable
-receipt. It clears the bookkeeping record only, never user work; run `prune`
-afterward to reconcile whatever local cleanup the dead owner never finished.
+receipt. It clears the bookkeeping record only, never user work. Use
+`prune --dry-run` only if diagnosis is useful; keep all remaining work by
+default.
 (`loop recover --agent-id <you>` still recovers a dead *lock*; run it first if
 one remains.) Reuse session authority that already covers this recovery. A dead
 helper PID or old heartbeat alone does not establish that the owning agent has
@@ -198,8 +199,8 @@ batch digest. It neither deletes anything nor proves delivery. A recreated
 checkout or changed branch loses that clearance.
 
 A run-created authoring checkout whose work reached the target inside a
-broader commit fails ancestry and patch-equivalence containment, so automatic
-cleanup keeps it. After the user approves removing that checkout, keep its
+broader commit fails ancestry and patch-equivalence containment. Like other
+checkouts, it is kept by default. After the user approves removing that checkout, keep its
 branch and record `loop retire-absent-worktree` on the same approval. For a
 run-created registration it also requires exact-byte target proof: the branch
 still exists under its exact registered name, is unique to that registration
@@ -244,9 +245,9 @@ read-only `worktree equivalence` for patch/byte containment evidence with
 advisory residue hints, `loop close-equivalent` to close a relinquished or
 frozen-scope loop whose work is already contained in the target, `loop
 rebaseline` to register worktrees that appeared after loop start as preserved
-and untouched when a stale opening manifest deadlocks a run, and `worktree
-cleanup` for one audited standalone pass when no loop record exists. A
-target-equivalent close is never reported as shipped.
+and untouched when a stale opening manifest deadlocks a run, or the
+[exact single-item recovery path](#cleanup-without-a-loop) when no loop record
+exists. A target-equivalent close is never reported as shipped.
 
 **Stale claim takeover.** When a claim's recorded owner no longer exists, use
 `worktree takeover --claim-id <id> --agent-id <new-owner> --head <sha>
@@ -351,74 +352,30 @@ never obligates them in a later `close-equivalent` proof. Both
 `loop end` and `loop close-equivalent` leave them in place even when they are
 clean and the target contains them, and they do not block the run from ending.
 
-**Standalone cleanup.** When no loop record exists at all and orphaned
-worktrees remain, `worktree cleanup --agent-id <you> --approved-by <who>
---reason <why> [--target <ref>]` runs one audited pass without reopening a
-shipment. It removes only what is proven safe right now: an unclaimed clean
-worktree whose head the refreshed target contains by exact ancestry or
-complete per-commit patch equivalence, and stale metadata whose directory no
-longer exists; it then releases orphaned claims whose worktree is gone and
-records them as `releasedClaims` on the receipt. With `--lineage-receipt
-<file>` it also removes the one clean checkout that the
-[reviewed lineage receipt](replacement-lineage.md#remove-a-reviewed-replaced-checkout)
-names, after archiving it (`worktree restore-archive --archive <id>`
-brings it back until the archive expires; see
-[archive retention](replacement-lineage.md#archive-retention)), and it
-prunes expired archives at the end of a successful pass. Like
-[finalization](cleanup-and-completion.md#complete-and-finalize), it never
-removes a worktree's parent folder; it names the empty managed
-`.simple-changes-worktrees` folders older runtimes created in the
-result's `notes`, which the receipt
-history does not keep, because older runtimes validate it strictly. Every live
-claim on an
-existing checkout, dirty checkout, or unmatched head is
-preserved and named with the exact next command (equivalence audit, claim
-takeover, or loop lifecycle). The whole pass is recorded as an append-only
-receipt, and the command refuses to run while any loop record exists, active
-or relinquished; those repositories recover through `loop status` guidance
-instead.
-
 ## Cleanup without a loop
 
-Use `prune --dry-run` for diagnosis only. Its output is not a scope-bound
-approval. Never use a batch selection to run a broad cleanup. Follow [ask before cleanup](cleanup-and-completion.md#ask-before-cleanup).
+Keep checkouts and branches by default, including clean target-contained items.
+Use `prune --dry-run` for diagnosis only. A dry-run plan, batch offer or batch
+selection grants no removal authority. Do not run broad apply forms of
+`prune` or `worktree cleanup` as an agent, even after a dry run.
 
-**Lease-less prune.** Cleanup that only ever runs inside `loop finalize`
-leaves residue whenever an agent merges its work and stops, merges outside a
-loop, or relinquishes on blockers. `prune --approved-by <who> --reason <why>
-[--target <ref>] [--dry-run]` runs the same proven-safe audit with no lease of
-its own. It removes an unclaimed clean worktree whose head the refreshed target
-contains by exact ancestry or complete per-commit patch equivalence, stale
-metadata whose directory no longer exists, and a local branch that is not the
-target, not attached to a worktree, and whose unique commits the target
-contains by the same two proofs. Each disposition names its containment method
-(`target-contained` or `patch-equivalent`), and everything preserved is named
-with its reason: the primary checkout, the target branch, any dirty or
-actively claimed checkout, every path or branch registered by an open lease,
-and any branch beyond the patch-equivalence commit bound. A clean checkout
-whose work shipped through changed replacement commits stays preserved unless
-`--agent-id <you> --lineage-receipt <file>` supplies a user-approved,
-independently reviewed
-[lineage receipt](replacement-lineage.md#remove-a-reviewed-replaced-checkout);
-prune then archives it, pins its head and every object it names, and removes
-it as `reviewed-replacement`, or refuses the whole run, writing nothing;
-`worktree restore-archive --archive <id>` brings the checkout back until the
-archive expires, and prune reports the expired archives it pruned at the end
-of a successful pass ([archive
-retention](replacement-lineage.md#archive-retention)). Prune defers the
-lease's registered work to its controller, even when the run is stale or
-relinquished, and cleans only eligible unrelated state. An old heartbeat or
-released claim is not removal authority. For registered cleanup, use the
-controller's exact disposition and guarded removal or wait for closure; never
-fall back to raw Git removal or filesystem deletion. `--dry-run`
-changes nothing; the destructive form still reports the exact plan before
-applying it. Like `worktree cleanup`, it never removes a worktree's parent
-folder, and outside a dry run it names the empty managed ones in `notes`.
-Prune never edits lease state, worktree claims, or recorded receipts, and
-unlike `worktree cleanup` it does not release claims.
-Cleanup and metadata refresh take the same short integration lock before the
-coordination lock, then re-read inventory and registrations. If an integration
-operation is busy, retry cleanup after it finishes; leave the shipment running.
+For a specifically requested recovery involving one item, follow
+[ask before cleanup](cleanup-and-completion.md#ask-before-cleanup).
+Obtain separate approval naming its exact path, branch, head, target revision
+and side effects. Recheck identity, containment, claims, holds, untracked and
+ignored files immediately before acting. Keep the item if any fact changes,
+review or approval is missing, or the available command would touch anything
+else, including a branch, claim, registration or expired archive outside that
+approval. Never force removal. Keep every other checkout and branch.
+
+When a loop record exists, defer every registered checkout to its controller
+and use only the active lease's
+[exact disposition](inventory-and-concurrency.md#opening-worktree-dispositions).
+Without a loop record, a reviewed replacement can still use the
+[archive-backed recovery path](replacement-lineage.md#remove-a-reviewed-replaced-checkout)
+only when separately approved and enforceably limited to that item. An
+already absent checkout is a bookkeeping case, not a cleanup approval; use
+the matching recovery path above.
 
 **External UI caches.** Editor and desktop surfaces (for example Codex
 Desktop) cache their own view of worktrees outside this workflow's ownership.

@@ -1,5 +1,28 @@
 # Developer changelog
 
+## 0.51.0 - 2026-12-14
+
+- Record explicitly kept provider branches using exact head, protection and
+  proposal evidence; revalidate on change and keep deletion authority
+  separate (#22, #33).
+- Document read-only cleanup diagnostics and the local-wait versus remote-run
+  deadline boundary. No default provider settings change (#33, #47).
+- Report the stale claim owner, timestamp and differing Git evidence; cover
+  frozen-scope concurrent authors without admitting unclaimed detached
+  scratch checkouts (#38, #40, #48).
+- Cover refused historical review edits and document that a disputed receipt
+  does not grant merge authority. No ledger correction mechanism is added
+  (#34).
+- Provide a committed Git tree manifest with path, mode, blob identity and a
+  digest; fail closed on target drift, missing objects and unsupported
+  entries. Materialization and verified provider receipts remain the
+  adapter's responsibility (#51).
+- Keep Simple Changes guidance 35 and saved preferences unchanged. No
+  lease migration, automatic cleanup, provider dispatch or deployment authority.
+  Keep decisions use the optional new input field; older runtimes cannot
+  consume a decisions file containing it.
+<!-- simple-changelogs-signature agent="Codex" at="2026-12-14T18:12:03Z" -->
+
 ## 0.50.0 - 2026-12-13
 
 - Implement the ask-first portion of #33. Finalize and close-equivalent

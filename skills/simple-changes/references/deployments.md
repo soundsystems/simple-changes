@@ -2,6 +2,7 @@
 
 Contents:
 
+- Retry from committed source
 - Emergency Ship exception
 - Discover canonical targets completely
 - Reconcile stale provider-managed targets
@@ -29,6 +30,37 @@ decision digest, input target, reconciliation head, and finalized target. An
 unresolved version, `decision-required`, unavailable or blocked delegation,
 preserve-and-report disposition, unmerged reconciliation, failed final
 verification, or target-contained pending item blocks normal production.
+
+## Retry from committed source
+
+When a provider retries an uploaded deployment, do not upload a primary
+checkout, a dirty checkout, or a detached scratch directory. Ignored files,
+local secrets, generated files and nested worktrees are not release inputs.
+Use the exact integrated and independently reviewed revision from the
+existing deployment decision. Refresh the authorized target before
+preparing any retry; this step is read-only and does not refresh the remote:
+
+```sh
+bun skills/simple-changes/scripts/committed-source-manifest.ts \
+  "$REPOSITORY" refs/remotes/origin/main "$REVIEWED_FULL_COMMIT"
+```
+
+The command reads local Git objects only and prints a manifest of paths,
+modes and blob IDs with the commit, tree and manifest digest. It refuses a
+moved target, missing blobs, symlinks, submodules and unsafe paths. It does
+not create an export, approve a retry, compare provider artifacts, or deploy.
+An adapter must independently materialize and verify a committed-only
+payload against this manifest. A plain directory copy is not equivalent;
+a plain `git archive` is not proof of equality either, because attributes
+can omit files or substitute content. If the adapter cannot demonstrate
+that the uploaded bytes and modes match, use an established Git-connected
+delivery path or keep the upload blocked.
+
+Bind manifest digest and verified upload artifact digest to the exact
+provider project, environment, target revision and deployment evidence.
+A failed export, stale target, substituted payload, or successful upload
+without provider readback is not a verified deployment. Recheck the
+current target and all applicable approvals before any provider mutation.
 
 ## Emergency Ship exception
 

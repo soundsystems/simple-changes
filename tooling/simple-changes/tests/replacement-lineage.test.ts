@@ -1693,7 +1693,8 @@ describe("reviewed replacement lineage cleanup", () => {
         "--lineage-receipt",
         receiptPath,
         "--reviewer-instance",
-        JSON.stringify(REVIEWER_IDENTITY),
+        // Compare two explicit fixture instances even outside a harness.
+        JSON.stringify({ ...REVIEWER_IDENTITY, instance: "reviewer-instance" }),
         "--instance",
         "controller-instance",
         "--dry-run",
@@ -1701,7 +1702,15 @@ describe("reviewed replacement lineage cleanup", () => {
         "--repo",
         lineage.fixture.root,
       ],
-      { stderr: "pipe", stdout: "pipe" }
+      {
+        env: {
+          ...process.env,
+          CLAUDE_CODE_SESSION_ID: "",
+          CODEX_THREAD_ID: "",
+        },
+        stderr: "pipe",
+        stdout: "pipe",
+      }
     );
     expect(result.exitCode).toBe(0);
     const report = JSON.parse(decoder.decode(result.stdout)) as {

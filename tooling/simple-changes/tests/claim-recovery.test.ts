@@ -678,3 +678,99 @@ describe("worktree takeover command", () => {
     });
   });
 });
+
+test("recover an accepted pause only after its original owner resumes and changes it", () => {
+  const fixture = repository();
+  const { root } = fixture;
+  const path = join(fixture.base, "resumed");
+  git(root, ["worktree", "add", "-b", "resumed", path]);
+  const claim = claimWorktree(
+    root,
+    "agent-resumed",
+    path,
+    "claude-code",
+    "old"
+  );
+  const { runId } = startLoop(root, "controller", "integrate");
+  const author = { authorPath: path, claimId: claim.claimId, fixture, runId };
+  const pause = pauseClaimedWorktree(
+    root,
+    "agent-resumed",
+    path,
+    runId,
+    "preserve-in-place",
+    "Initial pause"
+  );
+  acceptPausedWorktreeChange(root, runId, "controller", pause.receiptId);
+  expect(() =>
+    takeoverWorktreeClaim(takeoverOptions(author, worktreeAt(root, path)))
+  ).toThrow("still requires");
+  commit(path, "work.ts", "export const work=1;");
+  expect(
+    verifyLoop(root).violations.some(
+      (v) => v.message.includes("agent-resumed") && v.message.includes("HEAD")
+    )
+  ).toBe(true);
+  expect(
+    claimWorktree(root, "agent-resumed", path, "claude-code", "old").claimId
+  ).toBe(claim.claimId);
+  const current = worktreeAt(root, path);
+  const before = repositorySnapshot(root);
+  for (const override of [
+    { newAgentId: "other" },
+    { action: "release" as const },
+    { expectedHeadSha: "f".repeat(40) },
+    { expectedStatusDigest: "a".repeat(64) },
+    { expectedBranch: "wrong" },
+  ]) {
+    expect(() =>
+      takeoverWorktreeClaim(takeoverOptions(author, current, override))
+    ).toThrow();
+  }
+  expect(
+    takeoverWorktreeClaim(takeoverOptions(author, current)).receipt.phase
+  ).toBe("completed");
+  expect(verifyLoop(root).ok).toBe(false);
+  claimWorktree(root, "controller", path, "claude-code", "takeover:the-user");
+  const fresh = pauseClaimedWorktree(
+    root,
+    "controller",
+    path,
+    runId,
+    "preserve-in-place",
+    "Current state after owner returned and disappeared"
+  );
+  acceptPausedWorktreeChange(root, runId, "controller", fresh.receiptId);
+  expect(verifyLoop(root).ok).toBe(true);
+  expect(repositorySnapshot(root)).toBe(before);
+});
+
+test("initialize distinguishes a relinquished run from an active controller without changing either", () => {
+  const fixture = repository();
+  const start = startLoop(fixture.root, "known-controller", "ship");
+  const cli = (argv: string[]) =>
+    spawnSync([
+      process.execPath,
+      cliPath,
+      ...argv,
+      "--repo",
+      fixture.root,
+      "--json",
+    ]);
+  const init = () => {
+    const answer = cli(["initialize", "--mode", "ship"]);
+    expect(answer.exitCode).toBe(2);
+    return answer.stdout.toString() + answer.stderr.toString();
+  };
+  expect(init()).toContain("active under known-controller");
+  const args = ["--run-id", start.runId, "--agent-id", "known-controller"];
+  expect(cli(["loop", "guard", ...args]).exitCode).toBe(0);
+  expect(
+    cli(["loop", "finalize", ...args, "--reason", "Guard regression"]).exitCode
+  ).toBe(5);
+  const resumed = init();
+  expect(resumed).toContain(start.runId);
+  expect(resumed).toContain("relinquished ownership");
+  expect(resumed).toContain("loop start --mode resume");
+  expect(readLoopLease(fixture.root)?.controller?.status).toBe("relinquished");
+});

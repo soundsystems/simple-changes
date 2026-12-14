@@ -12,7 +12,7 @@ import {
   runGit,
   runGitRemote,
 } from "./process.ts";
-import { redactSecrets } from "./redact.ts";
+import { redactSecrets, URL_CREDENTIALS_PATTERN } from "./redact.ts";
 import {
   decideReleaseGate,
   inspectChangelogTransaction,
@@ -175,8 +175,6 @@ const short = (revision: string): string => revision.slice(0, 12);
 // no runnable push command is offered until the remote has one destination.
 const SINGLE_URL_ADVICE =
   "Give the remote one absolute URL for fetch and push and re-run release-tag, or publish the tag yourself to the one intended destination.";
-
-const URL_CREDENTIALS_PATTERN = /(\b[a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/giu;
 
 // Git's own words for the user, without secrets or URL credentials.
 const redacted = (text: string): string =>
@@ -983,7 +981,8 @@ const remoteAndLocal = (
   if (typeof remoteTags === "string") {
     throw new SimpleChangesError(
       `Could not list tags on ${remote}, so nothing was decided: ${remoteTags}`,
-      EXIT_CODES.inventory
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
     );
   }
   return classifyExisting(root, tag, remoteTags, localTagNames(root));
@@ -1046,7 +1045,8 @@ export const runReleaseTag = async (
   if (validation.priorReceiptDigestStatus === "unverified") {
     throw new SimpleChangesError(
       "The later release phase is not bound to its prior receipt. Pass the exact prior receipt with --prior-receipt.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "release-prior-receipt-unbound" }
     );
   }
   const request = input.request as ChangelogRequest;

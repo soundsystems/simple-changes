@@ -13,7 +13,7 @@ import {
 } from "./cleanup-core.ts";
 import { probeCoordinationAdapter } from "./coordination-adapter.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { completeObjectId } from "./git-complete.ts";
+import { completeObjectId, outsideIndexHold } from "./git-complete.ts";
 import { ensureStateDirectory } from "./git-location.ts";
 import { recordedHeldSourcePaths } from "./held-units.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
@@ -37,6 +37,11 @@ import {
   type VerifiedReplacementLineage,
   verifyReplacementLineage,
 } from "./replacement-lineage.ts";
+import {
+  type ExecutingIdentityInput,
+  executingIdentity,
+  type RuntimeIdentity,
+} from "./review-ledger.ts";
 import { validateSchema } from "./schema.ts";
 import type {
   RepositoryInventory,
@@ -148,7 +153,22 @@ export interface WorktreeCleanupResult extends WorktreeCleanupReceipt {
   reviewedReplacement: ReplacementLineageOutcome | null;
 }
 
-export interface WorktreeCleanupOptions {
+/**
+ * What a reviewed removal compares by agent instance: the controller's
+ * executing identity, resolved from this process before any lock, and the
+ * reviewer's identity as the controller relays it.
+ */
+export interface LineageIdentityOptions {
+  /**
+   * `--harness`, `--identity-receipt`, `--instance`, `--agent`, and
+   * `--session` for the controller; read only with a lineage receipt.
+   */
+  controllerIdentity?: Omit<ExecutingIdentityInput, "logicalId"> | undefined;
+  /** `--reviewer-instance`; only with a lineage receipt. */
+  reviewerInstance?: RuntimeIdentity | undefined;
+}
+
+export interface WorktreeCleanupOptions extends LineageIdentityOptions {
   agentId: string;
   approvedBy: string;
   /** A reviewed replacement lineage receipt document, unvalidated. */
@@ -190,7 +210,8 @@ const resolveCleanupTarget = (
   if (!targetRevision) {
     throw new SimpleChangesError(
       `Cannot resolve cleanup target ${targetRef}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "target-unresolved" }
     );
   }
   return { targetRef, targetRevision };
@@ -207,7 +228,8 @@ export const readWorktreeCleanups = (
   if (!Array.isArray(records)) {
     throw new SimpleChangesError(
       "Worktree cleanup history is not an append-only record list.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "history-not-append-only" }
     );
   }
   return records.map((record) =>
@@ -236,7 +258,8 @@ const assertNoLoopLease = (repositoryPath: string): void => {
   if (lease) {
     throw new SimpleChangesError(
       `A Simple Changes loop record exists for ${lease.runId}; standalone cleanup is refused while any loop record exists, because cleanup then belongs to that loop's audited lifecycle. Next: run \`simple-changes loop status --json\` and follow its guidance (finalize, close-equivalent, takeover, or \`loop recover --stale-lease\` when it reports a stale lease), or run \`simple-changes prune --approved-by <user> --reason <why>\` to clean only what that loop does not register.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "cleanup-loop-record-exists" }
     );
   }
 };
@@ -273,6 +296,26 @@ interface CleanupClassification {
     worktree: WorktreeInventory & { headSha: string };
   }>;
 }
+
+const classifyContainedCheckout = (
+  classification: CleanupClassification,
+  worktree: WorktreeInventory,
+  containment: TargetContainmentMethod
+): void => {
+  const hold = outsideIndexHold(worktree.path);
+  if (hold) {
+    classification.preserved.push({
+      nextCommand: null,
+      path: worktree.path,
+      reason: hold,
+    });
+  } else {
+    classification.removable.push({
+      containment,
+      worktree: worktree as WorktreeInventory & { headSha: string },
+    });
+  }
+};
 
 const classifyCleanupCandidates = (
   inventory: RepositoryInventory,
@@ -368,10 +411,7 @@ const classifyCleanupCandidates = (
       });
       continue;
     }
-    classification.removable.push({
-      containment,
-      worktree: worktree as WorktreeInventory & { headSha: string },
-    });
+    classifyContainedCheckout(classification, worktree, containment);
   }
   if (protectedMetadata) {
     classification.preserved.push(
@@ -386,9 +426,15 @@ const classifyCleanupCandidates = (
   return classification;
 };
 
+interface LineageIdentities {
+  controller: RuntimeIdentity;
+  reviewer: RuntimeIdentity | null;
+}
+
 interface LineageVerificationInput {
   agentId: string;
   approvedBy: string;
+  identities: LineageIdentities | null;
   inventory: RepositoryInventory;
   leaseBranches: ReadonlySet<string>;
   leasePaths: ReadonlyMap<string, string>;
@@ -403,24 +449,61 @@ interface LineageVerificationInput {
 // written; a refusal throws. Without a receipt cleanup is unchanged.
 const verifiedLineage = (
   input: LineageVerificationInput
-): VerifiedReplacementLineage | null =>
-  input.receipt
-    ? verifyReplacementLineage({
-        approvedBy: input.approvedBy,
-        claims: readCoordinationDocumentFromCommonDirectory(
-          input.inventory.repository.commonGitDirectory
-        ).claims,
-        controllerAgentId: input.agentId,
-        inventory: input.inventory,
-        leaseBranches: input.leaseBranches,
-        leasePaths: input.leasePaths,
-        maxArchiveBytes: input.maxArchiveBytes,
-        now: input.now ?? new Date(),
-        receipt: input.receipt,
-        targetRef: input.targetRef,
-        targetRevision: input.targetRevision,
-      })
-    : null;
+): VerifiedReplacementLineage | null => {
+  if (!(input.receipt && input.identities)) {
+    return null;
+  }
+  const document = readCoordinationDocumentFromCommonDirectory(
+    input.inventory.repository.commonGitDirectory
+  );
+  return verifyReplacementLineage({
+    approvedBy: input.approvedBy,
+    claimEvents: document.events,
+    claims: document.claims,
+    controllerAgentId: input.agentId,
+    controllerIdentity: input.identities.controller,
+    inventory: input.inventory,
+    leaseBranches: input.leaseBranches,
+    leasePaths: input.leasePaths,
+    maxArchiveBytes: input.maxArchiveBytes,
+    now: input.now ?? new Date(),
+    receipt: input.receipt,
+    reviewerInstance: input.identities.reviewer,
+    targetRef: input.targetRef,
+    targetRevision: input.targetRevision,
+  });
+};
+
+// The identities a reviewed removal compares, resolved at command entry,
+// before any lock: an environment naming two harness sessions without
+// `--harness` refuses here. Without a lineage receipt nothing is resolved,
+// and a reviewer identity has nothing to apply to.
+const lineageIdentities = (
+  receipt: ReplacementLineageReceipt | null,
+  agentId: string | null,
+  options: LineageIdentityOptions,
+  command: string
+): LineageIdentities | null => {
+  if (receipt === null) {
+    if (options.reviewerInstance !== undefined) {
+      throw new SimpleChangesError(
+        "--reviewer-instance applies only with --lineage-receipt.",
+        EXIT_CODES.usage
+      );
+    }
+    return null;
+  }
+  return {
+    controller: executingIdentity(
+      {
+        ...options.controllerIdentity,
+        ...(agentId ? { logicalId: agentId } : {}),
+      },
+      command
+    ).identity,
+    reviewer: options.reviewerInstance ?? null,
+  };
+};
 
 // Removes the verified checkout before any other removal or cleanup history
 // write. When it was not removed, the run stops there, so a lineage failure
@@ -447,7 +530,8 @@ const removeLineageFirst = (
   if (!outcome.worktreeRemoved) {
     throw new SimpleChangesError(
       `Stopped before any other removal: the reviewed replacement checkout ${lineage.worktree.path} was not removed. ${lineageErrors.join(" ")} Its lineage records are in ${outcome.recordPaths.join(", ") || "no file"}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lineage-removal-stopped" }
     );
   }
   errors.push(...lineageErrors);
@@ -591,6 +675,11 @@ const removeProvenWorktrees = (
       );
       continue;
     }
+    const hold = outsideIndexHold(fresh.path);
+    if (hold) {
+      errors.push(`Kept ${fresh.path}: ${hold}`);
+      continue;
+    }
     const removal = runGit(
       repositoryPath,
       ["worktree", "remove", candidate.worktree.path],
@@ -716,6 +805,12 @@ export const standaloneWorktreeCleanup = (
   const approvedBy = requiredText(options.approvedBy, "approver");
   const reason = requiredText(options.reason, "cleanup reason");
   const lineageReceipt = parsedLineageReceipt(options.lineageReceipt);
+  const identities = lineageIdentities(
+    lineageReceipt,
+    agentId,
+    options,
+    "worktree cleanup with --lineage-receipt"
+  );
   return withReviewedRemovalEnvironment(lineageReceipt, () => {
     assertNoLoopLease(options.repositoryPath);
     const opening = locateRepository(options.repositoryPath);
@@ -735,6 +830,7 @@ export const standaloneWorktreeCleanup = (
         const lineage = verifiedLineage({
           agentId,
           approvedBy,
+          identities,
           inventory,
           leaseBranches: new Set(),
           leasePaths: new Map(),
@@ -873,7 +969,7 @@ export const standaloneWorktreeCleanup = (
   });
 };
 
-export interface PruneOptions {
+export interface PruneOptions extends LineageIdentityOptions {
   /** The controller's agent ID; required with a lineage receipt. */
   agentId?: string | undefined;
   approvedBy?: string | undefined;
@@ -1053,6 +1149,7 @@ const sortedByBranch = <T extends { branch: string }>(items: T[]): T[] =>
  */
 interface PruneRun {
   approvedBy: string | null;
+  identities: LineageIdentities | null;
   lineageAgentId: string | null;
   lineageReceipt: ReplacementLineageReceipt | null;
   options: PruneOptions;
@@ -1064,7 +1161,14 @@ const pruneUnderLocks = (
   run: PruneRun,
   commonGitDirectory: string
 ): PruneReport => {
-  const { approvedBy, lineageAgentId, lineageReceipt, options, reason } = run;
+  const {
+    approvedBy,
+    identities,
+    lineageAgentId,
+    lineageReceipt,
+    options,
+    reason,
+  } = run;
   const inventory = captureInventory(options.repositoryPath);
   const { targetRef, targetRevision } = resolveCleanupTarget(
     inventory,
@@ -1084,6 +1188,7 @@ const pruneUnderLocks = (
   const lineage = verifiedLineage({
     agentId: lineageAgentId ?? "",
     approvedBy: approvedBy ?? "",
+    identities,
     inventory,
     leaseBranches: lease.branches,
     leasePaths: lease.paths,
@@ -1246,8 +1351,15 @@ export const pruneRepository = (options: PruneOptions): PruneReport => {
   if (lineageReceipt) {
     requiredText(options.approvedBy ?? "", "approver");
   }
+  const identities = lineageIdentities(
+    lineageReceipt,
+    lineageAgentId,
+    options,
+    "prune with --lineage-receipt"
+  );
   const run: PruneRun = {
     approvedBy,
+    identities,
     lineageAgentId,
     lineageReceipt,
     options,
@@ -1410,7 +1522,8 @@ export const refreshWorktreeIndex = (
       if (result.exitCode !== 0) {
         throw new SimpleChangesError(
           `Could not prune stale worktree metadata: ${result.stderr.trim() || result.stdout.trim()}`,
-          EXIT_CODES.inventory
+          EXIT_CODES.inventory,
+          { guard: "git-command-failed" }
         );
       }
     }

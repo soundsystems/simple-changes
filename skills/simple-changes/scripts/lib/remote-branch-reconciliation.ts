@@ -10,6 +10,8 @@ import type {
   RemoteBranchExternalDeletionRecord,
   RemoteBranchOpenProposalTarget,
   RemoteBranchOpenTargetsRecord,
+  RemoteBranchOrphanedProposalEntry,
+  RemoteBranchOrphanedProposalsRecord,
   RemoteBranchReconciliationEntry,
   RemoteBranchReconciliationReceipt,
   RemoteBranchSupersession,
@@ -31,6 +33,14 @@ const EXTERNAL_DELETION_SCHEMA = {
 
 const OPEN_TARGETS_SCHEMA = {
   $ref: "remote-branch-open-targets.schema.json#/$defs/targets",
+};
+
+const ORPHANED_SPLIT_SCHEMA = {
+  $ref: "remote-branch-orphaned-proposals.schema.json#/$defs/split",
+};
+
+const ORPHANED_ENTRY_SCHEMA = {
+  $ref: "remote-branch-orphaned-proposals.schema.json#/$defs/entry",
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -87,7 +97,8 @@ export const validateOpeningRemoteInventory = (
   ) {
     throw new SimpleChangesError(
       "Opening remote inventory must describe one unchanged complete provider snapshot.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "opening-inventory-mismatch" }
     );
   }
   if (
@@ -99,7 +110,8 @@ export const validateOpeningRemoteInventory = (
   ) {
     throw new SimpleChangesError(
       "Opening remote inventory cannot claim a deletion or branch movement.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "opening-inventory-mismatch" }
     );
   }
   return receipt;
@@ -119,7 +131,8 @@ export const validatePostCleanupRecovery = (
   if (!(approvedBy && reason && openingEvidenceUnavailableReason)) {
     throw new SimpleChangesError(
       "Post-cleanup recovery requires a nonblank approver and audit reasons.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "post-cleanup-evidence-invalid" }
     );
   }
   const first = validateOpeningRemoteInventory(receipt.firstFinalInventory);
@@ -130,7 +143,8 @@ export const validatePostCleanupRecovery = (
   ) {
     throw new SimpleChangesError(
       "Post-cleanup recovery requires two matching complete inventories observed at distinct increasing times.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "post-cleanup-evidence-invalid" }
     );
   }
   if (
@@ -143,7 +157,8 @@ export const validatePostCleanupRecovery = (
   ) {
     throw new SimpleChangesError(
       "Post-cleanup recovery requires two matching ordered worktree-claim observations.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "post-cleanup-evidence-invalid" }
     );
   }
   for (const snapshot of [first, second]) {
@@ -155,7 +170,8 @@ export const validatePostCleanupRecovery = (
     ) {
       throw new SimpleChangesError(
         "Post-cleanup recovery inventories must bind the exact provider project and target.",
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "post-cleanup-evidence-invalid" }
       );
     }
     if (
@@ -165,7 +181,8 @@ export const validatePostCleanupRecovery = (
     ) {
       throw new SimpleChangesError(
         "Post-cleanup recovery cannot close while an open proposal remains.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "post-cleanup-open-proposal" }
       );
     }
   }
@@ -191,7 +208,8 @@ const validatePagination = (
     if (pages[0]?.cursorIn !== null || pages.at(-1)?.cursorOut !== null) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: ${label} ${kind} pagination must start at the first page and terminate`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
     // A null cursor marks only the first page's start and the last page's
@@ -201,14 +219,16 @@ const validatePagination = (
       if (cursor === null || cursor !== pages[index - 1]?.cursorOut) {
         throw new SimpleChangesError(
           `Invalid remote branch reconciliation: ${label} ${kind} pagination cursor chain is incomplete`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "remote-reconciliation-invalid" }
         );
       }
     }
     if (pages.reduce((total, page) => total + page.itemCount, 0) !== expected) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: ${label} ${kind} pagination count does not match the accounted ledger`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
   }
@@ -286,7 +306,8 @@ const validateCoverageDigests = (
       ) {
         throw new SimpleChangesError(
           `Invalid remote branch reconciliation: ${phase} ${kind} coverage digest does not bind the accounted ledger`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "remote-reconciliation-invalid" }
         );
       }
     }
@@ -296,7 +317,8 @@ const validateCoverageDigests = (
 const fail = (branch: string, message: string): never => {
   throw new SimpleChangesError(
     `Invalid remote branch reconciliation for ${branch}: ${message}`,
-    EXIT_CODES.validation
+    EXIT_CODES.validation,
+    { guard: "remote-reconciliation-invalid" }
   );
 };
 
@@ -617,7 +639,8 @@ export const isExternalDeletionShape = (
  */
 const validateExternalDeletion = (
   branch: RemoteBranchReconciliationEntry,
-  deletion: RemoteBranchExternalDeletion
+  deletion: RemoteBranchExternalDeletion,
+  orphaned: RemoteBranchOrphanedProposalEntry | undefined
 ): void => {
   if (
     !isExternalDeletionShape(branch) ||
@@ -635,9 +658,113 @@ const validateExternalDeletion = (
       "a branch deleted outside the run must name its exact opening head as its last head"
     );
   }
-  if (finalProposals(branch).some((proposal) => proposal.state === "open")) {
-    fail(branch.name, "an open proposal branch cannot be deleted");
+  // An open merge request from the branch is recorded only with its
+  // orphaned-proposal record (rule 2); older runtimes refuse it here.
+  const open = finalProposals(branch).filter(
+    (proposal) => proposal.state === "open"
+  );
+  if (orphaned) {
+    assertSourceRelations(branch, open, orphaned);
+  } else if (open.length > 0) {
+    fail(
+      branch.name,
+      "a branch deleted while a merge request from it is open needs its orphaned-proposal record"
+    );
   }
+};
+
+/** A record's `source` relations equal exactly these open proposals. */
+const assertSourceRelations = (
+  branch: RemoteBranchReconciliationEntry,
+  open: RemoteBranchReconciliationEntry["proposals"],
+  orphaned: RemoteBranchOrphanedProposalEntry
+): void => {
+  const key = (objectId: string, head: string | null | undefined) =>
+    JSON.stringify([objectId, head ?? null]);
+  const byKey = (left: string, right: string) =>
+    left < right ? -1 : Number(left > right);
+  const expected = open
+    .map((proposal) => key(proposal.objectId, proposal.headRevision))
+    .sort(byKey);
+  const recorded = orphaned.openProposals
+    .filter((proposal) => proposal.relation === "source")
+    .map((proposal) => key(proposal.objectId, proposal.headRevision))
+    .sort(byKey);
+  if (JSON.stringify(expected) !== JSON.stringify(recorded)) {
+    fail(
+      branch.name,
+      "the orphaned-proposal record's source relations must name exactly the open merge requests from the branch, each at its head"
+    );
+  }
+};
+
+/**
+ * A receipt entry with neither an opening nor a final head: the source
+ * branch of an open merge request that neither inventory lists. Older
+ * runtimes refuse it at `assertObserved`.
+ */
+export const isBranchlessShape = (
+  branch: RemoteBranchReconciliationEntry
+): boolean =>
+  branch.initialHeadRevision === null && branch.finalHeadRevision === null;
+
+/**
+ * Rule 1: a branchless entry is valid only with its `branchless` record,
+ * never as the target or a protected branch, preserved for its open
+ * proposals with no proof, every proposal seen only finally, and the
+ * record's relations naming exactly its open proposals.
+ */
+const validateBranchless = (
+  branch: RemoteBranchReconciliationEntry,
+  receipt: RemoteBranchReconciliationReceipt,
+  orphaned: RemoteBranchOrphanedProposalEntry | undefined
+): void => {
+  if (orphaned?.kind !== "branchless") {
+    fail(
+      branch.name,
+      "a branch in neither inventory needs its orphaned-proposal record"
+    );
+  }
+  if (branch.name === receipt.targetBranch || branch.protected) {
+    fail(
+      branch.name,
+      "a branch in neither inventory cannot be the canonical target or protected"
+    );
+  }
+  if (
+    branch.classification !== "open-proposal" ||
+    branch.disposition !== "preserved-open-proposal" ||
+    branch.obsoleteProof !== null
+  ) {
+    fail(
+      branch.name,
+      "a branch in neither inventory must be preserved as an open proposal with no proof"
+    );
+  }
+  if (
+    branch.proposals.some(
+      (proposal) =>
+        proposal.observedInitially !== false ||
+        proposal.observedFinally === false
+    )
+  ) {
+    fail(
+      branch.name,
+      "every proposal of a branch in neither inventory is observed only finally"
+    );
+  }
+  const open = branch.proposals.filter((proposal) => proposal.state === "open");
+  const record = orphaned as RemoteBranchOrphanedProposalEntry;
+  if (
+    open.length === 0 ||
+    record.openProposals.some((proposal) => proposal.relation !== "source")
+  ) {
+    fail(
+      branch.name,
+      "a branch in neither inventory is recorded only for the open merge requests from it"
+    );
+  }
+  assertSourceRelations(branch, open, record);
 };
 
 const validateLedgerBranch = (
@@ -645,7 +772,8 @@ const validateLedgerBranch = (
   receipt: RemoteBranchReconciliationReceipt,
   proof: RemoteBranchAncestryProof | undefined,
   supersession: RemoteBranchSupersession | undefined,
-  externalDeletion?: RemoteBranchExternalDeletion
+  externalDeletion?: RemoteBranchExternalDeletion,
+  orphaned?: RemoteBranchOrphanedProposalEntry
 ): void => {
   if (!(proof || supersession || externalDeletion)) {
     validateBranch(branch, receipt);
@@ -677,7 +805,7 @@ const validateLedgerBranch = (
     );
   }
   if (externalDeletion) {
-    validateExternalDeletion(branch, externalDeletion);
+    validateExternalDeletion(branch, externalDeletion, orphaned);
     return;
   }
   if (proof) {
@@ -704,7 +832,8 @@ const ancestryProofsByBranch = (
     if (!names.has(proof.branch) || byBranch.has(proof.branch)) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: merged-head ancestry proof for ${proof.branch} must name exactly one ledger branch`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
     byBranch.set(proof.branch, proof);
@@ -727,7 +856,8 @@ const externalDeletionsByBranch = (
     if (!names.has(deletion.branch) || byBranch.has(deletion.branch)) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: external deletion record for ${deletion.branch} must name exactly one ledger branch`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
     byBranch.set(deletion.branch, deletion);
@@ -750,7 +880,8 @@ const supersessionsByBranch = (
     if (!names.has(supersession.branch) || byBranch.has(supersession.branch)) {
       throw new SimpleChangesError(
         `Invalid remote branch reconciliation: supersession approval for ${supersession.branch} must name exactly one ledger branch`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
       );
     }
     byBranch.set(supersession.branch, supersession);
@@ -788,6 +919,7 @@ export const validateLedgerBranchEntry = (
 const SPLIT_BRANCH_KEYS = [
   "externalDeletion",
   "mergedHeadAncestry",
+  "orphanedProposals",
   "supersession",
 ] as const;
 
@@ -798,7 +930,8 @@ const splitSupersession = (
   if (!isRecord(value) || "branch" in value) {
     throw new SimpleChangesError(
       `Invalid remote branch reconciliation: supersession for ${name} must be an object naming initialHeadRevision, replacementRevisions, approvedBy, and reason`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   const approval = validateSchemaDocument<RemoteBranchSupersession>(
@@ -826,7 +959,8 @@ const splitExternalDeletion = (
   if (!isRecord(value) || "branch" in value) {
     throw new SimpleChangesError(
       `Invalid remote branch reconciliation: externalDeletion for ${name} must be an object naming lastHeadRevision`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   return validateSchemaDocument<RemoteBranchExternalDeletion>(
@@ -844,12 +978,31 @@ const splitExternalDeletion = (
  * keeps the original receipt schema that older clients read. Absent
  * `openProposalTargets` means the targets are unknown, never that none exist.
  */
+const splitOrphanedProposals = (
+  entry: Record<string, unknown>,
+  value: unknown
+): RemoteBranchOrphanedProposalEntry => {
+  const name = String(entry.name);
+  const split = validateSchemaDocument<
+    Omit<RemoteBranchOrphanedProposalEntry, "branch" | "lastHeadRevision">
+  >("remote-branch orphaned proposals", ORPHANED_SPLIT_SCHEMA, value);
+  const head = entry.initialHeadRevision;
+  return {
+    absence: split.absence,
+    branch: name,
+    kind: split.kind,
+    lastHeadRevision: typeof head === "string" ? head : null,
+    openProposals: split.openProposals,
+  };
+};
+
 export const splitRemoteBranchReconciliationInput = (
   value: unknown
 ): {
   ancestryProofs: RemoteBranchAncestryProof[];
   externalDeletions: RemoteBranchExternalDeletion[];
   openProposalTargets: RemoteBranchOpenProposalTarget[] | null;
+  orphanedProposals: RemoteBranchOrphanedProposalEntry[];
   receipt: unknown;
   supersessions: RemoteBranchSupersession[];
 } => {
@@ -858,6 +1011,7 @@ export const splitRemoteBranchReconciliationInput = (
       ancestryProofs: [],
       externalDeletions: [],
       openProposalTargets: null,
+      orphanedProposals: [],
       receipt: value,
       supersessions: [],
     };
@@ -873,13 +1027,22 @@ export const splitRemoteBranchReconciliationInput = (
       : null;
   const ancestryProofs: RemoteBranchAncestryProof[] = [];
   const externalDeletions: RemoteBranchExternalDeletion[] = [];
+  const orphanedProposals: RemoteBranchOrphanedProposalEntry[] = [];
   const supersessions: RemoteBranchSupersession[] = [];
   const branches = value.branches.map((branch: unknown) => {
     if (!(isRecord(branch) && SPLIT_BRANCH_KEYS.some((key) => key in branch))) {
       return branch;
     }
-    const { externalDeletion, mergedHeadAncestry, supersession, ...entry } =
-      branch;
+    const {
+      externalDeletion,
+      mergedHeadAncestry,
+      orphanedProposals: orphaned,
+      supersession,
+      ...entry
+    } = branch;
+    if ("orphanedProposals" in branch) {
+      orphanedProposals.push(splitOrphanedProposals(entry, orphaned));
+    }
     if ("externalDeletion" in branch) {
       externalDeletions.push(
         splitExternalDeletion(String(entry.name), externalDeletion)
@@ -889,7 +1052,8 @@ export const splitRemoteBranchReconciliationInput = (
       if (!isRecord(mergedHeadAncestry) || "branch" in mergedHeadAncestry) {
         throw new SimpleChangesError(
           `Invalid remote branch reconciliation: mergedHeadAncestry for ${String(entry.name)} must be an object naming proposalObjectId, initialHeadRevision, and mergedHeadRevision`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "remote-reconciliation-invalid" }
         );
       }
       ancestryProofs.push(
@@ -909,6 +1073,9 @@ export const splitRemoteBranchReconciliationInput = (
     ancestryProofs,
     externalDeletions,
     openProposalTargets,
+    orphanedProposals: orphanedProposals.sort((left, right) =>
+      left.branch < right.branch ? -1 : Number(left.branch > right.branch)
+    ),
     receipt: { ...receiptValue, branches },
     supersessions,
   };
@@ -964,7 +1131,8 @@ export const validateRemoteBranchAncestryRecord = (
   ) {
     throw new SimpleChangesError(
       "Remote-branch ancestry proofs do not match this run's recorded reconciliation receipt; record the final reconciliation again.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-stale" }
     );
   }
   return record.proofs;
@@ -990,7 +1158,8 @@ export const validateRemoteBranchSupersessionRecord = (
   ) {
     throw new SimpleChangesError(
       "Remote-branch supersession approvals do not match this run's recorded reconciliation receipt; record the final reconciliation again.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-stale" }
     );
   }
   return record.supersessions;
@@ -1016,17 +1185,134 @@ export const externalDeletionsForReceipt = (
   ) {
     throw new SimpleChangesError(
       "The remote-branch external deletion record does not match this run's recorded reconciliation receipt; record the final reconciliation again.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-stale" }
     );
   }
   return record.deletions;
+};
+
+/**
+ * The orphaned-proposal entries the record names for this exact receipt,
+ * read from the file named by the receipt's digest. Like the external
+ * deletion record, another run or digest fails closed.
+ */
+export const orphanedProposalsForReceipt = (
+  value: unknown,
+  runId: string,
+  receipt: RemoteBranchReconciliationReceipt
+): RemoteBranchOrphanedProposalEntry[] => {
+  const record = validateSchema<RemoteBranchOrphanedProposalsRecord>(
+    "remote-branch-orphaned-proposals",
+    value
+  );
+  if (
+    record.runId !== runId ||
+    record.receiptDigest !== remoteBranchReconciliationDigest(receipt)
+  ) {
+    throw new SimpleChangesError(
+      "The remote-branch orphaned-proposal record does not match this run's recorded reconciliation receipt; record the final reconciliation again.",
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-stale" }
+    );
+  }
+  return record.entries;
+};
+
+/**
+ * What the validator reads beside the receipt: the orphaned-proposal
+ * entries (strict) and the open proposal targets, null when unknown.
+ */
+export interface RemoteBranchValidationContext {
+  openProposalTargets?: readonly RemoteBranchOpenProposalTarget[] | null;
+  orphanedProposals?: readonly RemoteBranchOrphanedProposalEntry[];
+}
+
+const orphanedByBranch = (
+  receipt: RemoteBranchReconciliationReceipt,
+  entries: readonly RemoteBranchOrphanedProposalEntry[]
+): Map<string, RemoteBranchOrphanedProposalEntry> => {
+  const byBranch = new Map<string, RemoteBranchOrphanedProposalEntry>();
+  for (const entry of entries) {
+    validateSchemaDocument<RemoteBranchOrphanedProposalEntry>(
+      "remote-branch orphaned proposals",
+      ORPHANED_ENTRY_SCHEMA,
+      entry
+    );
+    const branch = receipt.branches.find((item) => item.name === entry.branch);
+    // Rule 5: a record entry names one ledger branch of its own shape.
+    const shaped =
+      entry.kind === "branchless"
+        ? branch && isBranchlessShape(branch) && entry.lastHeadRevision === null
+        : branch &&
+          isExternalDeletionShape(branch) &&
+          branch.finalHeadRevision === null &&
+          branch.initialHeadRevision !== null &&
+          entry.lastHeadRevision === branch.initialHeadRevision;
+    if (!shaped || byBranch.has(entry.branch)) {
+      throw new SimpleChangesError(
+        `Invalid remote branch reconciliation: orphaned-proposal record for ${entry.branch} must name exactly one ledger branch of its own shape`,
+        EXIT_CODES.validation,
+        { guard: "remote-reconciliation-invalid" }
+      );
+    }
+    byBranch.set(entry.branch, entry);
+  }
+  return byBranch;
+};
+
+/**
+ * Rules 3 and 4. A `target` relation must be among the open targets when
+ * they are known, and a deletion recorded as proven must not be named by
+ * one: a branch an open merge request targets was never shown obsolete.
+ */
+const validateOpenTargetRelations = (
+  receipt: RemoteBranchReconciliationReceipt,
+  orphaned: ReadonlyMap<string, RemoteBranchOrphanedProposalEntry>,
+  openTargets: readonly RemoteBranchOpenProposalTarget[],
+  approvals: ReadonlyMap<string, RemoteBranchSupersession>
+): void => {
+  for (const entry of orphaned.values()) {
+    for (const relation of entry.openProposals) {
+      if (
+        relation.relation === "target" &&
+        !openTargets.some(
+          (target) =>
+            target.objectId === relation.objectId &&
+            target.targetBranch === entry.branch
+        )
+      ) {
+        fail(
+          entry.branch,
+          `the orphaned-proposal record names open merge request ${relation.objectId} into it, which the recorded open targets do not`
+        );
+      }
+    }
+  }
+  for (const branch of receipt.branches) {
+    const proven =
+      branch.finalHeadRevision === null &&
+      (branch.disposition === "deleted-merged" ||
+        (branch.disposition === "deleted-proven-obsolete" &&
+          (branch.obsoleteProof !== null || approvals.has(branch.name))));
+    if (
+      proven &&
+      openTargets.some((target) => target.targetBranch === branch.name)
+    ) {
+      fail(
+        branch.name,
+        "an open merge request targets this deleted branch, so its deletion cannot be recorded as proven"
+      );
+    }
+  }
 };
 
 export const validateRemoteBranchReconciliation = (
   value: unknown,
   ancestryProofs: readonly RemoteBranchAncestryProof[] = [],
   supersessions: readonly RemoteBranchSupersession[] = [],
-  externalDeletions: readonly RemoteBranchExternalDeletion[] = []
+  externalDeletions: readonly RemoteBranchExternalDeletion[] = [],
+  context: RemoteBranchValidationContext = {}
 ): RemoteBranchReconciliationReceipt => {
   const receipt = validateSchema<RemoteBranchReconciliationReceipt>(
     "remote-branch-reconciliation",
@@ -1036,7 +1322,8 @@ export const validateRemoteBranchReconciliation = (
   if (new Set(names).size !== names.length) {
     throw new SimpleChangesError(
       "Invalid remote branch reconciliation: branch names must be unique",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   const initialBranchCount = receipt.branches.filter(
@@ -1051,7 +1338,8 @@ export const validateRemoteBranchReconciliation = (
   ) {
     throw new SimpleChangesError(
       "Invalid remote branch reconciliation: inventory counts must match the accounted branch ledger",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   const initialProposalCount = receipt.branches.reduce(
@@ -1085,13 +1373,36 @@ export const validateRemoteBranchReconciliation = (
   const proofs = ancestryProofsByBranch(receipt, ancestryProofs);
   const approvals = supersessionsByBranch(receipt, supersessions);
   const external = externalDeletionsByBranch(receipt, externalDeletions);
+  const orphaned = orphanedByBranch(receipt, context.orphanedProposals ?? []);
   for (const branch of receipt.branches) {
+    // A branch in neither inventory carries no proof or deletion record;
+    // with one, the ordinary rules refuse it as unobserved, as before.
+    if (
+      isBranchlessShape(branch) &&
+      !(
+        proofs.has(branch.name) ||
+        approvals.has(branch.name) ||
+        external.has(branch.name)
+      )
+    ) {
+      validateBranchless(branch, receipt, orphaned.get(branch.name));
+      continue;
+    }
     validateLedgerBranch(
       branch,
       receipt,
       proofs.get(branch.name),
       approvals.get(branch.name),
-      external.get(branch.name)
+      external.get(branch.name),
+      orphaned.get(branch.name)
+    );
+  }
+  if (context.openProposalTargets) {
+    validateOpenTargetRelations(
+      receipt,
+      orphaned,
+      context.openProposalTargets,
+      approvals
     );
   }
   if (
@@ -1099,7 +1410,8 @@ export const validateRemoteBranchReconciliation = (
   ) {
     throw new SimpleChangesError(
       "Invalid remote branch reconciliation: canonical target is missing",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "remote-reconciliation-invalid" }
     );
   }
   return receipt;

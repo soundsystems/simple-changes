@@ -3,10 +3,16 @@ import {
   type AuthoringRoleEntry,
   type AuthoringSetupStyle,
   type AuthoringSidecar,
+  CAP_DECIDER_EFFORT,
+  CAP_DECIDER_KEY,
+  CAP_DECISION_KEY,
+  type CapDeciderEntry,
   canonicalModelId,
   type DetectedHarness,
   EFFORT_LEVELS,
+  FAST_CAPABLE,
   type HarnessDefinition,
+  isHarnessId,
   isModelName,
   MODEL_ID_REQUIRED,
   MOST_CAPABLE,
@@ -50,6 +56,12 @@ export interface AuthoringOnboardingContext {
 
 export const AUTHORING_QUESTIONS = {
   agents: "Which coding agents do you use? Choose one:",
+  capDecider: "Which agent should make the call? Choose one:",
+  capDeciderEffort: "Which effort should that model use? Choose one:",
+  capDeciderModel: (agent: string) =>
+    `Which model in ${agent} should decide? Name its model ID.`,
+  capDecision:
+    "When reviews reach the round cap, who should decide what to do next? Choose one:",
   editAgents:
     "Which agents should I record? List their ids or names, separated by commas.",
   effort: (agent: string) =>
@@ -72,6 +84,9 @@ export const AUTHORING_QUESTIONS = {
 
 export const AUTHORING_PREFERENCE_NOTE =
   "This is a preference, not a permission. The agent still asks before launching another tool for the first time, and every proposal and review is signed by the model that actually wrote it.";
+
+export const CAP_DECISION_NOTE =
+  "This chooses who makes the call at the round cap. It grants no push, merge, deploy or migration authority and never skips a review. You see the decision and the reason before merge.";
 
 export const PROPOSALS_PURPOSE =
   "write proposal descriptions and merge messages";
@@ -350,7 +365,7 @@ export const loopCheckChoices = (
   escalateOn: ReviewEscalationTrigger = "blocking-or-should-fix"
 ): AuthoringChoice[] => [
   {
-    description: `Two rounds in a row with ${escalateOn === "any" ? "findings" : "blocking or should-fix findings"} make the agent question the approach before fixing again; four rounds after the first such finding without a clean review make it ask you whether to ship with the findings filed as issues, change the design, or keep going.`,
+    description: `Two rounds in a row with ${escalateOn === "any" ? "findings" : "blocking or should-fix findings"} make the agent question the approach before fixing again; four rounds after the first such finding without a clean review reach the round cap, where the next question chooses who decides whether to keep fixing, ship with the findings filed as issues, or change the design.`,
     label: "After 2 rounds in a row, or 4 more without a clean review",
     recommended: true,
     value: "recommended",
@@ -363,6 +378,165 @@ export const loopCheckChoices = (
     value: "never",
   },
 ];
+
+/**
+ * The round-cap decision question, asked after R5 when its answer keeps a
+ * round cap. Option 1 recommends, from the recorded agents: with two or
+ * more, one other than the author's (another vendor's model is least likely
+ * to share the author's blind spots); with one, that agent as a separate
+ * instance, which may be the author's model family (independence is per
+ * instance); at `fast-capable` and `medium`. With no agent identified only
+ * options 2 and 3 are offered.
+ */
+export const capDecisionChoices = (input: {
+  authorHarness: string | null;
+  definitions: readonly HarnessDefinition[];
+  recordedHarnesses: readonly string[];
+}): AuthoringChoice[] => {
+  const agents = orderHarnessIds(input.recordedHarnesses, input.definitions);
+  const decider =
+    agents.length >= 2
+      ? agents.find((id) => id !== input.authorHarness)
+      : agents[0];
+  const choices: AuthoringChoice[] = [];
+  if (decider !== undefined) {
+    const name = harnessLabel(decider, input.definitions);
+    choices.push({
+      description: `${name}, a fast model at medium effort, decides by the rubric, records the decision, and the run continues; you see it before merge and can override it.${
+        agents.length >= 2
+          ? " Another agent's model is the least likely to share the author's blind spots."
+          : " It may be the same model family as the author, which is allowed: a separate instance is independent."
+      }`,
+      label: "A fast model decides, then tells you",
+      recommended: true,
+      value: `decide:${decider}`,
+    });
+  }
+  choices.push(
+    {
+      description:
+        "The agent stops at the round cap and asks you whether to ship with the open findings filed as issues, change the design, or keep reviewing, as it does today.",
+      label: "Ask me every time",
+      recommended: false,
+      value: "ask",
+    },
+    {
+      description:
+        "Name the agent, the model ID, and the effort (medium recommended) that should decide.",
+      label: "A specific model",
+      recommended: false,
+      value: "specific",
+    }
+  );
+  return choices;
+};
+
+const capDecisionExtensions = (
+  decider: CapDeciderEntry | null
+): Record<string, unknown> =>
+  decider === null
+    ? { [CAP_DECISION_KEY]: "ask" }
+    : {
+        [CAP_DECIDER_KEY]: {
+          effort: decider.effort ?? CAP_DECIDER_EFFORT,
+          harness: decider.harness,
+          model: decider.model,
+        },
+        [CAP_DECISION_KEY]: "decide",
+      };
+
+/**
+ * The model ID for a specific decider, asked until it is one (three tries):
+ * a display name or an effort label is asked again, as the reviewer
+ * question does. Null when none was given.
+ */
+const askDeciderModel = async (
+  prompter: AuthoringPrompter,
+  agent: string,
+  attemptsLeft: number
+): Promise<string | null> => {
+  if (attemptsLeft === 0) {
+    return null;
+  }
+  const name = await askName(
+    prompter,
+    AUTHORING_QUESTIONS.capDeciderModel(agent)
+  );
+  if (name !== null && canonicalModelId(name) !== null) {
+    return name;
+  }
+  prompter.present?.(
+    name === null
+      ? "A model ID is required."
+      : `That is not a model ID. ${MODEL_ID_REQUIRED}`
+  );
+  return askDeciderModel(prompter, agent, attemptsLeft - 1);
+};
+
+/**
+ * Asks the round-cap question and returns the extensions to record: under
+ * "A fast model decides", capDecision `decide` and the recommended
+ * capDecider; under "Ask me every time", capDecision `ask`; under "A
+ * specific model", the named agent, model ID and effort. Null when a
+ * specific model was chosen and none was named: the question stays pending.
+ */
+export const askCapDecision = async (
+  prompter: AuthoringPrompter,
+  input: {
+    authorHarness: string | null;
+    definitions: readonly HarnessDefinition[];
+    recordedHarnesses: readonly string[];
+  }
+): Promise<Record<string, unknown> | null> => {
+  const choice = await ask(
+    prompter,
+    AUTHORING_QUESTIONS.capDecision,
+    capDecisionChoices(input)
+  );
+  prompter.present?.(CAP_DECISION_NOTE);
+  if (choice === "ask") {
+    return capDecisionExtensions(null);
+  }
+  if (choice.startsWith("decide:")) {
+    return capDecisionExtensions({
+      effort: CAP_DECIDER_EFFORT,
+      harness: choice.slice("decide:".length),
+      model: FAST_CAPABLE,
+    });
+  }
+  const agents = orderHarnessIds(input.recordedHarnesses, input.definitions);
+  const candidates = agents.map((id, index) => ({
+    description: `The decision runs in ${harnessLabel(id, input.definitions)}, in an instance that wrote none of the change.`,
+    label: harnessLabel(id, input.definitions),
+    recommended: index === 0,
+    value: id,
+  }));
+  let harness = agents[0] ?? null;
+  if (candidates.length > 1) {
+    harness = await ask(prompter, AUTHORING_QUESTIONS.capDecider, candidates);
+  } else if (harness === null) {
+    const named = await askName(prompter, AUTHORING_QUESTIONS.editAgents);
+    const id = named ? parseAgentList(named, input.definitions)[0] : undefined;
+    harness = isHarnessId(id) && id !== RUNNING_HARNESS ? id : null;
+  }
+  if (harness === null) {
+    return null;
+  }
+  const model = await askDeciderModel(
+    prompter,
+    harnessLabel(harness, input.definitions),
+    3
+  );
+  if (model === null) {
+    return null;
+  }
+  const effort = (await ask(
+    prompter,
+    AUTHORING_QUESTIONS.capDeciderEffort,
+    effortChoices(CAP_DECIDER_EFFORT)
+  )) as AuthoringEffort;
+  return capDecisionExtensions({ effort, harness, model });
+};
 
 // The review loop answers as sidecar settings: the recommended answers are
 // the defaults and record nothing, which keeps the file readable by
@@ -640,13 +814,16 @@ const askReview = async (
     );
     return askReview(context, prompter, answer, roundsLeft - 1);
   }
-  return askReviewLoop(prompter, role);
+  return askReviewLoop(context, prompter, answer, role);
 };
 
 // The review loop questions every reviewer choice shares: the first review's
-// effort (unless the model question already asked it), R4, and R5.
+// effort (unless the model question already asked it), R4, R5, and, when R5
+// keeps a round cap, who decides at it.
 const askReviewLoop = async (
+  context: AuthoringOnboardingContext,
   prompter: AuthoringPrompter,
+  answer: AuthoringSidecar,
   role: AuthoringRoleEntry
 ): Promise<AuthoringRoleEntry> => {
   const effort =
@@ -669,10 +846,19 @@ const askReviewLoop = async (
     )
   );
   const reviewLoop = reviewLoopAnswer(escalation, checks);
+  const extensions =
+    checks === "never"
+      ? null
+      : await askCapDecision(prompter, {
+          authorHarness: context.runningHarness,
+          definitions: context.definitions,
+          recordedHarnesses: Object.keys(answer.harnesses),
+        });
   return {
     ...role,
     effort,
     escalateOnFindings: escalation === "same" ? null : "xhigh",
+    ...(extensions ? { extensions } : {}),
     ...(reviewLoop ? { reviewLoop } : {}),
   };
 };
@@ -747,11 +933,34 @@ const describeEntry = (
 
 /** One receipt line per role, in plain language. */
 // The escalation and stop-check sentences of the setup summary.
+// Who decides at the round cap, as the receipt says it; null under `ask`.
+const capDeciderSummary = (
+  review: AuthoringRoleEntry,
+  definitions: readonly HarnessDefinition[]
+): string | null => {
+  const extensions = review.extensions ?? {};
+  const decider = extensions[CAP_DECIDER_KEY] as CapDeciderEntry | undefined;
+  if (extensions[CAP_DECISION_KEY] !== "decide" || decider === undefined) {
+    return null;
+  }
+  const agent = harnessLabel(decider.harness, definitions);
+  const effort = decider.effort ?? CAP_DECIDER_EFFORT;
+  return decider.model === FAST_CAPABLE
+    ? `${agent}, a fast model at ${effort} effort,`
+    : `${decider.model} at ${effort} in ${agent}`;
+};
+
 const reviewLoopSummary = (
-  review: AuthoringRoleEntry
+  review: AuthoringRoleEntry,
+  definitions: readonly HarnessDefinition[]
 ): { checks: string; floor: string } => {
   const loop = resolveReviewLoop(review.reviewLoop);
   const any = loop.escalateOn === "any";
+  const decider = capDeciderSummary(review, definitions);
+  const capSummary = (cap: number) =>
+    decider
+      ? `has ${decider} decide what to do next when ${cap} rounds after the first such finding pass without a clean review, then tells you`
+      : `asks you when ${cap} rounds after the first such finding pass without a clean review`;
   const floor = review.escalateOnFindings
     ? ` After ${any ? "any finding" : "blocking or should-fix findings"}, later reviews run at least at ${review.escalateOnFindings}.`
     : "";
@@ -761,11 +970,7 @@ const reviewLoopSummary = (
       : [
           `questions the approach after ${loop.convergenceRounds} rounds in a row with ${any ? "findings" : "blocking or should-fix findings"}`,
         ]),
-    ...(loop.roundCap === null
-      ? []
-      : [
-          `asks you when ${loop.roundCap} rounds after the first such finding pass without a clean review`,
-        ]),
+    ...(loop.roundCap === null ? [] : [capSummary(loop.roundCap)]),
   ];
   return {
     checks:
@@ -800,7 +1005,7 @@ export const renderAuthoringSummary = (
     } else if (review.adversarial) {
       reviewer = `${harnessLabel(review.harness, definitions)}${effort}, an agent other than the author's`;
     }
-    const { checks, floor } = reviewLoopSummary(review);
+    const { checks, floor } = reviewLoopSummary(review, definitions);
     lines.push(`Independent reviews: ${reviewer}.${floor}${checks}`);
   }
   lines.push(AUTHORING_PREFERENCE_NOTE);
@@ -854,3 +1059,30 @@ export const authoringReviewNoticeQuestion = (input: {
     setting: "roles.review in the authoring sidecar (setup --authoring)",
   };
 };
+
+/**
+ * The round-cap question as an existing user's required answer: printed by
+ * `initialize` as `authoringCapDecisionQuestion` while a valid sidecar's
+ * review role keeps a round cap and records no capDecision. Until it is
+ * answered the setting stays `ask`. The answer is recorded with `setup
+ * --authoring`, whose answer replaces the whole sidecar, so it carries the
+ * current sidecar with the review role's two extensions members added.
+ */
+export const authoringCapDecisionNoticeQuestion = (input: {
+  authorHarness: string | null;
+  definitions: readonly HarnessDefinition[];
+  recordedHarnesses: readonly string[];
+}): {
+  choices: AuthoringChoice[];
+  id: string;
+  question: string;
+  reason: string;
+  setting: string;
+} => ({
+  choices: capDecisionChoices(input),
+  id: "authoring-cap-decision",
+  question: AUTHORING_QUESTIONS.capDecision,
+  reason: `Your review settings keep a round cap. A fresh agent can now make the call there by a fixed rubric instead of stopping to ask you every time; until you answer, the agent keeps asking you at the cap. ${CAP_DECISION_NOTE}`,
+  setting:
+    "roles.review.extensions.capDecision and capDecider in the authoring sidecar (setup --authoring with the whole current sidecar)",
+});

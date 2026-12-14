@@ -4,14 +4,12 @@ description: Use when a user asks to sync with remote main, package, queue, publ
 license: Apache-2.0
 compatibility: Requires Git and Bun 1.2 or later
 metadata:
-  version: "0.33.3"
+  version: "0.34.0"
 ---
 
 # Simple Changes
 
-Turn ready repository work into focused, verified proposals without disturbing
-active work. In commands, `simple-changes` means
-`bun <skill-root>/scripts/simple-changes.ts` or an installed bin.
+`simple-changes` means `bun <skill-root>/scripts/simple-changes.ts` or the bin.
 
 ## Classify the request
 
@@ -112,7 +110,7 @@ binaries may remain installed.
 ## Reference router
 
 - **Setup:** [setup and policy](references/setup-and-policy.md),
-  [onboarding](references/onboarding.md),
+  [onboarding](references/onboarding.md), [FSD](references/full-self-drive.md),
   [installed guidance updates](references/guidance-updates.md), and
   [harness-aware push authorization](references/harness-push-authorization.md).
 - **Messages:** [plain-language communication](references/user-communication.md)
@@ -153,8 +151,7 @@ binaries may remain installed.
 
 Run `simple-changes initialize --mode <mode> [--changelog-required] --json`
 before every write-capable mutation or controller lease. The JSON result is not
-user-facing onboarding copy. When onboarding is required, explain the workflow,
-then follow [onboarding](references/onboarding.md): ask one question at a time,
+user-facing onboarding copy. Offer `setup --quick-start`; add `--confirm` only after agreement. For guided setup, follow [onboarding](references/onboarding.md): ask one question at a time,
 show every option with its one-sentence consequence, and use that reference's
 exact option copy. When private global personal defaults already exist,
 disclose them before the main questions and ask whether to use them unchanged

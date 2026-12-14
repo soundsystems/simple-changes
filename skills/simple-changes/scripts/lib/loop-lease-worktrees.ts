@@ -50,6 +50,7 @@ import type {
   WorktreeInventory,
 } from "./types.ts";
 import { markCoordinationResumeReady } from "./worktree-coordination.ts";
+import { recordIdentityBaselines } from "./worktree-identity.ts";
 
 const assertLegacyRunAllowsMutation = (
   lease: LoopLease,
@@ -57,7 +58,9 @@ const assertLegacyRunAllowsMutation = (
   message: string
 ): void => {
   if (targetUsesGitLab(inventory) && !lease.openingRemoteInventory) {
-    throw new SimpleChangesError(message, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(message, EXIT_CODES.unsafe, {
+      guard: "legacy-remote-inventory",
+    });
   }
 };
 
@@ -119,21 +122,24 @@ const changelogAuthorSurfaces = (
   if (!effectiveShipmentScopeFrozenAt(lease)) {
     throw new SimpleChangesError(
       `--unit adds a changelog author to a registered unit only after the shipment scope of ${lease.runId} froze, and this run's scope has not frozen. Prepare the author without --unit.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "changelog-author-before-freeze" }
     );
   }
   const units = lease.shipmentScope?.plan.units ?? [];
   if (!units.some((unit) => unit.id === unitId)) {
     throw new SimpleChangesError(
       `Unit ${JSON.stringify(unitId)} is not registered in the frozen shipment scope of ${lease.runId} (registered units: ${units.map((unit) => unit.id).join(", ") || "none"}). A changelog author joins only a registered unit and never adds one.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "changelog-author-unit-unknown" }
     );
   }
   const surfaces = releaseSurfacesIn(lease.primaryCheckout);
   if (surfaces.length === 0) {
     throw new SimpleChangesError(
       `${lease.primaryCheckout} holds no release surface (a changelog or Simple Changelogs policy file), so a changelog-only author would have nothing it may change.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "changelog-author-no-surface" }
     );
   }
   return surfaces;
@@ -153,7 +159,8 @@ const assertChangelogBinding = (
   ) {
     throw new SimpleChangesError(
       `Agent ${agentId} is already registered or being prepared at ${registeredPath} without being bound to unit ${JSON.stringify(unitId)} as its changelog author. Use a new agent ID for the changelog author.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "agent-already-registered" }
     );
   }
 };
@@ -218,7 +225,8 @@ const reusedRegistration = (
   if (!(existing.branch && existing.mutationAllowed)) {
     throw new SimpleChangesError(
       `Agent ${agentId} is registered without an authoring worktree.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "agent-already-registered" }
     );
   }
   const existingWorktree = inventory.worktrees.find(
@@ -227,7 +235,8 @@ const reusedRegistration = (
   if (!existingWorktree || existingWorktree.branch !== existing.branch) {
     throw new SimpleChangesError(
       `Agent ${agentId} must resume prepared path ${existing.path} on registered branch ${existing.branch}; current branch is ${existingWorktree?.branch ?? "missing or detached"}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "prepared-worktree-moved" }
     );
   }
   return {
@@ -286,7 +295,8 @@ export const prepareAgentWorktree = (
       if (current?.runId !== result.runId) {
         throw new SimpleChangesError(
           `Run ${result.runId} is no longer active; agent ${agentId} was not bound to it.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "run-ended" }
         );
       }
       onPrepared(result);
@@ -337,13 +347,15 @@ export const prepareAgentWorktree = (
         ) {
           throw new SimpleChangesError(
             `Agent worktree preparation at ${preparation.path} is incomplete or no longer matches branch ${preparation.branch} at ${preparation.baseRevision}. Resume only after restoring that exact state.`,
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "prepared-worktree-moved" }
           );
         }
         if (createdWorktree.changes.length > 0) {
           throw new SimpleChangesError(
             `Agent worktree preparation at ${preparation.path} contains staged, unstaged, or untracked changes. Preserve it for inspection; only a clean interrupted preparation may be registered.`,
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "prepared-worktree-dirty" }
           );
         }
         const completedAt = new Date().toISOString();
@@ -368,7 +380,8 @@ export const prepareAgentWorktree = (
             `Agent worktree registered, but concurrent manifest violations now block mutation: ${closingVerification.violations
               .map((violation) => `${violation.code}:${violation.path}`)
               .join(", ")}`,
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "manifest-violations" }
           );
         }
         return prepared({
@@ -409,7 +422,8 @@ export const prepareAgentWorktree = (
         if (pathEntryExists(preparation.path)) {
           throw new SimpleChangesError(
             `Prepared path ${preparation.path} exists but is not the registered Git worktree. Preserve it for inspection.`,
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "prepared-worktree-moved" }
           );
         }
         const branchResult = runGit(
@@ -428,7 +442,8 @@ export const prepareAgentWorktree = (
         ) {
           throw new SimpleChangesError(
             `Prepared branch ${preparation.branch} moved to ${branchRevision}; expected ${preparation.baseRevision}.`,
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "prepared-worktree-moved" }
           );
         }
         // `git worktree add` creates any missing parent folders, and Simple
@@ -439,7 +454,8 @@ export const prepareAgentWorktree = (
         if (!isDirectory(parent)) {
           throw new SimpleChangesError(
             `The folder ${parent} that holds prepared path ${preparation.path} is missing or is not a directory, and Simple Changes never creates a worktree's parent folder. Restore that folder, then run the same command again.`,
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "worktree-parent-missing" }
           );
         }
         if (branchResult.exitCode === 0) {
@@ -477,7 +493,8 @@ export const prepareAgentWorktree = (
           `Cannot prepare an agent worktree while the loop manifest has violations: ${verification.violations
             .map((violation) => `${violation.code}:${violation.path}`)
             .join(", ")}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "manifest-violations" }
         );
       }
       const agentSlug = slug(agentId, "agent");
@@ -491,7 +508,8 @@ export const prepareAgentWorktree = (
       if (pathEntryExists(path)) {
         throw new SimpleChangesError(
           `Refusing to reuse unregistered agent worktree path ${path}.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-unregistered-reuse" }
         );
       }
       const branchExists =
@@ -503,7 +521,8 @@ export const prepareAgentWorktree = (
       if (branchExists) {
         throw new SimpleChangesError(
           `Refusing to reuse unregistered agent branch ${branch}.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-unregistered-reuse" }
         );
       }
       const baseRevision = lease.targetRevision;
@@ -560,25 +579,38 @@ const auditCleanNonPrimaryWorktree = (
     ? realpathSync(pathInput)
     : resolve(pathInput);
   if (path === lease.primaryCheckout) {
-    throw new SimpleChangesError(messages.primary, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(messages.primary, EXIT_CODES.unsafe, {
+      guard: "worktree-is-primary",
+    });
   }
   const current = inventory.worktrees.find(
     (worktree) => worktree.path === path
   );
   if (!(current && messages.isRegistered(path))) {
-    throw new SimpleChangesError(messages.missing(path), EXIT_CODES.unsafe);
+    throw new SimpleChangesError(messages.missing(path), EXIT_CODES.unsafe, {
+      guard: "worktree-not-registered",
+    });
   }
   if (current.changeDigest !== changeDigest) {
     throw new SimpleChangesError(
       `${messages.digestLabel} digest does not match ${path}; expected current digest ${current.changeDigest}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "worktree-digest-mismatch" }
     );
   }
   if (current.changes.length > 0) {
-    throw new SimpleChangesError(messages.dirty(path), EXIT_CODES.unsafe);
+    throw new SimpleChangesError(messages.dirty(path), EXIT_CODES.unsafe, {
+      guard: "worktree-dirty",
+    });
   }
   if (!current.headSha) {
-    throw new SimpleChangesError(messages.missingHead(path), EXIT_CODES.unsafe);
+    throw new SimpleChangesError(
+      messages.missingHead(path),
+      EXIT_CODES.unsafe,
+      {
+        guard: "worktree-no-head",
+      }
+    );
   }
   return { current: current as WorktreeInventory & { headSha: string }, path };
 };
@@ -628,7 +660,8 @@ const auditWorktreeRemoval = (
   if (!targetDescendsFromPinned) {
     throw new SimpleChangesError(
       `Refreshed target ${targetRevision} does not descend from pinned target ${lease.targetRevision}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "target-not-descendant" }
     );
   }
   const uniqueCommitCount = Number.parseInt(
@@ -649,13 +682,15 @@ const auditWorktreeRemoval = (
     if (containment.exceededMaxCommits) {
       throw new SimpleChangesError(
         `Worktree ${path} is more than ${PATCH_EQUIVALENCE_MAX_COMMITS} commits ahead of ${lease.targetRef}; the patch-equivalence audit was skipped. Next: ship or preserve that work instead of disposing the worktree.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "worktree-unique-commits" }
       );
     }
     if (containment.method !== "patch-equivalent") {
       throw new SimpleChangesError(
         `Worktree ${path} has ${uniqueCommitCount} unique commit(s) outside ${lease.targetRef} at ${targetRevision}, and they are not patch-equivalent to commits already in the target. Next: ship or preserve that work instead of disposing the worktree.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "worktree-unique-commits" }
       );
     }
     containmentMethod = "patch-equivalent";
@@ -748,7 +783,8 @@ export const authorizeWorktreeRemoval = (
           `Worktree disposition is exact but other loop violations remain: ${verification.violations
             .map((violation) => `${violation.code}:${violation.path}`)
             .join(", ")}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "manifest-violations" }
         );
       }
       return writeLease(withMutationEvidence(candidate, candidate.updatedAt));
@@ -788,7 +824,8 @@ const auditWorktreeRetention = (
   ) {
     throw new SimpleChangesError(
       `Worktree ${path} is already registered as ${registered.role}; it cannot also be retained as excluded state.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "worktree-already-registered" }
     );
   }
   const targetRevision = currentTargetRevision(lease);
@@ -806,7 +843,8 @@ const auditWorktreeRetention = (
   if (!targetContainsHead) {
     throw new SimpleChangesError(
       `Worktree ${path} has commits outside ${lease.targetRef}; preserve and inspect that work instead of marking it as an unchanged cleanup exclusion.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "retain-has-commits" }
     );
   }
   return { current, path };
@@ -867,7 +905,8 @@ export const retainExcludedWorktree = (
       if (pathViolation) {
         throw new SimpleChangesError(
           `Could not retain ${path}: ${pathViolation.message}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-path-unsafe" }
         );
       }
       return writeLease(withMutationEvidence(candidate, candidate.updatedAt));
@@ -920,19 +959,22 @@ export const grantLoopOverride = (
       if (concurrentAuthor) {
         throw new SimpleChangesError(
           `Worktree ${path} is already recognized as an actively claimed concurrent author; no user-approved override is allowed or needed.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "override-not-needed" }
         );
       }
       if (!(registered && current)) {
         throw new SimpleChangesError(
           `Override path must name a current preserved baseline worktree: ${path}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "override-path-invalid" }
         );
       }
       if (current.changeDigest !== changeDigest) {
         throw new SimpleChangesError(
           `Override digest does not match ${path}; expected current digest ${current.changeDigest}.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-digest-mismatch" }
         );
       }
       const override: LoopOverride = {
@@ -958,10 +1000,16 @@ export const grantLoopOverride = (
       if (pathViolation) {
         throw new SimpleChangesError(
           `Override does not resolve ${path}: ${pathViolation.message}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "worktree-path-unsafe" }
         );
       }
-      return writeLease(withMutationEvidence(candidate, candidate.updatedAt));
+      // The approved state is the baseline `matchingOverride` names.
+      return recordIdentityBaselines(
+        candidate,
+        [{ changeDigest, worktree: current }],
+        () => writeLease(withMutationEvidence(candidate, candidate.updatedAt))
+      );
     }
   );
 };
@@ -997,7 +1045,8 @@ export const markWorktreeResumeReady = (
           `Cannot mark resume-ready while manifest violations remain: ${verification.violations
             .map((violation) => `${violation.code}:${violation.path}`)
             .join(", ")}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "manifest-violations" }
         );
       }
       const targetSha = runGit(lease.primaryCheckout, [

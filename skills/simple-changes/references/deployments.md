@@ -5,6 +5,7 @@ Contents:
 - Emergency Ship exception
 - Discover canonical targets completely
 - Reconcile stale provider-managed targets
+- Skill releases
 
 Deployment support is a capability contract, not a provider name. Discover the
 repository's documented workflow and classify the delivery model:
@@ -131,7 +132,9 @@ Verification requires all of:
 7. when the verified receipt names a release tag, `release-tag --dry-run`
    reports `already-present`. Repositories with no deployment, such as skill
    repositories and libraries consumed from `main`, still run this check; for
-   them it is the release's final verification.
+   them it is the release's final verification, except that a repository whose
+   policy names `repositoryKind: "skill"` also needs its
+   [install receipt](#skill-releases).
 
 After observation, build the composite `release-delivery-receipt` with
 `simple-changes release-delivery --changelog-receipt <verified.json>
@@ -216,3 +219,87 @@ exact authority.
 Persist each attempt in the run ledger or provider receipts so resume cannot
 repeat promotion or target reconciliation indefinitely. The generic decision
 contract allows at most one of each before blocking.
+
+## Skill releases
+
+A skill reaches people through its installed copy, not its tag. In a
+repository whose policy names `repositoryKind: "skill"`, now or when the run
+opened (see [setup and policy](setup-and-policy.md#repository-kind)), a run
+reports delivery `verified` only with a release install receipt for the
+release that contains everything the run delivered.
+
+Installing a release is an outward step that needs the user's approval, like
+a merge or a tag. It is never part of `loop finalize`, which finishes without
+one. After the tag is created and the user approves the install:
+
+1. Install the tagged skill directory, keeping a backup of the copy it
+   replaces, as the user approved.
+2. Record the receipt from the run's controller:
+
+   ```sh
+   simple-changes release-install --run-id <id> --agent-id <you> \
+     --tag <tag> --skill-path <dir in the repository> \
+     --install <installed copy> --approved-by <who approved> \
+     --smoke '<JSON argv>' [--fork-discovery <discover.json>] --json
+   ```
+
+3. Finalize. The receipt must exist before `loop finalize` runs.
+
+`release-install` writes nothing to the install. It refuses, and records
+nothing, unless the local tag names a commit the run's target contains, the
+installed copy holds exactly the files of the tag's `--skill-path` directory,
+byte for byte, with no file missing or extra, and the `--smoke` command, a JSON argv run in the installed copy, exits 0 and leaves
+the copy unchanged. For example, `["bun","scripts/simple-changes.ts","skill","check"]`.
+The command runs as given, but the receipt, the output, and any refusal
+show only its plainly safe arguments: the program, as given apart from any
+`password=`-style value or URL credentials in it, then bare flags such as
+`--skill-dir` and plain words or paths such as `check` or
+`scripts/simple-changes.ts`. Every other argument shows as `[REDACTED]`,
+including any with `=`, `:`, a space, or a quote, an option with its value
+attached (`-pVALUE`), and the argument after a one-letter option or an
+option whose name suggests a credential, such as `--token`. So does a bare
+flag or a plain word or path that may hold a credential: one that the CLI's
+credential redaction for error messages would change, or one that, split at
+`/`, `.`, `_`, `-`, `@`, and `+` into runs of letters and digits, has any of
+these:
+
+- a run of 16 or more, whatever its mix;
+- a run of 8 or more that mixes upper case, lower case, and digits, or that
+  switches at least 3 times from a letter to a digit, a digit to a letter,
+  or lower case to upper case;
+- at least 8 such switches across all its runs;
+- at its start or right after a separator, a known credential prefix:
+  `ghp`, `gho`, `ghu`, `ghs`, `ghr`, `github_pat`, `glpat`, `gldt`, `glrt`,
+  `glptt`, `glcbt`, `xoxa`, `xoxb`, `xoxp`, `xoxr`, or `xoxs` followed by
+  `_` or `-`; `sk`, `pk`, or `rk`, then `live` or `test`, each followed by
+  `_` or `-`; `npm_`, `pypi-`, `hf_`, `AIza`, `ya29.`, or a JWT's `eyJ`; or
+  `AKIA` or `ASIA` followed by a capital letter or digit.
+
+That redacts more than it must, by design: the receipt names the smoke
+command recognizably, never its secrets. It cannot tell every credential
+from a word, so give the smoke command any credential it needs through the
+environment it inherits, never its argv.
+
+The smoke command's output is never shown or kept.
+
+`release-install` reads the tag, its tree, and the target's history as Git
+stores them, ignoring replacement refs and any graft file, and so does
+finalization, so a `git replace` or graft left from local inspection never
+stands in for the tagged tree or its ancestry.
+
+The install, followed through any link, must lie outside every worktree of
+this repository and its Git directory, whose files are the repository's, not
+an install's; finalization checks that again.
+`--approved-by` names who approved the install; it records that approval and
+grants none. The receipt goes in the run's history as
+`release-install-<digest>.json`, validated by
+`evals/schemas/release-install-receipt.schema.json`.
+
+Forks pinned to an older release are follow-ups, not part of this delivery:
+each fork ships under its own repository's policy. Pass the output of
+`update-local-forks discover --json` as `--fork-discovery`, and the receipt's
+`forkSyncs` lists each fork, by path and pin, that is not pinned at the
+installed release commit. Forks in a linked worktree are skipped, since they
+update in their primary checkout, and only Simple Changes forks are listed,
+since discovery finds no others. A pending fork sync never counts against
+delivery.

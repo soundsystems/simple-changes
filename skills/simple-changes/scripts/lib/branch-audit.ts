@@ -70,7 +70,8 @@ const metadata = (
     if (!SHA_PATTERN.test(sha)) {
       throw new SimpleChangesError(
         "Invalid commit metadata from Git.",
-        EXIT_CODES.inventory
+        EXIT_CODES.inventory,
+        { guard: "git-output-invalid" }
       );
     }
     commits.push({
@@ -183,7 +184,8 @@ export const auditBranchReplacements = (options: {
   ) {
     throw new SimpleChangesError(
       "A branch moved during the replacement audit; retry.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "branch-moved-during-audit" }
     );
   }
   let status: BranchAuditReport["status"] = "unproven";

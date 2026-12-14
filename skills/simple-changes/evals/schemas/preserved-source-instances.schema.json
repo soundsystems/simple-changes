@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://simple-changes.dev/schemas/preserved-source-instances.schema.json",
+  "title": "Simple Changes preserved-source instance record",
+  "description": "The agent-instance evidence for one recorded shipment outcome's preserved-source overrides and handoffs: each reviewer's identity as the controller relayed it, and the identity of the controller that recorded the outcome. It is kept under the state directory's preserved-source-instances/<run-id>/<outcome digest>.json, written once, create-only, with the outcome and by the controller that records it, and never rewritten; evidence is never attached to an outcome recorded without it. Completion compares the reviewers with the recording controller and the live authors. It is a new file, outside the outcome digest, so older runtimes never open it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schemaVersion",
+    "runId",
+    "outcomeDigest",
+    "recording",
+    "recordedAt",
+    "controller",
+    "units"
+  ],
+  "properties": {
+    "kind": {
+      "const": "preserved-source-instances"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "runId": {
+      "type": "string",
+      "pattern": "^run-[a-z0-9-]+$"
+    },
+    "outcomeDigest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "recording": {
+      "const": "with-outcome"
+    },
+    "recordedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentId", "source", "identity", "boundSession"],
+      "properties": {
+        "agentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "executing"
+        },
+        "identity": {
+          "$ref": "replacement-lineage-instances.schema.json#/$defs/shownIdentity"
+        },
+        "boundSession": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["harness", "sessionId"],
+              "properties": {
+                "harness": {
+                  "$ref": "review-ledger.schema.json#/$defs/harnessId"
+                },
+                "sessionId": {
+                  "$ref": "review-ledger.schema.json#/$defs/token"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "units": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "unitId",
+          "evidence",
+          "evidenceDigest",
+          "reviewer",
+          "approver"
+        ],
+        "properties": {
+          "unitId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence": {
+            "enum": ["override", "handoff"]
+          },
+          "evidenceDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "reviewer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["agentId", "source", "identity"],
+            "properties": {
+              "agentId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "source": {
+                "const": "reported"
+              },
+              "identity": {
+                "$ref": "replacement-lineage-instances.schema.json#/$defs/shownIdentity"
+              }
+            }
+          },
+          "approver": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "const": "user"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

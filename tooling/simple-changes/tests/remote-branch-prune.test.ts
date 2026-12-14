@@ -1025,7 +1025,9 @@ describe("branches deleted outside the run", () => {
       pinRef: null,
     });
     expect(items[0]?.pinExpiresAt).toBeUndefined();
-    expect(items[0]?.note).toContain("not present locally, so nothing pins it");
+    expect(items[0]?.note).toContain(
+      "is not in this clone, so nothing pins it"
+    );
     expect(
       renderRemoteBranchCleanup(finalized.receipt.remoteBranches)
     ).toContain(
@@ -1993,6 +1995,42 @@ describe("holds come from every source of checkouts, which must agree", () => {
     ).toEqual(["done", "fix/live"]);
   });
 
+  test("an omitted duplicate worktree listing record does not lose the checkout upstream", () => {
+    const fixture = repository();
+    const { root } = fixture;
+    git(root, ["remote", "add", "origin", "git@gitlab.com:group/project.git"]);
+    const heads = {
+      kept: providerOnlyBranch(root, "kept"),
+      unrelated: providerOnlyBranch(root, "unrelated"),
+    };
+    const path = join(fixture.base, "other-main");
+    git(root, ["worktree", "add", "--force", path, "main"]);
+    git(root, ["config", "extensions.worktreeConfig", "true"]);
+    git(path, ["config", "--worktree", "branch.main.remote", "origin"]);
+    git(path, ["config", "--worktree", "branch.main.merge", "refs/heads/kept"]);
+    const head = git(root, ["rev-parse", "HEAD"]);
+    expect(outcome(mergedHeads(head, heads, localHolds(root)))).toEqual({
+      held: [["kept", `upstream of main, checked out in ${path}`]],
+      proposed: ["unrelated"],
+    });
+    const cut = holdsFrom(root, (inventory) => {
+      // Simulate a successful listing cut exactly between complete records.
+      // The separate branch listing still reports the primary holding main.
+      inventory.worktrees = inventory.worktrees.filter(
+        (worktree) => worktree.path !== path
+      );
+      // Git's branch listing reports only one path, and it may be the
+      // primary even when both checkouts hold the same ref.
+      inventory.branches = inventory.branches.map((branch) =>
+        branch.exactName === "main" ? { ...branch, worktreePath: root } : branch
+      );
+    });
+    const withheld = outcome(mergedHeads(head, heads, cut));
+    expect(withheld.proposed).toEqual([]);
+    expect(withheld.held.map(([name]) => name)).toEqual(["kept", "unrelated"]);
+    expect(withheld.held[0]?.[1]).toContain("linked checkout record");
+  });
+
   test("a branch listing that leaves out or misplaces a checkout's branch withholds every proposal", () => {
     const { fixture, head, heads, path } = liveCheckout();
     const { root } = fixture;
@@ -2145,5 +2183,73 @@ describe("holds come from every source of checkouts, which must agree", () => {
       `checked out in ${linked}`,
     ]);
     expect(linkedHolds.byName.has("main")).toBe(false);
+  });
+});
+
+for (const kind of ["includeIf", "config.worktree"]) {
+  test(`keeps remote upstream visible only through the linked checkout's ${kind}`, () => {
+    const fixture = repository();
+    const { root } = fixture;
+    git(root, ["remote", "add", "origin", "git@gitlab.com:group/project.git"]);
+    const heads = { kept: providerOnlyBranch(root, "kept") };
+    const path = join(fixture.base, "sibling");
+    git(root, ["worktree", "add", "-b", "sibling", path]);
+    if (kind === "includeIf") {
+      const external = join(fixture.base, "conditional");
+      git(root, ["config", "includeIf.onbranch:sibling.path", external]);
+      git(path, [
+        "config",
+        "--file",
+        external,
+        "branch.sibling.remote",
+        "origin",
+      ]);
+      git(path, [
+        "config",
+        "--file",
+        external,
+        "branch.sibling.merge",
+        "refs/heads/kept",
+      ]);
+    } else {
+      git(root, ["config", "extensions.worktreeConfig", "true"]);
+      git(path, ["config", "--worktree", "branch.sibling.remote", "origin"]);
+      git(path, [
+        "config",
+        "--worktree",
+        "branch.sibling.merge",
+        "refs/heads/kept",
+      ]);
+    }
+    expect(
+      outcome(
+        mergedHeads(git(root, ["rev-parse", "HEAD"]), heads, localHolds(root))
+      )
+    ).toEqual({
+      held: [["kept", `upstream of sibling, checked out in ${path}`]],
+      proposed: [],
+    });
+  });
+}
+
+test("every checkout holding the same branch protects its own upstream from remote pruning", () => {
+  const fixture = repository();
+  const { root } = fixture;
+  git(root, ["remote", "add", "origin", "git@gitlab.com:group/project.git"]);
+  const heads = {
+    kept: providerOnlyBranch(root, "kept"),
+    untouched: providerOnlyBranch(root, "untouched"),
+  };
+  const path = join(fixture.base, "other-main");
+  git(root, ["worktree", "add", "--force", path, "main"]);
+  git(root, ["config", "extensions.worktreeConfig", "true"]);
+  git(path, ["config", "--worktree", "branch.main.remote", "origin"]);
+  git(path, ["config", "--worktree", "branch.main.merge", "refs/heads/kept"]);
+  const result = outcome(
+    mergedHeads(git(root, ["rev-parse", "HEAD"]), heads, localHolds(root))
+  );
+  expect(result).toEqual({
+    held: [["kept", `upstream of main, checked out in ${path}`]],
+    proposed: ["untouched"],
   });
 });

@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertNotChangelogAuthorCheckout } from "./changelog-authors.ts";
 import { targetContainsRevision } from "./cleanup-core.ts";
@@ -76,7 +76,9 @@ import {
 import {
   automaticFinalizationCleanup,
   emptyFinalizationCleanup,
+  expiredEvidenceFields,
   type FinalizationCleanupResult,
+  type LoopFinalizationResult,
   loopCompletionBlockers,
   reconcilePrimarySynchronization,
   recordedOutcomeIntact,
@@ -93,6 +95,10 @@ import {
   replanApprovalDelta,
   replanDeltaAccepted,
 } from "./replan-approval-delta.ts";
+import {
+  retainedProof,
+  retiredRetainedCheckout,
+} from "./retained-retirement.ts";
 import {
   currentRunCreatedRetirement,
   type RunCreatedRetirement,
@@ -127,6 +133,10 @@ import {
   withWorktreeCoordinationLock,
   worktreeClaimDocumentDigest,
 } from "./worktree-coordination.ts";
+import {
+  recordIdentityBaselines,
+  removeIdentityBaselines,
+} from "./worktree-identity.ts";
 
 const STALE_LOCK_MINIMUM_AGE_MS = 5000;
 
@@ -162,39 +172,45 @@ export const recoverLoopLock = (
   if (!existsSync(lockPath)) {
     throw new SimpleChangesError(
       "No active-loop lock exists to recover.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lock-recovery-refused" }
     );
   }
   const owner = readLockOwner(commonGitDirectory);
   if (!owner) {
     throw new SimpleChangesError(
       `Cannot recover ${lockPath}: ownership metadata is missing or invalid. Inspect it manually rather than guessing.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lock-recovery-refused" }
     );
   }
   if (owner.hostname !== hostname()) {
     throw new SimpleChangesError(
       `Cannot recover a lock owned on ${owner.hostname} from ${hostname()}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lock-recovery-refused" }
     );
   }
   const age = Date.now() - Date.parse(owner.createdAt);
   if (!(Number.isFinite(age) && age >= STALE_LOCK_MINIMUM_AGE_MS)) {
     throw new SimpleChangesError(
       `Cannot recover a lock younger than ${STALE_LOCK_MINIMUM_AGE_MS / 1000} seconds.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lock-recovery-refused" }
     );
   }
   if (processIsAlive(owner.pid)) {
     throw new SimpleChangesError(
       `Cannot recover active lock owner PID ${owner.pid}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lock-recovery-refused" }
     );
   }
   if (owner.childStarting) {
     throw new SimpleChangesError(
       "Cannot recover a loop-exec lock whose child launch did not finish recording. Inspect the operation manually before removing the lock.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lock-recovery-refused" }
     );
   }
   if (
@@ -203,7 +219,8 @@ export const recoverLoopLock = (
   ) {
     throw new SimpleChangesError(
       `Cannot recover active guarded process group ${owner.processGroupId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lock-recovery-refused" }
     );
   }
   if (
@@ -213,14 +230,16 @@ export const recoverLoopLock = (
   ) {
     throw new SimpleChangesError(
       `Cannot recover active guarded child PID ${owner.childProcessId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "lock-recovery-refused" }
     );
   }
   const lease = readLeaseFromCommonDirectory(commonGitDirectory);
   if (lease && lease.ownerAgentId !== agentId) {
     throw new SimpleChangesError(
       `Only loop owner ${lease.ownerAgentId} may recover its dead lock.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "not-loop-owner" }
     );
   }
   const coordinationRecovered = recoverStaleWorktreeCoordinationLock(
@@ -287,7 +306,8 @@ export const takeoverLoop = (
       if (!lease) {
         throw new SimpleChangesError(
           "No active Simple Changes integration loop was found.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "no-active-loop" }
         );
       }
       assertMatchingRun(lease, runId);
@@ -295,7 +315,8 @@ export const takeoverLoop = (
       if (actualManifestDigest !== expectedManifestDigest) {
         throw new SimpleChangesError(
           `Active-loop manifest digest changed: expected ${expectedManifestDigest}, observed ${actualManifestDigest}. Re-inspect before authorizing takeover.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "manifest-digest-changed" }
         );
       }
       if (lease.ownerAgentId === nextAgentId) {
@@ -359,7 +380,8 @@ const retireRunCreatedWorktree = (
   const refuse = (detail: string): never => {
     throw new SimpleChangesError(
       `Cannot retire run-created worktree ${path}: ${detail} Nothing was recorded.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "retire-refused" }
     );
   };
   const { branch } = registered;
@@ -457,9 +479,156 @@ const assertNotHeldSource = (lease: LoopLease, path: string): void => {
   if (heldHere.length > 0) {
     throw new SimpleChangesError(
       `Worktree ${path} is the source of held unit(s) ${heldHere.map((hold) => hold.unit.id).join(", ")}, and a held checkout is never retired. Its claim and pinned head keep the held work; finish the run with loop finalize, which reports held units apart from delivered work, or replan it.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "retire-held-source" }
     );
   }
+};
+
+const refusedRetirement = (detail: string): never => {
+  throw new SimpleChangesError(
+    `Cannot retire retained worktree: ${detail}`,
+    EXIT_CODES.unsafe,
+    { guard: "retire-refused" }
+  );
+};
+
+const pathBreak = /\r?\n/u;
+const retainedBatch = (file: string) => {
+  if (!lstatSync(file).isFile() || lstatSync(file).size > 2_000_000) {
+    return refusedRetirement("use a regular paths file under 2MB");
+  }
+  const text = new TextDecoder("utf-8", {
+    fatal: true,
+    ignoreBOM: true,
+  }).decode(readFileSync(file));
+  const paths = text
+    .split(pathBreak)
+    .filter((p) => p.trim() && !p.trimStart().startsWith("#"));
+  if (
+    !paths.length ||
+    paths.length > 500 ||
+    paths.some((p) => !isAbsolute(p) || p.includes("\0") || resolve(p) !== p) ||
+    new Set(paths).size !== paths.length
+  ) {
+    return refusedRetirement(
+      "provide 1 to 500 unique absolute paths, one per line"
+    );
+  }
+  return {
+    batch: { count: paths.length, file: resolve(file), sha256: sha256(text) },
+    paths,
+  };
+};
+
+const retireAlreadyRetained = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  request: {
+    paths: string[];
+    batch?: { file: string; sha256: string; count: number };
+  },
+  actorAgentId: string,
+  approvedBy: string,
+  reason: string
+) => {
+  if (approvedBy === actorAgentId) {
+    return refusedRetirement("an independent approver is required");
+  }
+  const targetRevision = currentTargetRevision(lease);
+  const createdAt = new Date().toISOString();
+  const failures: string[] = [];
+  const additions = request.paths.flatMap((path) => {
+    const item = lease.worktrees.find((w) => w.path === path);
+    if (!item) {
+      failures.push(path);
+      return [];
+    }
+    const proof = retainedProof(lease, inventory, item, targetRevision);
+    if (
+      !proof ||
+      readHeldUnits(lease).some((h) => h.unit.sourceWorktree === path)
+    ) {
+      failures.push(path);
+      return [];
+    }
+    if (retirementForRegistration(lease, item)) {
+      if (!retiredRetainedCheckout(lease, inventory, item)) {
+        failures.push(path);
+      }
+      return [];
+    }
+    const retirement: LoopWorktreeRetirement = {
+      absenceCheckedAt: createdAt,
+      actorAgentId,
+      approvedBy,
+      baselineChangeDigest: item.baselineChangeDigest,
+      baselineHeadSha: item.baselineHeadSha,
+      branch: item.branch,
+      createdAt,
+      path,
+      reason,
+      registration: registrationKind(lease, item),
+      targetRef: lease.targetRef,
+      targetRevision,
+    };
+    return [
+      {
+        proof,
+        retirement,
+        runId: lease.runId,
+        ...(request.batch ? { batch: request.batch } : {}),
+      },
+    ];
+  });
+  if (failures.length) {
+    return refusedRetirement(
+      `expected retained, absent, unclaimed, target-contained paths: ${failures.join(", ")}`
+    );
+  }
+  if (!additions.length) {
+    return lease;
+  }
+  for (const event of additions) {
+    writeImmutableRecoveryEvent(
+      resolve(
+        recoveryHistoryDirectory(lease.commonGitDirectory, lease.runId),
+        `worktree-retirement-${sha256Json(event.retirement)}.json`
+      ),
+      event
+    );
+  }
+  return writeLease({
+    ...withMutationEvidence(lease, createdAt),
+    retirements: [
+      ...(lease.retirements ?? []),
+      ...additions.map((e) => e.retirement),
+    ],
+    updatedAt: createdAt,
+  });
+};
+
+const resolveRetirementPath = (path: string) =>
+  existsSync(path) ? realpathSync(path) : canonicalAbsentPath(path);
+const retainedRequest = (
+  lease: LoopLease,
+  pathInput: string,
+  pathsFile: string | undefined
+) => {
+  if (pathsFile && pathInput) {
+    return refusedRetirement("use --worktree or --file, not both");
+  }
+  if (pathsFile !== undefined) {
+    return retainedBatch(pathsFile);
+  }
+  if (
+    lease.worktrees.some(
+      (w) => w.role === "retained" && w.path === resolve(pathInput)
+    )
+  ) {
+    return { paths: [resolve(pathInput)] };
+  }
+  return null;
 };
 
 export const retireAbsentWorktree = (
@@ -468,7 +637,8 @@ export const retireAbsentWorktree = (
   ownerAgentIdInput: string,
   pathInput: string,
   approvedByInput: string,
-  reasonInput: string
+  reasonInput: string,
+  pathsFile?: string
 ): LoopLease => {
   const ownerAgentId = requiredText(ownerAgentIdInput, "agent ID");
   const approvedBy = requiredText(approvedByInput, "approved-by identity");
@@ -485,13 +655,28 @@ export const retireAbsentWorktree = (
         "retire an absent worktree"
       );
       assertControllerActive(lease);
-      const path = existsSync(pathInput)
-        ? realpathSync(pathInput)
-        : canonicalAbsentPath(pathInput);
+      const request = retainedRequest(lease, pathInput, pathsFile);
+      if (request) {
+        return withWorktreeCoordinationLock(
+          lease.commonGitDirectory,
+          "retire retained checkouts",
+          () =>
+            retireAlreadyRetained(
+              lease,
+              captureInventory(repositoryPath),
+              request,
+              ownerAgentId,
+              approvedBy,
+              reason
+            )
+        );
+      }
+      const path = resolveRetirementPath(pathInput);
       if (path === lease.primaryCheckout) {
         throw new SimpleChangesError(
           "The canonical primary checkout cannot be retired by the active loop.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "retire-primary" }
         );
       }
       const registered = lease.worktrees.find(
@@ -509,14 +694,16 @@ export const retireAbsentWorktree = (
       ) {
         throw new SimpleChangesError(
           `Retirement path must name a preserved registration that this run did not create (an opening, rebaselined, or adopted worktree), or an authoring worktree this run created: ${path}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "retire-refused" }
         );
       }
       assertNotHeldSource(lease, path);
       if (!nothingAtPath(path)) {
         throw new SimpleChangesError(
           `Worktree ${path} still exists on disk. Retirement records an absence; use loop allow, loop retain-worktree, or loop dispose-worktree for a checkout that is present.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "retire-refused" }
         );
       }
       const current = inventory.worktrees.find(
@@ -525,7 +712,8 @@ export const retireAbsentWorktree = (
       if (current && !current.prunable) {
         throw new SimpleChangesError(
           `Git still lists ${path} as a live worktree. Retirement requires the checkout to be absent from both the filesystem and the worktree list.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "retire-refused" }
         );
       }
       if (runCreated) {
@@ -594,7 +782,8 @@ const exactPausedEvidence = (
   ) {
     throw new SimpleChangesError(
       "Pause receipt does not belong to this active loop and paused claim.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "pause-receipt-mismatch" }
     );
   }
   const current = inventory.worktrees.find(
@@ -613,7 +802,8 @@ const exactPausedEvidence = (
   ) {
     throw new SimpleChangesError(
       "Pause receipt no longer matches current worktree evidence.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "pause-receipt-mismatch" }
     );
   }
   return { claimId: claim.claimId, current, pauseReceiptId };
@@ -727,7 +917,8 @@ export const adoptPausedWorktree = (
       ) {
         throw new SimpleChangesError(
           "loop adopt-worktree requires a current unregistered worktree.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "adopt-worktree-invalid" }
         );
       }
       const adopted: LoopWorktreeLease = {
@@ -756,7 +947,8 @@ export const adoptPausedWorktree = (
           `Paused worktree is exact but other loop violations remain: ${blocking
             .map((violation) => `${violation.code}:${violation.path}`)
             .join(", ")}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "manifest-violations" }
         );
       }
       markCoordinationAdopted(
@@ -820,7 +1012,8 @@ export const rebaselineLoopWorktrees = (
       if (additions.length === 0) {
         throw new SimpleChangesError(
           `Loop ${lease.runId} has no unregistered late-arrival worktrees; there is nothing to re-baseline. Nothing was changed.`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "rebaseline-nothing" }
         );
       }
       const recordedAt = new Date().toISOString();
@@ -893,7 +1086,8 @@ export const acceptPausedWorktreeChange = (
       if (!registered) {
         throw new SimpleChangesError(
           "loop accept-paused-change requires an opening preserved, retained, or concurrent-author worktree.",
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "accept-paused-invalid" }
         );
       }
       const accepted: LoopWorktreeLease = {
@@ -928,21 +1122,40 @@ export const acceptPausedWorktreeChange = (
           `Paused change is exact but other loop violations remain: ${blocking
             .map((violation) => `${violation.code}:${violation.path}`)
             .join(", ")}`,
-          EXIT_CODES.unsafe
+          EXIT_CODES.unsafe,
+          { guard: "manifest-violations" }
         );
       }
-      markCoordinationAdopted(
-        lease.commonGitDirectory,
-        evidence.claimId,
-        evidence.pauseReceiptId,
-        ownerAgentId
+      // Retire stale proof before adopting the pause or its new baseline.
+      return recordIdentityBaselines(
+        candidate,
+        [
+          {
+            changeDigest: accepted.baselineChangeDigest,
+            worktree: evidence.current,
+          },
+        ],
+        () => {
+          markCoordinationAdopted(
+            lease.commonGitDirectory,
+            evidence.claimId,
+            evidence.pauseReceiptId,
+            ownerAgentId
+          );
+          return writeLease(
+            withMutationEvidence(candidate, candidate.updatedAt)
+          );
+        }
       );
-      return writeLease(withMutationEvidence(candidate, candidate.updatedAt));
     }
   );
 };
 
-export interface PostCleanupRecoveryResult {
+export interface PostCleanupRecoveryResult
+  extends Pick<
+    LoopFinalizationResult,
+    "expiredExternalDeletionPins" | "expiredExternalDeletionRecords"
+  > {
   active: false;
   archivedAt: string;
   ok: true;
@@ -975,7 +1188,8 @@ const completedPostCleanupRecovery = (
   if (!receiptDigests.includes(completed.receiptDigest)) {
     throw new SimpleChangesError(
       "Post-cleanup recovery was already completed with different evidence.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-conflict" }
     );
   }
   return {
@@ -998,7 +1212,8 @@ const postCleanupAbsentPaths = (
   if (lease.ownerAgentId !== ownerAgentId) {
     throw new SimpleChangesError(
       `Only loop owner ${lease.ownerAgentId} may recover this bookkeeping record.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "not-loop-owner" }
     );
   }
   assertControllerActive(lease);
@@ -1024,7 +1239,8 @@ const postCleanupAbsentPaths = (
   ) {
     throw new SimpleChangesError(
       "Post-cleanup recovery must bind the exact current GitLab project, target branch, and target revision.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "post-cleanup-evidence-invalid" }
     );
   }
   const verification = verificationAgainst(lease, inventory);
@@ -1075,7 +1291,8 @@ const postCleanupAbsentPaths = (
   if (remainingViolations.length > 0) {
     throw new SimpleChangesError(
       "Post-cleanup recovery cannot close while controller manifest violations remain.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "manifest-violations" }
     );
   }
   const recoveryVerification: LoopVerification = {
@@ -1092,7 +1309,8 @@ const postCleanupAbsentPaths = (
   if (activeClaims.length !== receipt.secondClaimObservation.activeClaimCount) {
     throw new SimpleChangesError(
       "Post-cleanup recovery cannot close because the active worktree claim count changed after the approved observations.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-claims-changed" }
     );
   }
   const currentPaths = new Set(
@@ -1101,7 +1319,8 @@ const postCleanupAbsentPaths = (
   if (activeClaims.some((claim) => !currentPaths.has(claim.path))) {
     throw new SimpleChangesError(
       "Post-cleanup recovery cannot close while an active claim names an absent worktree.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-claims-changed" }
     );
   }
   const currentClaimDigest = worktreeClaimDocumentDigest(coordination);
@@ -1114,7 +1333,8 @@ const postCleanupAbsentPaths = (
   ) {
     throw new SimpleChangesError(
       "Post-cleanup recovery cannot close because worktree claims changed after the approved observations.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-claims-changed" }
     );
   }
   const firstObservation = Date.parse(receipt.firstFinalInventory.observedAt);
@@ -1126,7 +1346,8 @@ const postCleanupAbsentPaths = (
   ) {
     throw new SimpleChangesError(
       "Post-cleanup recovery cannot close because a worktree claim changed during or after the approved observation window.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-claims-changed" }
     );
   }
   const blockers = loopCompletionBlockers(
@@ -1141,7 +1362,8 @@ const postCleanupAbsentPaths = (
   if (blockers.length > 0) {
     throw new SimpleChangesError(
       `Post-cleanup recovery is close-only and cannot proceed while cleanup remains: ${blockers.join(" ")}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-cleanup-remains" }
     );
   }
   return lease.worktrees
@@ -1220,7 +1442,8 @@ const preparePostCleanupRecoveryIntent = (
   ) {
     throw new SimpleChangesError(
       "Post-cleanup recovery intent already exists with different evidence.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "post-cleanup-conflict" }
     );
   }
   return { absentPaths, intent };
@@ -1303,13 +1526,21 @@ export const recoverPostCleanupLoop = (
         if (completed.receiptDigest !== intent.receiptDigest) {
           throw new SimpleChangesError(
             "Post-cleanup recovery completion evidence does not match the approved receipt.",
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "post-cleanup-conflict" }
           );
         }
         rmSync(loopLeasePath(commonGitDirectory), { force: true });
+        removeIdentityBaselines(lease);
         return {
           active: false,
           archivedAt: completed.archivedAt,
+          ...expiredEvidenceFields(
+            repositoryPath,
+            commonGitDirectory,
+            runId,
+            inventory
+          ),
           ok: true,
           retiredClaimIds: completed.retiredClaimIds,
           runId,
@@ -1381,7 +1612,11 @@ export interface LoopCloseEquivalentRecord {
   worktrees: LoopCloseEquivalentWorktreeProof[];
 }
 
-export interface LoopTargetEquivalentCloseResult {
+export interface LoopTargetEquivalentCloseResult
+  extends Pick<
+    LoopFinalizationResult,
+    "expiredExternalDeletionPins" | "expiredExternalDeletionRecords"
+  > {
   archivedAt: string;
   cleanup: FinalizationCleanupResult;
   outcome: "target-equivalent";
@@ -1651,7 +1886,8 @@ const proveNothingLeftToShip = (
   if (unproven.length > 0) {
     throw new SimpleChangesError(
       `Cannot close ${lease.runId} as target-equivalent; nothing-to-ship is unproven for: ${unproven.join("; ")}. Nothing was changed. Next: resume the loop to ship or preserve the remaining work, or provide a current worktree-equivalence receipt whose equivalence is "contained" for each listed path and run \`simple-changes loop close-equivalent\` again.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "close-equivalent-unproven" }
     );
   }
   return proofs.sort((left, right) => left.path.localeCompare(right.path));
@@ -1673,7 +1909,8 @@ const priorTargetEquivalentClose = (
   if (prior.runId !== runId || prior.kind !== "loop-close-equivalent") {
     throw new SimpleChangesError(
       "A different terminal closure record already exists for this run.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "closure-conflict" }
     );
   }
   return {
@@ -1700,7 +1937,8 @@ const assertTargetEquivalentRemoteReconciliation = (
   ) {
     throw new SimpleChangesError(
       `Cannot close ${lease.runId} as target-equivalent until a complete final GitLab branch/proposal reconciliation is recorded for ${targetRevision}. This recovery path cannot infer that no provider mutation occurred.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "remote-reconciliation-missing" }
     );
   }
 };
@@ -1756,7 +1994,8 @@ const assertTargetEquivalentCleanupComplete = (
       ...blockers.map((item) => item.message),
       ...cleanupErrors,
     ].join("; ")}`,
-    EXIT_CODES.unsafe
+    EXIT_CODES.unsafe,
+    { guard: "close-equivalent-incomplete" }
   );
 };
 
@@ -1807,7 +2046,8 @@ export const closeLoopTargetEquivalent = (
         if (lifecycle.status === "active" && lease.ownerAgentId !== agentId) {
           throw new SimpleChangesError(
             `Only current controller ${lease.ownerAgentId} may close active loop ${lease.runId} as target-equivalent. A relinquished loop may be closed by another agent with explicit user approval.`,
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "close-equivalent-not-controller" }
           );
         }
         lease = reconcilePrimarySynchronization(lease, inventory);
@@ -1864,9 +2104,17 @@ export const closeLoopTargetEquivalent = (
         );
         writeImmutableRecoveryEvent(archivePath, record);
         rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
+        removeIdentityBaselines(lease);
+        // Only a fresh close prunes; a replay returns the earlier result.
         return {
           archivedAt: recordedAt,
           cleanup: automaticCleanup.cleanup,
+          ...expiredEvidenceFields(
+            repositoryPath,
+            commonGitDirectory,
+            runId,
+            inventory
+          ),
           outcome: "target-equivalent",
           runId,
           worktrees: proofs,
@@ -1949,7 +2197,8 @@ export const recoverStaleLoopLease = (
       }
       throw new SimpleChangesError(
         `No Simple Changes loop lease exists to recover for ${runId}.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "no-active-loop" }
       );
     }
     assertMatchingRun(lease, runId);
@@ -1961,7 +2210,8 @@ export const recoverStaleLoopLease = (
             ? `its owner process ${lease.ownerProcess?.pid} is still running`
             : `its last heartbeat ${liveness.lastUpdatedAt} is not older than ${LEASE_STALE_AFTER_MS} ms`
         }. Simple Changes never clears a lease whose owner may still be working. Next: finish the run as its controller, or run \`simple-changes loop takeover --run-id ${runId} --agent-id <you> --manifest-digest ${loopManifestDigest(lease)} --approved-by <user> --reason <why>\`.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "lease-not-stale" }
       );
     }
     const archivedAt = new Date().toISOString();
@@ -2005,6 +2255,7 @@ export const recoverStaleLoopLease = (
       }
     );
     rmSync(loopLeasePath(commonGitDirectory), { force: true });
+    removeIdentityBaselines(lease);
     forgetLeaseSession(lease);
     removeControllerBinding(lease);
     return archived;
@@ -2024,7 +2275,8 @@ const requireReplanLease = (inventory: RepositoryInventory): LoopLease => {
   if (!lease || lease.commonGitDirectory !== common) {
     throw new SimpleChangesError(
       "Replan requires the active lease of this exact repository.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-lease-invalid" }
     );
   }
   // Do not virtually admit concurrent authors: approval and archive must bind
@@ -2216,7 +2468,8 @@ const readReplanLeaseBytes = (path: string): string => {
   if (!lstatSync(path).isFile()) {
     throw new SimpleChangesError(
       "Replan lease must be a regular file.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-lease-invalid" }
     );
   }
   // biome-ignore lint/suspicious/noBitwiseOperators: POSIX open flags are a bitmask.
@@ -2225,7 +2478,8 @@ const readReplanLeaseBytes = (path: string): string => {
     if (!fstatSync(descriptor).isFile()) {
       throw new SimpleChangesError(
         "Replan lease must be a regular file.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "replan-lease-invalid" }
       );
     }
     return readFileSync(descriptor, "utf8");
@@ -2330,14 +2584,16 @@ const approvedReplanObservation = (
   if (!approved) {
     throw new SimpleChangesError(
       `${REPLAN_DIGEST_CHANGED} The approved observation is not on record, so its exact delta is unknown. ${FRESH_APPROVAL_STEP}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-digest-changed" }
     );
   }
   const delta = replanApprovalDelta(approved, observation, inventory.worktrees);
   if (!replanDeltaAccepted(delta)) {
     throw new SimpleChangesError(
       `${REPLAN_DIGEST_CHANGED} The exact delta from the approved observation:\n${describeReplanDelta(delta)}\n${FRESH_APPROVAL_STEP}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-digest-changed" }
     );
   }
   return approved;
@@ -2447,7 +2703,8 @@ const readReplanDeltaRecord = (
   ) {
     throw new SimpleChangesError(
       "Replan approval delta does not match its exact intent.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-evidence-mismatch" }
     );
   }
   return stored;
@@ -2502,7 +2759,8 @@ const publishReplanDelta = (
   if (sha256Json(storedFacts) !== sha256Json(freshFacts)) {
     throw new SimpleChangesError(
       "Replan approval delta recorded a different observation than the current one.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-evidence-mismatch" }
     );
   }
   return stored;
@@ -2608,7 +2866,8 @@ const assertReplanRecord = (
   ) {
     throw new SimpleChangesError(
       "Replan archive does not match the exact approved request.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-evidence-mismatch" }
     );
   }
 };
@@ -2623,7 +2882,8 @@ const assertArchivableRecordedOutcome = (lease: LoopLease): void => {
   if (!outcome) {
     throw new SimpleChangesError(
       "Recorded-outcome archival requires a historical receipt.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "archive-recorded-invalid" }
     );
   }
   const target = currentTargetRevision(lease);
@@ -2661,7 +2921,83 @@ const assertArchivableRecordedOutcome = (lease: LoopLease): void => {
   ) {
     throw new SimpleChangesError(
       "Recorded-outcome archival requires an intact historical receipt and tree contained in the current target.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "archive-recorded-invalid" }
+    );
+  }
+};
+
+// An active-to-active takeover deliberately leaves the scope unfrozen.
+// Finalizing just to freeze it can remove a clean checkout the user asked
+// to keep. Only the new controller, with separate named replan approval,
+// can archive this exact verified snapshot. Recheck even on intent retry.
+const assertTakenOverReplan = (
+  lease: LoopLease,
+  request: LoopReplanRequest,
+  inventory: RepositoryInventory,
+  current: ReplanObservation
+): void => {
+  const { controller } = lease;
+  const handoff = controller?.handoffs.at(-1);
+  if (
+    lease.mode !== "ship" ||
+    !lease.shipmentScopeRequired ||
+    !lease.shipmentScope ||
+    lease.shipmentScopeFrozenAt !== null ||
+    controller?.status !== "active" ||
+    controller.relinquishedAt !== null ||
+    handoff?.kind !== "takeover" ||
+    handoff.at !== controller.acquiredAt ||
+    handoff.toAgentId !== lease.ownerAgentId ||
+    handoff.fromAgentId === lease.ownerAgentId ||
+    handoff.approvedBy !== request.approvedBy ||
+    request.approvedBy === handoff.fromAgentId ||
+    request.approvedBy === lease.ownerAgentId ||
+    !lease.worktrees.some(
+      (entry) =>
+        entry.path === inventory.repository.currentCheckout &&
+        entry.role === "controller" &&
+        entry.agentId === lease.ownerAgentId &&
+        entry.mutationAllowed
+    )
+  ) {
+    throw new SimpleChangesError(
+      "Unfrozen replan requires a scoped Ship takeover, its exact owner in the controller checkout, and separate approval from the same named user.",
+      EXIT_CODES.unsafe,
+      { guard: "replan-not-allowed" }
+    );
+  }
+  if (
+    sha256Json(current) !== request.statusDigest ||
+    !storedStatusObservation(
+      lease.commonGitDirectory,
+      lease.runId,
+      request.statusDigest
+    )
+  ) {
+    throw new SimpleChangesError(
+      `${REPLAN_DIGEST_CHANGED} Active takeover needs the exact recorded observation. ${FRESH_APPROVAL_STEP}`,
+      EXIT_CODES.unsafe,
+      { guard: "replan-digest-changed" }
+    );
+  }
+  if (
+    request.archiveRecordedOutcome ||
+    lease.shipmentOutcome ||
+    lease.closeEquivalentOutcome ||
+    lease.emergencyShipping ||
+    lease.heldUnits ||
+    lease.preparations.length ||
+    lease.dispositions?.some((entry) => entry.status !== "completed") ||
+    replanPathExists(
+      recoveryHistoryPath(lease.commonGitDirectory, lease.runId, "intent")
+    ) ||
+    !verificationAgainst(lease, inventory).ok
+  ) {
+    throw new SimpleChangesError(
+      "Active takeover replan requires a verified run with no outcome, emergency, hold or pending worktree or recovery operation.",
+      EXIT_CODES.unsafe,
+      { guard: "replan-not-allowed" }
     );
   }
 };
@@ -2677,38 +3013,46 @@ const createReplanIntent = (
   assertMatchingRun(lease, request.runId);
   if (
     lease.ownerAgentId !== request.agentId ||
-    !effectiveShipmentScopeFrozenAt(lease) ||
     (!request.archiveRecordedOutcome && lease.shipmentOutcome) ||
     lease.closeEquivalentOutcome ||
     lease.emergencyShipping ||
-    verificationAgainst(lease, inventory).violations.some(
-      (violation) => violation.code === "incomplete-worktree-preparation"
-    )
+    (effectiveShipmentScopeFrozenAt(lease) &&
+      verificationAgainst(lease, inventory).violations.some(
+        (violation) => violation.code === "incomplete-worktree-preparation"
+      ))
   ) {
     throw new SimpleChangesError(
-      "Replan requires the frozen loop's exact owner, no terminal outcome, and complete preparations.",
-      EXIT_CODES.unsafe
+      "Replan requires the exact owner, no terminal outcome, and complete preparations.",
+      EXIT_CODES.unsafe,
+      { guard: "replan-not-allowed" }
     );
+  }
+  const current = replanObservation(lease, inventory);
+  if (!effectiveShipmentScopeFrozenAt(lease)) {
+    assertTakenOverReplan(lease, request, inventory, current);
   }
   if (request.archiveRecordedOutcome) {
     assertArchivableRecordedOutcome(lease);
   }
   if (loopManifestDigest(lease) !== request.manifestDigest) {
-    throw new SimpleChangesError(REPLAN_DIGEST_CHANGED, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(REPLAN_DIGEST_CHANGED, EXIT_CODES.unsafe, {
+      guard: "replan-digest-changed",
+    });
   }
   // The intent always records the approved observation, so its digest stays
   // the request's; a verified owner-release delta is recorded beside it.
   const observation = approvedReplanObservation(
     lease,
     request,
-    replanObservation(lease, inventory),
+    current,
     inventory
   );
   const bytes = readReplanLeaseBytes(activePath);
   if (JSON.stringify(JSON.parse(bytes)) !== JSON.stringify(lease)) {
     throw new SimpleChangesError(
       "Active lease changed during replan.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-lease-changed" }
     );
   }
   const record: LoopReplanRecord = {
@@ -2748,16 +3092,23 @@ const archivePendingReplan = (
   const bytes = readReplanLeaseBytes(activePath);
   const inventory = captureInventory(repositoryPath);
   if (!replanLeaseMatches(bytes, record)) {
-    throw new SimpleChangesError(REPLAN_INTENT_STALE, EXIT_CODES.unsafe);
+    throw new SimpleChangesError(REPLAN_INTENT_STALE, EXIT_CODES.unsafe, {
+      guard: "replan-intent-stale",
+    });
   }
   const current = replanObservation(record.lease, inventory);
+  const frozen = effectiveShipmentScopeFrozenAt(record.lease);
+  if (!frozen) {
+    assertTakenOverReplan(record.lease, request, inventory, current);
+  }
   const deltaPath = join(dirname(archivePath), REPLAN_DELTA_FILENAME);
   let approvalDelta: LoopReplanDeltaRecord | undefined;
   if (sha256Json(current) === request.statusDigest) {
     if (replanPathExists(deltaPath)) {
       throw new SimpleChangesError(
         "Replan approval delta does not match the exact approved observation.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "replan-evidence-mismatch" }
       );
     }
   } else {
@@ -2769,13 +3120,15 @@ const archivePendingReplan = (
     if (!replanDeltaAccepted(delta)) {
       throw new SimpleChangesError(
         `${REPLAN_INTENT_STALE} The exact delta from the approved observation:\n${describeReplanDelta(delta)}\n${FRESH_APPROVAL_STEP}`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "replan-intent-stale" }
       );
     }
     if (sha256(inventoryDigestInput(inventory)) !== inventory.baselineDigest) {
       throw new SimpleChangesError(
         "Replan cannot record the inventory its approval delta was proven against.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "replan-evidence-mismatch" }
       );
     }
     approvalDelta = replanDeltaRecord(record, current, delta, inventory);
@@ -2793,6 +3146,9 @@ const archivePendingReplan = (
   syncReplanPath(archivePath);
   syncReplanPath(dirname(archivePath));
   syncReplanPath(dirname(activePath));
+  if (frozen) {
+    removeIdentityBaselines(record.lease);
+  }
   return approvalDelta;
 };
 
@@ -2818,7 +3174,8 @@ const replanAttemptRecord = (
     if (record.lease.commonGitDirectory !== common) {
       throw new SimpleChangesError(
         "Replan archive belongs to another repository.",
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "replan-evidence-mismatch" }
       );
     }
     return record;
@@ -2829,7 +3186,8 @@ const replanAttemptRecord = (
   ) {
     throw new SimpleChangesError(
       "Replan lease archive or approval delta has no matching intent.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "replan-evidence-mismatch" }
     );
   }
   return createReplanIntent(
@@ -2897,7 +3255,8 @@ export const replanLoop = (
         if (!replanLeaseMatches(bytes, record)) {
           throw new SimpleChangesError(
             "Replan archived lease integrity check failed.",
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "replan-archive-corrupt" }
           );
         }
         // A completed retry must never remove a successor, even with the same actor.

@@ -966,9 +966,17 @@ describe("worktree claim takeover", () => {
       repository: { commonGitDirectory },
     } = captureInventory(fixture.root);
 
+    // Git can lose a complete record without losing the listing terminator.
+    // A live checkout must still keep its claim.
+    const inventory = captureInventory(fixture.root);
     const released = releaseAbsentWorktreeClaimsUnderLock(
       commonGitDirectory,
-      captureInventory(fixture.root),
+      {
+        ...inventory,
+        worktrees: inventory.worktrees.filter(
+          (worktree) => worktree.path !== present
+        ),
+      },
       "controller"
     );
 

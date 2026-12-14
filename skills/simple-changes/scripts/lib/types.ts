@@ -121,6 +121,13 @@ export interface ArchiveRetentionSetting {
   maxTotalBytes?: number;
 }
 
+/**
+ * What delivery means for a repository: `application` is today's behavior,
+ * `skill` verifies a release only through its install receipt, and `library`
+ * is reserved and behaves like `application`.
+ */
+export type RepositoryKind = "application" | "skill" | "library";
+
 export interface RepoPolicy {
   archiveRetention?: ArchiveRetentionSetting;
   changelogHandling: ChangelogHandling;
@@ -143,6 +150,13 @@ export interface RepoPolicy {
   proposalScheduling: "balanced" | "consecutive" | "parallel";
   proposalSignatures: "agent-and-version" | "none";
   questions: "blocking-only" | "always" | "never";
+  /**
+   * Repository-only; `off` stops the local refusal log, and absence, like
+   * `on`, keeps it.
+   */
+  refusalLog?: "on" | "off";
+  /** Repository-only; absent keeps today's inferred behavior. */
+  repositoryKind?: RepositoryKind;
   review: "repository-policy" | "independent" | "provider-policy";
   schemaVersion: 1;
   shippingMode: EmergencyShippingMode;
@@ -430,9 +444,26 @@ export type ShipmentOutcomeInput = Omit<ShipmentOutcomeReceipt, "units"> & {
     ShipmentOutcomeReceipt["units"][number] & {
       preservedSourceHandoff?: PreservedSourceHandoffReceipt;
       preservedSourceOverride?: PreservedSourceOverrideReceipt;
+      /**
+       * The reviewer's identity as it reported it, beside an override or
+       * handoff. It is never stored with the outcome and is not part of its
+       * digest; the instance record keeps it.
+       */
+      reviewerInstance?: ReportedIdentity;
     }
   >;
 };
+
+/**
+ * A runtime identity in the review ledger's shape, as an agent reported it:
+ * `null` where it reported nothing.
+ */
+export interface ReportedIdentity {
+  agent: string | null;
+  harness: string | null;
+  instance: string | null;
+  session: string | null;
+}
 
 /** The sidecar beside the lease that holds one outcome's overrides. */
 export interface PreservedSourceOverrideRecord {
@@ -1404,6 +1435,49 @@ export interface RemoteBranchExternalDeletion {
  */
 export interface RemoteBranchExternalDeletionRecord {
   deletions: RemoteBranchExternalDeletion[];
+  receiptDigest: string;
+  runId: string;
+  schemaVersion: 1;
+}
+
+/**
+ * An open merge request that needs a branch no inventory still has: from it
+ * (`source`, with that merge request's own final head) or into it
+ * (`target`).
+ */
+export interface RemoteBranchOrphanedProposal {
+  /** A `source` relation's merge request head; never on a `target` one. */
+  headRevision?: string | null;
+  objectId: string;
+  relation: "source" | "target";
+}
+
+/** GitLab's direct answer that a branch is gone. */
+export interface RemoteBranchAbsence {
+  observedAt: string;
+  responseDigest: string;
+  status: 404;
+}
+
+/**
+ * One branch an open merge request lost: an opening branch deleted while an
+ * open merge request comes from or goes into it (`deleted-branch`, at its
+ * opening head), or a source branch in neither inventory (`branchless`).
+ */
+export interface RemoteBranchOrphanedProposalEntry {
+  absence: RemoteBranchAbsence;
+  branch: string;
+  kind: "deleted-branch" | "branchless";
+  lastHeadRevision: string | null;
+  openProposals: RemoteBranchOrphanedProposal[];
+}
+
+/**
+ * The orphaned-proposal entries one recorded receipt carries, kept in its
+ * own immutable file named by the receipt's digest.
+ */
+export interface RemoteBranchOrphanedProposalsRecord {
+  entries: RemoteBranchOrphanedProposalEntry[];
   receiptDigest: string;
   runId: string;
   schemaVersion: 1;

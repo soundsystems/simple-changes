@@ -22,11 +22,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import {
+  ASK_CAP_DECISION,
   type AuthoringSidecar,
   MOST_CAPABLE,
   REVIEW_LOOP_DEFAULTS,
   type RepositoryAuthoring,
   type ResolvedAuthoringRole,
+  type ResolvedCapDecision,
   type ResolvedReviewRole,
   resolveRepositoryAuthoring,
 } from "../../../skills/simple-changes/scripts/lib/authoring.ts";
@@ -269,9 +271,11 @@ const waiverFor = (
 const stubAuthoring = (
   review: Partial<ResolvedReviewRole> = {},
   proposals: Partial<ResolvedAuthoringRole> = {},
-  repairRequired = false
+  repairRequired = false,
+  capDecision: ResolvedCapDecision = ASK_CAP_DECISION
 ): RepositoryAuthoring =>
   ({
+    capDecision,
     effective: {
       proposals: {
         effort: "xhigh",
@@ -3533,7 +3537,7 @@ describe("schema parity and the command line", () => {
     ]);
     expect(wrongCommand.exitCode).toBe(2);
     expect(wrongCommand.stderr).toContain(
-      "--authoring-request applies to proposal record-review only"
+      "--authoring-request applies to proposal record-review and record-decision only"
     );
     const wrongMode = cli([
       "loop",
@@ -3555,7 +3559,7 @@ describe("schema parity and the command line", () => {
     const audit = cli(["proposal", "audit", "--authoring-request", "{}"]);
     expect(audit.exitCode).toBe(2);
     expect(audit.stderr).toContain(
-      "--authoring-request applies to proposal record-review only"
+      "--authoring-request applies to proposal record-review and record-decision only"
     );
     // An invalid request is refused before other inputs are read: the
     // missing inventory file never gets a chance to fail first.
@@ -3620,7 +3624,7 @@ describe("schema parity and the command line", () => {
     });
     const usage = cli(["proposal"]);
     expect(usage.stderr).toContain(
-      "proposal requires audit, record-authors, record-review, or waive-coverage"
+      "proposal requires audit, record-authors, record-decision, record-review, or waive-coverage"
     );
   });
 });

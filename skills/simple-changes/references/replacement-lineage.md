@@ -66,7 +66,8 @@ match or bypass the guard with forced branch/worktree removal.
 A clean local checkout whose unique commits shipped through different
 replacement commits can be removed with a lineage receipt, passed as
 `--lineage-receipt <file>` to `prune` (with `--agent-id <you>`) or
-`worktree cleanup`. Without the flag, both commands behave as before. The
+`worktree cleanup`, together with `--reviewer-instance` (below). Without the
+receipt, both commands behave as before. The
 removal is reversible: the checkout is archived before it is removed, and
 `worktree restore-archive` brings it back (below). The receipt
 (`evals/schemas/replacement-lineage-receipt.schema.json`) names:
@@ -116,6 +117,27 @@ holds no matching receipt refuses, because its earlier owners cannot be
 read. The check is proportionate because the removal is reversible: a
 mistake restores.
 
+The reviewer must also be another agent instance, judged as the review
+ledger judges it ([review identity](review-and-merge.md#review-identity-and-the-review-ledger)).
+Pass `--reviewer-instance <json|@file>` with the identity the reviewer
+reported, in the ledger's shape `{"agent", "harness", "instance",
+"session"}`, `null` where it reported nothing. The command compares it with
+its own executing identity (the harness session it runs in, or `--instance`;
+`--harness` or `--identity-receipt` names the harness when the environment
+names two), with every attested author of a unique commit, and with every
+session that ever created, refreshed, or took over a claim on the checkout's
+path or branch. The same instance under another agent ID refuses with
+`reviewer-not-independent`. No reviewer identity, a reviewer or controller
+identity that shows neither instance nor session, or a pair that cannot be
+compared (an author that recorded neither, or a reviewer reporting no
+session where a claim records one) refuses with `independence-unproven`.
+The declared author, an unattested commit, and a claim made with no session
+carry no identity record and stay under the agent-ID rules alone. The
+receipt file is unchanged, so a receipt approved before this check passes
+once the identity is relayed, without a new approval. The approver is the
+user, who has no agent instance, so only the agent-ID rules apply to it.
+Simple Changes 0.33.0 does not know `--reviewer-instance` and refuses it.
+
 Byte identity is recorded, not required. The command runs the exact-byte
 proof against the reviewed target and reports `byteProof`: `proven` when every
 path the source touched equals the target, or `not-proven` with the differing
@@ -143,8 +165,9 @@ every reflog file under `logs/refs/` in its private Git directory; when
 they disagree (a listing lost or cut short, or a reflog left without its
 ref), the removal refuses and keeps the checkout. A checkout whose refs
 Git keeps in the reftable format has no such files to check, so it is
-always kept; remove it yourself once its work is safe. It then writes an
-intent record; compares the live
+always kept; remove it yourself once its work is safe. It then writes the
+instance record (the reviewer's reported identity and its own, as audit
+evidence no runtime reads back) and an intent record; compares the live
 files with the manifest once more, with no Git command in the checkout in
 between, and checks that Git still registers the reviewed head and branch
 there; when
@@ -154,8 +177,10 @@ it or `worktree prune-archives --archive <id>` does; removes the checkout
 with plain `git worktree remove`; deletes
 the branch only while no checkout uses it and it still points at the pinned
 head, with its configuration section (the manifest keeps the entries for
-restore); and writes a completion record, both under
-`<git common dir>/simple-changes/replacement-lineage/`. It forces nothing.
+restore); and writes a completion record, all three under
+`<git common dir>/simple-changes/replacement-lineage/`
+(`<removal id>-instances.json`, `-intent.json`, `-completed.json`; the
+instance record follows `evals/schemas/replacement-lineage-instances.schema.json`). It forces nothing.
 A failure before the archive is complete leaves no archive; a failure after
 it keeps the archive; a removal Git could not finish is reported as "not
 removed by this run" with the restore command.
@@ -189,7 +214,8 @@ The removal runs before every other removal and before `worktree cleanup`
 writes its history. If the checkout was not removed, the run stops there:
 no other checkout is removed and no cleanup history is written. It is
 reported as method `reviewed-replacement` in `reviewedReplacement` and in
-prune's plan, with the archive ID, size, expiry and pins; `worktree
+prune's plan, with the archive ID, size, expiry and pins and the
+`instances` the reviewer was compared with; `worktree
 cleanup` keeps it out of its cleanup history, which older runtimes validate
 strictly. The archive does not keep extended attributes, resource forks or
 ACLs: it keeps what Git keeps.

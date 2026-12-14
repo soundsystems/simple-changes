@@ -22,6 +22,7 @@ import {
   selectInvocationHarness,
 } from "../../../skills/simple-changes/scripts/lib/harness-session.ts";
 import {
+  controllerBindingPath,
   finalizeLoop,
   guardLoopMutation,
   LEASE_STALE_AFTER_MS,
@@ -395,6 +396,59 @@ describe("turn-end guard", () => {
       readControllerBinding({ ...lease, ownerAgentId: "someone-else" })
     ).toBeNull();
     expect(readControllerBinding({ ...lease, runId: "run-other" })).toBeNull();
+  });
+
+  test("a transient lease or binding failure warns without losing the active session", () => {
+    const repository = fixture();
+    process.env.CODEX_THREAD_ID = SESSION;
+    const lease = startLoop(repository.root, "controller", "integrate");
+    const check = (stopHookActive = false) =>
+      turnCheck({ sessionId: SESSION, stopHookActive });
+    expect(check().decision).toBe("block");
+    for (const path of [
+      loopLeasePath(lease.commonGitDirectory),
+      controllerBindingPath(lease.commonGitDirectory),
+    ]) {
+      const bytes = readFileSync(path);
+      for (const incomplete of ["{", "{}"]) {
+        writeFileSync(path, incomplete);
+        for (const active of [false, true]) {
+          const result = check(active);
+          expect(result.decision).toBe("warn");
+          expect(result.runs).toHaveLength(0);
+          const output = JSON.parse(turnCheckHookOutput(result));
+          expect(output.systemMessage).toContain("loop turn-check");
+          expect(output.systemMessage).not.toContain(repository.root);
+          expect(output.decision).toBeUndefined();
+        }
+        expect(listControllerSessionEntries(SESSION)).toHaveLength(1);
+        expect(readFileSync(path, "utf8")).toBe(incomplete);
+      }
+      writeFileSync(path, bytes);
+      expect(check().decision).toBe("block");
+      expect(check(true).decision).toBe("warn");
+    }
+  });
+
+  test("a missing lease is pruned, but an uncertain run cannot excuse another active run", () => {
+    useSession(SESSION);
+    const one = startLoop(fixture().root, "controller-a", "integrate");
+    const two = startLoop(fixture().root, "controller-b", "integrate");
+    const check = () =>
+      turnCheck({ sessionId: SESSION, stopHookActive: false });
+    const path = loopLeasePath(one.commonGitDirectory);
+    writeFileSync(path, "{");
+    const mixed = check();
+    expect(mixed.decision).toBe("block");
+    expect(mixed.runs.map((run) => run.runId)).toEqual([two.runId]);
+    expect(mixed.reason).toContain("could not verify");
+    expect(mixed.reason).not.toContain(one.primaryCheckout);
+    expect(listControllerSessionEntries(SESSION)).toHaveLength(2);
+    rmSync(path);
+    expect(check().decision).toBe("block");
+    expect(
+      listControllerSessionEntries(SESSION).map((entry) => entry.runId)
+    ).toEqual([two.runId]);
   });
 
   test("a completed run drops its session pointer", () => {
@@ -1285,7 +1339,11 @@ describe("turn-end guard with background subagents", () => {
       loopLeasePath(lease.commonGitDirectory),
       `${JSON.stringify({
         ...stored,
-        ownerProcess: { ...stored.ownerProcess, pid: deadPid() },
+        ownerProcess: {
+          hostname: hostname(),
+          pid: deadPid(),
+          recordedAt: stored.createdAt,
+        },
         updatedAt: new Date(
           Date.now() - LEASE_STALE_AFTER_MS - 60_000
         ).toISOString(),

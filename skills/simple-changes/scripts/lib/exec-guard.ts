@@ -81,13 +81,14 @@ export const assertExecGuardAllows = async ({
         failure instanceof Error ? failure.message : String(failure)
       }`,
       EXIT_CODES.unsafe,
-      { cause: failure }
+      { cause: failure, guard: "exec-guard-refused" }
     );
   }
   if (exitCode !== 0) {
     throw new SimpleChangesError(
       `Repository execGuard ${describe(guard)} exited ${exitCode}, so loop exec refused ${describe(command)} without starting it.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "exec-guard-refused" }
     );
   }
 };

@@ -1,6 +1,81 @@
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import {
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  type Stats,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+
+// A path's own status, or null only when it does not exist: any other
+// failure, such as a directory that cannot be searched, throws, so a record
+// that may be there never reads as absent.
+export const checkoutEntry = (path: string): Stats | null => {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+};
+
+const BACKLINK_END = /\r?\n$/u;
+const LINK_TEXT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+// Git can lose whole records from an otherwise well-formed listing. Never
+// infer a linked checkout is missing from such a listing or an existsSync
+// failure. Only an absent worktrees directory permits skipping this walk;
+// every registered directory must positively identify its checkout.
+export const linkedCheckoutDirectories = (
+  common: string
+): Array<{ checkout: string; gitDirectory: string }> => {
+  const records = join(common, "worktrees");
+  const root = checkoutEntry(records);
+  if (root === null) {
+    return [];
+  }
+  if (!root.isDirectory()) {
+    throw new Error("Expected a directory of linked checkout records.");
+  }
+  return readdirSync(records).map((name) => {
+    const gitDirectory = join(records, name);
+    const file = join(gitDirectory, "gitdir");
+    if (
+      !(
+        checkoutEntry(gitDirectory)?.isDirectory() &&
+        checkoutEntry(file)?.isFile()
+      )
+    ) {
+      throw new Error("Expected a linked checkout record with a gitdir file.");
+    }
+    // Relative worktree paths are resolved from their administrative directory.
+    const link = LINK_TEXT.decode(readFileSync(file)).replace(BACKLINK_END, "");
+    if (
+      link.includes("\0") ||
+      basename(link) !== ".git" ||
+      dirname(link) === "."
+    ) {
+      throw new Error(
+        "The linked checkout record does not name its .git file."
+      );
+    }
+    return { checkout: dirname(resolve(gitDirectory, link)), gitDirectory };
+  });
+};
+
+// An omitted worktree record or prunable administrative entry does not
+// prove a checkout disappeared. Only ENOENT does. lstat also sees dangling
+// links. Inconclusive reads keep work and claims; they cannot certify delivery.
+export const provenCheckoutAbsent = (path: string): boolean => {
+  try {
+    return checkoutEntry(path) === null;
+  } catch {
+    return false;
+  }
+};
 
 export const slug = (value: string, fallback: string): string => {
   const normalized = value
@@ -53,7 +128,8 @@ export const preparedWorktreePath = (
   ) {
     throw new SimpleChangesError(
       `Refusing to prepare an agent worktree named ${JSON.stringify(name)} beside ${primaryCheckout}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "agent-worktree-name-unsafe" }
     );
   }
   return path;

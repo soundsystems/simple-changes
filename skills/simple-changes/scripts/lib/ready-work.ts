@@ -85,7 +85,8 @@ export const readReadyReceipts = (
   if (!Array.isArray(records)) {
     throw new SimpleChangesError(
       "Ready-work receipts are not a record list.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ready-receipts-malformed" }
     );
   }
   return records.map((record) =>
@@ -118,20 +119,23 @@ const boundedText = (value: unknown, name: string): string => {
   if (typeof value !== "string" || !value.trim()) {
     throw new SimpleChangesError(
       `Ready receipt ${name} must be non-empty text.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ready-receipt-invalid" }
     );
   }
   const trimmed = value.trim();
   if (trimmed.length > 500) {
     throw new SimpleChangesError(
       `Ready receipt ${name} must be at most 500 characters.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ready-receipt-invalid" }
     );
   }
   if (redactSecrets(trimmed) !== trimmed) {
     throw new SimpleChangesError(
       `Ready receipt ${name} must not contain credentials or secrets.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ready-receipt-secret" }
     );
   }
   return trimmed;
@@ -144,7 +148,8 @@ const textList = (value: unknown, name: string): string[] => {
   if (!Array.isArray(value) || value.length > 50) {
     throw new SimpleChangesError(
       `Ready receipt ${name} must be a list of at most 50 entries.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ready-receipt-invalid" }
     );
   }
   return value.map((item, index) => boundedText(item, `${name}[${index}]`));
@@ -154,21 +159,24 @@ const readyChecks = (value: unknown): ReadyWorkCheck[] => {
   if (!Array.isArray(value) || value.length > 50) {
     throw new SimpleChangesError(
       "Ready receipt checks must be a list of at most 50 completed checks.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ready-receipt-invalid" }
     );
   }
   return value.map((item, index) => {
     if (!isRecord(item)) {
       throw new SimpleChangesError(
         `Ready receipt checks[${index}] must be an object.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "ready-receipt-invalid" }
       );
     }
     const result = item.result as ReadyWorkCheck["result"];
     if (!CHECK_RESULTS.has(result)) {
       throw new SimpleChangesError(
         `Ready receipt checks[${index}].result must be passed, failed, or skipped.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "ready-receipt-invalid" }
       );
     }
     return {
@@ -199,21 +207,24 @@ export const parseReadyWorkInput = (value: unknown): ReadyWorkInput => {
   if (!isRecord(value)) {
     throw new SimpleChangesError(
       "Ready receipt input must be a JSON object.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ready-receipt-invalid" }
     );
   }
   const unknown = Object.keys(value).filter((key) => !INPUT_KEYS.has(key));
   if (unknown.length > 0) {
     throw new SimpleChangesError(
       `Ready receipt input has unsupported field(s): ${unknown.join(", ")}. The runtime records the claim, branch, head, and digest itself.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ready-receipt-invalid" }
     );
   }
   const releaseImpact = value.releaseImpact as ReadyWorkReleaseImpact;
   if (!RELEASE_IMPACTS.has(releaseImpact)) {
     throw new SimpleChangesError(
       "Ready receipt releaseImpact must be none, patch, minor, major, or unknown.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ready-receipt-invalid" }
     );
   }
   return {
@@ -326,7 +337,8 @@ const readyClaim = (
   if (!claim || claim.owner.agentId !== agentId) {
     throw new SimpleChangesError(
       "Only the exact claim owner may record ready work for this claim.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ready-not-claim-owner" }
     );
   }
   // The refusal prints the exact takeover for the checkout as it is now, or
@@ -335,7 +347,8 @@ const readyClaim = (
   if (!READY_CLAIM_STATES.has(claim.state)) {
     throw new SimpleChangesError(
       `Claim ${claimId} is ${claim.state}; ready work requires an active claim on a present checkout.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ready-claim-inactive" }
     );
   }
   return claim;
@@ -384,7 +397,8 @@ export const recordReadyWork = (
         ) {
           throw new SimpleChangesError(
             "Ready work requires the claimed checkout to be present, attached to a branch, and clean: commit every change first.",
-            EXIT_CODES.unsafe
+            EXIT_CODES.unsafe,
+            { guard: "ready-checkout-dirty" }
           );
         }
         assertNoGitOperation(current.path);

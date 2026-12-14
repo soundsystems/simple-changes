@@ -31,7 +31,10 @@ A required answer can depend on current state: the authoring review question
 --authoring` (`references/onboarding.md`, "Agents, models, and reviews").
 Acknowledging the update records only the disposition and never answers it, so
 the question returns at the next initialization until a valid sidecar answers
-it, and a second agent detected later makes it pending again.
+it, and a second agent detected later makes it pending again. The round-cap
+question (`authoring-cap-decision`) works the same way: it appears only while
+`initialize` prints it as `authoringCapDecisionQuestion`, and `setup
+--authoring` records it.
 
 If `recommendedChanges` is nonempty, show those next under **Recommended
 change** with the current and recommended answer. A recommendation is not a

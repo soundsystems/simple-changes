@@ -78,7 +78,8 @@ describe("first-run initialization", () => {
       20, 20, 21, 21, 21, 22, 22, 22, 22, 23, 23, 24, 24, 24, 25, 25, 25, 26,
       26, 26, 27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30,
       31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 32, 33,
-      33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
+      33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34,
     ]);
     expect(
       from19.changes.filter((item) => item.version === 27).at(-1)?.summary
@@ -119,8 +120,20 @@ describe("first-run initialization", () => {
     ).toContain(
       "checks Git's answer for the repository's common Git directory"
     );
-    expect(from19.changes.at(-1)?.summary).toContain(
+    expect(
+      from19.changes.filter((item) => item.version === 33).at(-1)?.summary
+    ).toContain(
       "discovers a repository's own changelog provider under any folder name"
+    );
+    const changesFrom34 = from19.changes.filter((item) => item.version === 34);
+    expect(changesFrom34[0]?.summary).toContain(
+      "separate archive approval from the user who approved takeover"
+    );
+    expect(changesFrom34[1]?.summary).toContain(
+      "`loop finalize` records the outcome itself when Git proves it"
+    );
+    expect(from19.changes.at(-1)?.summary).toContain(
+      "reads a local branch's upstream as Git resolves it"
     );
     const from29 = inspectGuidanceUpdate(
       {
@@ -131,7 +144,8 @@ describe("first-run initialization", () => {
     );
     expect(from29.changes.map((item) => item.version)).toEqual([
       30, 30, 31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32,
-      32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
+      32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 34, 34,
     ]);
     expect(from29.summaryBullets.join(" ")).toContain(
       "`author attest --complete-identity`"
@@ -145,7 +159,8 @@ describe("first-run initialization", () => {
     );
     expect(from30.changes.map((item) => item.version)).toEqual([
       31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 32, 33,
-      33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
+      33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34,
     ]);
     expect(from30.requiredAnswers).toEqual([]);
     const from31 = inspectGuidanceUpdate(
@@ -157,7 +172,7 @@ describe("first-run initialization", () => {
     );
     expect(from31.changes.map((item) => item.version)).toEqual([
       32, 32, 32, 32, 32, 32, 32, 32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
-      33, 33, 33,
+      33, 33, 33, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
     ]);
     expect(from31.requiredAnswers).toEqual([]);
     expect(from31.summaryBullets.join(" ")).toContain(
@@ -171,14 +186,15 @@ describe("first-run initialization", () => {
       changelogCoordination
     );
     expect(from32.changes.map((item) => item.version)).toEqual([
-      33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
+      33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 34,
     ]);
     expect(from32.requiredAnswers).toEqual([]);
     expect(from32.summaryBullets).toHaveLength(3);
     expect(from32.summaryBullets[0]).toContain("`--harness <id>`");
     expect(from32.summaryBullets.join(" ")).toContain("`loop hold-unit`");
     expect(from32.summaryBullets.join(" ")).toContain(
-      "reports cleanup as pending"
+      "does more of its own bookkeeping"
     );
     expect(from32.summaryBullets.join(" ")).not.toContain("`reviewer room`");
     expect(guidanceNotice(33)).toHaveLength(5);
@@ -186,6 +202,81 @@ describe("first-run initialization", () => {
     expect(guidanceNotice(33).join(" ")).toContain(
       "`worktree restore-archive`"
     );
+    const policy33 = {
+      ...DEFAULT_POLICY,
+      guidance: { disposition: "accepted" as const, version: 33 },
+    };
+    const from33 = inspectGuidanceUpdate(policy33, changelogCoordination);
+    expect(from33.changes.map((item) => item.version)).toEqual([
+      34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
+    ]);
+    expect(from33.requiredAnswers).toEqual([]);
+    expect(from33.recommendedAction).toBe("keep-current-settings");
+    expect(from33.summaryBullets).toHaveLength(3);
+    expect(from33.summaryBullets[0]).toContain(
+      "does more of its own bookkeeping"
+    );
+    expect(from33.summaryBullets.join(" ")).toContain("`report refusals`");
+    expect(from33.summaryBullets.join(" ")).toContain("add `--hostname`");
+    expect(guidanceNotice(34)).toHaveLength(6);
+    expect(guidanceNotice(34).at(-1)).toContain(
+      "moves your local target branch"
+    );
+    expect(guidanceNotice(34).join(" ")).toContain(
+      "`review-loop-rule refresh`"
+    );
+    const changes34 = from33.changes.map((item) => item.summary).join(" ");
+    for (const setting of [
+      "`capDecision` `ask`",
+      "`capDecider`",
+      "`fast-capable`",
+      "`repositoryKind`",
+      "`refusalLog` (`on`, the default when absent, or `off`)",
+    ]) {
+      expect(changes34).toContain(setting);
+    }
+    expect(changes34).toContain("`cleanup.localTarget`");
+    // The round-cap question is a required answer only while `initialize`
+    // supplies it, which it does while a sidecar keeps a cap and records no
+    // capDecision; the authoring review question keeps its own predicate.
+    const capQuestion = {
+      choices: [
+        {
+          description: "A fast model decides, then tells you.",
+          label: "A fast model decides, then tells you (Recommended)",
+          recommended: true,
+          value: "decide:codex",
+        },
+      ],
+      id: "authoring-cap-decision",
+      question: "When reviews reach the round cap, who should decide?",
+      reason: "Your review settings keep a round cap.",
+      setting: "roles.review.extensions.capDecision",
+    };
+    const capPending = inspectGuidanceUpdate(policy33, changelogCoordination, {
+      authoringQuestion: { models: "answered", review: "answered" },
+      questions: {
+        "authoring-cap-decision": capQuestion,
+        "authoring-review": { ...capQuestion, id: "authoring-review" },
+      },
+    });
+    expect(capPending.requiredAnswers).toEqual([capQuestion]);
+    expect(capPending.recommendedAction).toBeNull();
+    const capAnswered = inspectGuidanceUpdate(policy33, changelogCoordination, {
+      authoringQuestion: { models: "answered", review: "answered" },
+      questions: {},
+    });
+    expect(capAnswered.requiredAnswers).toEqual([]);
+    const acknowledged = inspectGuidanceUpdate(
+      {
+        ...DEFAULT_POLICY,
+        guidance: { disposition: "accepted", version: 34 },
+      },
+      changelogCoordination,
+      { questions: { "authoring-cap-decision": capQuestion } }
+    );
+    expect(acknowledged.status).toBe("current");
+    expect(acknowledged.requiredAnswers).toEqual([]);
     expect(from30.summaryBullets.join(" ")).toContain(
       "compares the model IDs your coding agents report"
     );
@@ -446,7 +537,7 @@ describe("first-run initialization", () => {
           available: true,
           owner: "simple-changelogs",
         },
-        currentVersion: 33,
+        currentVersion: 34,
         headline: "**Simple Changes has recently been updated.**",
         presentationOrder: [
           "required-answers",

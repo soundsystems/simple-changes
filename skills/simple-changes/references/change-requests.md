@@ -265,6 +265,22 @@ nothing is reconstructed later. Record it whatever `proposalSignatures` says:
    <copy-authors.json>]`. A head without it is
    `authors-not-recorded` and not ready for review.
 
+Use the same full provider id on every ledger command, for example
+`gitlab:group/repo!1626` or `github:owner/repo#1626`. A repository with
+remotes refuses a bare number, `!1626`, or `#1626` rather than opening a
+second history for a proposal. A local-only repository can still use numeric
+keys. Historic keys are not renamed or combined.
+
+For a stack, read the target branch from the proposal, fetch it and use
+`--target refs/remotes/origin/<parent-branch>` on `record-authors` and
+`record-review`. The CLI checks the fetched ref, not the provider. It derives
+the unique merge base and rejects a conflicting explicit `--base`. The ledger
+pins the base and commit range, not a mutable branch name. Pass `--target`
+on **both** commands after fetching the actual proposal target each time;
+`record-review` then compares that range to the one recorded for the head.
+If the range changes, re-record the authors and review the new range.
+Without `--target` the command cannot verify the proposal target.
+
 The receipt adds description authors only: `{"copyAuthors": [{"source":
 "direct"}]}` for the executing session, or `{"source": "delegated", ...}` with
 the `instance`, `session`, `harness`, and `agent` the delegate reported

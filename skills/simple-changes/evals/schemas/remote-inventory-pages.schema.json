@@ -15,40 +15,168 @@
     "proposalPages"
   ],
   "properties": {
-    "schemaVersion": { "const": 1 },
-    "provider": { "type": "string", "minLength": 1 },
-    "project": { "type": "string", "minLength": 1 },
-    "targetBranch": { "type": "string", "minLength": 1 },
-    "observedAt": { "type": "string", "format": "date-time" },
+    "schemaVersion": {
+      "const": 1
+    },
+    "provider": {
+      "type": "string",
+      "minLength": 1
+    },
+    "project": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hostname": {
+      "description": "The GitLab host the pages were read from, as this runtime's fetcher named it with `glab api --hostname`. `loop finalize` and `loop reconcile-remote-branches --fetch` use pages only when it is the host the target remote's one URL names.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$"
+    },
+    "targetBranch": {
+      "type": "string",
+      "minLength": 1
+    },
+    "observedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
     "evidence": {
       "type": "array",
-      "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      }
     },
     "branchPages": {
       "type": "array",
       "minItems": 1,
-      "items": { "$ref": "#/$defs/branchPage" }
+      "items": {
+        "$ref": "#/$defs/branchPage"
+      }
     },
     "proposalPages": {
       "type": "array",
       "minItems": 1,
-      "items": { "$ref": "#/$defs/proposalPage" }
+      "items": {
+        "$ref": "#/$defs/proposalPage"
+      }
+    },
+    "listing": {
+      "description": "What the fetcher checked the listing against, written by this runtime's fetcher. With it, the builder re-checks the pages' own accounting: page-number cursors, raw rows per page, every set-aside proposal named once, the open targets per page, and the advertised totals. `loop finalize` refuses pages without it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["perPage", "branches", "proposals"],
+      "properties": {
+        "perPage": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "projectId": {
+          "description": "The project's own GitLab ID, P. Every merge request row named P as its target project; a same-project row also named P as its source.",
+          "type": "integer"
+        },
+        "branches": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["advertisedTotal"],
+          "properties": {
+            "advertisedTotal": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "proposals": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["advertisedTotal", "openCount"],
+          "properties": {
+            "advertisedTotal": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "openCount": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "absenceChecks": {
+      "description": "GitLab's direct 404 answer for each branch the fetcher had to confirm gone: open merge request sources and targets, and requested opening branches, missing from the branch listing.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "status", "responseDigest", "observedAt"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "const": 404
+          },
+          "responseDigest": {
+            "$ref": "#/$defs/responseDigest"
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      }
     }
   },
   "$defs": {
     "cursor": {
-      "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
-    "revision": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
-    "responseDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "revision": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40,64}$"
+    },
+    "responseDigest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
     "branchPage": {
       "type": "object",
       "additionalProperties": false,
       "required": ["cursorIn", "cursorOut", "branches"],
       "properties": {
-        "cursorIn": { "$ref": "#/$defs/cursor" },
-        "cursorOut": { "$ref": "#/$defs/cursor" },
-        "responseDigest": { "$ref": "#/$defs/responseDigest" },
+        "cursorIn": {
+          "$ref": "#/$defs/cursor"
+        },
+        "cursorOut": {
+          "$ref": "#/$defs/cursor"
+        },
+        "responseDigest": {
+          "$ref": "#/$defs/responseDigest"
+        },
         "branches": {
           "type": "array",
           "items": {
@@ -56,11 +184,21 @@
             "additionalProperties": false,
             "required": ["name", "headRevision", "protected"],
             "properties": {
-              "name": { "type": "string", "minLength": 1 },
-              "headRevision": { "$ref": "#/$defs/revision" },
-              "protected": { "type": "boolean" }
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "headRevision": {
+                "$ref": "#/$defs/revision"
+              },
+              "protected": {
+                "type": "boolean"
+              }
             }
           }
+        },
+        "rawItemCount": {
+          "$ref": "#/$defs/rawItemCount"
         }
       }
     },
@@ -69,9 +207,15 @@
       "additionalProperties": false,
       "required": ["cursorIn", "cursorOut", "proposals"],
       "properties": {
-        "cursorIn": { "$ref": "#/$defs/cursor" },
-        "cursorOut": { "$ref": "#/$defs/cursor" },
-        "responseDigest": { "$ref": "#/$defs/responseDigest" },
+        "cursorIn": {
+          "$ref": "#/$defs/cursor"
+        },
+        "cursorOut": {
+          "$ref": "#/$defs/cursor"
+        },
+        "responseDigest": {
+          "$ref": "#/$defs/responseDigest"
+        },
         "openProposalTargets": {
           "description": "Every open proposal on this raw page, from any source project, and the branch it targets. Only when every proposal page carries it can the builder prove that no open proposal targets a branch; without it the builder proposes no deletion.",
           "type": "array",
@@ -80,8 +224,14 @@
             "additionalProperties": false,
             "required": ["objectId", "targetBranch"],
             "properties": {
-              "objectId": { "type": "string", "minLength": 1 },
-              "targetBranch": { "type": "string", "minLength": 1 }
+              "objectId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "targetBranch": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           }
         },
@@ -92,16 +242,60 @@
             "additionalProperties": false,
             "required": ["objectId", "sourceBranch", "state", "headRevision"],
             "properties": {
-              "objectId": { "type": "string", "minLength": 1 },
-              "sourceBranch": { "type": "string", "minLength": 1 },
-              "state": { "enum": ["open", "merged", "closed"] },
+              "objectId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sourceBranch": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "enum": ["open", "merged", "closed"]
+              },
               "headRevision": {
-                "anyOf": [{ "$ref": "#/$defs/revision" }, { "type": "null" }]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/revision"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "rawItemCount": {
+          "$ref": "#/$defs/rawItemCount"
+        },
+        "setAside": {
+          "description": "Every raw row on this page left out of `proposals`, with why: a merge request from a fork, or one whose source project GitLab deleted.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["objectId", "state", "reason"],
+            "properties": {
+              "objectId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "enum": ["open", "merged", "closed"]
+              },
+              "reason": {
+                "enum": ["fork", "source-project-deleted"]
               }
             }
           }
         }
       }
+    },
+    "rawItemCount": {
+      "description": "Rows the provider returned on this page, counted before normalization and before any row is set aside.",
+      "type": "integer",
+      "minimum": 0
     }
   }
 }

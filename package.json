@@ -1,6 +1,6 @@
 {
   "name": "simple-changes",
-  "version": "0.33.3",
+  "version": "0.34.0",
   "description": "Forge-agnostic skill for focused, verified change proposals.",
   "type": "module",
   "private": false,
@@ -49,5 +49,10 @@
   },
   "engines": {
     "bun": ">=1.2.0"
+  },
+  "optionalDependencies": {
+    "@effect/ui-opentui": "4.2.1",
+    "@opentui/core": "0.9.9",
+    "effect": "4.2.1"
   }
 }

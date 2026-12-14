@@ -14,14 +14,18 @@ import { spawnSync } from "bun";
 import {
   type AuthoringEffort,
   type AuthoringSidecar,
+  type CapDecisionSetting,
   canonicalModelId,
   EFFORT_LEVELS,
+  FAST_CAPABLE,
   higherEffort,
   isHarnessId,
   isModelName,
   MODEL_ID_REQUIRED,
   MOST_CAPABLE,
   type RepositoryAuthoring,
+  type ResolvedCapDecider,
+  type ResolvedCapDecision,
   type ResolvedReviewLoop,
   type ReviewEscalationTrigger,
   resolveRepositoryAuthoring,
@@ -36,6 +40,7 @@ import {
   type RecordExtensions,
   unknownKeyMessage,
 } from "./extensions.ts";
+import { completeRevisionList } from "./git-complete.ts";
 import {
   assertStateDestination,
   ensureStateDirectory,
@@ -51,11 +56,13 @@ import { captureInventory, locateRepository } from "./inventory.ts";
 import {
   type LoopLockWait,
   loopLockPath,
+  readControllerBinding,
   readLeaseFromCommonDirectory,
   withLoopStateLockBounded,
 } from "./loop-lease-core.ts";
 import { gitExecutable, runGit, runGitWithInput } from "./process.ts";
 import { proposalSourceAt, recordProposalSource } from "./proposal-sources.ts";
+import type { RefusalGuardId } from "./refusal-guards.ts";
 import type {
   LoopControllerSession,
   LoopLease,
@@ -85,6 +92,10 @@ import {
 // ledger holding extensions in JSON this runtime would respell reads as
 // malformed; one that differs only in spacing reads, but is never replaced;
 // and no write drops or changes an extensions object already in the file.
+// The one exception is the root's `capDecisions`, the round-cap decisions:
+// this runtime reads it and appends to it, keeping every recorded decision
+// exactly, under its proposal at its position, and every other root member
+// exactly.
 
 type Environment = Record<string, string | undefined>;
 
@@ -290,6 +301,22 @@ export interface ReviewerProposalEvidence {
 
 export interface ReviewerResolution {
   adversarial: boolean;
+  // Who decides at the round cap (`review.extensions.capDecider`); null
+  // under `ask`.
+  capDecider: ResolvedCapDecider | null;
+  capDecision: CapDecisionSetting;
+  // The proposal's recorded round-cap decisions, oldest first; empty before
+  // a proposal is named. They are history: only currentCapDecision, when
+  // valid, is carried out.
+  capDecisions: CapDecisionRecord[];
+  // The shared gate's verdict now on the decision recorded for the
+  // proposal's latest round, as a record-decision retry reports it; null
+  // when that round has none or the setting is ask.
+  currentCapDecision: {
+    decisionId: string;
+    reason: string | null;
+    valid: boolean;
+  } | null;
   effort: AuthoringEffort | null;
   effortSource: "configured" | "escalation" | null;
   harness: string | null;
@@ -317,6 +344,69 @@ export interface ReviewLoopStatus {
   // should-fix finding without a clean result: ask the user how to proceed.
   roundCap: "reached" | "not-reached" | "off";
   roundsSinceEscalation: number;
+}
+
+/**
+ * The rubric clause a round-cap decision rests on (references/review-and-
+ * merge.md, "Review rounds"). Findings inside the change's goal are part of
+ * the work; only findings outside it may ship with issues filed; the ask
+ * clauses send the question to the user.
+ */
+export type CapDecisionClause =
+  | "inside-goal"
+  | "root-cause"
+  | "outside-goal"
+  | "blocking-open"
+  | "wider-scope"
+  | "redesign-failed"
+  | "not-confident";
+
+/** What the decider chose; `redesign` happens at most once per proposal. */
+export type CapDecisionOutcome =
+  | "fix"
+  | "redesign"
+  | "ship-with-issues"
+  | "ask-user";
+
+/** The outcomes each clause allows. */
+export const CAP_DECISION_CLAUSES: Readonly<
+  Record<CapDecisionClause, readonly CapDecisionOutcome[]>
+> = {
+  "blocking-open": ["ask-user"],
+  "inside-goal": ["fix", "redesign"],
+  "not-confident": ["ask-user"],
+  "outside-goal": ["ship-with-issues"],
+  "redesign-failed": ["ask-user"],
+  "root-cause": ["fix", "redesign"],
+  "wider-scope": ["ask-user"],
+};
+
+/**
+ * One round-cap decision, kept under the ledger root's
+ * `extensions.capDecisions` by proposal id: a runtime that ignores it asks
+ * the user at the cap, which is stricter, so 0.32.0 and 0.33.0 keep reading
+ * and writing the ledger. Records are only ever appended.
+ */
+export interface CapDecisionRecord {
+  clause: CapDecisionClause;
+  // The deciding instance as it reported itself; `agent` is the model ID
+  // that actually ran.
+  decider: RuntimeIdentity;
+  decisionId: string;
+  effort: AuthoringEffort;
+  /** Members a newer runtime recorded; kept on every write and never read. */
+  extensions?: RecordExtensions;
+  headRevision: string;
+  outcome: CapDecisionOutcome;
+  // One line the user reads, with the override.
+  reason: string;
+  recordedAt: string;
+  // The executing identity that recorded it: the run's controller.
+  recordedBy: RuntimeIdentity;
+  // The configured decider (the model may be a sentinel).
+  requested: { effort: AuthoringEffort; harness: string; model: string };
+  // The review round the decision answers: the proposal's latest round.
+  roundAttemptId: string;
 }
 
 /** Proof that the caller holds the loop lock; writers refuse without it. */
@@ -1136,6 +1226,183 @@ export const validateReviewLedger = (
 };
 
 // ---------------------------------------------------------------------------
+// Round-cap decisions under the ledger root's extensions
+
+const CAP_DECISIONS_KEY = "capDecisions";
+const CAP_DECISION_KEYS = [
+  "clause",
+  "decider",
+  "decisionId",
+  "effort",
+  "headRevision",
+  "outcome",
+  "reason",
+  "recordedAt",
+  "recordedBy",
+  "requested",
+  "roundAttemptId",
+];
+
+const isCapDecisionClause = (value: unknown): value is CapDecisionClause =>
+  typeof value === "string" && Object.hasOwn(CAP_DECISION_CLAUSES, value);
+
+const checkIdentityRecord = (
+  checker: Checker,
+  value: unknown,
+  path: string
+): void => {
+  if (checker.object(value, path)) {
+    checker.keys(value, IDENTITY_KEYS, path);
+    checker.identity(value, path);
+  }
+};
+
+const checkCapDecision = (
+  checker: Checker,
+  value: unknown,
+  path: string
+): void => {
+  if (!checker.object(value, path)) {
+    return;
+  }
+  checker.keys(value, CAP_DECISION_KEYS, path, true);
+  checker.check(
+    isUuid(value.decisionId),
+    `${path}.decisionId`,
+    "must be a UUID"
+  );
+  checker.check(
+    isUuid(value.roundAttemptId),
+    `${path}.roundAttemptId`,
+    "must be a UUID"
+  );
+  checker.check(
+    isCommitSha(value.headRevision),
+    `${path}.headRevision`,
+    "must be a full SHA"
+  );
+  checkIdentityRecord(checker, value.decider, `${path}.decider`);
+  checkIdentityRecord(checker, value.recordedBy, `${path}.recordedBy`);
+  checkRequested(checker, value.requested, `${path}.requested`);
+  checker.check(isEffort(value.effort), `${path}.effort`, "is invalid");
+  const { clause } = value;
+  checker.check(
+    isCapDecisionClause(clause),
+    `${path}.clause`,
+    `must be one of ${Object.keys(CAP_DECISION_CLAUSES).join(", ")}`
+  );
+  checker.check(
+    isCapDecisionClause(clause) &&
+      (CAP_DECISION_CLAUSES[clause] as readonly unknown[]).includes(
+        value.outcome
+      ),
+    `${path}.outcome`,
+    "must be an outcome its clause allows"
+  );
+  checker.check(
+    isText(value.reason, REASON_LIMIT),
+    `${path}.reason`,
+    `must be one line of at most ${REASON_LIMIT} characters`
+  );
+  checker.check(
+    isTimestamp(value.recordedAt),
+    `${path}.recordedAt`,
+    "must be a date-time"
+  );
+};
+
+export interface CapDecisionsState {
+  decisions: Record<string, CapDecisionRecord[]>;
+  // Non-empty when the member exists but this runtime cannot read it; then
+  // no decision counts and none can be recorded until the owner repairs it.
+  errors: string[];
+}
+
+/**
+ * The round-cap decisions a ledger holds. The rest of the ledger never
+ * depends on them, so an unreadable member is reported here and leaves the
+ * ledger readable: no decision counts, which asks the user, as a runtime
+ * that ignores the member does.
+ */
+export const readCapDecisions = (ledger: ReviewLedger): CapDecisionsState => {
+  const root = ledger.extensions;
+  if (!(isRecord(root) && Object.hasOwn(root, CAP_DECISIONS_KEY))) {
+    return { decisions: {}, errors: [] };
+  }
+  const value = root[CAP_DECISIONS_KEY];
+  const path = `ledger.${EXTENSIONS_KEY}.${CAP_DECISIONS_KEY}`;
+  const checker = new Checker();
+  if (checker.object(value, path)) {
+    const decisionIds = new Set<string>();
+    for (const [proposalId, list] of Object.entries(value)) {
+      const listPath = `${path}.${proposalId}`;
+      checker.check(isProposalId(proposalId), listPath, "is not a proposal id");
+      if (!Array.isArray(list) || list.length === 0) {
+        checker.check(false, listPath, "must be a non-empty array");
+        continue;
+      }
+      const rounds = new Set<unknown>();
+      for (const [index, entry] of list.entries()) {
+        const entryPath = `${listPath}[${index}]`;
+        checkCapDecision(checker, entry, entryPath);
+        const record = entry as Partial<CapDecisionRecord> | null;
+        checker.check(
+          !decisionIds.has(String(record?.decisionId)),
+          `${entryPath}.decisionId`,
+          "repeats a decision id"
+        );
+        checker.check(
+          !rounds.has(record?.roundAttemptId),
+          `${entryPath}.roundAttemptId`,
+          "repeats a round already decided"
+        );
+        decisionIds.add(String(record?.decisionId));
+        rounds.add(record?.roundAttemptId);
+      }
+    }
+  }
+  return checker.errors.length > 0
+    ? { decisions: {}, errors: checker.errors }
+    : {
+        decisions: value as Record<string, CapDecisionRecord[]>,
+        errors: [],
+      };
+};
+
+// The decisions under the ledger root's extensions by proposal and position,
+// when the member is a map of lists whose records each carry a distinct
+// UUID; null otherwise, and then the root extensions object is kept whole.
+// Keying by position keeps them append-only: a later write may add lists and
+// add entries at the end of one, never move, reorder, or insert before one.
+const appendedDecisions = (
+  root: RecordExtensions
+): Map<string, { path: string; text: string }> | null => {
+  const value = root[CAP_DECISIONS_KEY];
+  if (!isRecord(value)) {
+    return null;
+  }
+  const found = new Map<string, { path: string; text: string }>();
+  const ids = new Set<string>();
+  for (const [proposalId, list] of Object.entries(value)) {
+    if (!Array.isArray(list)) {
+      return null;
+    }
+    for (const [index, entry] of list.entries()) {
+      const id = isRecord(entry) ? entry.decisionId : undefined;
+      if (!isUuid(id) || ids.has(id)) {
+        return null;
+      }
+      ids.add(id);
+      found.set(JSON.stringify([proposalId, index]), {
+        path: `ledger.${EXTENSIONS_KEY}.${CAP_DECISIONS_KEY}.${proposalId}[${index}]`,
+        text: JSON.stringify(entry),
+      });
+    }
+  }
+  return found;
+};
+
+// ---------------------------------------------------------------------------
 // Reading, locking, and atomic writes
 
 export const reviewLedgerPath = (commonGitDirectory: string): string =>
@@ -1286,7 +1553,25 @@ const extensionsByRecord = (
       });
     }
   };
-  note("ledger", "ledger", ledger);
+  // The root keeps every member exactly, except that this runtime appends
+  // round-cap decisions to its own: each recorded decision is kept exactly,
+  // and the rest of the root object is compared without that member.
+  const root = ledger.extensions;
+  const decisions = root ? appendedDecisions(root) : null;
+  if (root && decisions) {
+    const rest = Object.fromEntries(
+      Object.entries(root).filter(([key]) => key !== CAP_DECISIONS_KEY)
+    );
+    found.set("ledger", {
+      path: `ledger.${EXTENSIONS_KEY}`,
+      text: JSON.stringify(rest),
+    });
+    for (const [position, decision] of decisions) {
+      found.set(JSON.stringify(["capDecision", position]), decision);
+    }
+  } else {
+    note("ledger", "ledger", ledger);
+  }
   for (const [commit, list] of Object.entries(ledger.attestations)) {
     for (const [index, entry] of list.entries()) {
       note(
@@ -1319,11 +1604,13 @@ const extensionsByRecord = (
 
 /**
  * The writer's own boundary: a write replaces the file only when that keeps
- * every `extensions` object in it byte for byte. It refuses to replace a
- * malformed ledger, which it could not read back, a ledger holding
- * extensions whose text is not exactly what `serializeLedger` writes (other
- * spacing; a reader already refuses other spellings), and a new ledger that
- * drops or changes an extensions object the file holds.
+ * every `extensions` object in it byte for byte, the root's apart from the
+ * round-cap decisions appended to it, each of which is kept exactly under
+ * its proposal at its position. It refuses to replace a malformed ledger,
+ * which it could not read back, a ledger holding extensions whose text is
+ * not exactly what `serializeLedger` writes (other spacing; a reader already
+ * refuses other spellings), and a new ledger that drops or changes an
+ * extensions object the file holds.
  */
 const assertReplaceable = (previous: LedgerFile, next: ReviewLedger): void => {
   const { state } = previous;
@@ -1333,7 +1620,8 @@ const assertReplaceable = (previous: LedgerFile, next: ReviewLedger): void => {
   if (state.state === "malformed") {
     throw new SimpleChangesError(
       `Refusing to replace the malformed review ledger at ${state.path} (${state.reason}): ${state.errors.join("; ")}. Repair or remove it; it is never repaired silently.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-malformed" }
     );
   }
   if (!holdsExtensions(state.ledger)) {
@@ -1342,7 +1630,8 @@ const assertReplaceable = (previous: LedgerFile, next: ReviewLedger): void => {
   if (previous.text !== serializeLedger(state.ledger)) {
     throw new SimpleChangesError(
       `The review ledger at ${state.path} holds extensions but is not exactly the text Simple Changes writes (its spacing differs), so rewriting it could change them. Nothing was written. Restore the file exactly as a Simple Changes runtime wrote it.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-extensions-unsafe" }
     );
   }
   const kept = extensionsByRecord(next);
@@ -1352,7 +1641,8 @@ const assertReplaceable = (previous: LedgerFile, next: ReviewLedger): void => {
   if (lost.length > 0) {
     throw new SimpleChangesError(
       `Refusing to write a review ledger that drops or changes ${lost.join(", ")}; a write keeps every extensions object exactly as it was read. Nothing was written.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-extensions-unsafe" }
     );
   }
 };
@@ -1386,7 +1676,8 @@ export const heldLoopLock = (
   if (!(owner?.pid === process.pid && owner.hostname === hostname())) {
     throw new SimpleChangesError(
       `The review ledger is written only while this process holds the loop lock at ${loopLockPath(commonGitDirectory)}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ledger-lock-not-held" }
     );
   }
   return { commonGitDirectory, operation };
@@ -1408,7 +1699,8 @@ const writeLedger = (
   if (validation.reason) {
     throw new SimpleChangesError(
       `Refusing to write an invalid review ledger (${validation.reason}): ${validation.errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-invalid-write" }
     );
   }
   assertReplaceable(previous, ledger);
@@ -1427,7 +1719,8 @@ const writeLedger = (
     throw SimpleChangesError.withCause(
       `Could not write the review ledger at ${path}; the previous ledger is unchanged.`,
       EXIT_CODES.unsafe,
-      error
+      error,
+      { guard: "ledger-write-failed" }
     );
   }
 };
@@ -1449,7 +1742,8 @@ const assertOutsideLoopExec = (commonGitDirectory: string): void => {
   if (lockOwner(commonGitDirectory)?.operation === "loop exec") {
     throw new SimpleChangesError(
       "The review ledger cannot be written while loop exec holds the loop lock. Run this command after loop exec returns; it takes the loop lock itself and is never nested inside an exec.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "ledger-inside-loop-exec" }
     );
   }
 };
@@ -1490,7 +1784,8 @@ const withLedgerTransaction = <T>(
       if (current.state === "malformed") {
         throw new SimpleChangesError(
           `The review ledger at ${current.path} is malformed (${current.reason}): ${current.errors.join("; ")}. Repair or remove it; it is never repaired silently.`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "ledger-malformed" }
         );
       }
       const before = JSON.stringify(current.ledger);
@@ -1794,7 +2089,8 @@ const createResolver = (ledger: ReviewLedger): LedgerResolver => {
   const cycle = (commit: string): SimpleChangesError =>
     new SimpleChangesError(
       `ledger-cycle: replay records loop through ${commit}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "ledger-cycle" }
     );
   const resolveNode = (start: string): ResolvedNode => {
     const known = memo.get(start);
@@ -2115,7 +2411,7 @@ export const latestRecordedHead = (proposal: ProposalRecord): string | null =>
  * else cannot tell the instance, and the gate refuses it. Logical ids,
  * models and harnesses are never consulted here.
  */
-const executorIndependence = (
+export const executorIndependence = (
   reviewer: RuntimeIdentity,
   author: RuntimeIdentity
 ): "independent" | "same" | "unknown" => {
@@ -2436,6 +2732,90 @@ export const escalatedEffort = (
 };
 
 /**
+ * A review that carries evidence, and so is a round: findings, accepted or
+ * not, or an accepted clean result. A failed review and a clean review the
+ * gate rejected carry none.
+ */
+const isReviewRound = (
+  attempt: Pick<ReviewAttempt, "accepted" | "verdict">
+): boolean =>
+  attempt.verdict === "findings" ||
+  (attempt.verdict === "clean" && attempt.accepted);
+
+/** The proposal's latest round, which a round-cap decision answers. */
+export const latestReviewRound = <
+  T extends Pick<ReviewAttempt, "accepted" | "verdict">,
+>(
+  attempts: readonly T[]
+): T | null => attempts.filter(isReviewRound).at(-1) ?? null;
+
+/** What a reached round cap asks for under the round-cap setting. */
+export interface CapStep {
+  decider: ResolvedCapDecider | null;
+  // The decision recorded for the proposal's latest round, when it passes
+  // the gate record-decision applies; only this one is carried out.
+  decision: CapDecisionRecord | null;
+  // Why no decision can be made or trusted here; then the user is asked.
+  problem: string | null;
+  // The decision recorded for the latest round that the gate rejects now,
+  // kept as history, with the step that replaces it.
+  rejected: { decisionId: string; next: string; reason: string } | null;
+  setting: CapDecisionSetting;
+  // Why the latest round, which has no decision, cannot be decided yet,
+  // with the step that comes first.
+  waiting: string | null;
+}
+
+const ASK_AT_CAP =
+  "ask the user whether to ship with the open findings filed as issues, change the design, or keep reviewing";
+
+const OUTCOME_STEPS: Record<Exclude<CapDecisionOutcome, "ask-user">, string> = {
+  fix: "fix the open findings and review again",
+  redesign: "change the design as decided and review again",
+  "ship-with-issues":
+    "file the open findings as issues, under the authority the run already has to open proposals on this provider (otherwise list them in the report), tell the reviewer they are deferred, and review again, since approval still needs a clean review",
+};
+
+const deciderModel = (decider: ResolvedCapDecider): string => {
+  if (decider.model === FAST_CAPABLE) {
+    return "its fastest model that is still strong at reasoning";
+  }
+  return decider.model === MOST_CAPABLE
+    ? "its most capable model"
+    : decider.model;
+};
+
+/**
+ * The round-cap step: ask the user under `ask`, or when a `decide` cannot
+ * be carried out; otherwise carry out the recorded decision, or start the
+ * decider that makes it. A decision never grants authority or skips a
+ * review.
+ */
+const capMessage = (counted: string, cap: CapStep | undefined): string => {
+  if (!cap || cap.setting === "ask") {
+    return `${counted}: stop and ${ASK_AT_CAP}.`;
+  }
+  if (cap.problem) {
+    return `${counted}. The round-cap decision is decide, but ${cap.problem}: stop and ${ASK_AT_CAP}.`;
+  }
+  if (cap.rejected) {
+    return `${counted}. ${cap.rejected.next}`;
+  }
+  if (cap.waiting) {
+    return `${counted}. The round-cap decision is decide, but the latest round cannot be decided yet: ${cap.waiting}`;
+  }
+  const { decision } = cap;
+  if (decision) {
+    const by = `by ${decision.decider.agent ?? "an unreported model"} in ${decision.decider.harness ?? "an unreported harness"}`;
+    return decision.outcome === "ask-user"
+      ? `${counted}. Decision ${decision.decisionId} for this round (${decision.clause}, ${by}) is to ${ASK_AT_CAP}.`
+      : `${counted}. Decision ${decision.decisionId} for this round (${decision.clause}, ${by}): ${OUTCOME_STEPS[decision.outcome]}. Carry it out in this turn and tell the user why, with a one-line override; the next round past the cap needs a fresh decision.`;
+  }
+  const decider = cap.decider as ResolvedCapDecider;
+  return `${counted}. The round-cap decision is decide: start a fresh agent instance in ${decider.harness} running ${deciderModel(decider)} at ${decider.effort} effort, one that wrote none of this proposal's commits and is not this run's controller. Brief it with the change's goal (the user's request and the proposal's purpose), the open findings with their severities, a summary of the diff, the repository's threat model when it has one, and the rubric in references/review-and-merge.md ("Review rounds"). Record its answer with \`proposal record-decision\`, naming the model ID it ran, carry it out in this turn, and tell the user why, with a one-line override. It grants no push, merge, deploy, migration, or install authority and never skips a review.`;
+};
+
+/**
  * The loop since the proposal's last accepted clean review, over its rounds
  * in the order the ledger recorded them, which appends each attempt; a
  * timestamp is never used to reorder them. A round is a review that carries
@@ -2447,13 +2827,10 @@ export const escalatedEffort = (
  */
 export const reviewLoopStatus = (
   attempts: readonly (GradedAttempt & Pick<ReviewAttempt, "accepted">)[],
-  loop: ResolvedReviewLoop
+  loop: ResolvedReviewLoop,
+  cap?: CapStep
 ): ReviewLoopStatus => {
-  const rounds = attempts.filter(
-    (attempt) =>
-      attempt.verdict === "findings" ||
-      (attempt.verdict === "clean" && attempt.accepted)
-  );
+  const rounds = attempts.filter(isReviewRound);
   let lastClean = -1;
   for (const [index, attempt] of rounds.entries()) {
     if (attempt.verdict === "clean") {
@@ -2487,7 +2864,10 @@ export const reviewLoopStatus = (
   const messages: string[] = [];
   if (roundCap === "reached") {
     messages.push(
-      `${sinceEscalation} review round(s) ran after the first ${kind} without a clean result: stop and ask the user whether to ship with the open findings filed as issues, change the design, or keep reviewing.`
+      capMessage(
+        `${sinceEscalation} review round(s) ran after the first ${kind} without a clean result`,
+        cap
+      )
     );
   }
   if (convergenceCheck === "due") {
@@ -2623,13 +3003,25 @@ const resolveCommit = (cwd: string, value: string, option: string): string => {
   if (result.exitCode !== 0 || !isCommitSha(sha)) {
     throw new SimpleChangesError(
       `${option} ${value} is not a commit object in this repository.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "commit-not-found" }
     );
   }
   return sha;
 };
 
-const requireProposalId = (value: string): string => {
+const SHORT_PROPOSAL = /^([!#]?)([0-9]+)$/u;
+
+// A numeric iid cannot identify a provider/project. Never silently rebind
+// historical records or guess a remote in a fork with multiple upstreams.
+export const requireProposalId = (value: string, cwd: string): string => {
+  const short = SHORT_PROPOSAL.exec(value);
+  if (short && (short[1] || runGit(cwd, ["remote"]).stdout.trim())) {
+    throw new SimpleChangesError(
+      `--proposal must be the provider's stable proposal id, not ${value}. Use the full id, for example gitlab:group/repo!${short[2]} or github:owner/repo#${short[2]}, for every ledger command.`,
+      EXIT_CODES.usage
+    );
+  }
   if (!isProposalId(value)) {
     throw new SimpleChangesError(
       "--proposal must be the provider's stable proposal id (letters, digits, and . _ : / # ! @ + -, at most 200 characters).",
@@ -2648,8 +3040,11 @@ const verifiedEvidence = (
 ): {
   attempts: ReviewAttempt[];
   authors: Attestation[];
+  commonGitDirectory: string;
+  decisions: CapDecisionsState;
   evidence: ReviewerProposalEvidence;
   failure: ReviewerReason | null;
+  ledger: ReviewLedger | null;
 } => {
   const head = resolveCommit(repositoryRoot, headInput, "--head");
   const { commonGitDirectory } = locateRepository(repositoryRoot).repository;
@@ -2665,13 +3060,30 @@ const verifiedEvidence = (
     unattributed: [],
   };
   if (state.reason) {
-    return { attempts: [], authors: [], evidence, failure: state.reason };
+    return {
+      attempts: [],
+      authors: [],
+      commonGitDirectory,
+      decisions: { decisions: {}, errors: [] },
+      evidence,
+      failure: state.reason,
+      ledger: null,
+    };
   }
   const proposal = ownValue(state.ledger.proposals, proposalId);
   const record = proposal ? ownValue(proposal.heads, head) : undefined;
   const attempts = proposal?.attempts ?? [];
+  const decisions = readCapDecisions(state.ledger);
   if (!record) {
-    return { attempts, authors: [], evidence, failure: "authors-not-recorded" };
+    return {
+      attempts,
+      authors: [],
+      commonGitDirectory,
+      decisions,
+      evidence,
+      failure: "authors-not-recorded",
+      ledger: state.ledger,
+    };
   }
   const coverage = headCoverage(state.ledger, record.commits);
   const decision = coverageDecision(record, coverage);
@@ -2690,9 +3102,92 @@ const verifiedEvidence = (
   return {
     attempts,
     authors: uniqueAuthors(coverage),
+    commonGitDirectory,
+    decisions,
     evidence,
     failure: decision.covered ? null : "coverage-incomplete",
+    ledger: state.ledger,
   };
+};
+
+// The cap step for a proposal at `head`: the decision recorded for its
+// latest round when the shared gate passes it, else why it is rejected and
+// what replaces it, why the round cannot be decided yet, or why a `decide`
+// cannot be carried out.
+// Why a `decide` setting cannot be carried out at all, or null.
+const capSettingProblem = (
+  cap: ResolvedCapDecision,
+  decisions: CapDecisionsState
+): string | null => {
+  if (cap.problems.length > 0) {
+    return `its settings cannot be read (${cap.problems.join("; ")})`;
+  }
+  if (decisions.errors.length > 0) {
+    return `the recorded decisions cannot be read (${decisions.errors.join("; ")}); ask the owner to repair the ledger`;
+  }
+  return cap.decider?.status === "unresolved"
+    ? "no decider agent can be resolved; record capDecider with setup --authoring"
+    : null;
+};
+
+const capStepFor = (
+  authoring: RepositoryAuthoring,
+  target: { head: string; proposalId: string },
+  verified: ReturnType<typeof verifiedEvidence>
+): {
+  current: ReviewerResolution["currentCapDecision"];
+  decisions: CapDecisionRecord[];
+  step: CapStep;
+} => {
+  const cap = authoring.capDecision;
+  const decisions =
+    ownValue(verified.decisions.decisions, target.proposalId) ?? ([] as const);
+  const step: CapStep = {
+    decider: cap.decider,
+    decision: null,
+    problem:
+      cap.setting === "decide"
+        ? capSettingProblem(cap, verified.decisions)
+        : null,
+    rejected: null,
+    setting: cap.setting,
+    waiting: null,
+  };
+  let current: ReviewerResolution["currentCapDecision"] = null;
+  if (cap.setting === "decide" && step.problem === null && verified.ledger) {
+    const round = latestReviewRound(verified.attempts);
+    const recorded =
+      decisions.find(
+        (entry) => round !== null && entry.roundAttemptId === round.attemptId
+      ) ?? null;
+    const failure = capDecisionValidity(verified.ledger, {
+      authoring,
+      candidate: recorded ? { decision: recorded, kind: "recorded" } : null,
+      commonGitDirectory: verified.commonGitDirectory,
+      decisions,
+      head: target.head,
+      proposalId: target.proposalId,
+    });
+    if (recorded) {
+      current = {
+        decisionId: recorded.decisionId,
+        reason: failure?.reason ?? null,
+        valid: failure === null,
+      };
+    }
+    if (recorded && failure === null) {
+      step.decision = recorded;
+    } else if (recorded && failure) {
+      step.rejected = {
+        decisionId: recorded.decisionId,
+        next: rejectedDecisionNext(recorded.decisionId, failure),
+        reason: failure.reason,
+      };
+    } else if (failure) {
+      step.waiting = failure.reason;
+    }
+  }
+  return { current, decisions: [...decisions], step };
 };
 
 /**
@@ -2723,12 +3218,16 @@ export const resolveReviewer = (input: {
       ? null
       : {
           head: resolveCommit(input.repositoryRoot, input.head, "--head"),
-          proposalId: requireProposalId(input.proposalId),
+          proposalId: requireProposalId(input.proposalId, input.repositoryRoot),
         };
   const { review } = input.authoring.effective;
   const mode = target === null ? "provisional" : "verified";
   const resolution: ReviewerResolution = {
     adversarial: review.adversarial,
+    capDecider: input.authoring.capDecision.decider,
+    capDecision: input.authoring.capDecision.setting,
+    capDecisions: [],
+    currentCapDecision: null,
     effort: null,
     effortSource: null,
     harness: null,
@@ -2759,8 +3258,15 @@ export const resolveReviewer = (input: {
     verified?.attempts ?? [],
     review.reviewLoop.escalateOn
   );
-  if (verified) {
-    resolution.loop = reviewLoopStatus(verified.attempts, review.reviewLoop);
+  if (verified && target) {
+    const cap = capStepFor(input.authoring, target, verified);
+    resolution.capDecisions = cap.decisions;
+    resolution.currentCapDecision = cap.current;
+    resolution.loop = reviewLoopStatus(
+      verified.attempts,
+      review.reviewLoop,
+      cap.step
+    );
   }
   resolution.effort = effort.effort;
   resolution.effortSource = effort.effortSource;
@@ -2892,7 +3398,8 @@ const executingSession = (
   if (resolution.status === "mismatch") {
     throw new SimpleChangesError(
       mismatchedSessionMessage(requested ?? "", resolution.present),
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "session-mismatch" }
     );
   }
   return resolution.session;
@@ -2920,7 +3427,7 @@ const executingInstance = (input: ExecutingIdentityInput): string | null => {
  * rather than recording a parent harness's session. Instance and agent are
  * what the harness reported to the agent, recorded `null` when absent.
  */
-const executingIdentity = (
+export const executingIdentity = (
   input: ExecutingIdentityInput,
   command: string
 ): ExecutingIdentity => {
@@ -2931,7 +3438,8 @@ const executingIdentity = (
   if (input.session !== undefined && input.session.trim() !== sessionId) {
     throw new SimpleChangesError(
       `--session ${input.session} disagrees with the executing session (${sessionId ?? "none reported"}); the session is read from the executing process only.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "session-mismatch" }
     );
   }
   const logical = (input.logicalId ?? environment.AGENT_ID)?.trim() || null;
@@ -3049,7 +3557,8 @@ const controllerReplayWorktree = (
   ) {
     throw new SimpleChangesError(
       "--worktree is accepted only from the active loop's own controller, refreshing delegated work it holds the loop for.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-not-controller" }
     );
   }
   const path = canonicalPath(worktreePath);
@@ -3057,7 +3566,8 @@ const controllerReplayWorktree = (
   if (!registration || registration.role === "controller") {
     throw new SimpleChangesError(
       `${path} is not a delegated worktree registered in run ${lease.runId}.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-unregistered" }
     );
   }
   const claims = coordination.claims.filter((claim) => claim.path === path);
@@ -3065,7 +3575,8 @@ const controllerReplayWorktree = (
   if (live) {
     throw new SimpleChangesError(
       `${path} is still claimed by ${live.owner.agentId}; refresh and attest it only after that claim is released or handed off.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-still-claimed" }
     );
   }
   const handedBack = claims.some(
@@ -3080,14 +3591,16 @@ const controllerReplayWorktree = (
   if (!(handedBack || registration.role === "author")) {
     throw new SimpleChangesError(
       `${path} has no released or handed-off claim; a controller replay needs one.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-unregistered" }
     );
   }
   const tip = worktreeTip(inventory, path, registration.branch);
   if (!tip) {
     throw new SimpleChangesError(
       `${path} has no branch or commit to check the replay against.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-worktree-unregistered" }
     );
   }
   return { basis: "controller-replay", path, tip };
@@ -3159,13 +3672,15 @@ const authorWorktrees = (
         claimTakeoverState(inventory, held),
         session
       )}`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-session-mismatch" }
     );
   }
   if (eligible.length === 0) {
     throw new SimpleChangesError(
       `Agent ${logicalId} holds no live worktree claim and is not the registered agent of a prepared worktree, so it cannot attest commits. Claim the worktree it works in, or use the agent id prepare-agent registered.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-agent-unclaimed" }
     );
   }
   return eligible;
@@ -3186,7 +3701,8 @@ const isAncestor = (
   }
   throw new SimpleChangesError(
     `Could not compare ${ancestor} with ${descendant}: ${result.stderr.trim()}`,
-    EXIT_CODES.inventory
+    EXIT_CODES.inventory,
+    { guard: "git-command-failed" }
   );
 };
 
@@ -3229,7 +3745,8 @@ const eligibleWorktreeFor = (
   if (contained) {
     throw new SimpleChangesError(
       `${commit} is already contained in the pinned baseline target ${contained}; only new commits can be attested.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-commit-in-baseline" }
     );
   }
   const owner = candidates.find((candidate) =>
@@ -3238,7 +3755,8 @@ const eligibleWorktreeFor = (
   if (!owner) {
     throw new SimpleChangesError(
       `${commit} is not reachable from any worktree this agent may attest for (${candidates.map((candidate) => candidate.path).join(", ")}).`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "attest-commit-unreachable" }
     );
   }
   return owner;
@@ -3490,7 +4008,8 @@ const replaySources = (
     if (source === destination || replayReaches(ledger, source, destination)) {
       throw new SimpleChangesError(
         `replay-cycle: ${destination} is already reachable from ${source} through recorded replays (a commit cannot replay itself); link two commits in one direction only.`,
-        EXIT_CODES.validation
+        EXIT_CODES.validation,
+        { guard: "replay-cycle" }
       );
     }
   }
@@ -3536,7 +4055,8 @@ const completionTargets = (
   if (anchor === null) {
     throw new SimpleChangesError(
       "identity-completion-unanchored: --complete-identity needs the executing session and harness, read from the executing process, and an agent id; this session reports none to bind the completion to.",
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "identity-completion-unanchored" }
     );
   }
   const own = ownValue(ledger.attestations, commit) ?? [];
@@ -3544,7 +4064,8 @@ const completionTargets = (
   if (conflicting.length > 0) {
     throw new SimpleChangesError(
       `identity-completion-conflict: ${commit} has attestations from this session and agent id that disagree on instance or model (${conflicting.map((entry) => `${entry.instance ?? "no instance"}, ${entry.agent ?? "no model"}`).join("; ")}), so more than one executor used them and the incomplete record cannot be shown to be yours. Ask the owner; nothing was recorded.`,
-      EXIT_CODES.unsafe
+      EXIT_CODES.unsafe,
+      { guard: "identity-completion-conflict" }
     );
   }
   const targets = own
@@ -3553,7 +4074,8 @@ const completionTargets = (
   if (targets.length === 0) {
     throw new SimpleChangesError(
       `identity-completion-unmatched: ${commit} has no attestation from this session, harness and agent id that lacks the instance or model reported now. Attest normally; nothing was recorded.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "identity-completion-unmatched" }
     );
   }
   return targets;
@@ -3605,7 +4127,8 @@ const assertKeepsSources = (
   if (dropped.length > 0) {
     throw new SimpleChangesError(
       `replay-correction-drops-source: ${destination} already replays ${dropped.join(", ")}; a corrected mapping may add sources but never drop one, because dropping it would remove its authors from every later replay. Name every earlier source again.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "replay-correction-drops-source" }
     );
   }
 };
@@ -3811,7 +4334,7 @@ export const attestCommits = (input: AuthorAttestInput): AuthorAttestResult => {
 // proposal record-authors
 
 export interface RecordAuthorsInput extends ExecutingIdentityInput {
-  base: string;
+  base?: string;
   /** The parsed `--receipt` JSON: `{ "copyAuthors": [...] }`. */
   copyAuthorsReceipt?: unknown;
   head: string;
@@ -3825,6 +4348,7 @@ export interface RecordAuthorsInput extends ExecutingIdentityInput {
    * head only when exactly one local branch points there.
    */
   sourceBranch?: string;
+  targetRef?: string;
 }
 
 export interface RecordAuthorsResult {
@@ -3844,6 +4368,7 @@ export interface RecordAuthorsResult {
    */
   sourceBranch: string | null;
   status: "recorded" | "updated" | "unchanged";
+  targetRef?: string;
   unattributed: string[];
 }
 
@@ -3865,7 +4390,8 @@ const receiptIdentityValue = (
   if (!valid) {
     throw new SimpleChangesError(
       `${path}.${key} is not valid.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "copy-authors-invalid" }
     );
   }
   return value as string;
@@ -3880,7 +4406,8 @@ const parseCopyAuthor = (
   if (!isRecord(entry)) {
     throw new SimpleChangesError(
       `${path} must be an object.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "copy-authors-invalid" }
     );
   }
   const unknown = Object.keys(entry).filter(
@@ -3892,7 +4419,8 @@ const parseCopyAuthor = (
   ) {
     throw new SimpleChangesError(
       `${path} must hold source (direct or delegated) and only instance, session, harness and agent.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "copy-authors-invalid" }
     );
   }
   const reported = Object.fromEntries(
@@ -3906,7 +4434,8 @@ const parseCopyAuthor = (
     if (Object.hasOwn(entry, key) && reported[key] !== executing[key]) {
       throw new SimpleChangesError(
         `${path}.${key} disagrees with the executing session; a direct copy author is the executing session itself.`,
-        EXIT_CODES.unsafe
+        EXIT_CODES.unsafe,
+        { guard: "session-mismatch" }
       );
     }
   }
@@ -3930,7 +4459,8 @@ const parseCopyAuthors = (
   ) {
     throw new SimpleChangesError(
       'The record-authors receipt must be { "copyAuthors": [...] }; it may add copy authors only.',
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "copy-authors-invalid" }
     );
   }
   return receipt.copyAuthors.map((entry, index) =>
@@ -3966,24 +4496,97 @@ const rangeCommits = (cwd: string, base: string, head: string): string[] => {
   if (!isAncestor(cwd, base, head)) {
     throw new SimpleChangesError(
       `--base ${base} is not an ancestor of --head ${head}.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "range-base-not-ancestor" }
     );
   }
-  const commits = runGit(cwd, [
-    "rev-list",
+  const commits = completeRevisionList(cwd, [
     "--reverse",
     "--topo-order",
     `${base}..${head}`,
-  ])
-    .stdout.split(LINE_SEPARATOR)
-    .filter(Boolean);
+  ]);
   if (commits.length > MAX_RANGE_COMMITS) {
     throw new SimpleChangesError(
       `The range holds ${commits.length} commits, more than ${MAX_RANGE_COMMITS}; check --base.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "range-too-long" }
     );
   }
   return commits;
+};
+
+const isTargetRef = (value: unknown): value is string =>
+  typeof value === "string" &&
+  isText(value, 512) &&
+  (value.startsWith("refs/remotes/") || value.startsWith("refs/heads/"));
+
+// The adapter supplies the proposal's actual target, never an assumed main.
+// Use only an unambiguous local branch or fetched tracking ref and insist
+// that the range has exactly one merge base.
+const reviewBase = (
+  cwd: string,
+  head: string,
+  targetRef?: string,
+  explicit?: string
+): string => {
+  const base =
+    explicit === undefined ? null : resolveCommit(cwd, explicit, "--base");
+  if (targetRef === undefined) {
+    if (!base) {
+      throw new SimpleChangesError(
+        "--base is required without --target.",
+        EXIT_CODES.usage
+      );
+    }
+    return base;
+  }
+  if (
+    !isTargetRef(targetRef) ||
+    runGit(cwd, ["check-ref-format", targetRef], true).exitCode !== 0
+  ) {
+    throw new SimpleChangesError(
+      "--target must be the proposal's fully qualified refs/remotes/... or refs/heads/... branch.",
+      EXIT_CODES.usage
+    );
+  }
+  const target = runGit(
+    cwd,
+    ["show-ref", "--verify", "--hash", targetRef],
+    true
+  );
+  const revision = target.stdout.trim();
+  const roots =
+    target.exitCode === 0 && isCommitSha(revision)
+      ? runGit(cwd, ["merge-base", "--all", revision, head], true)
+      : null;
+  const expected = roots?.stdout.trim();
+  // A successful --all listing can be cut after its first full line. Ask
+  // Git to expand A...B independently: B, A, every excluded merge base,
+  // then a literal -- sentinel. A partial prefix cannot prove uniqueness.
+  const expansion =
+    roots?.exitCode === 0 && isCommitSha(expected)
+      ? runGit(cwd, ["rev-parse", `${revision}...${head}`, "--"], true)
+      : null;
+  if (
+    !isCommitSha(expected) ||
+    roots?.stdout !== `${expected}\n` ||
+    expansion?.exitCode !== 0 ||
+    expansion.stdout !== `${head}\n${revision}\n^${expected}\n--\n`
+  ) {
+    throw new SimpleChangesError(
+      `Cannot prove one merge base for ${targetRef} and ${head}; fetch the proposal target and check its history.`,
+      EXIT_CODES.validation,
+      { guard: "range-base-not-ancestor" }
+    );
+  }
+  if (base && expected !== base) {
+    throw new SimpleChangesError(
+      `--base ${base} does not match the proposal target ${targetRef}; expected ${expected}..${head}. Nothing was written.`,
+      EXIT_CODES.validation,
+      { guard: "range-base-not-ancestor" }
+    );
+  }
+  return expected;
 };
 
 /**
@@ -3995,7 +4598,7 @@ const rangeCommits = (cwd: string, base: string, head: string): string[] => {
 export const recordProposalAuthors = (
   input: RecordAuthorsInput
 ): RecordAuthorsResult => {
-  const proposalId = requireProposalId(input.proposalId);
+  const proposalId = requireProposalId(input.proposalId, input.repositoryPath);
   const { identity } = executingIdentity(input, "proposal record-authors");
   const cwd = input.repositoryPath;
   const { commonGitDirectory } = locateRepository(cwd).repository;
@@ -4009,8 +4612,15 @@ export const recordProposalAuthors = (
     commonGitDirectory,
     "proposal record-authors",
     (ledger) => {
-      const base = resolveCommit(cwd, input.base, "--base");
       const head = resolveCommit(cwd, input.head, "--head");
+      const proposal = ownValue(ledger.proposals, proposalId) ?? {
+        attempts: [],
+        heads: {},
+      };
+      ledger.proposals[proposalId] = proposal;
+      const existing = ownValue(proposal.heads, head);
+      const { targetRef } = input;
+      const base = reviewBase(cwd, head, targetRef, input.base);
       const commits = rangeCommits(cwd, base, head);
       // Read before anything is recorded, so a branch that is not at this
       // head refuses the whole command.
@@ -4023,12 +4633,6 @@ export const recordProposalAuthors = (
           recordedAt,
         });
       }
-      const proposal = ownValue(ledger.proposals, proposalId) ?? {
-        attempts: [],
-        heads: {},
-      };
-      ledger.proposals[proposalId] = proposal;
-      const existing = ownValue(proposal.heads, head);
       const copyAuthors = mergeCopyAuthors(existing?.copyAuthors ?? [], added);
       const coverage = headCoverage(ledger, commits);
       const entry: ProposalHead = {
@@ -4062,6 +4666,7 @@ export const recordProposalAuthors = (
         ledgerPath: reviewLedgerPath(commonGitDirectory),
         proposalId,
         sourceBranch: source?.sourceBranch ?? null,
+        ...(targetRef ? { targetRef } : {}),
         status,
         unattributed: coverage.unattributed,
       };
@@ -4077,6 +4682,7 @@ export interface RecordReviewInput {
   attemptId: string;
   /** Resolved from the primary checkout's sidecars when omitted. */
   authoring?: Pick<RepositoryAuthoring, "effective" | "repairRequired">;
+  base?: string;
   head: string;
   /** `--wait-lock`: wait this long for a busy loop lock instead of failing. */
   lockWait?: LoopLockWait;
@@ -4090,6 +4696,7 @@ export interface RecordReviewInput {
    * for a run-only answer and never loosens the saved settings.
    */
   request?: AuthoringSidecar;
+  targetRef?: string;
 }
 
 export interface ReviewDisclosure {
@@ -4139,7 +4746,8 @@ const parseAttemptReceipt = (receipt: unknown): AttemptPayload => {
   if (!checker.object(receipt, "receipt")) {
     throw new SimpleChangesError(
       "The record-review receipt must be a JSON object.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "review-receipt-invalid" }
     );
   }
   checker.keys(
@@ -4175,7 +4783,8 @@ const parseAttemptReceipt = (receipt: unknown): AttemptPayload => {
   if (checker.errors.length > 0) {
     throw new SimpleChangesError(
       `Invalid record-review receipt: ${checker.errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "review-receipt-invalid" }
     );
   }
   const verified = receipt.verified as Record<string, unknown>;
@@ -4283,6 +4892,27 @@ const findAttempt = (
   return null;
 };
 
+const checkReviewRange = (
+  ledger: ReviewLedger,
+  input: RecordReviewInput,
+  head: string
+): void => {
+  const { proposalId, repositoryPath: cwd } = input;
+  const record = ownValue(ledger.proposals, proposalId);
+  const pinned = record && ownValue(record.heads, head);
+  const { targetRef } = input;
+  if (targetRef !== undefined || input.base !== undefined) {
+    const expected = reviewBase(cwd, head, targetRef, input.base);
+    if (pinned && pinned.base !== expected) {
+      throw new SimpleChangesError(
+        `authors-not-recorded: expected ${proposalId} ${expected}..${head} (${targetRef ?? "explicit base"}); recorded ${pinned.base}..${head} (${pinned.commits.length} commits). Re-run proposal record-authors against the proposal target.`,
+        EXIT_CODES.validation,
+        { guard: "authors-not-recorded" }
+      );
+    }
+  }
+};
+
 /**
  * `proposal record-review`: records a returned review as an attempt with its
  * requested target, verified identity, verdict and findings count, then runs
@@ -4293,7 +4923,7 @@ const findAttempt = (
 export const recordReviewAttempt = (
   input: RecordReviewInput
 ): RecordReviewResult => {
-  const proposalId = requireProposalId(input.proposalId);
+  const proposalId = requireProposalId(input.proposalId, input.repositoryPath);
   const attemptId = input.attemptId.trim().toLowerCase();
   if (!isUuid(attemptId)) {
     throw new SimpleChangesError(
@@ -4320,6 +4950,7 @@ export const recordReviewAttempt = (
         input.request
       );
       const head = resolveCommit(cwd, input.head, "--head");
+      checkReviewRange(ledger, input, head);
       const prior = findAttempt(ledger, attemptId);
       if (prior) {
         if (
@@ -4331,7 +4962,8 @@ export const recordReviewAttempt = (
         ) {
           throw new SimpleChangesError(
             `Attempt ${attemptId} is already recorded with a different payload; use a new attempt id for a new review.`,
-            EXIT_CODES.validation
+            EXIT_CODES.validation,
+            { guard: "attempt-conflict" }
           );
         }
         const proposalRecord = ownValue(ledger.proposals, prior.proposalId);
@@ -4357,9 +4989,15 @@ export const recordReviewAttempt = (
       }
       const proposal = ownValue(ledger.proposals, proposalId);
       if (!(proposal && ownValue(proposal.heads, head))) {
+        const latest = proposal && latestRecordedHead(proposal);
+        const range = latest && proposal && ownValue(proposal.heads, latest);
+        const hint = range
+          ? ` Last recorded: ${proposalId} ${range.base}..${latest} (${range.commits.length} commits).`
+          : " No authors recorded for this proposal id.";
         throw new SimpleChangesError(
-          `authors-not-recorded: run proposal record-authors for ${proposalId} at ${head} before recording a review of it.`,
-          EXIT_CODES.validation
+          `authors-not-recorded: run proposal record-authors for ${proposalId} at ${head} before recording a review of it.${hint}`,
+          EXIT_CODES.validation,
+          { guard: "authors-not-recorded" }
         );
       }
       const decision = evaluateReviewAcceptance({
@@ -4394,6 +5032,635 @@ export const recordReviewAttempt = (
         },
         disclosure: reviewDisclosure(attempt),
         ledgerPath,
+        status: "recorded" as const,
+      };
+    },
+    input.lockWait
+  );
+};
+
+// ---------------------------------------------------------------------------
+// proposal record-decision
+
+export interface RecordCapDecisionInput extends ExecutingIdentityInput {
+  /** Resolved from the primary checkout's sidecars when omitted. */
+  authoring?: Pick<
+    RepositoryAuthoring,
+    "capDecision" | "effective" | "repairRequired"
+  >;
+  decisionId: string;
+  head: string;
+  lockWait?: LoopLockWait;
+  proposalId: string;
+  /** The parsed `--receipt` JSON with the decider's answer. */
+  receipt: unknown;
+  repositoryPath: string;
+  /** The validated `--authoring-request`; it can only turn decide into ask. */
+  request?: AuthoringSidecar;
+}
+
+export interface RecordCapDecisionResult {
+  /**
+   * Whether the decision applies now, against the setting in force and the
+   * proposal's latest head, round, coverage and rubric. A retry of one that
+   * no longer applies reports why; the stored decision never changes.
+   */
+  currentValidity: { reason: string | null; valid: boolean };
+  decision: CapDecisionRecord;
+  // Set when the decider ran somewhere other than the configured target.
+  disclosure: string | null;
+  ledgerPath: string;
+  // What the controller does next.
+  next: string;
+  status: "recorded" | "unchanged";
+}
+
+type CapDecisionPayload = Pick<
+  CapDecisionRecord,
+  "clause" | "decider" | "effort" | "outcome" | "reason"
+>;
+
+const CAP_DECISION_RECEIPT_KEYS = [
+  "clause",
+  "decider",
+  "effort",
+  "outcome",
+  "reason",
+];
+
+const parseCapDecisionReceipt = (receipt: unknown): CapDecisionPayload => {
+  const checker = new Checker();
+  if (!checker.object(receipt, "receipt")) {
+    throw new SimpleChangesError(
+      "The record-decision receipt must be a JSON object.",
+      EXIT_CODES.validation,
+      { guard: "decision-receipt-invalid" }
+    );
+  }
+  checker.keys(receipt, CAP_DECISION_RECEIPT_KEYS, "receipt");
+  const sample: Record<string, unknown> = {
+    ...receipt,
+    decisionId: randomUUID(),
+    headRevision: "0".repeat(40),
+    recordedAt: new Date().toISOString(),
+    recordedBy: { agent: null, harness: null, instance: null, session: null },
+    requested: { effort: "medium", harness: "unknown", model: FAST_CAPABLE },
+    roundAttemptId: randomUUID(),
+  };
+  checkCapDecision(checker, sample, "receipt");
+  if (checker.errors.length > 0) {
+    throw new SimpleChangesError(
+      `Invalid record-decision receipt: ${checker.errors.join("; ")}`,
+      EXIT_CODES.validation,
+      { guard: "decision-receipt-invalid" }
+    );
+  }
+  const decider = receipt.decider as Record<string, unknown>;
+  return {
+    clause: receipt.clause as CapDecisionClause,
+    decider: {
+      agent: decider.agent as string | null,
+      harness: decider.harness as string | null,
+      instance: decider.instance as string | null,
+      session: decider.session as string | null,
+    },
+    effort: receipt.effort as AuthoringEffort,
+    outcome: receipt.outcome as CapDecisionOutcome,
+    reason: (receipt.reason as string).trim(),
+  };
+};
+
+const capDecisionKey = (
+  record: Pick<CapDecisionRecord, "headRevision" | keyof CapDecisionPayload>,
+  proposalId: string
+): string =>
+  JSON.stringify([
+    proposalId,
+    record.headRevision,
+    record.clause,
+    record.outcome,
+    record.reason,
+    record.effort,
+    IDENTITY_KEYS.map((key) => record.decider[key]),
+  ]);
+
+const refuseDecision = (code: RefusalGuardId, message: string): never => {
+  throw new SimpleChangesError(`${code}: ${message}`, EXIT_CODES.validation, {
+    guard: code,
+  });
+};
+
+/**
+ * The independence a decision needs: the decider is a different agent
+ * instance from every recorded author of the head (the effective authors
+ * must show an instance or session to compare), from the executing instance
+ * that records it, and from the run's controller. The rule is executor
+ * independence, the reviewer's, so a fresh child in the controller's session
+ * is independent when both name different instances. Where one session
+ * matched and only one side names an instance, the two cannot be told
+ * apart, which is refused as unproven rather than as the controller.
+ */
+const assertDeciderIndependent = (
+  decider: RuntimeIdentity,
+  coverage: HeadCoverage,
+  controllers: readonly RuntimeIdentity[]
+): void => {
+  if (
+    uniqueAuthors(coverage, coverage.recordedAuthors).some(
+      (author) => executorIndependence(decider, author) === "same"
+    )
+  ) {
+    refuseDecision(
+      "decider-is-author",
+      "the decider is an author of this head; start a fresh instance that wrote none of it."
+    );
+  }
+  for (const controller of controllers) {
+    if (executorIndependence(decider, controller) !== "same") {
+      continue;
+    }
+    if ((decider.instance === null) !== (controller.instance === null)) {
+      refuseDecision(
+        "independence-unproven",
+        "the decider shares the controller's session, and only one of them names an instance; record the decider's instance, and record its answer from the controller's own session with --instance."
+      );
+    }
+    refuseDecision(
+      "decider-is-controller",
+      "the decider is the instance recording the decision or the run's controller; start a fresh instance, and record its answer from the controller."
+    );
+  }
+  if (
+    [...uniqueAuthors(coverage), ...controllers].some(
+      (other) => executorIndependence(decider, other) === "unknown"
+    )
+  ) {
+    refuseDecision(
+      "independence-unproven",
+      "the decider, an author, or the recording controller reports neither an instance nor a session to compare; record the decider's instance, and pass --instance when the controller and decider share a session."
+    );
+  }
+};
+
+// The controller identities a decider must differ from: the executing one,
+// and the session the run's lease binds, when there is one. The binding names
+// no instance, so when the recorder runs in the bound session its own
+// identity, with any --instance, is the controller's evidence; a
+// session-only copy beside it would compare sessions and override it. From
+// any other session the bound controller's instance is unknown.
+const controllerIdentities = (
+  commonGitDirectory: string,
+  recorder: RuntimeIdentity
+): RuntimeIdentity[] => {
+  const lease = readLeaseFromCommonDirectory(commonGitDirectory);
+  const session = lease ? readControllerBinding(lease)?.session : null;
+  if (
+    !session ||
+    (recorder.session === session.sessionId &&
+      recorder.harness === session.harness)
+  ) {
+    return [recorder];
+  }
+  return [
+    recorder,
+    {
+      agent: null,
+      harness: session.harness,
+      instance: null,
+      session: session.sessionId,
+    },
+  ];
+};
+
+const FIRST_LETTER = /^./u;
+
+const decisionNext = (decision: CapDecisionRecord): string =>
+  decision.outcome === "ask-user"
+    ? `The decider says to ask: ${ASK_AT_CAP}.`
+    : `${OUTCOME_STEPS[decision.outcome].replace(FIRST_LETTER, (first) => first.toUpperCase())} in this turn, and tell the user in one line why, with the override (for example: "${decision.reason}"). The decision grants no push, merge, deploy, migration, or install authority and skips no review.`;
+
+// A retry of a recorded decision id: unchanged when the payload is the same,
+// refused when it differs. Null for a new id.
+const priorDecision = (
+  state: CapDecisionsState,
+  decisionId: string,
+  key: string
+): CapDecisionRecord | null => {
+  for (const [proposalId, list] of Object.entries(state.decisions)) {
+    const entry = list.find((item) => item.decisionId === decisionId);
+    if (entry) {
+      if (capDecisionKey(entry, proposalId) !== key) {
+        refuseDecision(
+          "decision-conflict",
+          `decision ${decisionId} is already recorded with a different payload; use a new decision id.`
+        );
+      }
+      return entry;
+    }
+  }
+  return null;
+};
+
+// The setting in force must be `decide` with a decider this runtime can
+// resolve; anything else asks the user.
+const requireDecider = (
+  authoring: Pick<RepositoryAuthoring, "capDecision" | "repairRequired">
+): ResolvedCapDecider => {
+  const { capDecision } = authoring;
+  if (authoring.repairRequired) {
+    refuseDecision(
+      "authoring-repair",
+      "an authoring sidecar is malformed; ask the owner to repair it, and ask the user meanwhile."
+    );
+  }
+  if (capDecision.setting !== "decide" || capDecision.decider === null) {
+    return refuseDecision(
+      "cap-decision-ask",
+      `the round-cap decision is ask (${capDecision.source.capDecision}); ${ASK_AT_CAP}.`
+    );
+  }
+  if (
+    capDecision.problems.length > 0 ||
+    capDecision.decider.status === "unresolved"
+  ) {
+    refuseDecision(
+      "decider-unresolved",
+      `no decider can be resolved${capDecision.problems.length > 0 ? ` (${capDecision.problems.join("; ")})` : ""}; ${ASK_AT_CAP}.`
+    );
+  }
+  return capDecision.decider;
+};
+
+// The rubric's limits the ledger can check: never ship past a blocking or
+// ungraded finding (a reached cap means the latest round reported
+// findings), and one automatic redesign per proposal.
+const assertWithinRubric = (
+  payload: CapDecisionPayload,
+  round: ReviewAttempt,
+  decisions: readonly CapDecisionRecord[]
+): void => {
+  if (
+    payload.outcome === "ship-with-issues" &&
+    (round.severities === undefined || round.severities.blocking > 0)
+  ) {
+    refuseDecision(
+      "blocking-open",
+      "shipping would leave a blocking or ungraded finding open; the rubric sends that to the user."
+    );
+  }
+  if (
+    payload.outcome === "redesign" &&
+    decisions.some((entry) => entry.outcome === "redesign")
+  ) {
+    refuseDecision(
+      "redesign-already-chosen",
+      "this proposal already had its one automatic redesign; ask the user."
+    );
+  }
+};
+
+// What the gate judges: a decision already recorded, a decider's new answer
+// with the identity recording it, or, before any decider has answered,
+// whether the latest round can be decided at all.
+type CapCandidate =
+  | { kind: "new"; payload: CapDecisionPayload; recordedBy: RuntimeIdentity }
+  | { decision: CapDecisionRecord; kind: "recorded" }
+  | null;
+
+interface CapGateInput {
+  authoring: Pick<
+    RepositoryAuthoring,
+    "capDecision" | "effective" | "repairRequired"
+  >;
+  candidate: CapCandidate;
+  commonGitDirectory: string;
+  // The proposal's recorded decisions, oldest first.
+  decisions: readonly CapDecisionRecord[];
+  // The head the caller names: `--head` of record-decision or initialize.
+  head: string;
+  proposalId: string;
+}
+
+// The gate's head and round checks: the named head, and a recorded
+// decision's, is the latest recorded one, and its latest round is at a
+// reached cap, read that head, and is the round a recorded decision answers
+// or one no other decision answers.
+const gateRound = (
+  ledger: ReviewLedger,
+  input: CapGateInput
+): {
+  head: ProposalHead;
+  others: readonly CapDecisionRecord[];
+  round: ReviewAttempt;
+} => {
+  const { candidate, proposalId } = input;
+  const proposal = ownValue(ledger.proposals, proposalId);
+  const head = proposal ? ownValue(proposal.heads, input.head) : undefined;
+  if (!(proposal && head)) {
+    return refuseDecision(
+      "authors-not-recorded",
+      `run proposal record-authors for ${proposalId} at ${input.head} first.`
+    );
+  }
+  const recorded = candidate?.kind === "recorded" ? candidate.decision : null;
+  const latest = latestRecordedHead(proposal);
+  for (const named of [input.head, recorded?.headRevision ?? input.head]) {
+    if (named !== latest) {
+      refuseDecision(
+        "stale-head",
+        `${named} is not the latest head recorded for ${proposalId}; review the latest head, whose rounds get their own decisions.`
+      );
+    }
+  }
+  const round = latestReviewRound(proposal.attempts);
+  if (
+    round === null ||
+    reviewLoopStatus(
+      proposal.attempts,
+      input.authoring.effective.review.reviewLoop
+    ).roundCap !== "reached"
+  ) {
+    return refuseDecision(
+      "round-cap-not-reached",
+      "the round cap is not reached; findings inside the change's goal are fixed without a decision."
+    );
+  }
+  if (round.headRevision !== input.head) {
+    refuseDecision(
+      "stale-round",
+      `the latest review round, ${round.attemptId}, read ${round.headRevision}, not ${input.head}, so its findings are not this head's; review ${input.head} again, and decide its round by its own findings.`
+    );
+  }
+  if (recorded && recorded.roundAttemptId !== round.attemptId) {
+    refuseDecision(
+      "round-superseded",
+      `round ${round.attemptId} came after the round it answers and needs its own decision; start a fresh decider as initialize's reviewer.loop says, and record its answer under a new decision id.`
+    );
+  }
+  const others = recorded
+    ? input.decisions.filter(
+        (entry) => entry.decisionId !== recorded.decisionId
+      )
+    : input.decisions;
+  const decided = others.find(
+    (entry) => entry.roundAttemptId === round.attemptId
+  );
+  if (decided) {
+    refuseDecision(
+      "decision-conflict",
+      `round ${round.attemptId} already has decision ${decided.decisionId}; the next round past the cap gets its own.`
+    );
+  }
+  return { head, others, round };
+};
+
+/**
+ * The one gate every round-cap decision passes, before it is recorded and
+ * each time it would be acted on: `proposal record-decision`, a retry of
+ * one, and initialize's `reviewer.loop`. The setting in force is `decide`
+ * with a decider that resolves; the named head, and the decision's own, is
+ * the proposal's latest recorded head; its latest round is at a reached cap
+ * and read that head, so a delayed review of an older head never supplies
+ * the grades; a recorded decision answers that round, and a new one finds it
+ * undecided; the head's coverage is complete; the decider reported its
+ * harness and model ID and is independent of every author and the
+ * controller; and the rubric allows the outcome against that round's
+ * grades. It refuses with a reason code, and changes nothing.
+ */
+const assertCapGate = (
+  ledger: ReviewLedger,
+  input: CapGateInput
+): { decider: ResolvedCapDecider; round: ReviewAttempt } => {
+  const decider = requireDecider(input.authoring);
+  const { head, others, round } = gateRound(ledger, input);
+  const coverage = headCoverage(ledger, head.commits);
+  if (!coverageDecision(head, coverage).covered) {
+    refuseDecision(
+      "coverage-incomplete",
+      "the head's authors are not fully recorded or waived, so the decider's independence cannot be checked; record or waive them first."
+    );
+  }
+  const { candidate } = input;
+  if (candidate === null) {
+    return { decider, round };
+  }
+  const answer =
+    candidate.kind === "recorded" ? candidate.decision : candidate.payload;
+  const recordedBy =
+    candidate.kind === "recorded"
+      ? candidate.decision.recordedBy
+      : candidate.recordedBy;
+  if (
+    reportedHarness(answer.decider.harness) === null ||
+    reportedModelId(answer.decider.agent) === null
+  ) {
+    refuseDecision(
+      "decider-identity-missing",
+      `the decider must report its harness and the model ID it ran. ${MODEL_ID_REQUIRED}`
+    );
+  }
+  assertDeciderIndependent(
+    answer.decider,
+    coverage,
+    controllerIdentities(input.commonGitDirectory, recordedBy)
+  );
+  assertWithinRubric(answer, round, others);
+  return { decider, round };
+};
+
+interface CapGateFailure {
+  code: string;
+  // The code and its explanation, as a refusal prints them.
+  reason: string;
+}
+
+const REASON_CODE = /^([a-z-]+): /u;
+
+/** The gate's verdict without throwing: null when it passes. */
+const capDecisionValidity = (
+  ledger: ReviewLedger,
+  input: CapGateInput
+): CapGateFailure | null => {
+  try {
+    assertCapGate(ledger, input);
+    return null;
+  } catch (error) {
+    if (!(error instanceof SimpleChangesError)) {
+      throw error;
+    }
+    return {
+      code: REASON_CODE.exec(error.message)?.[1] ?? "refused",
+      reason: error.message,
+    };
+  }
+};
+
+// Reasons whose own text names the step that comes first: review or record
+// the latest head, or follow the latest round, after which the gate runs
+// again. Under any other a recorded decision keeps its round, which gets no
+// second decision, so the user is asked unless the reason already says so.
+const CAP_WAIT_CODES = new Set([
+  "authors-not-recorded",
+  "coverage-incomplete",
+  "round-superseded",
+  "stale-head",
+  "stale-round",
+]);
+const CAP_ASK_CODES = new Set([
+  "authoring-repair",
+  "cap-decision-ask",
+  "decider-unresolved",
+]);
+
+/**
+ * The step after a recorded decision the gate rejects: never its outcome.
+ * The decision stays in the ledger as history.
+ */
+const rejectedDecisionNext = (
+  decisionId: string,
+  failure: CapGateFailure
+): string => {
+  const lead = `Decision ${decisionId} is recorded but no longer applies, so do not carry it out`;
+  return CAP_WAIT_CODES.has(failure.code) || CAP_ASK_CODES.has(failure.code)
+    ? `${lead}: ${failure.reason}`
+    : `${lead} (${failure.code}); its round keeps that decision and gets no other, so ${ASK_AT_CAP}.`;
+};
+
+// Set when the decider ran other than the configured target: another
+// harness, or in the same one a model ID that differs canonically from a
+// configured model ID. A sentinel is the decider's to resolve, so any model
+// ID it reports satisfies it.
+const deciderDisclosure = (
+  decision: Pick<CapDecisionRecord, "decider" | "requested">
+): string | null => {
+  const { decider, requested } = decision;
+  const sameModel =
+    requested.model === FAST_CAPABLE ||
+    requested.model === MOST_CAPABLE ||
+    (canonicalModelId(requested.model) !== null &&
+      canonicalModelId(requested.model) === canonicalModelId(decider.agent));
+  return decider.harness === requested.harness && sameModel
+    ? null
+    : `Configured ${requested.model} in ${requested.harness}; the decider reported ${decider.agent} in ${decider.harness}.`;
+};
+
+const appendDecision = (
+  ledger: ReviewLedger,
+  proposalId: string,
+  decision: CapDecisionRecord
+): void => {
+  ledger.extensions ??= {};
+  const root = ledger.extensions;
+  const lists = (root[CAP_DECISIONS_KEY] ?? {}) as Record<
+    string,
+    CapDecisionRecord[]
+  >;
+  lists[proposalId] = [...(ownValue(lists, proposalId) ?? []), decision];
+  root[CAP_DECISIONS_KEY] = lists;
+};
+
+/**
+ * `proposal record-decision`: records the round-cap decision a fresh agent
+ * instance made, in the ledger root's `extensions.capDecisions`, once the
+ * shared gate (`assertCapGate`) passes it: `decide` in force (a request may
+ * turn that into `ask`), the named head the latest recorded one, its latest
+ * round at a reached cap and of that head, coverage complete or waived, an
+ * independent decider that reported the model ID it ran, and an outcome the
+ * rubric allows. One decision per round; idempotent on `decisionId`, where a
+ * retry runs the same gate before repeating the step.
+ */
+export const recordCapDecision = (
+  input: RecordCapDecisionInput
+): RecordCapDecisionResult => {
+  const proposalId = requireProposalId(input.proposalId, input.repositoryPath);
+  const decisionId = input.decisionId.trim().toLowerCase();
+  if (!isUuid(decisionId)) {
+    throw new SimpleChangesError(
+      "--decision-id must be a UUID.",
+      EXIT_CODES.usage
+    );
+  }
+  const payload = parseCapDecisionReceipt(input.receipt);
+  const recorder = executingIdentity(input, "proposal record-decision");
+  const cwd = input.repositoryPath;
+  const { commonGitDirectory } = locateRepository(cwd).repository;
+  const ledgerPath = reviewLedgerPath(commonGitDirectory);
+  return withLedgerTransaction(
+    commonGitDirectory,
+    "proposal record-decision",
+    (ledger) => {
+      // Read under the loop lock, like record-review's settings.
+      const authoring =
+        input.authoring ??
+        resolveRepositoryAuthoring(primaryCheckoutOf(cwd), {
+          ...(input.request === undefined ? {} : { request: input.request }),
+        });
+      const head = resolveCommit(cwd, input.head, "--head");
+      const state = readCapDecisions(ledger);
+      if (state.errors.length > 0) {
+        refuseDecision(
+          "cap-decisions-unreadable",
+          `the recorded decisions cannot be read (${state.errors.join("; ")}); ask the owner to repair the ledger.`
+        );
+      }
+      const prior = priorDecision(
+        state,
+        decisionId,
+        capDecisionKey({ ...payload, headRevision: head }, proposalId)
+      );
+      const gate = {
+        authoring,
+        commonGitDirectory,
+        decisions: ownValue(state.decisions, proposalId) ?? [],
+        head,
+        proposalId,
+      };
+      if (prior) {
+        // Like a review retry, storage stays as recorded, but the step is
+        // given only when the decision passes the gate now.
+        const failure = capDecisionValidity(ledger, {
+          ...gate,
+          candidate: { decision: prior, kind: "recorded" },
+        });
+        return {
+          currentValidity: {
+            reason: failure?.reason ?? null,
+            valid: failure === null,
+          },
+          decision: prior,
+          disclosure: deciderDisclosure(prior),
+          ledgerPath,
+          next:
+            failure === null
+              ? decisionNext(prior)
+              : rejectedDecisionNext(prior.decisionId, failure),
+          status: "unchanged" as const,
+        };
+      }
+      const { decider, round } = assertCapGate(ledger, {
+        ...gate,
+        candidate: { kind: "new", payload, recordedBy: recorder.identity },
+      });
+      const decision: CapDecisionRecord = {
+        ...payload,
+        decisionId,
+        headRevision: head,
+        recordedAt: new Date().toISOString(),
+        recordedBy: recorder.identity,
+        requested: {
+          effort: decider.effort,
+          harness: decider.harness,
+          model: decider.model,
+        },
+        roundAttemptId: round.attemptId,
+      };
+      appendDecision(ledger, proposalId, decision);
+      return {
+        currentValidity: { reason: null, valid: true },
+        decision,
+        disclosure: deciderDisclosure(decision),
+        ledgerPath,
+        next: decisionNext(decision),
         status: "recorded" as const,
       };
     },
@@ -4449,7 +5716,8 @@ const parseWaiverReceipt = (
   if (checker.errors.length > 0 || !isRecord(receipt)) {
     throw new SimpleChangesError(
       `Invalid waive-coverage receipt: ${checker.errors.join("; ")}`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "waiver-receipt-invalid" }
     );
   }
   const gaps = receipt.gaps as Record<string, CommitGaps>;
@@ -4496,7 +5764,8 @@ const assertWaiverNamesOutstanding = (
       stray.length > 0
         ? `The waiver names items that are not outstanding on this head: ${stray.join(", ")}. Name exactly the outstanding unattributed commits and gaps.`
         : "The waiver names nothing; list the outstanding unattributed commits and gaps it covers.",
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "waiver-receipt-invalid" }
     );
   }
 };
@@ -4510,7 +5779,7 @@ const assertWaiverNamesOutstanding = (
 export const waiveProposalCoverage = (
   input: WaiveCoverageInput
 ): WaiveCoverageResult => {
-  const proposalId = requireProposalId(input.proposalId);
+  const proposalId = requireProposalId(input.proposalId, input.repositoryPath);
   if (!DIGEST_PATTERN.test(input.authorsDigest)) {
     throw new SimpleChangesError(
       "--authors-digest must be the head's 64-character authors digest.",
@@ -4532,14 +5801,16 @@ export const waiveProposalCoverage = (
       if (!record) {
         throw new SimpleChangesError(
           `authors-not-recorded: run proposal record-authors for ${proposalId} at ${head} first.`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "authors-not-recorded" }
         );
       }
       const coverage = headCoverage(ledger, record.commits);
       if (input.authorsDigest !== coverage.authorsDigest) {
         throw new SimpleChangesError(
           `--authors-digest is not the head's current digest (${coverage.authorsDigest}); the coverage changed, so review the outstanding items again.`,
-          EXIT_CODES.validation
+          EXIT_CODES.validation,
+          { guard: "authors-digest-stale" }
         );
       }
       assertWaiverNamesOutstanding(named, coverage);
@@ -4786,6 +6057,103 @@ export const loadReviewLedgerForResume = (
     }
   );
   return { ...base, proposals };
+};
+
+/** A proposal's latest recorded head and the clean review that covers it. */
+export interface ReviewedProposalHead {
+  attemptId: string;
+  /** The base `record-authors` recorded: the review covered `base..head`. */
+  base: string;
+  head: string;
+  proposalId: string;
+}
+
+export interface ReviewedProposalHeads {
+  /** Heads an accepted clean attempt still covers under the run's gate. */
+  heads: ReviewedProposalHead[];
+  /**
+   * Heads covered only under the saved settings, set aside because no
+   * request was given and the saved gate is not adversarial, so the run's
+   * request may have made it adversarial at resume.
+   */
+  needRequest: ReviewedProposalHead[];
+}
+
+/**
+ * Each proposal whose latest recorded head an accepted clean attempt still
+ * covers, revalidated exactly as `loop start --mode resume` revalidates it:
+ * the saved settings combined with the run's `--authoring-request` by the
+ * stricter value, with nothing persisted. Without a request, finalize cannot
+ * tell what resume enforced; a request only ever makes the gate
+ * adversarial, so a non-adversarial saved gate is judged adversarially and
+ * an attempt that passes only the saved gate is set aside in `needRequest`.
+ * `loop finalize` reads it under the loop lock it holds. An absent or
+ * malformed ledger, or unreadable preferences, cover nothing.
+ */
+export const reviewedProposalHeads = (
+  lock: HeldLoopLock,
+  primaryCheckout: string,
+  options: { request?: AuthoringSidecar } = {}
+): ReviewedProposalHeads => {
+  heldLoopLock(lock.commonGitDirectory, lock.operation);
+  const current = readReviewLedger(lock.commonGitDirectory);
+  if (current.state !== "valid") {
+    return { heads: [], needRequest: [] };
+  }
+  // The gate resume applies: the saved settings, combined with the request
+  // when one is given, exactly as `loadReviewLedgerForResume` resolves them.
+  const resumeGate = authoringSettings(
+    primaryCheckout,
+    undefined,
+    options.request
+  );
+  const requestUnknown =
+    options.request === undefined && !resumeGate.adversarial;
+  const gate = requestUnknown
+    ? { ...resumeGate, adversarial: true }
+    : resumeGate;
+  const heads: ReviewedProposalHead[] = [];
+  const needRequest: ReviewedProposalHead[] = [];
+  for (const [proposalId, proposal] of Object.entries(
+    current.ledger.proposals
+  )) {
+    const head = latestRecordedHead(proposal);
+    const record = head ? ownValue(proposal.heads, head) : undefined;
+    if (!(head && record)) {
+      continue;
+    }
+    const reviewedUnder = (settings: typeof gate) =>
+      [...proposal.attempts]
+        .reverse()
+        .find(
+          (attempt) =>
+            attempt.verdict === "clean" &&
+            attempt.headRevision === head &&
+            revalidateAttempt(
+              current.ledger,
+              proposalId,
+              head,
+              attempt,
+              settings
+            ).revalidated
+        );
+    const covered = (attempt: ReviewAttempt): ReviewedProposalHead => ({
+      attemptId: attempt.attemptId,
+      base: record.base,
+      head,
+      proposalId,
+    });
+    const reviewed = reviewedUnder(gate);
+    if (reviewed) {
+      heads.push(covered(reviewed));
+      continue;
+    }
+    const savedOnly = requestUnknown ? reviewedUnder(resumeGate) : undefined;
+    if (savedOnly) {
+      needRequest.push(covered(savedOnly));
+    }
+  }
+  return { heads, needRequest };
 };
 
 export type ReviewAttemptSummary = Pick<

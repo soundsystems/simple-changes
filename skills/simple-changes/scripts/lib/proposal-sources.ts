@@ -124,7 +124,8 @@ export const proposalSourceAt = (
   ) {
     throw new SimpleChangesError(
       `--source-branch ${named} does not point at --head ${headSha}; a proposal's source branch is recorded only at its exact head.`,
-      EXIT_CODES.validation
+      EXIT_CODES.validation,
+      { guard: "authors-digest-stale" }
     );
   }
   const candidates = named ? [named] : branchesAt(cwd, headSha);

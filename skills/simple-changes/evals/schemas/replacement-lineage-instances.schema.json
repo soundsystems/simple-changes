@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://simple-changes.dev/schemas/replacement-lineage-instances.schema.json",
+  "title": "Simple Changes reviewed replacement removal instance record",
+  "description": "Audit evidence of the agent instances a reviewed-replacement removal compared: the reviewer's identity as the controller relayed it, and the identity of the controller that ran the removal. It is written once, beside the removal's intent record under the Git common directory's simple-changes/replacement-lineage folder, just before that record, and no runtime reads it back. It is a new file, so older runtimes never open it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schemaVersion",
+    "removalId",
+    "receiptDigest",
+    "recordedAt",
+    "reviewer",
+    "controller",
+    "approver"
+  ],
+  "properties": {
+    "kind": {
+      "const": "replacement-lineage-instances"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "removalId": {
+      "type": "string",
+      "pattern": "^lineage-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "receiptDigest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "recordedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "reviewer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentId", "source", "identity"],
+      "properties": {
+        "agentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "reported"
+        },
+        "identity": {
+          "$ref": "#/$defs/shownIdentity"
+        }
+      }
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentId", "source", "identity"],
+      "properties": {
+        "agentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "executing"
+        },
+        "identity": {
+          "$ref": "#/$defs/shownIdentity"
+        }
+      }
+    },
+    "approver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "const": "user"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "shownIdentity": {
+      "description": "A runtime identity in the review ledger's shape that shows an agent instance or a harness session, so it can be compared by instance.",
+      "allOf": [
+        {
+          "$ref": "review-ledger.schema.json#/$defs/identity"
+        },
+        {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": ["instance"],
+              "properties": {
+                "instance": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["session"],
+              "properties": {
+                "session": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

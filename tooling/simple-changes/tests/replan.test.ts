@@ -14,9 +14,13 @@ import {
   type LoopReplanRequest,
   loopLeasePath,
   loopLockPath,
+  loopManifestDigest,
   loopReplanStatus,
+  prepareAgentWorktree,
+  readLoopLease,
   replanLoop,
   startLoop,
+  takeoverLoop,
   withLoopStateLock,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import type { LoopLease } from "../../../skills/simple-changes/scripts/lib/types.ts";
@@ -310,3 +314,172 @@ test.each(["unfrozen", "preparation", "outcome", "emergency"])(
     expect(existsSync(fixture.attempt(request))).toBe(false);
   }
 );
+
+const takenOverShipment = () => {
+  const fixture = createTestRepository();
+  fixtures.push(fixture);
+  const lease = startLoop(fixture.root, "original", "ship");
+  const review = prepareAgentWorktree(
+    fixture.root,
+    lease.runId,
+    "reviewer",
+    "review the candidate"
+  );
+  const prepared = readLoopLease(fixture.root);
+  if (!prepared) {
+    throw new Error("Missing fixture lease");
+  }
+  const taken = takeoverLoop(
+    fixture.root,
+    lease.runId,
+    "successor",
+    loopManifestDigest(prepared),
+    "fixture-user",
+    "Take over the interrupted shipment"
+  );
+  expect(taken.shipmentScopeFrozenAt).toBeNull();
+  const common = taken.commonGitDirectory;
+  const active = loopLeasePath(common);
+  const history = join(common, "simple-changes", "history", lease.runId);
+  const status = loopReplanStatus(fixture.root);
+  const request: LoopReplanRequest = {
+    agentId: status.agentId,
+    approvedBy: "fixture-user",
+    manifestDigest: status.manifestDigest,
+    reason: "Archive this unshipped run and keep every checkout",
+    runId: status.runId,
+    statusDigest: status.statusDigest,
+  };
+  const attempt = join(history, `replan-${sha256Json(request)}`);
+  return {
+    ...fixture,
+    active,
+    attempt,
+    common,
+    history,
+    request,
+    review,
+    taken,
+  };
+};
+
+test("named replan right after takeover preserves even a clean review checkout and all evidence", () => {
+  const { root, active, attempt, common, history, review, request } =
+    takenOverShipment();
+  const reviewFile = join(history, "review.json");
+  writeFileSync(reviewFile, "original review evidence");
+  const evidence = join(common, "simple-changes", "worktree-identity");
+  mkdirSync(evidence, { recursive: true });
+  const identity = join(evidence, `${request.runId}.json`);
+  const identityBytes = JSON.stringify({
+    kind: "worktree-identity-baselines",
+    runId: request.runId,
+    schemaVersion: 1,
+    worktrees: [],
+  });
+  writeFileSync(identity, identityBytes);
+  const lease = readFileSync(active);
+  const refs = git(root, ["show-ref"]);
+  const checkouts = git(root, ["worktree", "list", "--porcelain"]);
+  const index = readFileSync(join(common, "index"));
+  const original = readFileSync(join(review.path, "README.md"));
+  const receipt = replanLoop(root, request);
+  expect(receipt.outcome).toBe("replanned");
+  expect(receipt.approvalDelta).toBeUndefined();
+  expect(existsSync(active)).toBe(false);
+  expect(readFileSync(join(attempt, "replan-lease.json"))).toEqual(lease);
+  expect(readFileSync(reviewFile, "utf8")).toBe("original review evidence");
+  expect(readFileSync(identity, "utf8")).toBe(identityBytes);
+  expect(git(root, ["show-ref"])).toBe(refs);
+  expect(git(root, ["worktree", "list", "--porcelain"])).toBe(checkouts);
+  expect(readFileSync(join(common, "index"))).toEqual(index);
+  expect(readFileSync(join(review.path, "README.md"))).toEqual(original);
+  expect(replanLoop(root, request)).toEqual(receipt);
+});
+
+test("active replan requires separate authority, exact digests, and the controller checkout", () => {
+  const { root, active, request, review, attempt } = takenOverShipment();
+  const before = readFileSync(active);
+  for (const change of [
+    { agentId: "original" },
+    { approvedBy: "" },
+    { approvedBy: request.agentId },
+    { approvedBy: "another-user" },
+    { archiveRecordedOutcome: true as const },
+    { manifestDigest: "0".repeat(64) },
+    { statusDigest: "0".repeat(64) },
+  ]) {
+    expect(() => replanLoop(root, { ...request, ...change })).toThrow();
+  }
+  const other = loopReplanStatus(review.path);
+  expect(() =>
+    replanLoop(review.path, { ...request, statusDigest: other.statusDigest })
+  ).toThrow();
+  writeFixture(root, "later.txt", "unapproved work\n");
+  expect(() => replanLoop(root, request)).toThrow("digest changed");
+  expect(readFileSync(active)).toEqual(before);
+  expect(existsSync(attempt)).toBe(false);
+});
+
+test("an active takeover cannot be archived without its scope, during preparation or after delivery", () => {
+  const { root, active, request, taken, base } = takenOverShipment();
+  for (const state of [
+    { shipmentScope: undefined },
+    {
+      preparations: [
+        {
+          agentId: "pending",
+          baseRevision: taken.targetRevision,
+          branch: "pending",
+          createdAt: taken.createdAt,
+          path: join(base, "pending"),
+          purpose: "unfinished author",
+        },
+      ],
+    },
+    {
+      shipmentOutcome: {
+        receipt: {
+          additionalPaths: [],
+          runId: taken.runId,
+          schemaVersion: 1,
+          targetRevision: taken.targetRevision,
+          units: [],
+        },
+        receiptDigest: "a".repeat(64),
+        recordedAt: taken.createdAt,
+      },
+    },
+  ]) {
+    const bytes = JSON.stringify({ ...taken, ...state });
+    writeFileSync(active, bytes);
+    const { manifestDigest } = loopReplanStatus(root);
+    expect(() => replanLoop(root, { ...request, manifestDigest })).toThrow();
+    expect(readFileSync(active, "utf8")).toBe(bytes);
+  }
+});
+
+test("an interrupted active replan rechecks recovery and its stored approval before moving the lease", () => {
+  const { root, active, request, history, attempt } = takenOverShipment();
+  const receipt = replanLoop(root, request);
+  const archive = join(attempt, "replan-lease.json");
+  const bytes = readFileSync(archive);
+  writeFileSync(active, bytes);
+  rmSync(archive);
+  const pending = join(history, "intent.json");
+  writeFileSync(pending, "{}");
+  expect(() => replanLoop(root, request)).toThrow("pending");
+  expect(readFileSync(active)).toEqual(bytes);
+  rmSync(pending);
+  const observed = join(
+    history,
+    "status-observations",
+    `${request.statusDigest}.json`
+  );
+  const original = readFileSync(observed);
+  rmSync(observed);
+  expect(() => replanLoop(root, request)).toThrow("digest changed");
+  expect(readFileSync(active)).toEqual(bytes);
+  writeFileSync(observed, original);
+  expect(replanLoop(root, request)).toEqual(receipt);
+});

@@ -9,6 +9,7 @@ import {
   parseObjectStore,
 } from "../../../skills/simple-changes/scripts/lib/object-store.ts";
 import { renderInventory } from "../../../skills/simple-changes/scripts/lib/report.ts";
+import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import { repositoryStatusFor } from "../../../skills/simple-changes/scripts/lib/status-all.ts";
 import { diskSpaceAdvice } from "../../../skills/simple-changes/scripts/simple-changes.ts";
 import { createTestRepository, type TestRepository } from "./helpers.ts";
@@ -38,6 +39,12 @@ describe("object-store health", () => {
       includeObjectStore: true,
     });
     expect(inventory.baselineDigest).toBe(bare.baselineDigest);
+    for (const value of [inventory, bare, { ...bare, objectStore: null }]) {
+      expect(validateSchema<typeof value>("inventory", value)).toEqual(value);
+    }
+    expect(() =>
+      validateSchema("inventory", { ...bare, objectStore: { count: "oops" } })
+    ).toThrow();
     expect(inventory.objectStore).toMatchObject({ garbage: 1, warnings: [] });
     expect(inventory.objectStore?.sizeGarbageKiB).toBeGreaterThanOrEqual(0);
     expect(inventory.objectStore?.count).toBeGreaterThan(0);

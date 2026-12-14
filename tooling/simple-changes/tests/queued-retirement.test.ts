@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -10,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "bun";
 import {
   finalizeLoop,
@@ -20,6 +22,7 @@ import {
 import {
   type QueuedWorktreesRecord,
   queuedTargetBinding,
+  readQueuedWorktreesRecords,
   safeTargetAddress,
 } from "../../../skills/simple-changes/scripts/lib/queued-worktrees.ts";
 import {
@@ -52,7 +55,6 @@ afterEach(() => {
   }
 });
 
-const REGISTRATION_ID = /^[0-9a-f-]{36}$/u;
 const REGISTRATION_FILE = "simple-changes-queued-worktree";
 const NO_REVIEWS = "The shared folder remote has no reviews.";
 const APP = 'def greet():\n    print("hello")\n';
@@ -234,45 +236,22 @@ const expectKept = (project: Project, copy: Copy): void => {
 };
 
 describe("what a Queue run records about the worktree it kept", () => {
-  test("prepare-agent marks the worktree, and the closed run records that ID, the branch, and the target as one ref on one remote address", () => {
+  test("keeps immutable Queue evidence without writing legacy Trash authority", () => {
     const project = createProject();
-    let markedAtPreparation = "";
     const copy = putUp(project, "one", {
       beforeClose: ({ path }) => {
-        markedAtPreparation = readFileSync(
-          join(privateGitDirectory(path), REGISTRATION_FILE),
-          "utf8"
-        ).trim();
+        const marker = join(privateGitDirectory(path), REGISTRATION_FILE);
+        expect(existsSync(marker)).toBe(false);
+        expect(existsSync(`${marker}.folder`)).toBe(false);
       },
     });
-
-    const record = readRecord(project, copy.runId);
-
-    expect(markedAtPreparation).toMatch(REGISTRATION_ID);
-    expect(record).toEqual({
-      closedAt: record.closedAt,
-      kind: "queued-worktrees",
-      mode: "queue",
-      runId: copy.runId,
-      schemaVersion: 1,
-      worktrees: [
-        {
-          branch: copy.branch,
-          path: copy.path,
-          registrationId: markedAtPreparation,
-          target: {
-            ref: "refs/heads/main",
-            remote: "origin",
-            url: project.remote,
-          },
-        },
-      ],
-    });
+    expect(existsSync(recordPath(project, copy.runId))).toBe(false);
+    const stored = JSON.parse(readFileSync(copy.closed.receiptPath, "utf8"));
+    expect(stored.receipt.queued.keptWorktrees).toEqual([copy.path]);
     expect(copy.closed.receipt.queued?.summary).toContain(
       "Later runs keep these copies unless you separately approve cleanup."
     );
-    // Marking and recording change nothing Git tracks or reports.
-    expect(git(copy.path, ["status", "--porcelain=v1"])).toBe("");
+    expectKept(project, copy);
   });
 
   test("a target with more than one remote address is not bound, so its worktrees are never moved", () => {
@@ -411,12 +390,10 @@ describe("a remote address is recorded only in a form that is safe to keep", () 
     ]);
     const copy = putUp(project, "one");
 
-    const recorded = readFileSync(recordPath(project, copy.runId), "utf8");
+    expect(existsSync(recordPath(project, copy.runId))).toBe(false);
+    const recorded = JSON.stringify(copy.closed.receipt.queued);
     expect(recorded).not.toContain("s3cret");
     expect(recorded).not.toContain("alice");
-    expect(readRecord(project, copy.runId).worktrees[0]?.target.url).toBe(
-      "http://127.0.0.1:1/team/repo.git"
-    );
 
     start(project, "next");
     expectKept(project, copy);
@@ -433,7 +410,44 @@ for (const mode of ["queue", "sweep"] as const) {
       if (ignored) {
         writeFileSync(path, "preserve");
       }
+      // Recreate an exact pre-0.50 receipt and registration that a legacy
+      // runtime would have treated as eligible. The new reader preserves it.
+      const directory = privateGitDirectory(copy.path);
+      const stamp = lstatSync(copy.path, { bigint: true });
+      const registrationId = "11111111-2222-4333-8444-555555555555";
+      writeFileSync(join(directory, REGISTRATION_FILE), `${registrationId}\n`);
+      writeFileSync(
+        join(directory, `${REGISTRATION_FILE}.folder`),
+        `${stamp.dev}:${stamp.ino}:${stamp.birthtimeNs}\n${copy.runId}\n`
+      );
+      const file = recordPath(project, copy.runId);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(
+        file,
+        JSON.stringify({
+          closedAt: copy.closed.receipt.finalizedAt,
+          kind: "queued-worktrees",
+          mode: "queue",
+          runId: copy.runId,
+          schemaVersion: 1,
+          worktrees: [
+            {
+              branch: copy.branch,
+              path: copy.path,
+              registrationId,
+              target: {
+                ref: "refs/heads/main",
+                remote: "origin",
+                url: project.remote,
+              },
+            },
+          ],
+        })
+      );
       const before = readRecord(project, copy.runId);
+      expect(readQueuedWorktreesRecords(join(project.root, ".git"))).toEqual([
+        before,
+      ]);
       const next = startLoop(project.root, "next", mode);
       expect(next.worktrees.some((item) => item.path === copy.path)).toBe(true);
       expectKept(project, copy);

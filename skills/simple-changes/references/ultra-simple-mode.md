@@ -241,10 +241,11 @@ as each is proven: checked, second look, added to the project, live. Add a
 line for anything else the run still owes, such as release notes or
 clean-up, and never report the run finished while a line is open.
 
-**Old copies.** Finish the run first. Say which copies are safe to remove
-and which local files or changes need keeping. Ask once about the whole batch:
-“Remove only these merged copies, or keep everything?” No answer keeps them.
-Do not ask if there is nothing safe to remove.
+**Old copies.** Finish the run first. Say what stayed and why. If there
+are merged copies to review, ask once: “Which of these should we look
+at for cleanup?” No answer keeps them. Choosing copies is not permission
+to delete them. Keep each one unless the user separately approves that
+exact item and you can act on it alone.
 
 ## Other people's work
 

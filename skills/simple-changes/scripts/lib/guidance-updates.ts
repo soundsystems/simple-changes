@@ -1329,7 +1329,7 @@ const GUIDANCE_UPDATES: GuidanceUpdateDefinition[] = [
       {
         kind: "behavior",
         summary:
-          "Local checkouts and branches stay after a run. Ask once about the exact merged batch after closing; no answer keeps everything. Queue and Sweep no longer move earlier copies to the Trash.",
+          "Local checkouts and branches stay after a run. Ask once which merged copies to review after closing; no answer keeps everything. Queue and Sweep no longer move earlier copies to the Trash.",
         version: 35,
       },
     ],
@@ -1337,7 +1337,7 @@ const GUIDANCE_UPDATES: GuidanceUpdateDefinition[] = [
       {
         priority: 195,
         summary:
-          "Runs finish without deleting local copies. Review one cleanup question after the run, or keep everything. Update older installations and forks before relying on this.",
+          "Runs finish without deleting Git checkouts or branches. A selection is for review only. Update older installations and forks before relying on this.",
       },
     ],
     version: 35,

@@ -4,14 +4,15 @@
 
 ### Breaking Changes
 
-- Local copies stay where they are. A finished run can ask once whether
-  to remove a batch of merged copies. Keep them all by declining or not
-  answering. Queue and Sweep no longer move earlier copies to the Trash.
-  Update older installations and forks before relying on this behavior.
+- Finished runs keep local Git checkouts and branches. You can choose
+  which merged copies to review, but that choice never deletes them.
+  Queue and Sweep no longer move earlier copies to the Trash. Update
+  older installations and forks before relying on this behavior.
 
 ### Improvements
 
-- Inventory and status reports show Git object storage. If the disk fills
+- Restoring the main checkout stops rather than overwriting ignored files.
+- Inventory and JSON status reports show Git object storage. If the disk fills
   up, the error points to a way to check usage without deleting anything.
 - A stuck installation check now fails after ten minutes rather than
   waiting indefinitely. It never marks an unverified install as successful.

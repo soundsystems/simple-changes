@@ -1,20 +1,10 @@
-import { randomUUID } from "node:crypto";
-import {
-  lstatSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { completeConfigListing, completeLine } from "./git-complete.ts";
-import { ensureStateDirectory, gitReportedPath } from "./git-location.ts";
+import { gitReportedPath } from "./git-location.ts";
 import { isLossyName } from "./inventory.ts";
 import { runGit } from "./process.ts";
 import { validateSchema } from "./schema.ts";
-import type { LoopLease, RepositoryInventory } from "./types.ts";
 
 /**
  * The target a Queue or Sweep run proposed into, as it stood when the run
@@ -78,13 +68,7 @@ export interface KeptQueuedWorktree {
   trashed?: TrashedQueuedWorktree;
 }
 
-/**
- * The record a closed Queue or Sweep run leaves beside the loop state, in
- * its own file so older runtimes never meet it. A later Queue or Sweep
- * start reads it to know which checkouts it may move to the Trash once
- * their work is in the target, and writes each move back into it; the
- * record proves nothing by itself.
- */
+/** Historical queued-worktrees records are evidence only. Never write a new one. */
 export interface QueuedWorktreesRecord {
   closedAt: string;
   kind: "queued-worktrees";
@@ -369,104 +353,7 @@ export const readRegistrationId = (
   return REGISTRATION_ID_PATTERN.test(id) ? id : null;
 };
 
-/**
- * Marks the worktree `prepare-agent` just created for a Queue or Sweep run
- * with a new registration ID, its physical folder identity and the owning
- * run ID in its private Git directory. An interrupted preparation resumed from an existing
- * checkout never creates a marker.
- * Finalization records the ID it finds and never makes one, so a checkout
- * made again at the same path before the run closes, which has a new
- * private directory, is never taken for the one the run created. A failure
- * leaves the worktree unmarked, which only means it is never moved
- * automatically, so this never throws.
- */
-export const markQueuedWorktree = (
-  lease: Pick<LoopLease, "commonGitDirectory" | "runId" | "mode">,
-  worktreePath: string
-): void => {
-  if (lease.mode !== "queue" && lease.mode !== "sweep") {
-    return;
-  }
-  try {
-    const gitDirectory = privateGitDirectory(
-      lease.commonGitDirectory,
-      worktreePath
-    );
-    if (!gitDirectory) {
-      return;
-    }
-    const id = randomUUID();
-    writeFileSync(join(gitDirectory, REGISTRATION_FILE), `${id}\n`, {
-      flag: "wx",
-      mode: 0o600,
-    });
-    writeFileSync(
-      join(gitDirectory, `${REGISTRATION_FILE}.folder`),
-      `${folderStamp(worktreePath)}\n${lease.runId}`,
-      { flag: "wx", mode: 0o600 }
-    );
-  } catch {
-    // Any incomplete marker makes this registration ineligible.
-  }
-};
-
-// The ID `markQueuedWorktree` wrote for this worktree, or null.
-const existingRegistrationId = (
-  lease: LoopLease,
-  worktreePath: string
-): string | null => {
-  try {
-    const gitDirectory = privateGitDirectory(
-      lease.commonGitDirectory,
-      worktreePath
-    );
-    return gitDirectory
-      ? readRegistrationId(gitDirectory, worktreePath, lease.runId)
-      : null;
-  } catch {
-    return null;
-  }
-};
-
-const recordPath = (commonGitDirectory: string, runId: string): string =>
-  resolve(recordsDirectory(commonGitDirectory), `${runId}.json`);
-
-/**
- * Writes the record, or deletes the record file once no worktree is left
- * in it. Only this bookkeeping file is ever deleted, never a worktree.
- */
-export const writeQueuedWorktreesRecord = (
-  commonGitDirectory: string,
-  record: QueuedWorktreesRecord
-): void => {
-  const path = recordPath(commonGitDirectory, record.runId);
-  if (record.worktrees.length === 0) {
-    rmSync(path, { force: true });
-    return;
-  }
-  const validated = validateSchema<QueuedWorktreesRecord>(
-    "queued-worktrees",
-    record
-  );
-  ensureStateDirectory(
-    commonGitDirectory,
-    recordsDirectory(commonGitDirectory)
-  );
-  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(temporaryPath, `${JSON.stringify(validated, null, 2)}\n`, {
-    encoding: "utf8",
-    flag: "wx",
-    mode: 0o600,
-  });
-  renameSync(temporaryPath, path);
-};
-
-/**
- * Every well-formed record, oldest file name first. A record that is
- * missing, unreadable, or not exactly this shape is skipped: a record only
- * ever allows a move to the Trash, so skipping it keeps its worktrees. That
- * includes any record without the target binding or the registration ID.
- */
+/** Read legacy records for inspection without granting cleanup authority. */
 export const readQueuedWorktreesRecords = (
   commonGitDirectory: string
 ): QueuedWorktreesRecord[] => {
@@ -492,72 +379,4 @@ export const readQueuedWorktreesRecords = (
     }
   }
   return records;
-};
-
-export interface KeptQueuedWorktreesResult {
-  /** Why some kept worktree will not be cleared by a later run. */
-  notes: string[];
-  recorded: KeptQueuedWorktree[];
-}
-
-/**
- * Records the worktrees a Queue or Sweep run keeps as it closes: each one's
- * branch, the target the run proposed into, and the ID `prepare-agent`
- * wrote into the worktree's private Git directory. A worktree that cannot
- * be bound to all three is left out, with a note, and so is never moved
- * automatically. That includes one without an ID: a worktree an earlier
- * version prepared, or a checkout made again since the run prepared it.
- */
-export const recordKeptQueuedWorktrees = (
-  lease: LoopLease,
-  inventory: RepositoryInventory,
-  keptPaths: readonly string[],
-  closedAt: string
-): KeptQueuedWorktreesResult => {
-  const result: KeptQueuedWorktreesResult = { notes: [], recorded: [] };
-  if (keptPaths.length === 0) {
-    return result;
-  }
-  const target = queuedTargetBinding(lease.primaryCheckout, lease.targetRef);
-  if ("unbound" in target) {
-    result.notes.push(
-      `A later run will not move this run's kept worktrees to the Trash by itself, because ${target.unbound}, so there is no remote to ask whether their work is merged: ${keptPaths.join(", ")}.`
-    );
-    return result;
-  }
-  for (const path of keptPaths) {
-    const worktree = inventory.worktrees.find((item) => item.path === path);
-    if (
-      !worktree?.branch ||
-      worktree.isPrimary ||
-      isLossyName(worktree.branch)
-    ) {
-      result.notes.push(
-        `A later run will not move kept worktree ${path} to the Trash by itself: it is not a linked worktree on a branch that can be named exactly.`
-      );
-      continue;
-    }
-    const registrationId = existingRegistrationId(lease, path);
-    if (!registrationId) {
-      result.notes.push(
-        `A later run will not move kept worktree ${path} to the Trash by itself: it does not carry the mark this run's prepare-agent gives a worktree it creates (an earlier version prepared it, or it was made again since).`
-      );
-      continue;
-    }
-    result.recorded.push({
-      branch: worktree.branch,
-      path,
-      registrationId,
-      target,
-    });
-  }
-  writeQueuedWorktreesRecord(lease.commonGitDirectory, {
-    closedAt,
-    kind: "queued-worktrees",
-    mode: lease.mode === "sweep" ? "sweep" : "queue",
-    runId: lease.runId,
-    schemaVersion: 1,
-    worktrees: result.recorded,
-  });
-  return result;
 };

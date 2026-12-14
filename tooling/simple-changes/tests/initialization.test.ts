@@ -194,7 +194,7 @@ describe("first-run initialization", () => {
     expect(from32.summaryBullets[1]).toContain("`--harness <id>`");
     expect(from32.summaryBullets.join(" ")).toContain("`loop hold-unit`");
     expect(from32.summaryBullets[0]).toContain(
-      "Runs finish without deleting local copies"
+      "Runs finish without deleting Git checkouts or branches"
     );
     expect(from32.summaryBullets.join(" ")).not.toContain("`reviewer room`");
     expect(guidanceNotice(33)).toHaveLength(5);
@@ -220,7 +220,7 @@ describe("first-run initialization", () => {
     expect(guidanceNotice(34).join(" ")).toContain("add `--hostname`");
     expect(guidanceNotice(35)).toHaveLength(1);
     expect(guidanceNotice(35)[0]).toContain(
-      "Runs finish without deleting local copies"
+      "Runs finish without deleting Git checkouts or branches"
     );
     expect(from33.changes.at(-1)?.summary).toContain(
       "no answer keeps everything"
@@ -570,7 +570,7 @@ describe("first-run initialization", () => {
       "Reviews can now grade findings as blocking, should-fix, or nit"
     );
     expect(status.guidanceUpdate.summaryBullets[0]).toContain(
-      "Runs finish without deleting local copies"
+      "Runs finish without deleting Git checkouts or branches"
     );
     expect(status.guidanceUpdate.recommendedChanges[0]).toMatchObject({
       question: "How should changelog work be handled?",

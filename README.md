@@ -880,15 +880,15 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   comes from attestations agents record with `author attest`, never from commit
   or proposal text.
 
-**Local copies stay until you approve cleanup.**
+**Local Git checkouts and branches stay after a run.**
 
 - Triggered by: a completed run can offer one batch of merged checkouts and
   loose local branches. A fresh Queue or Sweep start leaves old copies alone.
 - Can touch: the offer only reports candidates, ignored files and unmerged
   commits. It does not move a checkout, prune metadata or delete a branch.
 - Opt out: decline or give no answer. A verified run still finishes.
-- Enforced by: finalization emits a read-only offer. A separate cleanup needs
-  fresh checks and explicit approval for exactly what it would remove. Update
+- Enforced by: finalization emits a review-only offer, not permission to prune.
+  Check each item again and get separate approval for that item or keep it. Update
   all installations and forks first: older versions can still remove copies.
   See [cleanup and completion](skills/simple-changes/references/cleanup-and-completion.md#ask-before-cleanup).
 

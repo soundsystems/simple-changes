@@ -558,7 +558,7 @@ describe("Simple Changes skill contract", () => {
     );
     expect(normalizedSkill).toContain("loop finalize");
     expect(normalizedSkill).toContain(
-      "Keep local copies. Ask once about the safe batch after closure."
+      "Keep local Git copies. Ask once about review after closure."
     );
     expect(normalizedSkill).toContain(
       "An exact verified shipment may close with an unchanged primary explicitly preserved in its scope"
@@ -1576,7 +1576,11 @@ describe("Simple Changes skill contract", () => {
       "unmerged commits and ignored files",
       "Do not ask if the offer has no candidates",
       "Silence, refusal or uncertainty keeps everything",
-      "Compare `prune --dry-run` to the exact approval",
+      "The batch is for review only.",
+      "Never apply `prune` or `worktree cleanup` based on a batch selection.",
+      "a separately approved single-item operation",
+      "operation cannot be limited exactly, keep the copy",
+      "only threshold warnings.",
       "Move the folder from the Trash back to its old path",
       "Do not resume a deletion",
     ]) {

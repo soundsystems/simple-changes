@@ -1423,12 +1423,10 @@ describe("reservation records read whole and in Git's own formats", () => {
             result.cleanup.removedBranches.map(({ branch }) => branch)
           ).toEqual([]);
           expect(branchAt(run.root, "parked")).toBe(run.opening);
-          expect(result.cleanup.notes).toContainEqual(
-            expect.stringContaining(
-              "Kept all local copies. Cleanup inventory uncertain ("
-            )
-          );
-          expect(result.cleanup.notes.join("\n")).toContain(expected ?? "");
+          // The actual refusal above identifies the faulty reservation.
+          // A blocked run does not run another optional cleanup scan.
+          expect(result.cleanup.offer).toBeUndefined();
+          expect(result.outcome).toBe("relinquished");
           expect(result.receipt.nextStep?.command).toBe(resume(from));
         }
       );
@@ -1826,11 +1824,8 @@ describe("one holder scan before every move of a branch", () => {
         result.cleanup.removedBranches.map(({ branch }) => branch)
       ).not.toContain("parked");
       expect(branchAt(run.root, "parked")).toBe(run.opening);
-      expect(result.cleanup.notes).toContainEqual(
-        expect.stringContaining(
-          `Kept branch parked, which origin/main contains: it is ${updateRefsHold("parked", other)}, and finalize never deletes a branch Git counts as in use.`
-        )
-      );
+      expect(result.cleanup.offer).toBeUndefined();
+      expect(result.outcome).toBe("relinquished");
       expect(
         blockerFor(result.blockers, "Delete local branches contained")
       ).toBeUndefined();
@@ -2598,6 +2593,31 @@ console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.e
     );
   };
 
+  test("a lost list of incoming additions leaves the stale branch and primary in place", () => {
+    const run = behindRun(({ root }) => {
+      git(root, ["switch", "-q", "-c", "side"]);
+    }, true);
+    const { reply, remaining } = finalizeInChild(
+      run,
+      "--diff-filter=A --name-only --exit-code -z",
+      1,
+      "",
+      run.root
+    );
+    expect(remaining).toBe(0);
+    expect(reply).toMatchObject({
+      localTarget: {
+        left: {
+          kind: "unknown",
+          reason: expect.stringContaining("could not verify incoming paths"),
+        },
+        result: "left",
+      },
+    });
+    expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
+    expect(branchAt(run.root)).toBe(run.opening);
+  });
+
   test("the branch's commit lost twice: left as unknown", () => {
     const run = behindRun(dirtyOnSide);
     const { reply } = finalizeInChild(
@@ -2967,11 +2987,8 @@ console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "
         // Nothing is deleted.
         expect(removed).toEqual([]);
         expect(branchAt(run.bare, "parked")).toBe(run.opening);
-        expect(notes).toContainEqual(
-          expect.stringContaining(
-            `Kept all local copies. Cleanup inventory uncertain (reading whether ${run.bare} is a bare repository ${detail}`
-          )
-        );
+        expect(notes.join(" ")).not.toContain("Cleanup inventory");
+        expect(notes.join(" ")).not.toContain("review for cleanup");
         // The next step retries.
         expect(nextStep.summary).toContain(
           "Resume the run and finalize again to retry"
@@ -3019,3 +3036,52 @@ console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "
     expect(branchAt(run.root)).toBe(run.opening);
   });
 });
+
+for (const directory of [false, true]) {
+  test.each(["switch", "create", "merge", "switch-and-merge"] as const)(
+    `protects ignored local bytes (${directory ? "directory" : "file"}) and the primary checkout during %s`,
+    (step) => {
+      const local = directory ? "delivered.txt/local" : "delivered.txt";
+      const bytes = Buffer.from([0, 12, 147, 255, 0, 11]);
+      const run = behindRun(({ root, target }) => {
+        if (step !== "merge") {
+          git(root, ["switch", "-q", "-c", "side"]);
+          if (step === "switch") {
+            git(root, ["branch", "-f", "main", target]);
+          }
+          if (step === "create") {
+            git(root, ["branch", "-d", "main"]);
+          }
+        }
+        writeFileSync(
+          join(root, ".git", "info", "exclude"),
+          "\n/delivered.txt\n",
+          { flag: "a" }
+        );
+        if (directory) {
+          mkdirSync(join(root, "delivered.txt"));
+        }
+        writeFileSync(join(root, local), bytes);
+        expect(git(root, ["status", "--porcelain"])).toBe("");
+      }, true);
+      const state = () => ({
+        branch: git(run.root, ["symbolic-ref", "HEAD"]),
+        bytes: readFileSync(join(run.root, local)),
+        head: git(run.root, ["rev-parse", "HEAD"]),
+        index: git(run.root, ["ls-files", "--stage"]),
+        readme: readFileSync(join(run.root, "README.md")),
+        target: git(run.root, [
+          "branch",
+          "--list",
+          "main",
+          "--format=%(objectname)",
+        ]),
+      });
+      const initial = state();
+      const result = finalize(run, run.root);
+      expect(state()).toEqual(initial);
+      expect(result.outcome).toBe("relinquished");
+      expect(result.cleanup.errors.join(" ")).toContain("delivered.txt");
+    }
+  );
+}

@@ -1600,7 +1600,11 @@ test("a stalled smoke check stops without revealing output or recording an insta
     failure = (error as Error).message;
   }
   expect(Date.now() - started).toBeLessThan(30_000);
-  expect(failure).toContain("did not finish within 1000 ms");
+  expect(failure).toContain(
+    process.platform === "win32"
+      ? "could not run"
+      : "did not finish within 1000 ms"
+  );
   expect(failure).not.toContain("unpublished-marker");
   expect(readReleaseInstallReceipts(fixture.lease)).toEqual([]);
 });

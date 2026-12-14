@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AuthoringSidecar } from "./authoring.ts";
@@ -127,13 +127,18 @@ import {
   verificationAgainst,
 } from "./loop-lease-verify.ts";
 import { provenCheckoutAbsent } from "./managed-worktrees.ts";
+import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { archiveRetentionPolicy, trustBoundPolicyPaths } from "./policy.ts";
 import {
   type PreservedSourceEvidence,
   recordedPreservedSourceEvidence,
 } from "./preserved-source-override.ts";
 import { primaryDeliveryProof } from "./primary-delivery-proof.ts";
-import { REAL_HISTORY_ENVIRONMENT, runGit } from "./process.ts";
+import {
+  REAL_HISTORY_ENVIRONMENT,
+  runGit,
+  withGitDeadline,
+} from "./process.ts";
 import {
   assessQueuedWork,
   closesAsQueued,
@@ -144,7 +149,6 @@ import {
   queuedDeclarations,
   queuedSummary,
 } from "./queued-completion.ts";
-import { recordKeptQueuedWorktrees } from "./queued-worktrees.ts";
 import {
   boundInstancesRecord,
   controllerParties,
@@ -234,7 +238,7 @@ export interface FinalizationCleanupResult {
 }
 
 // A proposal, not authority. Do not feed these paths to a shell. An agent
-// must compare a fresh prune dry run with the exact batch after approval.
+// must not interpret a batch selection as authority for a broad prune.
 interface CleanupOffer {
   branches: Array<{ branch: string; head: string }>;
   checkouts: Array<{ branch: string | null; head: string; path: string }>;
@@ -285,7 +289,14 @@ const hasOutsideFiles = (path: string, notes: string[]): boolean => {
   }
   const ignored = completeListing(
     path,
-    ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+    [
+      "ls-files",
+      "--others",
+      "--directory",
+      "--ignored",
+      "--exclude-standard",
+      "-z",
+    ],
     "\0"
   );
   const names = ignored.stdout.split("\0").filter(Boolean);
@@ -425,7 +436,7 @@ const cleanupOffer = (
   }
   const question =
     checkouts.length || branches.length
-      ? "Remove only these merged checkouts and loose branches? Keep everything by default."
+      ? "Which of these merged checkouts and loose branches should we review for cleanup? Keep everything by default."
       : null;
   return { branches, checkouts, question, target };
 };
@@ -436,21 +447,25 @@ export const offerCleanup = (
   cleanup: FinalizationCleanupResult,
   closed: boolean
 ): void => {
+  // Optional housekeeping never runs during recovery or on a refused close.
+  if (!closed) {
+    return;
+  }
   try {
-    const offer = cleanupOffer(lease, inventory, cleanup.notes);
-    if (closed) {
-      cleanup.offer = offer;
-      if (offer.question) {
-        cleanup.notes.push(
-          offer.question +
-            " " +
-            JSON.stringify({
-              branches: offer.branches,
-              checkouts: offer.checkouts,
-              target: offer.target,
-            })
-        );
-      }
+    const offer = withGitDeadline(2000, () =>
+      cleanupOffer(lease, inventory, cleanup.notes)
+    );
+    cleanup.offer = offer;
+    if (offer.question) {
+      cleanup.notes.push(
+        offer.question +
+          " " +
+          JSON.stringify({
+            branches: offer.branches,
+            checkouts: offer.checkouts,
+            target: offer.target,
+          })
+      );
     }
   } catch (error) {
     cleanup.notes.push(
@@ -1175,6 +1190,63 @@ const leftForSwitch = (
   to: targetRevision,
 });
 
+// A clean switch to a stale branch could succeed before the subsequent
+// fast-forward refuses, leaving the user on the wrong branch. Preflight
+// newly added paths, including file/directory collisions. The Git operations
+// independently refuse ignored overwrites even if the filesystem changes.
+const blockedSwitchDestination = (
+  root: string,
+  target: string
+): string | null => {
+  try {
+    const diff = ["diff", "--no-ext-diff", "--no-renames", "--diff-filter=A"];
+    const revisions = ["HEAD", target, "--"];
+    const changes = runGit(
+      root,
+      [...diff, "--name-only", "--exit-code", "-z", ...revisions],
+      true,
+      REAL_HISTORY_ENVIRONMENT
+    );
+    // A lost answer can look like success with no output. Require Git's
+    // independent exit-status-only answer before trusting an empty listing.
+    if (changes.exitCode === 0 && !changes.stdout && !changes.stderr) {
+      const check = runGit(
+        root,
+        [...diff, "--quiet", ...revisions],
+        true,
+        REAL_HISTORY_ENVIRONMENT
+      );
+      if (check.exitCode === 0 && !check.stderr && !check.stdout) {
+        return null;
+      }
+    }
+    if (
+      changes.exitCode !== 1 ||
+      !changes.stdout.endsWith("\0") ||
+      changes.stderr
+    ) {
+      return "could not verify incoming paths";
+    }
+    for (const file of changes.stdout.slice(0, -1).split("\0")) {
+      if (!file || isLossyName(file)) {
+        return "cannot name an incoming path exactly";
+      }
+      const path = assertNoSymlinkAncestors(root, file);
+      try {
+        lstatSync(path);
+        return `incoming path ${JSON.stringify(file)} already exists`;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          return `uncertain incoming path ${JSON.stringify(file)}`;
+        }
+      }
+    }
+    return null;
+  } catch {
+    return "could not verify incoming paths";
+  }
+};
+
 const switchCleanPrimaryToTarget = (
   lease: LoopLease,
   inventory: RepositoryInventory,
@@ -1226,16 +1298,44 @@ const switchCleanPrimaryToTarget = (
     );
     return;
   }
+  const refuseSwitch = (reason: string) => {
+    cleanup.errors.push(
+      `Could not restore clean primary checkout to ${targetBranch}: ${reason}`
+    );
+    // Do not silently move or create the target via the later fallback.
+    cleanup.localTarget = leftForSwitch(
+      inventory,
+      targetBranch,
+      targetRevision,
+      { kind: "unknown", reason }
+    );
+  };
+  if (
+    targetExists &&
+    inventory.branches.some(
+      (branch) =>
+        branch.exactName === targetBranch && branch.sha !== targetRevision
+    )
+  ) {
+    const reason = blockedSwitchDestination(
+      lease.primaryCheckout,
+      targetRevision
+    );
+    if (reason) {
+      refuseSwitch(reason);
+      return;
+    }
+  }
   const result = runGit(
     lease.primaryCheckout,
     targetExists
-      ? ["switch", targetBranch]
-      : ["switch", "-c", targetBranch, targetRevision],
+      ? ["switch", "--no-overwrite-ignore", targetBranch]
+      : ["switch", "--no-overwrite-ignore", "-c", targetBranch, targetRevision],
     true
   );
   if (result.exitCode !== 0) {
-    cleanup.errors.push(
-      `Could not restore clean primary checkout to ${targetBranch}: ${result.stderr.trim() || result.stdout.trim()}`
+    refuseSwitch(
+      result.stderr.trim() || result.stdout.trim() || "Git refused the switch"
     );
     return;
   }
@@ -1860,7 +1960,13 @@ const fastForwardCleanPrimary = (
   const result = runGit(
     lease.primaryCheckout,
     // Autostash would stash and rewrite carried policy bytes.
-    ["merge", "--ff-only", "--no-autostash", targetRevision],
+    [
+      "merge",
+      "--ff-only",
+      "--no-autostash",
+      "--no-overwrite-ignore",
+      targetRevision,
+    ],
     true,
     REAL_HISTORY_ENVIRONMENT
   );
@@ -4292,34 +4398,6 @@ const relinquishController = (
   });
 };
 
-// Written before the lease goes, so a later Queue or Sweep start knows
-// which checkouts this run left and what to ask about them. The receipt is
-// persisted by now and the run is closing, so a record that cannot be
-// written is a note in the result, never a failed finalization: its
-// worktrees then simply stay where they are.
-const rememberKeptQueuedWorktrees = (
-  lease: LoopLease,
-  inventory: RepositoryInventory,
-  queued: QueuedAssessment,
-  closedAt: string,
-  cleanup: FinalizationCleanupResult
-): void => {
-  try {
-    cleanup.notes.push(
-      ...recordKeptQueuedWorktrees(
-        lease,
-        inventory,
-        queued.keptWorktrees,
-        closedAt
-      ).notes
-    );
-  } catch (error) {
-    cleanup.notes.push(
-      `The record of this run's kept worktrees could not be written, so review their history before cleanup: ${error instanceof Error ? error.message : String(error)}`
-    );
-  }
-};
-
 const finalizeOwnedLoop = (
   repositoryPath: string,
   openingLease: LoopLease,
@@ -4424,15 +4502,8 @@ const finalizeOwnedLoop = (
   );
   writeImmutableRecoveryEvent(receiptPath, { lease, receipt });
   if (blockers.length === 0) {
-    if (queued) {
-      rememberKeptQueuedWorktrees(
-        lease,
-        finalInventory,
-        queued,
-        now,
-        automaticCleanup.cleanup
-      );
-    }
+    // The immutable receipt above records queued.keptWorktrees. Do not
+    // also write a legacy marker that older starts treat as Trash authority.
     rmSync(loopLeasePath(lease.commonGitDirectory), { force: true });
     removeIdentityBaselines(lease);
     forgetLeaseSession(lease);

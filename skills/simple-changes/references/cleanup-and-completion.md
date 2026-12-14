@@ -551,7 +551,7 @@ finished, follow [recovery](recovery.md#repair-bookkeeping-after-cleanup).
 
 Recovery for inherited or broken state lives in [recovery](recovery.md).
 
-Finalization performs the proven-safe cleanup described below and releases
+Finalization reconciles the primary checkout and releases
 completed state. An exact verified shipment can close while unrelated work
 remains preserved; its durable finalization receipt reports delivery and cleanup
 separately. Incomplete finalization relinquishes durable state and exits
@@ -565,10 +565,9 @@ nothing is lost.
 
 A dirty primary requires classification before completion. Finalization
 safely normalizes tracked target-identical paths; classify every remaining
-path against the refreshed target, ship genuine newer work, and prune proven
-obsolete or generated entries. Report pending cleanup separately and use
-guarded `prune` when safe; do not keep a delivered shipment open solely for
-that housekeeping.
+path against the refreshed target and ship genuine newer work. Report
+pending cleanup separately. Do not keep a delivered shipment open solely
+for housekeeping.
 
 ### Queue and Sweep end queued, not merged
 
@@ -653,22 +652,27 @@ After the run closes, show the kept items in `cleanup.notes`, including
 unmerged commits and ignored files. Keep private contents out of the report.
 For the eligible merged batch in `cleanup.offer`, name each checkout path,
 branch, head and the target revision. Ask one question for the whole batch:
-“Remove only these merged copies, or keep everything?” Do not ask if the
-offer has no candidates. Silence, refusal or uncertainty keeps everything.
-Do not use `--awaiting-user` for this optional question.
+“Which of these merged checkouts and loose branches should we review for
+cleanup? Keep everything by default.” Do not ask if the offer has no candidates.
+Silence, refusal or uncertainty keeps everything. Do not use `--awaiting-user`
+for this optional question.
 
-The offer does not authorize deletion. Keep active, locked, held, retained,
-rebaselined or uncertain copies. Keep checkouts with ignored files, including
-local settings and build output. Keep unmerged history even when Git finds
-an equivalent patch. Before acting, recheck paths, heads, holds, claims,
-files, and the target. Compare `prune --dry-run` to the exact approval,
-including any branch, metadata or expiry side effects. Do not apply a
-broader plan or one with changed facts. If there is no exact safe operation,
-keep the copies and say why. Provider reconciliation remains a separate gate.
+The batch is for review only. Neither the offer nor a selection authorizes
+deletion. Never apply `prune` or `worktree cleanup` based on a batch selection.
+`prune --dry-run` is diagnostic only: it cannot bind a later operation to the
+reviewed items. Keep active, locked, held, retained, rebaselined or uncertain
+copies. Keep checkouts with ignored files, including local settings and
+build output. Keep unmerged history even when Git finds an equivalent patch.
+Only consider a separately approved single-item operation bound to its exact
+path, branch, head, target revision and side effects. Recheck those facts,
+holds, claims and files immediately before acting. If facts change or the
+operation cannot be limited exactly, keep the copy and say why. Provider
+reconciliation remains a separate gate.
 
-Use `inventory` or `status-all` for read-only Git object counts and storage.
-These figures do not tell you how much you can reclaim. Do not run garbage
-collection on the strength of this report.
+`inventory`, `status --json` and `status --all --json` include Git object
+counts and storage when available. Plain `status` and `status --all` show
+only threshold warnings. These figures do not tell you how much you can
+reclaim. Do not run garbage collection on the strength of this report.
 
 **Upgrading.** Update all installed copies and forks first. Older versions
 can still move earlier Queue and Sweep worktrees or remove local copies.
@@ -1106,12 +1110,9 @@ branch behind the target moves only when all of these hold:
   symbolic.
 
 A branch any other checkout holds, such as another agent's, is never
-touched, and neither is a primary with preserved changes. Finalize's
-deletion of target-contained branches passes the same scan first: a branch
-a checkout holds by a rebase, a bisect, or a `rebase --update-refs`, which
-Git's own `branch -d` refuses, is kept with a note and is not asked to be
-deleted, and a scan that cannot be read whole and valid, or whose bareness
-answer was lost or failed, deletes none, with a note giving why. A
+touched, and neither is a primary with preserved changes. The read-only cleanup
+offer excludes branches held by a rebase, a bisect or `rebase --update-refs`.
+An uncertain or incomplete scan never authorizes cleanup. A
 missing local target branch is created at the target the same way: by the
 clean primary's switch, or by compare-and-swap creation, which refuses if
 the ref appeared, when no checkout holds the name (a checkout on the
@@ -1139,7 +1140,7 @@ refuse, `cleanup.localTarget` records that refusal the same way, with
 is recorded for it and the step stays as before. The field is present for
 a move, or for a recorded refusal, including for a switch finalize did
 not attempt because the primary is not clean. It is absent when nothing
-was refused and nothing moved, or when automatic cleanup did not run. When the branch was left behind or
+was refused and nothing moved, or when primary reconciliation did not run. When the branch was left behind or
 missing, its blocker line ends with why, and the next step says it. The
 steps for the primary off the target branch, the branch behind, and the
 branch missing share how they treat a refusal, and use one only when
@@ -1166,8 +1167,7 @@ except for the files you write and the approvals you name. `loop finalize`
 prints it after the remaining blockers. The step addresses one blocker, in
 this order: a pause for the user's answer, a missing scope, the shipment
 outcome, manifest violations, a cleanup error, the rest of delivery, local
-cleanup (worktrees, the primary checkout, the local target branch, contained
-branches), and last the provider's branches, whose inventory is taken after
+reconciliation (the primary checkout and local target branch), and last the provider's branches, whose inventory is taken after
 every other change. Finalization releases the controller whenever a step
 remains, so a step whose fix is a controller command, such as a manifest
 repair, names `loop start --mode resume` as its command and the repair in its

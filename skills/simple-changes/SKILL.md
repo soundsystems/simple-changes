@@ -75,7 +75,7 @@ stable unit, including clean branches and separate worktrees.
     only after exact evidence; preserve uncertainty.
 11. Restore the exact original primary checkout clean at the refreshed target,
     retain exact authorized exclusions, verify again, and finalize the lease.
-    Keep local copies. Ask once about the safe batch after closure.
+    Keep local Git copies. Ask once about review after closure.
     Review: what can this change remove? An exact verified shipment may close with an
     unchanged primary explicitly preserved in its scope; see
     [cleanup and completion](references/cleanup-and-completion.md).

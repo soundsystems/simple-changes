@@ -380,8 +380,8 @@ instead.
 
 ## Cleanup without a loop
 
-Start with `prune --dry-run`. Never apply without separate approval for the
-exact plan. Follow [ask before cleanup](cleanup-and-completion.md#ask-before-cleanup).
+Use `prune --dry-run` for diagnosis only. Its output is not a scope-bound
+approval. Never use a batch selection to run a broad cleanup. Follow [ask before cleanup](cleanup-and-completion.md#ask-before-cleanup).
 
 **Lease-less prune.** Cleanup that only ever runs inside `loop finalize`
 leaves residue whenever an agent merges its work and stops, merges outside a

@@ -62,7 +62,8 @@ defect. Report it as a nit or an issue, never as blocking or should-fix.
   and report it.
 - **Ask before cleanup.** Finish the run without removing local checkouts
   or branches. Name unmerged commits and ignored files. Ask once about the
-  exact safe batch after closure; silence and uncertainty keep everything.
+  merged batch for review after closure. A selection never authorizes removal.
+  Keep each item without separate exact approval and fresh checks.
 - **Review for reduction.** Ask: what can this change remove? Account for
   both the code it replaces and any files or refs it could affect.
 - **Hide Git, not its safety.** Users do not need to know Git. Commands

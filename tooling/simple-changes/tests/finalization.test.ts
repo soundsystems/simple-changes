@@ -27,7 +27,9 @@ import {
   recordShipmentScope,
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { offerCleanup } from "../../../skills/simple-changes/scripts/lib/loop-lease-finalize.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
+import { withGitDeadline } from "../../../skills/simple-changes/scripts/lib/process.ts";
 import type {
   ChangePlan,
   ShipmentOutcomeReceipt,
@@ -1090,7 +1092,9 @@ test.each([".env.local", "node_modules/pkg/generated.js"])(
     expect(result.receipt.blocksNextShipment).toBe(false);
     expect(result.receipt.preservedWorktrees).toContain(author.path);
     expect(result.cleanup.removedWorktrees).not.toContain(author.path);
-    expect(result.cleanup.notes.join(" ")).toContain(file);
+    expect(result.cleanup.notes.join(" ")).toContain(
+      file.startsWith("node_modules/") ? "node_modules/" : file
+    );
     expect(
       result.cleanup.offer?.checkouts.some((item) => item.path === author.path)
     ).toBe(false);
@@ -1099,6 +1103,25 @@ test.each([".env.local", "node_modules/pkg/generated.js"])(
     expect(readLoopLease(fixture.root)).toBeNull();
   }
 );
+
+test("an exhausted housekeeping budget keeps all copies without a question", () => {
+  const fixture = createTestRepository();
+  fixtures.push(fixture);
+  const { root } = fixture;
+  git(root, ["branch", "loose"]);
+  const lease = startLoop(root, "controller", "integrate");
+  const snapshot = captureInventory(root);
+  const result = finalizeLoop(root, lease.runId, "controller", "Kept copies.");
+  const { offer, ...rest } = result.cleanup;
+  expect(offer?.question).toBeTruthy();
+  const cleanup: typeof result.cleanup = { ...rest, notes: [] };
+  withGitDeadline(0, () => offerCleanup(lease, snapshot, cleanup, true));
+  expect(cleanup.offer).toBeUndefined();
+  expect(cleanup.notes.join(" ")).toContain("Kept all local copies");
+  expect(git(root, ["rev-parse", "loose"])).toBe(
+    git(root, ["rev-parse", "HEAD"])
+  );
+});
 
 test("one optional question covers only the safe batch and names what stays", () => {
   const fixture = createTestRepository();
@@ -1132,7 +1155,7 @@ test("one optional question covers only the safe batch and names what stays", ()
   expect(result.cleanup.offer?.branches).toEqual([{ branch: "loose", head }]);
   expect(
     result.cleanup.notes.filter((note) =>
-      note.includes("Remove only these merged")
+      note.includes("Which of these merged")
     )
   ).toHaveLength(1);
   const notes = result.cleanup.notes.join(" ");

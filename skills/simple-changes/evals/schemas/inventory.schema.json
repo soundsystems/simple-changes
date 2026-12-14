@@ -84,7 +84,7 @@
     },
     "objectStore": {
       "description": "git count-objects -v: loose objects, packs and garbage files, with warnings above the thresholds; null when Git could not answer whole. Left out of the baseline digest.",
-      "oneOf": [
+      "anyOf": [
         { "type": "null" },
         {
           "type": "object",

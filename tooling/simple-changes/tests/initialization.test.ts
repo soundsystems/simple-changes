@@ -79,7 +79,7 @@ describe("first-run initialization", () => {
       26, 26, 27, 27, 27, 28, 28, 28, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30,
       31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 32, 33,
       33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34, 34,
-      34, 34, 34, 34,
+      34, 34, 34, 34, 34,
     ]);
     expect(
       from19.changes.filter((item) => item.version === 27).at(-1)?.summary
@@ -125,9 +125,11 @@ describe("first-run initialization", () => {
     ).toContain(
       "discovers a repository's own changelog provider under any folder name"
     );
-    expect(
-      from19.changes.find((item) => item.version === 34)?.summary
-    ).toContain(
+    const changesFrom34 = from19.changes.filter((item) => item.version === 34);
+    expect(changesFrom34[0]?.summary).toContain(
+      "separate archive approval from the user who approved takeover"
+    );
+    expect(changesFrom34[1]?.summary).toContain(
       "`loop finalize` records the outcome itself when Git proves it"
     );
     expect(from19.changes.at(-1)?.summary).toContain(
@@ -143,7 +145,7 @@ describe("first-run initialization", () => {
     expect(from29.changes.map((item) => item.version)).toEqual([
       30, 30, 31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32,
       32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34,
-      34, 34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 34, 34,
     ]);
     expect(from29.summaryBullets.join(" ")).toContain(
       "`author attest --complete-identity`"
@@ -158,7 +160,7 @@ describe("first-run initialization", () => {
     expect(from30.changes.map((item) => item.version)).toEqual([
       31, 31, 31, 31, 31, 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 32, 33,
       33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34, 34,
-      34, 34, 34, 34,
+      34, 34, 34, 34, 34,
     ]);
     expect(from30.requiredAnswers).toEqual([]);
     const from31 = inspectGuidanceUpdate(
@@ -170,7 +172,7 @@ describe("first-run initialization", () => {
     );
     expect(from31.changes.map((item) => item.version)).toEqual([
       32, 32, 32, 32, 32, 32, 32, 32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
-      33, 33, 33, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
+      33, 33, 33, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
     ]);
     expect(from31.requiredAnswers).toEqual([]);
     expect(from31.summaryBullets.join(" ")).toContain(
@@ -185,7 +187,7 @@ describe("first-run initialization", () => {
     );
     expect(from32.changes.map((item) => item.version)).toEqual([
       33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 34, 34, 34, 34, 34,
-      34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 34,
     ]);
     expect(from32.requiredAnswers).toEqual([]);
     expect(from32.summaryBullets).toHaveLength(3);
@@ -206,7 +208,7 @@ describe("first-run initialization", () => {
     };
     const from33 = inspectGuidanceUpdate(policy33, changelogCoordination);
     expect(from33.changes.map((item) => item.version)).toEqual([
-      34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
+      34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
     ]);
     expect(from33.requiredAnswers).toEqual([]);
     expect(from33.recommendedAction).toBe("keep-current-settings");

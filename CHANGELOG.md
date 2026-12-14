@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.50.0 - 2026-12-13
+
+### Breaking Changes
+
+- Local copies stay where they are. A finished run can ask once whether
+  to remove a batch of merged copies. Keep them all by declining or not
+  answering. Queue and Sweep no longer move earlier copies to the Trash.
+  Update older installations and forks before relying on this behavior.
+
+### Improvements
+
+- Inventory and status reports show Git object storage. If the disk fills
+  up, the error points to a way to check usage without deleting anything.
+- A stuck installation check now fails after ten minutes rather than
+  waiting indefinitely. It never marks an unverified install as successful.
+
 ## 0.34.0 - 2026-12-11
 
 ### New Features

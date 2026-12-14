@@ -11,7 +11,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
   captureInventory,
@@ -26,7 +25,6 @@ import {
   readLoopLease,
   recordShipmentOutcome,
   recordShipmentScope,
-  recoverLoopLock,
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
@@ -303,7 +301,8 @@ describe("shipment finalization", () => {
     expect(result.receipt.deliveryStatus).toBe("verified");
     expect(result.cleanup.cleanedPrimaryPaths).toHaveLength(0);
     expect(result.cleanup.primaryUpdated).toBe(false);
-    expect(existsSync(prepared.path)).toBe(false);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(prepared.path)).toBe(true);
     expect(readLoopLease(fixture.root)).toBeNull();
     const primaryAfter = captureInventory(fixture.root).worktrees.find(
       (item) => item.isPrimary
@@ -357,14 +356,8 @@ describe("shipment finalization", () => {
 
     const retained = readLoopLease(fixture.root);
     expect(retained?.controller?.status).toBe("relinquished");
-    expect(existsSync(candidate)).toBe(false);
-    expect(retained?.dispositions).toContainEqual(
-      expect.objectContaining({
-        outcome: "remove-after-audit",
-        path: candidate,
-        status: "completed",
-      })
-    );
+    expect(existsSync(candidate)).toBe(true);
+    expect(retained?.dispositions ?? []).toEqual([]);
   });
 
   test("relinquishes after a finalization archive error and resumes the preserved shipment", () => {
@@ -458,7 +451,7 @@ describe("shipment finalization", () => {
     expect(readLoopLease(fixture.root)).toBeNull();
   });
 
-  test("resumes explicit-exclusion finalization after audited run-created author removal", async () => {
+  test("explicit-exclusion finalization never enters run-created author removal", async () => {
     const fixture = deliveredFixture(false, true, true);
     if (!fixture.prepared) {
       throw new Error("Missing run-created delivery author fixture");
@@ -496,35 +489,18 @@ describe("shipment finalization", () => {
       child.once("exit", (code, signal) => resolveExit({ code, signal }))
     );
     expect({ ...termination, stderr }).toEqual({
-      code: null,
-      signal: "SIGKILL",
+      code: 0,
+      signal: null,
       stderr: "",
     });
-    expect(existsSync(removedAuthor)).toBe(false);
-    expect(readLoopLease(fixture.root)?.dispositions).toContainEqual(
-      expect.objectContaining({
-        outcome: "remove-after-audit",
-        path: removedAuthor,
-      })
-    );
-    await sleep(5100);
-    expect(recoverLoopLock(fixture.root, "controller").recovered).toBe(true);
-    const result = finalizeLoop(
-      fixture.root,
-      fixture.lease.runId,
-      "controller",
-      "Resume exact audited removal."
-    );
-    expect(result.outcome).toBe("completed");
-    expect(result.receipt.deliveryStatus).toBe("verified");
-    expect(result.cleanup.cleanedPrimaryPaths).toHaveLength(0);
-    expect(result.cleanup.primaryUpdated).toBe(false);
+    expect(existsSync(removedAuthor)).toBe(true);
+    expect(readLoopLease(fixture.root)).toBeNull();
     expect(readFileSync(join(fixture.root, "personal.txt"), "utf8")).toBe(
       "unrelated work\n"
     );
   });
 
-  test("removes a prepared worktree and leaves nothing beside the primary", () => {
+  test("offers a prepared worktree and leaves it beside the primary", () => {
     let before: string[] = [];
     const fixture = deliveredFixture(false, true, true, (base) => {
       before = readdirSync(base).sort();
@@ -540,17 +516,17 @@ describe("shipment finalization", () => {
       fixture.root,
       fixture.lease.runId,
       "controller",
-      "Close and remove the prepared author."
+      "Close and offer the prepared author."
     );
     expect(result.outcome).toBe("completed");
-    expect(result.cleanup.removedWorktrees).toContain(fixture.prepared.path);
-    expect(existsSync(fixture.prepared.path)).toBe(false);
-    expect(readdirSync(fixture.base).sort()).toEqual(before);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(fixture.prepared.path)).toBe(true);
+    expect(readdirSync(fixture.base)).toEqual(expect.arrayContaining(before));
     expect(result.cleanup.errors).toEqual([]);
-    expect(result.cleanup.notes).toEqual([]);
+    expect(result.cleanup.offer?.question).toBeTruthy();
   });
 
-  test("keeps the older layout's managed folders its prepared worktree left empty and names them", () => {
+  test("keeps the older layout and offers the prepared worktree", () => {
     const fixture = deliveredFixture(false, true, true, undefined, true);
     if (!fixture.prepared) {
       throw new Error("Missing run-created delivery author fixture");
@@ -562,20 +538,20 @@ describe("shipment finalization", () => {
       fixture.root,
       fixture.lease.runId,
       "controller",
-      "Close and remove the prepared author."
+      "Close and offer the prepared author."
     );
     expect(result.outcome).toBe("completed");
-    expect(result.cleanup.removedWorktrees).toContain(fixture.prepared.path);
-    expect(existsSync(fixture.prepared.path)).toBe(false);
-    expect(readdirSync(repositoryDirectory)).toEqual([]);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(fixture.prepared.path)).toBe(true);
+    expect(readdirSync(repositoryDirectory)).toHaveLength(1);
     expect(readdirSync(managedRoot)).toEqual(["repo"]);
     expect(result.cleanup.errors).toEqual([]);
-    expect(result.cleanup.notes).toEqual([
-      `Kept the empty managed worktree folder ${repositoryDirectory} and its parent ${managedRoot}, which holds only that folder: Simple Changes never removes a worktree's parent folder.`,
-    ]);
+    expect(result.cleanup.offer?.checkouts.map((item) => item.path)).toContain(
+      fixture.prepared.path
+    );
   });
 
-  test("names only the older layout's managed folder that is empty", () => {
+  test("does not include other repositories in the offer", () => {
     const fixture = deliveredFixture(false, true, true, undefined, true);
     if (!fixture.prepared) {
       throw new Error("Missing run-created delivery author fixture");
@@ -587,19 +563,16 @@ describe("shipment finalization", () => {
       fixture.root,
       fixture.lease.runId,
       "controller",
-      "Close and remove the prepared author."
+      "Close and offer the prepared author."
     );
     expect(result.outcome).toBe("completed");
-    expect(existsSync(fixture.prepared.path)).toBe(false);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(fixture.prepared.path)).toBe(true);
     expect(existsSync(repositoryDirectory)).toBe(true);
     expect(
       readFileSync(join(managedRoot, "other-repository/notes.txt"), "utf8")
     ).toBe("keep\n");
-    expect(result.cleanup.notes).toEqual([
-      expect.stringContaining(
-        `Kept the empty managed worktree folder ${repositoryDirectory}:`
-      ),
-    ]);
+    expect(result.cleanup.notes.join(" ")).not.toContain("other-repository");
   });
 
   test("keeps older-layout managed folders a person made before prepare-agent", () => {
@@ -626,14 +599,15 @@ describe("shipment finalization", () => {
       fixture.root,
       fixture.lease.runId,
       "controller",
-      "Close and remove the prepared author."
+      "Close and offer the prepared author."
     );
     expect(result.outcome).toBe("completed");
-    expect(existsSync(fixture.prepared.path)).toBe(false);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(fixture.prepared.path)).toBe(true);
     expect(readFileSync(join(repositoryDirectory, "mine.txt"), "utf8")).toBe(
       "mine\n"
     );
-    expect(result.cleanup.notes).toEqual([]);
+    expect(result.cleanup.notes.join(" ")).not.toContain("mine.txt");
   });
 
   test("never removes or names anything through a symbolically linked managed root", () => {
@@ -660,14 +634,14 @@ describe("shipment finalization", () => {
       fixture.root,
       fixture.lease.runId,
       "controller",
-      "Close and remove the prepared author."
+      "Close and offer the prepared author."
     );
     expect(result.outcome).toBe("completed");
-    expect(existsSync(fixture.prepared.path)).toBe(false);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(fixture.prepared.path)).toBe(true);
     expect(existsSync(sharedRepository)).toBe(true);
     expect(lstatSync(linkedRoot).isSymbolicLink()).toBe(true);
-    // A folder seen behind the link is never named.
-    expect(result.cleanup.notes).toEqual([]);
+    expect(result.cleanup.notes.join(" ")).not.toContain(linkedRoot);
   });
 
   test("explicit exclusions do not excuse a missing source without removal evidence", () => {
@@ -1085,6 +1059,7 @@ test("finalize never deletes a later branch named like a 0.33.0 opening name", (
   const removed = finalized.cleanup.removedBranches.map(
     (entry) => entry.branch
   );
+  expect(finalized.cleanup.offer?.branches).toEqual([]);
   expect(removed).not.toContain("heads/parked");
   expect(removed).not.toContain("parked");
   expect(git(root, ["branch", "--list", "heads/parked"])).not.toBe("");
@@ -1115,11 +1090,59 @@ test.each([".env.local", "node_modules/pkg/generated.js"])(
     expect(result.receipt.blocksNextShipment).toBe(false);
     expect(result.receipt.preservedWorktrees).toContain(author.path);
     expect(result.cleanup.removedWorktrees).not.toContain(author.path);
-    expect(result.cleanup.notes).toContain(
-      `Kept ${author.path}: The checkout contains ignored or untracked files that Git would remove.`
-    );
+    expect(result.cleanup.notes.join(" ")).toContain(file);
+    expect(
+      result.cleanup.offer?.checkouts.some((item) => item.path === author.path)
+    ).toBe(false);
     expect(readFileSync(join(author.path, file), "utf8")).toBe("Only copy\n");
     expect(git(fixture.root, ["rev-parse", author.branch])).toBe(head);
     expect(readLoopLease(fixture.root)).toBeNull();
   }
 );
+
+test("one optional question covers only the safe batch and names what stays", () => {
+  const fixture = createTestRepository();
+  fixtures.push(fixture);
+  const { root, base } = fixture;
+  const merged = join(base, "merged");
+  const keep = join(base, "keep");
+  git(root, ["branch", "loose"]);
+  git(root, ["worktree", "add", "-b", "merged", merged]);
+  git(root, ["worktree", "add", "-b", "keep", keep]);
+  writeFileSync(join(root, ".git", "info", "exclude"), "\n.env.local\n", {
+    flag: "a",
+  });
+  writeFixture(keep, ".env.local", "private contents");
+  writeFixture(keep, "unmerged.txt", "not shipped");
+  git(keep, ["add", "unmerged.txt"]);
+  git(keep, ["commit", "-m", "Keep this change"]);
+  const unique = git(keep, ["rev-parse", "HEAD"]);
+  const head = git(root, ["rev-parse", "HEAD"]);
+  const lease = startLoop(root, "controller", "integrate");
+  const result = finalizeLoop(
+    root,
+    lease.runId,
+    "controller",
+    "No local cleanup approved."
+  );
+  expect(result.outcome).toBe("completed");
+  expect(result.cleanup.offer?.checkouts).toEqual([
+    { branch: "merged", head, path: merged },
+  ]);
+  expect(result.cleanup.offer?.branches).toEqual([{ branch: "loose", head }]);
+  expect(
+    result.cleanup.notes.filter((note) =>
+      note.includes("Remove only these merged")
+    )
+  ).toHaveLength(1);
+  const notes = result.cleanup.notes.join(" ");
+  expect(notes).toContain(".env.local");
+  expect(notes).toContain(unique);
+  expect(notes).not.toContain("private contents");
+  expect(readFileSync(join(keep, ".env.local"), "utf8")).toBe(
+    "private contents"
+  );
+  expect(git(merged, ["rev-parse", "HEAD"])).toBe(head);
+  expect(git(root, ["rev-parse", "loose"])).toBe(head);
+  expect(readLoopLease(root)).toBeNull();
+});

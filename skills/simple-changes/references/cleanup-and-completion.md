@@ -14,12 +14,10 @@ as unfinished or attempting another merge. Follow
 [replacement lineage](replacement-lineage.md) for discovery and independent
 review. Candidate evidence does not relax any cleanup gate below.
 
-Cleanup is evidence-driven and automatic for proven local candidates in
-Integrate, Ship, Reconcile, and Resume. A Queue or Sweep run cleans up one
-thing only, and deletes nothing to do it: its start moves to the Trash the
-worktrees earlier Queue and Sweep runs kept, once their work is merged
-([below](#a-later-queue-or-sweep-start-moves-merged-kept-worktrees-to-the-trash)).
-Remove only objects proven:
+Keep local checkouts, registrations and branches by default. Do not turn
+a successful shipment into an incomplete run over optional housekeeping.
+Follow [ask before cleanup](#ask-before-cleanup) after closure. With separate
+approval, remove only objects proven:
 
 - merged into the intended canonical target;
 - obsolete by exact provider/Git evidence; or
@@ -47,7 +45,7 @@ Every controller finalizes before it replies; see the finalize rule in
   the user agrees, to merge it into `~/.claude/settings.json` or
   `~/.codex/hooks.json` (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored)
   without touching other settings. It refuses a copy inside a linked worktree,
-  which disappears when its work ships, and it leaves another copy's hook in
+  which may be removed later, and it leaves another copy's hook in
   place while that copy is at least as new. Run from a repository fork, it
   points the hook at the globally installed Simple Changes runtime, or refuses
   when no global copy at least as new supports the turn check, because a
@@ -642,135 +640,39 @@ Everything stays where it is:
   or fast-forwarded, and never a blocker.
 - **The run's own worktrees are kept**, with their branches, ignored files,
   and anything else in them, and each path is listed in `keptWorktrees`.
-  Finalization removes none of them. It records each one so that a later
-  Queue or Sweep start can move it to the Trash once its work is merged
-  ([below](#a-later-queue-or-sweep-start-moves-merged-kept-worktrees-to-the-trash)).
-  Until then it stays; Reconcile and `prune`, which ask first, can also
-  remove it.
+  Finalization removes none of them. A later Queue or Sweep start leaves
+  those copies where they are, even after the remote merges their work.
 - **Earlier branches and worktrees stay.** A clean worktree or local branch
   the target already contains is not removed and does not block. Each is
   named in the cleanup `notes`, and `cleanupStatus` is `pending` until
-  Integrate, Reconcile, or `prune` cleans it. Closing a Queue or Sweep run
-  removes nothing, which is why earlier runtimes reported such a branch as a
-  Queue blocker instead of deleting it.
+  separately approved cleanup. Closing a Queue or Sweep run removes nothing.
 
-### A later Queue or Sweep start moves merged kept worktrees to the Trash
+### Ask before cleanup
 
-Kept worktrees do not pile up, and nothing is deleted to make that so. A
-merged worktree is moved to the Trash, whole, where the person can get it
-back. A mistake is undone by moving the folder back, so the checks below are
-the reasonable ones, not a proof that nothing in the folder could ever
-matter.
+After the run closes, show the kept items in `cleanup.notes`, including
+unmerged commits and ignored files. Keep private contents out of the report.
+For the eligible merged batch in `cleanup.offer`, name each checkout path,
+branch, head and the target revision. Ask one question for the whole batch:
+“Remove only these merged copies, or keep everything?” Do not ask if the
+offer has no candidates. Silence, refusal or uncertainty keeps everything.
+Do not use `--awaiting-user` for this optional question.
 
-`prepare-agent` marks each worktree it creates for a Queue or Sweep run with
-a registration ID in the worktree's private Git directory
-(`<git common dir>/worktrees/<name>/simple-changes-queued-worktree`). When
-the run closes, it records each worktree it kept in
-`queued-worktrees/<run-id>.json` beside the loop state
-(`evals/schemas/queued-worktrees.schema.json`), a file of its own that older
-runtimes never open. Each entry binds three things:
+The offer does not authorize deletion. Keep active, locked, held, retained,
+rebaselined or uncertain copies. Keep checkouts with ignored files, including
+local settings and build output. Keep unmerged history even when Git finds
+an equivalent patch. Before acting, recheck paths, heads, holds, claims,
+files, and the target. Compare `prune --dry-run` to the exact approval,
+including any branch, metadata or expiry side effects. Do not apply a
+broader plan or one with changed facts. If there is no exact safe operation,
+keep the copies and say why. Provider reconciliation remains a separate gate.
 
-- the worktree's path and branch;
-- the registration ID `prepare-agent` wrote. Closing a run never writes one,
-  so a checkout made again at the same path, before or after the run closes,
-  has no ID and is never recorded or moved. Neither is a worktree an earlier
-  version prepared;
-- the run's target as one ref on one remote address: `refs/heads/<branch>`
-  and the remote's single fetch address as Git resolved it, in a form that is
-  safe to keep. A web address loses its user name and password. An SSH
-  address keeps its user name, because the same path can be another
-  repository for another user, and is refused with a password. A
-  `<helper>::<address>` form, an unknown scheme, a query or fragment, and a
-  relative path are not recorded at all.
+Use `inventory` or `status-all` for read-only Git object counts and storage.
+These figures do not tell you how much you can reclaim. Do not run garbage
+collection on the strength of this report.
 
-A target that is not one branch on exactly one remote, or whose remote has
-more than one fetch address or an address that cannot be recorded safely,
-cannot be bound. Finalization says so in a cleanup note, and those worktrees
-are never moved automatically. An entry without the ID or the binding is not
-valid and authorizes nothing.
-
-A fresh `loop start --mode queue` or `--mode sweep` then moves each recorded
-worktree whose work is merged. It runs under the start's locks, after the
-start is validated (controller session, existing run, target, provider
-inventory) and before the lease records its baseline, so a refused start
-moves nothing. No other mode does this, and neither does a start that
-returns a run that already exists. The result is in the command's output as
-`earlierQueuedWorktrees`, with `movedToTrash`, `kept`, and `notes`, even when
-all three are empty.
-
-Each worktree is taken alone: every check below runs for it on a fresh read
-immediately before it is moved, and only then is the next one looked at. It
-is moved only when all of them hold:
-
-- **It is the registration the run recorded.** The ID in its private Git
-  directory equals the recorded one, and it is on the recorded branch at the
-  commit that was proven. A checkout made again at the same path and branch
-  has no such ID; its record is dropped and it is never moved. The checkout
-  the command runs in is never moved.
-- **The recorded remote says the target contains its work.** The start asks
-  the recorded address for the recorded ref with `git ls-remote`, once for
-  each target. A remote-tracking ref is never the proof, and neither is the
-  target a later run selects. No answer keeps the worktree. When the answered
-  commit is not on this machine yet, the start downloads that ref's commits
-  from that address with an empty `--refmap=`; only objects arrive, and no
-  local ref, remote-tracking ref, or `FETCH_HEAD` changes.
-- **Containment is exact.** The worktree's head is an ancestor of that
-  commit, or, for a squash merge, every path its commits touched has exactly
-  the same bytes and mode there (`proveExactByteTargetContainment`, over a
-  nonempty set of paths). Patch IDs are never used: they ignore whitespace.
-  A squash edited in review, or a target that has since changed those paths
-  again, does not match, and the worktree is kept. The proof is run again on
-  the last look, and replacement objects are ignored.
-- **Nothing in it is unsaved.** Git's own fresh status shows no uncommitted
-  change and no untracked file. Files Git ignores, such as installed
-  packages, build output, and local settings, do not keep it: they go to the
-  Trash with the folder. So does an edit that an assume-unchanged or
-  skip-worktree entry hides from status.
-- **Nothing holds it.** No unreleased claim, no worktree lock, no Git
-  operation in progress, including a `sequencer` directory left by an
-  interrupted multi-commit cherry-pick or revert and an unfinished notes
-  merge, and no other worktree inside its folder.
-
-The two remote commands are the only ones that reach the network, and each
-stops after 30 seconds. Every other Git command here runs with lazy fetching
-off (`GIT_NO_LAZY_FETCH`), so the start's locks are never held on a download
-nothing bounds. A partial clone on a Git older than 2.45, which cannot turn
-lazy fetching off, is not checked at all, and one note says so.
-
-**The move.** The folder goes to the Trash: on macOS 15 or later through
-`/usr/bin/trash`, or into the folder `SIMPLE_CHANGES_TRASH_DIR` names when
-that is set. Any other computer has no Trash this can check, so the worktree
-is kept and reported; nothing ever falls back to deleting. A move counts only
-when nothing is left at the path, and its place in the Trash is given only
-when that place holds the very same folder (same device and file number). If
-the Trash refuses, the worktree is exactly as it was and is listed in `kept`.
-
-Once the folder is confirmed in the Trash, the worktree's private Git
-directory (`<git common dir>/worktrees/<name>`, with its index, its own HEAD
-log, and any ref it kept for itself) is moved into the folder as
-`.simple-changes-git-worktree`. Git then no longer lists a worktree whose
-folder is missing and no longer counts its branch as checked out, and no
-later `git worktree prune` can delete that directory. If the folder's place
-in the Trash could not be confirmed, or the directory could not be moved, it
-stays where it was under a Git worktree lock. Putting the folder back and
-unlocking the restored worktree preserves its index even after a prune.
-
-Before the move, recovery refs under `refs/simple-changes/queued-trash/`
-pin its head, private ref targets and reflog commits. These refs protect the
-objects through garbage collection. A later Queue or Sweep start releases
-them once the move is more than 30 days old.
-
-**The branch is never deleted**, at the start or at finalization: this
-release has no automatic branch deletion for Queue or Sweep. The remote
-branch and the proposal are not touched. Nothing here runs `git worktree
-remove` or `git branch -D`, and the only file it ever deletes is its own
-record file.
-
-Each move is written into its record entry at once as `trashed`: when, the
-commit, where the folder went if that was confirmed, and where its Git
-directory belongs. It is listed in `movedToTrash` with the same facts and a
-`restore` sentence. An entry with `trashed` is never acted on again, so a
-folder someone put back stays put; the entry is dropped after 30 days.
+**Upgrading.** Update all installed copies and forks first. Older versions
+can still move earlier Queue and Sweep worktrees or remove local copies.
+For a worktree moved by an older version, use its original receipt:
 
 **Getting one back.** Move the folder from the Trash back to its old path,
 then move `<path>/.simple-changes-git-worktree` back to the recorded Git
@@ -782,16 +684,6 @@ Check that both destinations are free before restoring. If the branch was
 deleted separately, recreate it at the recorded `headSha` before using the
 restored checkout. Preserve any newer folder, registration or branch that
 now uses the original name.
-
-A worktree that is not merged yet simply waits and is not mentioned. For one
-that was moved, tell the owner once, in plain words: the old copy is in the
-Trash, nothing was deleted, and it can be put back. One that is merged and
-kept is listed in `kept` with one plain reason; pass it on as written, and
-remove such a worktree only when the owner asks. A remote that could not be
-asked is one entry in `notes`. A failure after a move never stops the start:
-if the repository cannot be read again, the lease is built from the
-inventory read before, without the moved worktrees. Nothing here refuses or
-fails the start.
 
 Before reporting completion:
 
@@ -824,11 +716,8 @@ Before reporting completion:
    audit a disposed worktree's branch separately. When a preserved checkout has
    already been removed by its owning task, record `loop
    retire-absent-worktree` as
-   [recovery](recovery.md#absent-and-obsolete-worktrees) describes. Remove every
-   run-created authoring worktree only after
-   its branch is merged,
-   otherwise accounted for, or explicitly preserved. Completed-run release must refuse to
-   release the lease while one remains registered and live.
+   [recovery](recovery.md#absent-and-obsolete-worktrees) describes. A kept copy
+   does not block closure. Unfinished work still does.
 7. Complete the remote-branch reconciliation gate when required and verify that
    only accounted-for provider branches remain.
 8. Return to and verify the exact original primary checkout; do not substitute a
@@ -841,9 +730,7 @@ Before reporting completion:
    material review-driven changes from the original proposal heads.
 
 The terminal lifecycle command verifies local reconciliation again instead of
-trusting the agent's report. `loop finalize` automatically removes unchanged
-clean target-contained worktrees, prunes stale worktree metadata, deletes
-eligible local branches whose work the target already contains, releases
+trusting the agent's report. `loop finalize` keeps checkouts and branches, releases
 worktree claims proven finished (the controller's own active claim on a clean
 target-contained checkout, and any live non-detached claim whose directory is
 gone, each with a recorded `releaseReason`), and normalizes
@@ -857,21 +744,10 @@ already equal to the target is staged at the target entry and carried through
 the fast-forward unwritten. Otherwise it keeps its approved bytes and trust,
 and a cleanup note names it. Synchronizing to a target that committed
 different policy adopts that policy; the trust receipt binds exact bytes, so
-consequential settings stay reduced until `setup` confirms the new policy. Branch eligibility is unchanged (not the target, not attached to a
-worktree, and an unchanged opening branch, run-owned, or reconciled-absent),
-but containment accepts either exact ancestry or full patch equivalence: a
-branch whose every unique commit patch-id-matches a target commit (the normal
-result of a squash or rebase merge) is deleted with method `patch-equivalent`
-recorded, so merged provider branches stop accumulating locally. A branch with
-any unmatched commit, or one too far ahead to audit cheaply, is preserved and
-named. Patch evidence counts only when it came back whole: each listing must
-match Git's own count, each commit's diff is asked for twice in one answer
-and must come back as the same block twice, and patch-id must answer with
-one whole line, so an answer lost or cut short under load is asked again
-and then refused, never read as a match or a miss. It then restores or
+consequential settings stay reduced until `setup` confirms the new policy. It then restores or
 fast-forwards the primary under the controller and
 coordination locks. Without an exact verified shipment outcome, a missing or
-stale target, dirty or off-target primary, or remaining cleanup candidate keeps
+stale target, dirty or off-target primary, or unaccounted run work keeps
 the run open. With that outcome, clean source worktrees proven contained in the
 current target may finish while an unchanged primary explicitly preserved by
 the scope or unrelated late arrivals remain untouched. Delivery is never
@@ -971,7 +847,7 @@ When the run owed an outcome it had not recorded, `outcomeRecording` says
 whether finalization [recorded the proven one](#record-a-proven-outcome) or
 left it for you and why. When something still blocks, `nextStep` names
 [the next step](#the-next-step). A closed shipment with pending cleanup does
-not block the next shipment; run guarded `prune` separately when safe.
+not block the next shipment; use the separate approval process above.
 
 When the repository's policy names `repositoryKind: "skill"`, now or when
 the run opened (see [repository kind](setup-and-policy.md#repository-kind)),
@@ -1048,32 +924,9 @@ divergent primary paths, unique staged state, conflicts, late arrivals,
 retained exclusions, active claims, and branches with unique commits remain
 preserved.
 
-For every automatic opening-worktree removal or stale-metadata prune,
-finalization holds the loop and worktree-coordination locks, re-reads each
-candidate's branch, head, digest, and claim state, and persists the exact
-removal intent before the destructive Git operation. If the process dies
-afterward, `loop recover` may clear only stale loop and coordination locks
-owned by that same dead local PID; the persisted intent then permits the next
-finalization attempt to account for that exact absence only, mark the
-disposition completed, and continue, without weakening any other
-preserved-worktree check. Both
-run-created and opening worktree removals remain in the historical audit.
-Because Git prunes stale registrations together, finalization defers all
-metadata pruning if any missing checkout is outside the freshly audited set.
-Unique work, retained checkouts, and active claims keep their registrations.
-A late arrival that `loop rebaseline` registered is never a cleanup candidate,
-even when it is clean and the target contains it, and it never blocks the run
-from ending; a later run that registers it at its opening treats it like any
-other opening checkout.
-`prepare-agent` creates each worktree directly beside the primary checkout, so
-removing it with Git leaves nothing behind. Finalization never removes a
-worktree's parent folder, including the managed
-`.simple-changes-worktrees/<repository>/` folder and its root that older
-runtimes created: a folder's name does not prove who made it, and no removal
-by name can be bound to the folder it checked. When its removals leave those
-managed folders empty, finalization names them in the cleanup's `notes`.
-The notes only report what cleanup saw, skip a folder seen behind a symbolic
-link, suggest no command, and never block completion.
+Finalization still reads older records of completed removals. If an older
+run stopped after a recorded removal, reconcile only that exact absence.
+Do not resume a deletion or prune stale metadata. Keep all uncertain copies.
 Before synchronizing a clean preserved primary, finalization records its old
 baseline and exact expected result. A retry can reconcile that intent only when
 the primary is clean at the same target branch and commit; unrelated edits

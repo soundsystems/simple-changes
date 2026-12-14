@@ -60,9 +60,11 @@ defect. Report it as a nit or an issue, never as blocking or should-fix.
   automatic expiry instead of building a proof that nothing is lost.
 - **Fail toward keeping.** When evidence is missing or unclear, keep the work
   and report it.
-- **Clean up without being asked.** Anything kept for safety expires or is
-  cleaned up at a natural point, such as finalize, cleanup, or prune, without
-  the user's help.
+- **Ask before cleanup.** Finish the run without removing local checkouts
+  or branches. Name unmerged commits and ignored files. Ask once about the
+  exact safe batch after closure; silence and uncertainty keep everything.
+- **Review for reduction.** Ask: what can this change remove? Account for
+  both the code it replaces and any files or refs it could affect.
 - **Hide Git, not its safety.** Users do not need to know Git. Commands
   explain outcomes in plain words and ask only for decisions a user can make.
 

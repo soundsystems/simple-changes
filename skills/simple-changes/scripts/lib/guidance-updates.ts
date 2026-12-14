@@ -1,7 +1,7 @@
 import type { AuthoringQuestionState, DetectedHarness } from "./authoring.ts";
 import type { ChangelogCoordination, RepoPolicy } from "./types.ts";
 
-export const CURRENT_GUIDANCE_VERSION = 34;
+export const CURRENT_GUIDANCE_VERSION = 35;
 
 export type GuidanceUpdateAction =
   | "review-settings"
@@ -1322,6 +1322,25 @@ const GUIDANCE_UPDATES: GuidanceUpdateDefinition[] = [
       { id: "authoring-cap-decision", when: "cap-decision-question-pending" },
     ],
     version: 34,
+  },
+  {
+    changelogReviewRelevant: false,
+    changes: [
+      {
+        kind: "behavior",
+        summary:
+          "Local checkouts and branches stay after a run. Ask once about the exact merged batch after closing; no answer keeps everything. Queue and Sweep no longer move earlier copies to the Trash.",
+        version: 35,
+      },
+    ],
+    noticeBullets: [
+      {
+        priority: 195,
+        summary:
+          "Runs finish without deleting local copies. Review one cleanup question after the run, or keep everything. Update older installations and forks before relying on this.",
+      },
+    ],
+    version: 35,
   },
 ];
 

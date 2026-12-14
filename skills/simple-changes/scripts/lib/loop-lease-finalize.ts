@@ -3,7 +3,6 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AuthoringSidecar } from "./authoring.ts";
 import {
-  deleteTargetContainedBranches,
   type TargetContainmentMethod,
   targetContainmentAudit,
   targetContainsRevision,
@@ -32,13 +31,13 @@ import {
   type CompleteIndex,
   checkoutIsClean,
   completeIndex,
+  completeListing,
   hiddenIndexChange,
   outsideIndexHold,
 } from "./git-complete.ts";
 import { sha256, sha256Json } from "./hash.ts";
 import { heldUnitIds, readHeldUnits } from "./held-units.ts";
 import {
-  assertExactBranch,
   captureInventory,
   exactBranchRefusal,
   isLossyName,
@@ -46,7 +45,6 @@ import {
   provenCleanWorktree,
 } from "./inventory.ts";
 import {
-  type BranchHolder,
   branchReservation,
   checkoutGitDirectory,
   checkoutsHoldingBranch,
@@ -74,7 +72,6 @@ import {
   loopManifestDigest,
   MISSING_REMOTE_RECONCILIATION_BLOCKER,
   matchingOverride,
-  matchingRemovalDisposition,
   PRESERVED_SOURCE_HANDOFF_DIRECTORY,
   PRESERVED_SOURCE_INSTANCES_DIRECTORY,
   PRESERVED_SOURCE_OVERRIDE_DIRECTORY,
@@ -129,10 +126,7 @@ import {
   unmutatedCloseReady,
   verificationAgainst,
 } from "./loop-lease-verify.ts";
-import {
-  emptyManagedWorktreeFolderNotes,
-  provenCheckoutAbsent,
-} from "./managed-worktrees.ts";
+import { provenCheckoutAbsent } from "./managed-worktrees.ts";
 import { archiveRetentionPolicy, trustBoundPolicyPaths } from "./policy.ts";
 import {
   type PreservedSourceEvidence,
@@ -181,7 +175,6 @@ import type {
   LoopLease,
   LoopVerification,
   LoopViolation,
-  LoopWorktreeDisposition,
   LoopWorktreeLease,
   RepositoryInventory,
   WorktreeClaim,
@@ -232,12 +225,239 @@ export interface FinalizationCleanupResult {
   localTarget?: FinalizationLocalTarget;
   /** Non-fatal: unlike `errors`, a note never blocks completion. */
   notes: string[];
+  offer?: CleanupOffer;
   primaryUpdated: boolean;
   prunedWorktreeMetadata: number;
   releasedClaims: FinalizationReleasedClaim[];
   removedBranches: FinalizationRemovedBranch[];
   removedWorktrees: string[];
 }
+
+// A proposal, not authority. Do not feed these paths to a shell. An agent
+// must compare a fresh prune dry run with the exact batch after approval.
+interface CleanupOffer {
+  branches: Array<{ branch: string; head: string }>;
+  checkouts: Array<{ branch: string | null; head: string; path: string }>;
+  question: string | null;
+  target: string;
+}
+
+const keepUniqueHistory = (
+  root: string,
+  head: string,
+  target: string,
+  label: string,
+  notes: string[]
+): boolean => {
+  const relation = realAncestry(root, head, target);
+  if (relation === "ancestor") {
+    return false;
+  }
+  if (relation === "not-ancestor") {
+    const ids = completeListing(
+      root,
+      ["rev-list", "--max-count=11", `${target}..${head}`],
+      "\n",
+      true,
+      REAL_HISTORY_ENVIRONMENT
+    );
+    const list = ids.stdout.trim().split("\n").filter(Boolean);
+    if (ids.exitCode === 0 && !ids.stderr && list.length) {
+      notes.push(
+        "Kept " +
+          label +
+          ": unmerged commits " +
+          list.slice(0, 10).join(", ") +
+          (list.length > 10 ? " (more not shown)" : "") +
+          "."
+      );
+      return true;
+    }
+  }
+  notes.push(`Kept ${label}: unknown history.`);
+  return true;
+};
+
+const hasOutsideFiles = (path: string, notes: string[]): boolean => {
+  const hold = outsideIndexHold(path);
+  if (!hold) {
+    return false;
+  }
+  const ignored = completeListing(
+    path,
+    ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+    "\0"
+  );
+  const names = ignored.stdout.split("\0").filter(Boolean);
+  const summary =
+    ignored.exitCode || ignored.stderr || !names.length
+      ? hold
+      : "ignored files " +
+        JSON.stringify(names.slice(0, 10)) +
+        (names.length > 10 ? " (more not shown)" : "") +
+        ".";
+  notes.push(`Kept ${JSON.stringify(path)}: ${summary}`);
+  return true;
+};
+
+const offerCheckouts = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  notes: string[],
+  target: string,
+  targetBranch: string,
+  protection: HeldProtection
+): CleanupOffer["checkouts"] => {
+  const root = inventory.repository.primaryCheckout;
+  const coordination = readCoordinationDocumentFromCommonDirectory(
+    lease.commonGitDirectory
+  );
+  const rebaselined = rebaselinedPaths(lease);
+  const checkouts: CleanupOffer["checkouts"] = [];
+
+  const registered = new Map(lease.worktrees.map((item) => [item.path, item]));
+  for (const item of inventory.worktrees) {
+    if (item.isPrimary) {
+      continue;
+    }
+    const entry = registered.get(item.path);
+    const head = item.headSha;
+    const label = JSON.stringify(item.path);
+    const outside =
+      !(item.prunable || item.bare) && hasOutsideFiles(item.path, notes);
+    const unknown =
+      !head || keepUniqueHistory(root, head, target, label, notes);
+    if (outside || unknown) {
+      continue;
+    }
+    if (
+      !entry ||
+      entry.role === "concurrent-author" ||
+      entry.role === "retained" ||
+      rebaselined.has(item.path) ||
+      protection.sources.has(item.path) ||
+      item.branch === targetBranch ||
+      (item.branch && protection.branches.has(item.branch)) ||
+      isLossyName(item.branch) ||
+      isLossyName(item.path) ||
+      item.locked ||
+      item.isCurrent ||
+      !provenCleanWorktree(item) ||
+      entry.branch !== item.branch ||
+      (!entry.createdByRun &&
+        (entry.baselineHeadSha !== head ||
+          entry.baselineChangeDigest !== item.changeDigest)) ||
+      liveClaimFor(coordination, lease.commonGitDirectory, item.path)
+    ) {
+      notes.push(`Kept ${label}: protected, changed, in use or uncertain.`);
+      continue;
+    }
+    checkouts.push({ branch: item.branch, head, path: item.path });
+  }
+  return checkouts;
+};
+
+const cleanupOffer = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  notes: string[]
+): CleanupOffer => {
+  const root = inventory.repository.primaryCheckout;
+  const target = currentTargetRevision(lease);
+  const targetBranch = targetBranchForRef(root, lease.targetRef);
+  const protection = heldProtection(lease);
+  if (!(protection && targetBranch)) {
+    throw new Error("unresolved target or holds");
+  }
+  const checkouts = offerCheckouts(
+    lease,
+    inventory,
+    notes,
+    target,
+    targetBranch,
+    protection
+  );
+  const branches: CleanupOffer["branches"] = [];
+  const opening = new Map(
+    lease.openingBranches?.map((item) => [item.name, item.sha])
+  );
+  const protectedRefs = retirementBackedBranches(lease, inventory);
+  const eligible = inventory.branches.filter(
+    (item) =>
+      !(item.worktreePath || item.current) &&
+      item.name === item.exactName &&
+      // Older opening records only have Git's display form. A "heads/"
+      // prefix might be the name of a different branch with a matching tag.
+      !item.name.startsWith("heads/") &&
+      !isLossyName(item.name) &&
+      item.name !== targetBranch &&
+      !protectedRefs.has(item.name) &&
+      !protection.branches.has(item.name) &&
+      opening.get(item.name) === item.sha
+  );
+  if (eligible.length) {
+    const holders = checkoutsHoldingBranches(
+      root,
+      lease.commonGitDirectory,
+      eligible.map((item) => item.name)
+    );
+    for (const item of eligible) {
+      if (
+        keepUniqueHistory(
+          root,
+          item.sha,
+          target,
+          JSON.stringify(item.name),
+          notes
+        )
+      ) {
+        continue;
+      }
+      const active = holders.get(item.name) ?? [];
+      if (active.length) {
+        notes.push(
+          `Kept branch ${item.name}, which ${lease.targetRef} contains: it is ${holderWords(active)}, and finalize never deletes a branch Git counts as in use.`
+        );
+        continue;
+      }
+      branches.push({ branch: item.name, head: item.sha });
+    }
+  }
+  const question =
+    checkouts.length || branches.length
+      ? "Remove only these merged checkouts and loose branches? Keep everything by default."
+      : null;
+  return { branches, checkouts, question, target };
+};
+
+export const offerCleanup = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  cleanup: FinalizationCleanupResult,
+  closed: boolean
+): void => {
+  try {
+    const offer = cleanupOffer(lease, inventory, cleanup.notes);
+    if (closed) {
+      cleanup.offer = offer;
+      if (offer.question) {
+        cleanup.notes.push(
+          offer.question +
+            " " +
+            JSON.stringify({
+              branches: offer.branches,
+              checkouts: offer.checkouts,
+              target: offer.target,
+            })
+        );
+      }
+    }
+  } catch (error) {
+    cleanup.notes.push(
+      `Kept all local copies. Cleanup inventory uncertain (${error instanceof Error ? error.message : String(error)}).`
+    );
+  }
+};
 
 interface HeldProtection {
   /** Branches of held source checkouts, never deleted by finalization. */
@@ -403,7 +623,6 @@ const reconcileConcurrentAuthorClaims = (
     inventory.worktrees.map((worktree) => [worktree.path, worktree])
   );
   const demoted = new Map<string, LoopWorktreeLease>();
-  const handoffDispositions = new Map<string, LoopWorktreeDisposition>();
   for (const registered of lease.worktrees) {
     if (
       registered.role !== "concurrent-author" ||
@@ -450,10 +669,6 @@ const reconcileConcurrentAuthorClaims = (
         ...rest,
         ...worktreeLease(worktree, "preserved", null, registered.createdByRun),
       });
-      handoffDispositions.set(
-        registered.path,
-        automaticRemovalDisposition(lease, worktree, targetRevision)
-      );
       continue;
     }
     const releaseReason = obsoleteClaimReleaseReason(
@@ -495,12 +710,6 @@ const reconcileConcurrentAuthorClaims = (
   }
   return writeLease({
     ...lease,
-    dispositions: [
-      ...(lease.dispositions ?? []).filter(
-        (disposition) => !handoffDispositions.has(disposition.path)
-      ),
-      ...handoffDispositions.values(),
-    ],
     updatedAt: new Date().toISOString(),
     worktrees: lease.worktrees.map(
       (worktree) => demoted.get(worktree.path) ?? worktree
@@ -508,165 +717,12 @@ const reconcileConcurrentAuthorClaims = (
   });
 };
 
-const automaticRemovalDisposition = (
-  lease: LoopLease,
-  worktree: WorktreeInventory,
-  targetRevision: string
-): LoopWorktreeDisposition => {
-  if (!worktree.headSha) {
-    throw new SimpleChangesError(
-      `Cannot record automatic cleanup without a commit identity for ${worktree.path}.`,
-      EXIT_CODES.unsafe,
-      { guard: "cleanup-evidence-missing" }
-    );
-  }
-  assertExactBranch(
-    worktree.branch,
-    `the removal disposition of ${worktree.path}`
-  );
-  const containment = targetContainmentAudit(
-    lease.primaryCheckout,
-    targetRevision,
-    worktree.headSha
-  );
-  if (!containment.method) {
-    throw new SimpleChangesError(
-      `Cannot record automatic cleanup without target containment evidence for ${worktree.path}.`,
-      EXIT_CODES.unsafe,
-      { guard: "cleanup-evidence-missing" }
-    );
-  }
-  return {
-    approvedBy: `mode:${lease.mode}`,
-    branch: worktree.branch,
-    changeDigest: worktree.changeDigest,
-    containmentMethod: containment.method,
-    createdAt: new Date().toISOString(),
-    headSha: worktree.headSha,
-    outcome: "remove-after-audit",
-    path: worktree.path,
-    reason:
-      "The current integration request authorizes automatic cleanup after repeated inventory proved this unchanged clean checkout is contained in the refreshed target.",
-    status: "intended",
-    targetRef: lease.targetRef,
-    targetRevision,
-    uniqueCommitCount: 0,
-  };
-};
-
-type AutomaticCleanupCandidate = WorktreeInventory & { headSha: string };
-
-// A late arrival registered by `loop rebaseline` stays owner-controlled: the
-// re-baseline grants no cleanup authority over it, so automatic cleanup never
-// takes it and its presence never blocks the run from ending.
 const rebaselinedPaths = (lease: LoopLease): ReadonlySet<string> =>
   new Set(
     (lease.rebaselines ?? []).flatMap((record) =>
       record.registered.map((item) => item.path)
     )
   );
-
-const automaticCleanupCandidates = (
-  lease: LoopLease,
-  inventory: RepositoryInventory,
-  targetRevision: string
-): AutomaticCleanupCandidate[] => {
-  const registeredByPath = new Map(
-    lease.worktrees.map((worktree) => [worktree.path, worktree])
-  );
-  const coordination = readCoordinationDocumentFromCommonDirectory(
-    lease.commonGitDirectory
-  );
-  // A held unit's source checkout is never a cleanup candidate, and an
-  // unreadable hold record leaves every checkout in place.
-  const protection = heldProtection(lease);
-  if (!protection) {
-    return [];
-  }
-  const rebaselined = rebaselinedPaths(lease);
-  return inventory.worktrees.filter((worktree) => {
-    if (
-      protection.sources.has(worktree.path) ||
-      rebaselined.has(worktree.path)
-    ) {
-      return false;
-    }
-    const registered = registeredByPath.get(worktree.path);
-    const removalDisposition = matchingRemovalDisposition(lease, worktree);
-    const targetContained = targetContainsRevision(
-      inventory.repository.primaryCheckout,
-      targetRevision,
-      worktree.headSha
-    );
-    const dispositionContained = Boolean(
-      removalDisposition &&
-        targetContainmentAudit(
-          inventory.repository.primaryCheckout,
-          targetRevision,
-          worktree.headSha
-        ).method === removalDisposition.containmentMethod
-    );
-    const basicCandidate = Boolean(
-      !worktree.isPrimary &&
-        registered &&
-        registered.role !== "concurrent-author" &&
-        registered.role !== "retained" &&
-        worktree.changes.length === 0 &&
-        worktree.headSha &&
-        (targetContained || dispositionContained) &&
-        holdsNoWork(worktree)
-    );
-    if (!(basicCandidate && registered)) {
-      return false;
-    }
-    // Any claim not yet released holds the checkout, whatever its state or
-    // the policy, except the claim this run adopted through the
-    // registration's own pause receipt.
-    const holder = liveClaimFor(
-      coordination,
-      lease.commonGitDirectory,
-      worktree.path
-    );
-    const held =
-      holder !== undefined &&
-      !(
-        holder.state === "adopted-preserved" &&
-        holder.claimId === registered.claimId &&
-        registered.pauseReceiptId !== undefined
-      );
-    return Boolean(
-      !held &&
-        (registered.createdByRun ||
-          (registered.role === "preserved" &&
-            registered.baselineHeadSha === worktree.headSha &&
-            registered.baselineChangeDigest === worktree.changeDigest))
-    );
-  }) as AutomaticCleanupCandidate[];
-};
-
-const recordAutomaticDispositions = (
-  lease: LoopLease,
-  candidates: AutomaticCleanupCandidate[],
-  targetRevision: string
-): LoopLease => {
-  const dispositions = candidates.map((worktree) =>
-    automaticRemovalDisposition(lease, worktree, targetRevision)
-  );
-  if (dispositions.length === 0) {
-    return lease;
-  }
-  const paths = new Set(dispositions.map((disposition) => disposition.path));
-  return writeLease({
-    ...lease,
-    dispositions: [
-      ...(lease.dispositions ?? []).filter(
-        (disposition) => !paths.has(disposition.path)
-      ),
-      ...dispositions,
-    ],
-    updatedAt: new Date().toISOString(),
-  });
-};
 
 const completeAutomaticDispositions = (
   lease: LoopLease,
@@ -822,256 +878,6 @@ const reconcileAbsentRetainedWorktrees = (
     ],
     updatedAt: completedAt,
   });
-};
-
-interface AutomaticRemovalResult {
-  lease: LoopLease;
-  removed: AutomaticCleanupCandidate[];
-}
-
-const crashAfterAutomaticWorktreeRemovalForTest = (path: string): void => {
-  if (
-    process.env.NODE_ENV === "test" &&
-    process.env.SIMPLE_CHANGES_TEST_CRASH_AFTER_WORKTREE_REMOVE === path
-  ) {
-    process.kill(process.pid, "SIGKILL");
-  }
-};
-
-const removeAutomaticWorktrees = (
-  lease: LoopLease,
-  repositoryPath: string,
-  targetRevision: string,
-  candidates: AutomaticCleanupCandidate[],
-  cleanup: FinalizationCleanupResult
-): AutomaticRemovalResult => {
-  let currentLease = lease;
-  const removed: AutomaticCleanupCandidate[] = [];
-  for (const worktree of candidates.filter(
-    (candidate) => !candidate.prunable
-  )) {
-    const freshInventory = captureInventory(repositoryPath);
-    const fresh = automaticCleanupCandidates(
-      lease,
-      freshInventory,
-      targetRevision
-    ).find(
-      (candidate) =>
-        candidate.path === worktree.path &&
-        candidate.branch === worktree.branch &&
-        candidate.headSha === worktree.headSha &&
-        candidate.changeDigest === worktree.changeDigest
-    );
-    if (!fresh) {
-      cleanup.errors.push(
-        `Cleanup candidate changed or became claimed during final audit and was preserved: ${worktree.path}`
-      );
-      continue;
-    }
-    const hold = outsideIndexHold(fresh.path);
-    if (hold) {
-      cleanup.notes.push(`Kept ${fresh.path}: ${hold}`);
-      continue;
-    }
-    currentLease = recordAutomaticDispositions(
-      currentLease,
-      [fresh],
-      targetRevision
-    );
-    const removal = runGit(
-      repositoryPath,
-      ["worktree", "remove", worktree.path],
-      true
-    );
-    if (removal.exitCode === 0) {
-      crashAfterAutomaticWorktreeRemovalForTest(worktree.path);
-      currentLease = completeAutomaticDispositions(currentLease, [
-        worktree.path,
-      ]);
-      cleanup.removedWorktrees.push(worktree.path);
-      removed.push(worktree);
-      continue;
-    }
-    cleanup.errors.push(
-      `Could not remove proven cleanup worktree ${worktree.path}: ${removal.stderr.trim() || removal.stdout.trim()}`
-    );
-  }
-  return { lease: currentLease, removed };
-};
-
-const pruneAutomaticWorktreeMetadata = (
-  lease: LoopLease,
-  repositoryPath: string,
-  candidates: AutomaticCleanupCandidate[],
-  targetRevision: string,
-  cleanup: FinalizationCleanupResult
-): AutomaticRemovalResult => {
-  let currentLease = lease;
-  const removed: AutomaticCleanupCandidate[] = [];
-  const prunable = candidates.filter((candidate) => candidate.prunable);
-  if (prunable.length === 0) {
-    return { lease: currentLease, removed };
-  }
-  // Git prunes every stale registration, not just the candidates we pass to
-  // this helper. Preserve the entire set if even one path lacks a fresh audit.
-  const freshInventory = captureInventory(repositoryPath);
-  const freshCandidates = automaticCleanupCandidates(
-    currentLease,
-    freshInventory,
-    targetRevision
-  );
-  const freshPrunable = freshInventory.worktrees.filter(
-    (worktree) => worktree.prunable
-  );
-  const fullyAudited = freshPrunable.every(
-    (worktree) =>
-      prunable.some(
-        (candidate) =>
-          candidate.path === worktree.path &&
-          candidate.branch === worktree.branch &&
-          candidate.headSha === worktree.headSha &&
-          candidate.changeDigest === worktree.changeDigest
-      ) && freshCandidates.some((candidate) => candidate.path === worktree.path)
-  );
-  if (!fullyAudited || freshPrunable.length !== prunable.length) {
-    return { lease: currentLease, removed };
-  }
-  currentLease = recordAutomaticDispositions(
-    currentLease,
-    prunable,
-    targetRevision
-  );
-  const result = runGit(
-    repositoryPath,
-    ["worktree", "prune", "--expire", "now"],
-    true
-  );
-  if (result.exitCode !== 0) {
-    cleanup.errors.push(
-      `Could not prune stale worktree metadata: ${result.stderr.trim() || result.stdout.trim()}`
-    );
-    return { lease: currentLease, removed };
-  }
-  const remainingPaths = new Set(
-    captureInventory(repositoryPath).worktrees.map((worktree) => worktree.path)
-  );
-  for (const candidate of prunable) {
-    if (remainingPaths.has(candidate.path)) {
-      cleanup.errors.push(
-        `Stale worktree metadata remained after pruning: ${candidate.path}`
-      );
-      continue;
-    }
-    cleanup.prunedWorktreeMetadata += 1;
-    cleanup.removedWorktrees.push(candidate.path);
-    removed.push(candidate);
-  }
-  currentLease = completeAutomaticDispositions(
-    currentLease,
-    removed.map((candidate) => candidate.path)
-  );
-  return { lease: currentLease, removed };
-};
-
-const removeTargetContainedBranches = (
-  lease: LoopLease,
-  repositoryPath: string,
-  targetBranch: string,
-  targetRevision: string,
-  cleanup: FinalizationCleanupResult,
-  heldBranches: ReadonlySet<string>
-): void => {
-  const inventory = captureInventory(repositoryPath);
-  const openingBranches = new Map(
-    (lease.openingBranches ?? []).map((branch) => [branch.name, branch.sha])
-  );
-  const runOwnedBranches = new Set([
-    ...lease.worktrees
-      .filter((worktree) => worktree.createdByRun)
-      .flatMap((worktree) => (worktree.branch ? [worktree.branch] : [])),
-    ...lease.preparations.map((preparation) => preparation.branch),
-  ]);
-  const reconciledAbsentBranches = new Set(
-    (lease.dispositions ?? [])
-      .filter(
-        (disposition) =>
-          disposition.status === "completed" &&
-          disposition.targetRef === lease.targetRef &&
-          disposition.targetRevision === targetRevision &&
-          disposition.branch
-      )
-      .map((disposition) => disposition.branch as string)
-  );
-  // A branch a run-created retirement relies on stays, or the retirement
-  // would end.
-  const retirementBacked = retirementBackedBranches(lease, inventory);
-  // Deletion acts on names, so a branch whose name is not exact is never
-  // deleted automatically, whichever record named it.
-  const eligible = inventory.branches.filter(
-    (branch) =>
-      !(isLossyName(branch.name) || retirementBacked.has(branch.name)) &&
-      branch.name !== targetBranch &&
-      !heldBranches.has(branch.name) &&
-      branch.worktreePath === null &&
-      (openingBranches.get(branch.name) === branch.sha ||
-        runOwnedBranches.has(branch.name) ||
-        reconciledAbsentBranches.has(branch.name))
-  );
-  if (eligible.length === 0) {
-    return;
-  }
-  // Immediately before the deletion, the scan every move of the local
-  // target passes: a branch a rebase or bisect in any checkout started
-  // from, or one a `rebase --update-refs` will move, stays like a
-  // checked-out one, since Git's own `branch -d` refuses it and deleting it
-  // would fail that rebase. Records that cannot be read whole keep every
-  // branch.
-  let holders: Map<string, BranchHolder[]>;
-  try {
-    holders = checkoutsHoldingBranches(
-      repositoryPath,
-      lease.commonGitDirectory,
-      eligible.map((branch) => branch.name)
-    );
-  } catch (error) {
-    noteOnce(
-      cleanup,
-      `Deleted no target-contained branch: which branches a checkout holds could not be read whole (${error instanceof Error ? error.message : String(error)}).`
-    );
-    return;
-  }
-  const held = eligible.filter(
-    (branch) => (holders.get(branch.name)?.length ?? 0) > 0
-  );
-  // Only a branch the target contains, which would have been deleted, is
-  // worth a note.
-  for (const { branch } of deleteTargetContainedBranches({
-    branches: held,
-    dryRun: true,
-    repositoryPath,
-    targetRevision,
-  }).removed) {
-    noteOnce(
-      cleanup,
-      `Kept branch ${branch}, which ${lease.targetRef} contains: it is ${holderWords(holders.get(branch) ?? [])}, and finalize never deletes a branch Git counts as in use.`
-    );
-  }
-  const deletion = deleteTargetContainedBranches({
-    branches: eligible.filter((branch) => !held.includes(branch)),
-    repositoryPath,
-    targetRevision,
-  });
-  cleanup.errors.push(...deletion.errors);
-  cleanup.removedBranches.push(
-    ...deletion.removed.map(({ branch, method }) => ({ branch, method }))
-  );
-};
-
-// Removal runs twice, so a note it makes is recorded once.
-const noteOnce = (cleanup: FinalizationCleanupResult, note: string): void => {
-  if (!cleanup.notes.includes(note)) {
-    cleanup.notes.push(note);
-  }
 };
 
 // Why finalize left the local target branch when a Git answer or record a
@@ -2610,56 +2416,12 @@ const automaticFinalizationCleanup = (
     keptClaims,
     protection.sources
   );
-  // A removal disposition records the checkout's branch, so a checkout on a
-  // name that is not exact stays in place. Leaving it out of the candidates
-  // also keeps stale metadata pruning, which needs every prunable checkout
-  // audited, from running.
-  const candidates = automaticCleanupCandidates(
-    lease,
-    inventoryInput,
-    targetRevision
-  ).filter((candidate) => {
-    if (kept.has(candidate.path)) {
-      cleanup.notes.push(
-        `Kept ${candidate.path}: finalize reads its head to record the shipment outcome when given the run's --authoring-request.`
-      );
-      return false;
-    }
-    const refusal = exactBranchRefusal(
-      candidate.branch,
-      `the removal disposition of ${candidate.path}`
+  for (const path of kept) {
+    cleanup.notes.push(
+      `Kept ${path}: finalize reads its head to record the shipment outcome when given the run's --authoring-request.`
     );
-    if (refusal) {
-      cleanup.errors.push(refusal);
-    }
-    return refusal === null;
-  });
-  const liveRemoval = removeAutomaticWorktrees(
-    lease,
-    repositoryPath,
-    targetRevision,
-    candidates,
-    cleanup
-  );
-  ({ lease } = liveRemoval);
-  const staleRemoval = pruneAutomaticWorktreeMetadata(
-    lease,
-    repositoryPath,
-    candidates,
-    targetRevision,
-    cleanup
-  );
-  ({ lease } = staleRemoval);
-  // Parent folders stay; the removals above may have emptied managed ones.
-  cleanup.notes.push(...emptyManagedWorktreeFolderNotes(repositoryPath));
-  removeTargetContainedBranches(
-    lease,
-    repositoryPath,
-    targetBranch,
-    targetRevision,
-    cleanup,
-    protection.branches
-  );
+  }
+  // Closing a run is never permission to remove a checkout or a branch.
   let inventory = captureInventory(repositoryPath);
   // A held unit packaged from the primary checkout keeps that checkout on
   // its branch with its bytes, clean or not: no switch, fast-forward, or
@@ -2730,20 +2492,6 @@ const automaticFinalizationCleanup = (
     protection,
     cleanup
   );
-  removeTargetContainedBranches(
-    lease,
-    repositoryPath,
-    targetBranch,
-    targetRevision,
-    cleanup,
-    protection.branches
-  );
-  cleanup.removedBranches = [
-    ...new Map(
-      cleanup.removedBranches.map((entry) => [entry.branch, entry])
-    ).values(),
-  ].sort((left, right) => left.branch.localeCompare(right.branch));
-  cleanup.removedWorktrees = [...new Set(cleanup.removedWorktrees)].sort();
   for (const claim of releaseAbsentWorktreeClaimsUnderLock(
     lease.commonGitDirectory,
     captureInventory(repositoryPath),
@@ -3268,19 +3016,25 @@ const repositoryCleanupBlockers = (
  * is its own pushed branches and never the target.
  */
 interface CompletionBasis {
+  /** End and legacy recovery keep their original strict inventory audit. */
+  keepCopies?: boolean;
   queued?: QueuedAssessment | null;
   scoped?: boolean;
 }
 
 // A Queue or Sweep run answers for its own checkouts through their queued
-// state; every other run must have removed the ones it created.
+// state. Finalize distinguishes a kept copy from undelivered work.
 const runWorktreeBlockers = (
   lease: LoopLease,
   inventory: RepositoryInventory,
-  { queued, scoped }: CompletionBasis
+  target: string | null,
+  { keepCopies, queued, scoped }: CompletionBasis
 ): string[] => {
   if (queued) {
     return queued.blockers;
+  }
+  if (scoped) {
+    return [];
   }
   const liveRunWorktrees = lease.worktrees.filter(
     (worktree) =>
@@ -3288,7 +3042,32 @@ const runWorktreeBlockers = (
       (inventory.worktrees.some((current) => current.path === worktree.path) ||
         !provenCheckoutAbsent(worktree.path))
   );
-  return !scoped && liveRunWorktrees.length > 0
+  if (keepCopies && liveRunWorktrees.length) {
+    if (!target) {
+      return ["Cannot verify retained worktrees without a resolved target."];
+    }
+    const unfinished = liveRunWorktrees.filter((item) => {
+      const copy = inventory.worktrees.find(
+        (current) => current.path === item.path
+      );
+      return !(
+        copy?.headSha &&
+        holdsNoWork(copy) &&
+        targetContainmentAudit(
+          inventory.repository.primaryCheckout,
+          target,
+          copy.headSha
+        ).method
+      );
+    });
+    return unfinished.length
+      ? [
+          "Verify delivery of run-created worktrees before closing: " +
+            unfinished.map((item) => item.path).join(", "),
+        ]
+      : [];
+  }
+  return liveRunWorktrees.length > 0
     ? [
         `Remove run-created worktrees before ending the loop: ${liveRunWorktrees
           .map((worktree) => worktree.path)
@@ -3314,7 +3093,6 @@ const loopCompletionBlockers = (
         .join(", ")}`
     );
   }
-  blockers.push(...runWorktreeBlockers(lease, inventory, basis));
   let targetBranch: string | null = null;
   let targetRevision: string | null = null;
   try {
@@ -3329,11 +3107,16 @@ const loopCompletionBlockers = (
     );
   }
   blockers.push(
+    ...runWorktreeBlockers(lease, inventory, targetRevision, basis)
+  );
+  blockers.push(
     ...shipmentOutcomeCompletionBlockers(lease, inventory, targetRevision)
   );
   if (!(basis.scoped || basis.queued)) {
     blockers.push(
-      ...repositoryCleanupBlockers(
+      ...(basis.keepCopies
+        ? primaryAndTargetBlockers
+        : repositoryCleanupBlockers)(
         lease,
         inventory,
         targetBranch,
@@ -4010,7 +3793,8 @@ const housekeepingPending = (
         lease,
         inventory,
         strictVerification,
-        cleanupErrors
+        cleanupErrors,
+        { keepCopies: true }
       ).length > 0;
 
 const queuedField = (
@@ -4259,7 +4043,7 @@ const finalizationDecision = (
       finalInventory,
       verification,
       cleanup.errors,
-      { queued, scoped: scopedCompletion },
+      { keepCopies: true, queued, scoped: scopedCompletion },
       cleanup.localTarget
     ),
     remoteAttempt?.failure
@@ -4531,7 +4315,7 @@ const rememberKeptQueuedWorktrees = (
     );
   } catch (error) {
     cleanup.notes.push(
-      `The record of this run's kept worktrees could not be written, so a later run will not move them to the Trash by itself: ${error instanceof Error ? error.message : String(error)}`
+      `The record of this run's kept worktrees could not be written, so review their history before cleanup: ${error instanceof Error ? error.message : String(error)}`
     );
   }
 };
@@ -4583,9 +4367,7 @@ const finalizeOwnedLoop = (
   // A Queue or Sweep run never merges, so it is judged by its own pushed
   // branches and proposals. Its finalization deletes nothing: the primary
   // checkout, the local target branch, every earlier branch and worktree,
-  // and the run's own worktrees all stay as they are. Only a later fresh
-  // Queue or Sweep start moves a kept worktree to the Trash, once its work
-  // is merged (`queued-retirement.ts`).
+  // and the run's own worktrees all stay as they are, including on later starts.
   const queued = closesAsQueued(lease)
     ? assessQueuedWork(lease, finalInventory, declared)
     : null;
@@ -4626,6 +4408,14 @@ const finalizeOwnedLoop = (
       lease,
       finalInventory,
       automaticCleanup.cleanup
+    );
+  }
+  if (!queued) {
+    offerCleanup(
+      lease,
+      finalInventory,
+      automaticCleanup.cleanup,
+      blockers.length === 0
     );
   }
   const receiptPath = resolve(

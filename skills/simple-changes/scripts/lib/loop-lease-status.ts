@@ -182,7 +182,7 @@ const loopGuidanceFor = (
     };
   }
   return {
-    headline: `Loop ${lease.runId} has a recorded shipment outcome; finalize to run automatic cleanup and close.`,
+    headline: `Loop ${lease.runId} has a recorded shipment outcome; finalize to close; cleanup needs separate approval.`,
     nextCommands: [
       `simple-changes loop finalize --run-id ${lease.runId} --agent-id ${lease.ownerAgentId} --reason <why>`,
     ],

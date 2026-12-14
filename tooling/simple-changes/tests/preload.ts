@@ -31,9 +31,7 @@ process.env.SIMPLE_CHANGES_WORK_ROOT = mkdtempSync(
   join(tmpdir(), "simple-changes-work-root-")
 );
 
-// A Queue or Sweep start moves merged earlier worktrees to the Trash. No
-// test may reach the real one, so every move this process makes, and every
-// move a command line it starts makes, goes into a private folder instead.
+// Isolate any regression to the old automatic Trash behavior.
 process.env.SIMPLE_CHANGES_TRASH_DIR = mkdtempSync(
   join(tmpdir(), "simple-changes-trash-")
 );

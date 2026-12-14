@@ -180,7 +180,7 @@ describe("accepted preserved checkouts released as finished work", () => {
     });
   }
 
-  test("finalization cleans up a released accepted checkout the target contains", () => {
+  test("finalization preserves a released accepted checkout the target contains", () => {
     const accepted = acceptedCheckout("integrate", true);
     releaseAs(accepted, "owner-release");
     const result = finalizeLoop(
@@ -191,7 +191,8 @@ describe("accepted preserved checkouts released as finished work", () => {
     );
     expect(result.blockers).toEqual([]);
     expect(result.outcome).toBe("completed");
-    expect(result.cleanup.removedWorktrees).toContain(accepted.path);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(result.receipt.preservedWorktrees).toContain(accepted.path);
     expect(readLoopLease(accepted.fixture.root)).toBeNull();
   });
 

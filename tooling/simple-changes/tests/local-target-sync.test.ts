@@ -1425,7 +1425,7 @@ describe("reservation records read whole and in Git's own formats", () => {
           expect(branchAt(run.root, "parked")).toBe(run.opening);
           expect(result.cleanup.notes).toContainEqual(
             expect.stringContaining(
-              "Deleted no target-contained branch: which branches a checkout holds could not be read whole ("
+              "Kept all local copies. Cleanup inventory uncertain ("
             )
           );
           expect(result.cleanup.notes.join("\n")).toContain(expected ?? "");
@@ -1435,7 +1435,7 @@ describe("reservation records read whole and in Git's own formats", () => {
     }
 
     eachBackend(
-      `${path.name}, with records Git writes for detached and unrelated-branch rebases and bisects in other checkouts: main moves, and parked is deleted`,
+      `${path.name}, with records Git writes for detached and unrelated-branch rebases and bisects in other checkouts: main moves, and parked stays`,
       (initArguments) => {
         const run = behindRun(
           (fixture) => {
@@ -1466,7 +1466,7 @@ describe("reservation records read whole and in Git's own formats", () => {
         expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe(path.primaryAfter);
         expect(
           result.cleanup.removedBranches.map(({ branch }) => branch)
-        ).toContain("parked");
+        ).not.toContain("parked");
         expect(
           gitExitCode(run.root, [
             "rev-parse",
@@ -1474,7 +1474,7 @@ describe("reservation records read whole and in Git's own formats", () => {
             "-q",
             "refs/heads/parked",
           ])
-        ).toBe(1);
+        ).toBe(0);
       }
     );
   }
@@ -2969,7 +2969,7 @@ console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "
         expect(branchAt(run.bare, "parked")).toBe(run.opening);
         expect(notes).toContainEqual(
           expect.stringContaining(
-            `Deleted no target-contained branch: which branches a checkout holds could not be read whole (reading whether ${run.bare} is a bare repository ${detail}`
+            `Kept all local copies. Cleanup inventory uncertain (reading whether ${run.bare} is a bare repository ${detail}`
           )
         );
         // The next step retries.

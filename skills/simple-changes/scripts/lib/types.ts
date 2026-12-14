@@ -1,3 +1,4 @@
+import type { ObjectStoreHealth } from "./object-store.ts";
 export type RequestMode =
   | "preview"
   | "sync"
@@ -243,6 +244,7 @@ export interface RepositoryInventory {
   capabilities: Capability[];
   generatedAt: string;
   localChanges: GitChange[];
+  objectStore?: ObjectStoreHealth | null;
   policy: {
     source: PolicySource;
     path: string | null;

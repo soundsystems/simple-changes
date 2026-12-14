@@ -1,5 +1,19 @@
 # Developer changelog
 
+## 0.50.0 - 2026-12-13
+
+- Implement the ask-first portion of #33. Finalize and close-equivalent
+  keep local checkouts and branches, distinguish delivery from housekeeping,
+  and report an optional merged batch. Keep uncertain history and ignored
+  files. Remove automatic Queue and Sweep retirement. Retain historical
+  evidence and existing setup, review, deployment and paired mobile checks.
+  No state migration or new deletion command. The broader runtime budget,
+  legacy reader retirement and feature cuts remain separate work.
+- Add read-only Git object-store diagnostics from #30 and ENOSPC guidance.
+  Do not run gc or change inventory digests used by the controller.
+- Bound the install smoke subprocess to ten minutes. Timeout fails the check
+  without an installation receipt. No approval or release waiting period.
+
 ## 0.34.0 - 2026-12-11
 
 - Fix #53: allow a separately approved `loop replan` for an active scoped

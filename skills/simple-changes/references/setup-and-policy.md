@@ -546,8 +546,7 @@ one rule.
 | `claim-stale` | A stale claim is refreshed before a pause is acknowledged. |
 | `claim-transition-invalid` | A claim moves only along its allowed state transitions; only a live claim is taken over. |
 | `claim-unknown` | A claim ID names a recorded worktree claim. |
-| `cleanup-error` | Automatic cleanup that failed on an item keeps the run open until the item is resolved. |
-| `cleanup-evidence-missing` | Automatic cleanup is recorded only with a commit identity and target containment evidence for each worktree. |
+| `cleanup-error` | A required reconciliation step failed. Optional housekeeping does not block closure. |
 | `cleanup-loop-record-exists` | Standalone cleanup runs only while no loop record exists; otherwise cleanup belongs to that loop. |
 | `close-equivalent-incomplete` | A run closes as target-equivalent only after final verification and cleanup are complete. |
 | `close-equivalent-not-controller` | Only the current controller closes an active loop as target-equivalent; a relinquished one needs explicit approval. |

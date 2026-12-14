@@ -1,3 +1,4 @@
+import { renderObjectStore } from "./object-store.ts";
 import type { ChangePlan, RepositoryInventory } from "./types.ts";
 
 export const renderInventory = (inventory: RepositoryInventory): string => {
@@ -16,6 +17,10 @@ export const renderInventory = (inventory: RepositoryInventory): string => {
     `Stashes: ${inventory.stashes.length}`,
     `Policy: ${inventory.policy.source}`,
     `Baseline: ${inventory.baselineDigest}`,
+    renderObjectStore(inventory.objectStore ?? null),
+    ...(inventory.objectStore?.warnings ?? []).map(
+      (warning) => `Warning: ${warning}`
+    ),
   ];
   return `${lines.join("\n")}\n`;
 };

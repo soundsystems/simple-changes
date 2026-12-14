@@ -70,6 +70,36 @@ const interruptedRemoval = (): InterruptedRemoval => {
     finalizeLoop(fixture.root, lease.runId, "controller", "Finish cleanup.")
   ).toThrow();
   rmSync(history);
+  // Reconstruct a pre-0.50 completed removal. New runtimes must not
+  // remove a copy to create a legacy recovery fixture.
+  const old = readLoopLease(fixture.root);
+  const prior = old?.worktrees.find((item) => item.path === removed);
+  if (!(old && prior?.baselineHeadSha)) {
+    throw new Error("Missing historical checkout");
+  }
+  expect(existsSync(removed)).toBe(true);
+  git(fixture.root, ["worktree", "remove", removed]);
+  git(fixture.root, ["branch", "-d", "already-merged"]);
+  const now = new Date().toISOString();
+  old.dispositions = [
+    {
+      approvedBy: "mode:integrate",
+      branch: prior.branch,
+      changeDigest: prior.baselineChangeDigest,
+      completedAt: now,
+      containmentMethod: "target-contained",
+      createdAt: now,
+      headSha: prior.baselineHeadSha,
+      outcome: "remove-after-audit",
+      path: removed,
+      reason: "Approved by the prior runtime.",
+      status: "completed",
+      targetRef: old.targetRef,
+      targetRevision: old.targetRevision,
+      uniqueCommitCount: 0,
+    },
+  ];
+  writeFileSync(loopLeasePath(lease.commonGitDirectory), JSON.stringify(old));
   const retained = readLoopLease(fixture.root);
   expect(retained?.controller?.status).toBe("relinquished");
   expect(existsSync(removed)).toBe(false);

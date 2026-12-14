@@ -81,7 +81,6 @@ export const REFUSAL_GUARD_IDS = [
   "claim-transition-invalid",
   "claim-unknown",
   "cleanup-error",
-  "cleanup-evidence-missing",
   "cleanup-loop-record-exists",
   "close-equivalent-incomplete",
   "close-equivalent-not-controller",

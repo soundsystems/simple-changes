@@ -415,7 +415,7 @@ describe("active integration-loop lease", () => {
     }
   });
 
-  test("durably completes run-created worktree removal before relinquishing", () => {
+  test("keeps run-created worktrees without recording removal on relinquish", () => {
     const fixture = repository();
     git(fixture.root, [
       "remote",
@@ -448,14 +448,9 @@ describe("active integration-loop lease", () => {
     );
 
     expect(finalized.outcome).toBe("relinquished");
-    expect(existsSync(prepared.path)).toBe(false);
-    expect(finalized.lease?.dispositions).toContainEqual(
-      expect.objectContaining({
-        completedAt: expect.any(String),
-        path: prepared.path,
-        status: "completed",
-      })
-    );
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(prepared.path)).toBe(true);
+    expect(finalized.lease?.dispositions ?? []).toEqual([]);
   }, 30_000);
 
   test("does not mutate cleanup state when a legacy GitLab loop lacks opening evidence", () => {
@@ -596,7 +591,10 @@ describe("active integration-loop lease", () => {
       "controller",
       "Remote reconciliation remains pending."
     );
-    expect(existsSync(prepared.path)).toBe(false);
+    // Model the old, already removed checkout without asking current finalize to remove it.
+    expect(existsSync(prepared.path)).toBe(true);
+    git(fixture.root, ["worktree", "remove", prepared.path]);
+    git(fixture.root, ["branch", "-d", prepared.branch]);
     const stored = JSON.parse(readFileSync(leasePath, "utf8")) as LoopLease;
     removeLegacyOpeningEvidence(stored);
     writeFileSync(leasePath, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
@@ -867,7 +865,10 @@ describe("active integration-loop lease", () => {
       "controller",
       "Remote reconciliation remains pending."
     );
-    expect(existsSync(prepared.path)).toBe(false);
+    // Model the old, already removed checkout without asking current finalize to remove it.
+    expect(existsSync(prepared.path)).toBe(true);
+    git(fixture.root, ["worktree", "remove", prepared.path]);
+    git(fixture.root, ["branch", "-d", prepared.branch]);
     git(fixture.root, [
       "worktree",
       "add",
@@ -1472,7 +1473,7 @@ describe("active integration-loop lease", () => {
       outcome: "relinquished",
     });
     expect(finalized.blockers).toContainEqual(
-      expect.stringContaining("run-created worktrees")
+      expect.stringContaining("Record the exact reviewed shipment outcome")
     );
     expect(() =>
       guardLoopMutation(fixture.root, lease.runId, "first-controller")
@@ -1577,7 +1578,7 @@ describe("active integration-loop lease", () => {
     ).toThrow("cannot record a first scope from later repository state");
   });
 
-  test("automatically prunes a target-contained local branch at completion", () => {
+  test("offers but never prunes a target-contained local branch at completion", () => {
     const fixture = repository();
     git(fixture.root, ["branch", "merged-unit"]);
     const lease = startLoop(fixture.root, "controller", "integrate");
@@ -1590,10 +1591,16 @@ describe("active integration-loop lease", () => {
     );
 
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
-    expect(git(fixture.root, ["branch", "--list", "merged-unit"])).toBe("");
+    expect(git(fixture.root, ["branch", "--list", "merged-unit"])).toBe(
+      "merged-unit"
+    );
+    expect(finalized.cleanup.offer?.branches).toContainEqual({
+      branch: "merged-unit",
+      head: lease.targetRevision,
+    });
   });
 
-  test("automatically removes a stable clean merged worktree at completion", () => {
+  test("offers but never removes a stable clean merged worktree at completion", () => {
     const fixture = repository();
     const mergedWorktree = join(fixture.base, "merged-unit");
     git(fixture.root, ["worktree", "add", "-b", "merged-unit", mergedWorktree]);
@@ -1607,11 +1614,19 @@ describe("active integration-loop lease", () => {
     );
 
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
-    expect(existsSync(mergedWorktree)).toBe(false);
-    expect(git(fixture.root, ["branch", "--list", "merged-unit"])).toBe("");
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(mergedWorktree)).toBe(true);
+    expect(git(fixture.root, ["branch", "--list", "merged-unit"])).toContain(
+      "merged-unit"
+    );
+    expect(finalized.cleanup.offer?.checkouts).toContainEqual({
+      branch: "merged-unit",
+      head: lease.targetRevision,
+      path: mergedWorktree,
+    });
   });
 
-  test("recovers after process death immediately following automatic worktree removal", async () => {
+  test("never reaches the former automatic worktree removal crash point", async () => {
     const fixture = repository();
     const mergedWorktree = join(fixture.base, "crash-recovery-unit");
     git(fixture.root, [
@@ -1652,34 +1667,15 @@ describe("active integration-loop lease", () => {
       );
     });
 
-    expect(termination).toEqual({ code: null, signal: "SIGKILL" });
-    expect(existsSync(mergedWorktree)).toBe(false);
-    expect(readLoopLease(fixture.root)?.dispositions).toContainEqual(
-      expect.objectContaining({
-        outcome: "remove-after-audit",
-        path: mergedWorktree,
-      })
-    );
-
-    await sleep(5100);
-    expect(recoverLoopLock(fixture.root, "controller")).toMatchObject({
-      coordinationRecovered: true,
-      recovered: true,
-    });
+    expect(termination).toEqual({ code: 0, signal: null });
+    expect(existsSync(mergedWorktree)).toBe(true);
+    expect(readLoopLease(fixture.root)).toBeNull();
     expect(
-      finalizeLoop(
-        fixture.root,
-        lease.runId,
-        "controller",
-        "Resume after exact automatic cleanup recovery."
-      )
-    ).toMatchObject({ blockers: [], outcome: "completed" });
-    expect(git(fixture.root, ["branch", "--list", "crash-recovery-unit"])).toBe(
-      ""
-    );
+      git(fixture.root, ["branch", "--list", "crash-recovery-unit"])
+    ).toContain("crash-recovery-unit");
   }, 20_000);
 
-  test("automatically prunes stale target-contained worktree metadata", () => {
+  test("retains stale target-contained worktree metadata", () => {
     const fixture = repository();
     const staleWorktree = join(fixture.base, "stale-unit");
     git(fixture.root, ["worktree", "add", "-b", "stale-unit", staleWorktree]);
@@ -1695,10 +1691,12 @@ describe("active integration-loop lease", () => {
 
     expect(finalized).toMatchObject({
       blockers: [],
-      cleanup: { prunedWorktreeMetadata: 1 },
+      cleanup: { prunedWorktreeMetadata: 0 },
       outcome: "completed",
     });
-    expect(git(fixture.root, ["branch", "--list", "stale-unit"])).toBe("");
+    expect(git(fixture.root, ["branch", "--list", "stale-unit"])).toContain(
+      "stale-unit"
+    );
   });
 
   test("does not auto-remove a clean worktree that arrives after the opening inventory", () => {
@@ -1737,7 +1735,8 @@ describe("active integration-loop lease", () => {
       "A new local branch appeared during cleanup."
     );
 
-    expect(finalized.outcome).toBe("relinquished");
+    expect(finalized.outcome).toBe("completed");
+    expect(finalized.cleanup.offer?.branches).toEqual([]);
     expect(
       finalized.cleanup.removedBranches.map((entry) => entry.branch)
     ).not.toContain("late-arrival");
@@ -1746,7 +1745,7 @@ describe("active integration-loop lease", () => {
     );
   });
 
-  test("removes an opening branch whose commits were squash-merged into the target", () => {
+  test("retains an opening branch whose commits were squash-merged into the target", () => {
     const fixture = repository();
     writeFixture(fixture.root, "feature.ts", "export const feature = 1;\n");
     git(fixture.root, ["add", "feature.ts"]);
@@ -1775,17 +1774,18 @@ describe("active integration-loop lease", () => {
     );
 
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
-    expect(finalized.cleanup.removedBranches).toContainEqual({
-      branch: "squash-merged",
-      method: "patch-equivalent",
-    });
-    expect(finalized.cleanup.removedBranches).toContainEqual({
-      branch: "ancestry-contained",
-      method: "target-contained",
-    });
-    expect(git(fixture.root, ["branch", "--list", "squash-merged"])).toBe("");
+    expect(git(fixture.root, ["branch", "--list", "squash-merged"])).toBe(
+      "squash-merged"
+    );
     expect(git(fixture.root, ["branch", "--list", "ancestry-contained"])).toBe(
-      ""
+      "ancestry-contained"
+    );
+    expect(finalized.cleanup.removedBranches).toEqual([]);
+    expect(
+      finalized.cleanup.offer?.branches.map((item) => item.branch)
+    ).toEqual(["ancestry-contained"]);
+    expect(finalized.cleanup.notes.join(" ")).toContain(
+      git(fixture.root, ["rev-parse", "squash-merged"])
     );
   }, 20_000);
 
@@ -1920,17 +1920,14 @@ describe("active integration-loop lease", () => {
     );
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
     expect(existsSync(straggler)).toBe(false);
-    expect(finalized.cleanup.removedBranches).toContainEqual({
-      branch: "squashed-straggler",
-      method: "patch-equivalent",
-    });
+    expect(finalized.cleanup.removedBranches).toEqual([]);
     expect(git(fixture.root, ["branch", "--list", "squashed-straggler"])).toBe(
-      ""
+      "squashed-straggler"
     );
   }, 30_000);
 
   for (const reclaimed of [false, true]) {
-    test(`removes a disposed adopted checkout only while its adopted claim holds it (${reclaimed ? "re-claimed" : "adopted"})`, () => {
+    test(`retains a disposed adopted checkout regardless of claim status (${reclaimed ? "re-claimed" : "adopted"})`, () => {
       const fixture = repository();
       writeFixture(
         fixture.root,
@@ -1984,10 +1981,8 @@ describe("active integration-loop lease", () => {
         "Finish the disposed straggler."
       );
 
-      expect(existsSync(straggler)).toBe(reclaimed);
-      expect(finalized.cleanup.removedWorktrees.includes(straggler)).toBe(
-        !reclaimed
-      );
+      expect(finalized.cleanup.removedWorktrees).toEqual([]);
+      expect(existsSync(straggler)).toBe(true);
     }, 60_000);
   }
 
@@ -2261,15 +2256,15 @@ describe("active integration-loop lease", () => {
     expect(finalized.cleanup.releasedClaims).toEqual([
       { claimId: claim.claimId, path: shipped, releaseReason: "shipped" },
     ]);
-    expect(finalized.cleanup.removedWorktrees).toContain(shipped);
-    expect(existsSync(shipped)).toBe(false);
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(shipped)).toBe(true);
     expect(readWorktreeCoordination(fixture.root).claims[0]).toMatchObject({
       releaseReason: "shipped",
       state: "released",
     });
   });
 
-  test("removes a completed handoff after squash-equivalent integration", () => {
+  test("keeps a completed handoff after squash-equivalent integration", () => {
     const fixture = repository();
     const handedOff = join(fixture.base, "handoff-squash");
     git(fixture.root, ["worktree", "add", "-b", "handoff-squash", handedOff]);
@@ -2309,16 +2304,14 @@ describe("active integration-loop lease", () => {
     );
 
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
-    expect(finalized.cleanup.removedWorktrees).toContain(handedOff);
-    expect(finalized.cleanup.removedBranches).toContainEqual({
-      branch: "handoff-squash",
-      method: "patch-equivalent",
-    });
-    expect(existsSync(handedOff)).toBe(false);
-    expect(git(fixture.root, ["branch", "--list", "handoff-squash"])).toBe("");
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(handedOff)).toBe(true);
+    expect(git(fixture.root, ["branch", "--list", "handoff-squash"])).toContain(
+      "handoff-squash"
+    );
   }, 60_000);
 
-  test("removes a completed handoff after exact-ancestry integration", () => {
+  test("keeps a completed handoff after exact-ancestry integration", () => {
     const fixture = repository();
     const handedOff = join(fixture.base, "handoff-ancestry");
     git(fixture.root, ["worktree", "add", "-b", "handoff-ancestry", handedOff]);
@@ -2342,15 +2335,14 @@ describe("active integration-loop lease", () => {
     );
 
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
-    expect(finalized.cleanup.removedWorktrees).toContain(handedOff);
-    expect(finalized.cleanup.removedBranches).toContainEqual({
-      branch: "handoff-ancestry",
-      method: "target-contained",
-    });
-    expect(existsSync(handedOff)).toBe(false);
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(handedOff)).toBe(true);
+    expect(
+      git(fixture.root, ["branch", "--list", "handoff-ancestry"])
+    ).toContain("handoff-ancestry");
   }, 60_000);
 
-  test("removes a target-contained checkout its owner released at finalization", () => {
+  test("keeps a target-contained checkout its owner released at finalization", () => {
     const fixture = repository();
     const released = join(fixture.base, "owner-release-ancestry");
     git(fixture.root, [
@@ -2380,12 +2372,11 @@ describe("active integration-loop lease", () => {
     );
 
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
-    expect(finalized.cleanup.removedWorktrees).toContain(released);
-    expect(finalized.cleanup.removedBranches).toContainEqual({
-      branch: "owner-release-ancestry",
-      method: "target-contained",
-    });
-    expect(existsSync(released)).toBe(false);
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(released)).toBe(true);
+    expect(
+      git(fixture.root, ["branch", "--list", "owner-release-ancestry"])
+    ).toContain("owner-release-ancestry");
   }, 60_000);
 
   test("never removes a target-contained checkout that a paused claim holds", () => {
@@ -2414,7 +2405,7 @@ describe("active integration-loop lease", () => {
     expect(existsSync(paused)).toBe(true);
   });
 
-  test("never removes a released checkout another owner holds after a failed removal", () => {
+  test("never removes a released checkout another owner holds on the next run", () => {
     const fixture = repository();
     const released = join(fixture.base, "retried-release");
     git(fixture.root, ["worktree", "add", "-b", "retried-release", released]);
@@ -2434,23 +2425,24 @@ describe("active integration-loop lease", () => {
       "controller",
       "The locked checkout cannot be removed yet."
     );
-    expect(first.outcome).toBe("relinquished");
+    expect(first.outcome).toBe("completed");
+    expect(first.cleanup.offer?.checkouts).toEqual([]);
     expect(existsSync(released)).toBe(true);
 
     git(fixture.root, ["worktree", "unlock", released]);
     claimWorktree(fixture.root, "next-owner", released, "codex");
+    const next = startLoop(fixture.root, "controller", "integrate");
     pauseClaimedWorktree(
       fixture.root,
       "next-owner",
       released,
-      lease.runId,
+      next.runId,
       "preserve-in-place",
       "Hold the unchanged checkout."
     );
-    startLoop(fixture.root, "controller", "resume");
     const second = finalizeLoop(
       fixture.root,
-      lease.runId,
+      next.runId,
       "controller",
       "Another owner now holds the checkout."
     );
@@ -2481,7 +2473,7 @@ describe("active integration-loop lease", () => {
     );
   });
 
-  test("releases a claim whose worktree directory vanished and prunes its metadata at finalization", () => {
+  test("releases a claim whose worktree directory vanished and keeps its metadata at finalization", () => {
     const fixture = repository();
     const vanished = join(fixture.base, "vanished-claim");
     git(fixture.root, ["worktree", "add", "-b", "vanished-claim", vanished]);
@@ -2504,7 +2496,7 @@ describe("active integration-loop lease", () => {
         releaseReason: "worktree-absent",
       },
     ]);
-    expect(finalized.cleanup.prunedWorktreeMetadata).toBe(1);
+    expect(finalized.cleanup.prunedWorktreeMetadata).toBe(0);
     expect(readWorktreeCoordination(fixture.root).claims[0]).toMatchObject({
       releaseReason: "worktree-absent",
       state: "released",
@@ -2609,7 +2601,7 @@ describe("active integration-loop lease", () => {
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
     expect(git(fixture.root, ["branch", "--show-current"])).toBe("main");
     expect(git(fixture.root, ["branch", "--list", "merged-controller"])).toBe(
-      ""
+      "merged-controller"
     );
   });
 
@@ -2664,7 +2656,7 @@ describe("active integration-loop lease", () => {
     });
   });
 
-  test("automatically removes a clean target-contained detached worktree", () => {
+  test("keeps a clean target-contained detached worktree", () => {
     const fixture = repository();
     const detachedWorktree = join(fixture.base, "detached-merged-unit");
     git(fixture.root, [
@@ -2684,7 +2676,8 @@ describe("active integration-loop lease", () => {
     );
 
     expect(finalized).toMatchObject({ blockers: [], outcome: "completed" });
-    expect(existsSync(detachedWorktree)).toBe(false);
+    expect(finalized.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(detachedWorktree)).toBe(true);
   });
 
   test("requires exact user-authorized evidence to take over an active controller", () => {
@@ -8358,9 +8351,9 @@ describe("target-equivalent loop closure", () => {
         path: prepared.path,
       })
     );
-    expect(closed.cleanup.removedWorktrees).toContain(prepared.path);
+    expect(closed.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(prepared.path)).toBe(true);
     expect(readLoopLease(fixture.root)).toBeNull();
-    expect(existsSync(prepared.path)).toBe(false);
     expect(existsSync(keepPath)).toBe(true);
     expect(
       git(fixture.root, ["rev-parse", "--verify", "keep-branch"])

@@ -4,7 +4,7 @@ description: Use when a user asks to sync with remote main, package, queue, publ
 license: Apache-2.0
 compatibility: Requires Git and Bun 1.2 or later
 metadata:
-  version: "0.34.0"
+  version: "0.50.0"
 ---
 
 # Simple Changes
@@ -75,8 +75,8 @@ stable unit, including clean branches and separate worktrees.
     only after exact evidence; preserve uncertainty.
 11. Restore the exact original primary checkout clean at the refreshed target,
     retain exact authorized exclusions, verify again, and finalize the lease.
-    Finalization automatically removes proven safe worktrees, stale metadata,
-    and merged local branches. An exact verified shipment may close with an
+    Keep local copies. Ask once about the safe batch after closure.
+    Review: what can this change remove? An exact verified shipment may close with an
     unchanged primary explicitly preserved in its scope; see
     [cleanup and completion](references/cleanup-and-completion.md).
 

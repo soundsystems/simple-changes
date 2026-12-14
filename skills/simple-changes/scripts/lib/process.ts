@@ -16,6 +16,8 @@ export interface CommandResult {
   exitCode: number;
   stderr: string;
   stdout: string;
+  /** Set when the deadline passed; not proof that every descendant stopped. */
+  timedOut?: boolean;
 }
 
 export interface CommandProcess {
@@ -462,6 +464,11 @@ export interface ProcessGroupRunOptions {
   stdin?: string;
   /** Stream the child's output to this process's stderr instead of capturing it. */
   streamOutputToStderr: boolean;
+  /**
+   * Kill the command's process group after this long and resolve with
+   * `timedOut`. A descendant that left the group (`setsid`) is not reached.
+   */
+  timeoutMs?: number;
 }
 
 /** The process boundary `runInProcessGroup` crosses; tests substitute it. */
@@ -594,6 +601,27 @@ export const runInProcessGroup = (
       );
       return;
     }
+    let timedOut = false;
+    const timer =
+      options.timeoutMs === undefined
+        ? null
+        : setTimeout(() => {
+            timedOut = true;
+            try {
+              if (dependencies.platform === "win32") {
+                child.kill("SIGKILL");
+              } else {
+                process.kill(-childPid, "SIGKILL");
+              }
+            } catch {
+              // Already gone; the exit below settles the result.
+            }
+          }, options.timeoutMs);
+    if (timer !== null) {
+      const cancel = () => clearTimeout(timer);
+      child.once("exit", cancel);
+      child.once("error", cancel);
+    }
     child.once(discarded ? "exit" : "close", async (code: number | null) => {
       const exitCode = code ?? 1;
       const processGroupError = await lingeringProcessGroupError(
@@ -612,7 +640,12 @@ export const runInProcessGroup = (
         rejectPromise(processGroupError);
         return;
       }
-      resolvePromise({ exitCode, stderr, stdout });
+      resolvePromise({
+        exitCode,
+        stderr,
+        stdout,
+        ...(timedOut ? { timedOut } : {}),
+      });
     });
   });
 

@@ -57,10 +57,8 @@ Before assigning several independent authors, apply `proposalScheduling`:
 
 Once parallel authoring is selected, every author still requires a distinct
 claimed worktree. To hand independent units to separate agents, follow
-[parallel agents](#parallel-agents). After verified integration, ordinary
-finalization removes proven-safe completed worktrees, including their local
-dependencies and build artifacts. Never delete dependencies from an active,
-retained, or uncertain worktree merely to reclaim space.
+[parallel agents](#parallel-agents). After verified integration, keep the copies,
+including dependencies and build artifacts, until separately approved cleanup.
 
 Do not substitute a standalone clone for a claimed worktree. Its separate
 common Git directory cannot see this repository's controller and claims, so it
@@ -114,10 +112,8 @@ directory. `loop start` creates it atomically and records:
 - exact user-approved overrides and audited removal dispositions, when any
   exist.
 
-A fresh Queue or Sweep start first moves to the Trash the worktrees that
-earlier Queue and Sweep runs kept and whose work is merged, before it records
-this baseline; see
-[cleanup and completion](cleanup-and-completion.md#a-later-queue-or-sweep-start-moves-merged-kept-worktrees-to-the-trash).
+A fresh Queue or Sweep start leaves earlier worktrees in place. See
+[cleanup and completion](cleanup-and-completion.md#ask-before-cleanup).
 
 The lock directory prevents two integration operations from updating shared
 manifest, target, proposal, merge, deployment, or cleanup state at once. It is

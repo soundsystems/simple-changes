@@ -228,7 +228,7 @@ describe("finalize records a proven shipment outcome", () => {
     expect(readLoopLease(root)).toBeNull();
   });
 
-  test("records the outcome for a run-created author and removes its proven worktree", () => {
+  test("records the outcome for a run-created author and keeps its proven worktree", () => {
     const fixture = repository();
     const { root } = fixture;
     git(root, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
@@ -266,7 +266,8 @@ describe("finalize records a proven shipment outcome", () => {
       outcomeRecording: { status: "recorded" },
       shipmentStatus: "closed",
     });
-    expect(result.cleanup.removedWorktrees).toContain(prepared.path);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(prepared.path)).toBe(true);
     expect(readFileSync(join(root, "feature.txt"), "utf8")).toBe(
       "planned feature\n"
     );
@@ -1042,7 +1043,8 @@ describe("finalize records target changes the run's reviewed authors brought in"
     expect(reason).toContain(AUTHOR);
     expect(reason).toContain(run.head.slice(0, 12));
     expect(reason).toContain(PROPOSAL);
-    expect(result.cleanup.removedWorktrees).toContain(run.author);
+    expect(result.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(run.author)).toBe(true);
   });
 
   test("leaves the outcome when a change from outside the run also reached the target", () => {
@@ -1324,7 +1326,8 @@ describe("finalize records target changes the run's reviewed authors brought in"
 
     expect(retried.outcome).toBe("completed");
     expect(retried.receipt.outcomeRecording?.status).toBe("recorded");
-    expect(retried.cleanup.removedWorktrees).toContain(run.author);
+    expect(retried.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(run.author)).toBe(true);
   });
 
   test("leaves the outcome when the review found problems", () => {
@@ -2035,9 +2038,9 @@ describe("a retry with the run's request keeps every author checkout the outcome
         .lease.shipmentOutcome?.receipt.additionalPaths.map((item) => item.path)
         .sort()
     ).toEqual(["a.txt", "b.txt"]);
-    expect(retried.cleanup.removedWorktrees).toEqual(
-      expect.arrayContaining([first.path, second.path])
-    );
+    expect(retried.cleanup.removedWorktrees).toEqual([]);
+    expect(existsSync(first.path)).toBe(true);
+    expect(existsSync(second.path)).toBe(true);
   });
 });
 

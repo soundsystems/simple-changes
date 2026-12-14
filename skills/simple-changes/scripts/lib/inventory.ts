@@ -17,6 +17,7 @@ import { inspectPreset, presetPolicy } from "./full-self-drive.ts";
 import { checkoutIsClean, completeListing } from "./git-complete.ts";
 import { gitReportedPath, verifiedGitDirectories } from "./git-location.ts";
 import { sha256 } from "./hash.ts";
+import { objectStoreHealth } from "./object-store.ts";
 import { assertSafeRelativePath } from "./path-safety.ts";
 import { loadPolicy } from "./policy.ts";
 import { type CommandResult, runGit, runGitConcurrently } from "./process.ts";
@@ -624,6 +625,8 @@ const inventoryRemoteBindings = (
 export interface CaptureInventoryOptions {
   changelogEnvironment?: Record<string, string | undefined>;
   changelogHomeDirectory?: string;
+  /** Diagnostic only: never read during internal comparisons or included in identity. */
+  includeObjectStore?: boolean;
   /**
    * Skip `git status` in every worktree, so no filter, filesystem monitor, or
    * index refresh runs. Worktree changes then read as empty with a synthetic
@@ -1055,6 +1058,9 @@ export const captureInventory = (
   });
   const inventory: RepositoryInventory = {
     baselineDigest: sha256(digestInput),
+    ...(options.includeObjectStore
+      ? { objectStore: objectStoreHealth(root) }
+      : {}),
     branches,
     capabilities,
     generatedAt: new Date().toISOString(),

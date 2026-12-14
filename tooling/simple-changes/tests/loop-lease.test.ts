@@ -9339,7 +9339,12 @@ describe("first shipment scope after unrelated changes", () => {
       true
     );
     expect(
-      finalizeLoop(fixture.root, lease.runId, "controller", "Pause the fixture.")
+      finalizeLoop(
+        fixture.root,
+        lease.runId,
+        "controller",
+        "Pause the fixture."
+      )
     ).toMatchObject({
       lease: { shipmentScopeFrozenAt: expect.any(String) },
       outcome: "relinquished",

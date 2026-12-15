@@ -1766,6 +1766,7 @@ export interface LoopViolation {
 }
 
 export interface LoopVerification {
+  nonBlockingReviewCheckouts?: string[];
   active: boolean;
   checkedAt: string;
   currentBaselineDigest: string | null;

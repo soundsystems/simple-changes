@@ -9327,7 +9327,7 @@ describe("first shipment scope after unrelated changes", () => {
     );
   }, 60_000);
 
-  test("allows active sibling authors through the frozen scope but still blocks detached scratch", () => {
+  test("allows clean detached review at target but still blocks dirty scratch", () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();
     recordShipmentScope(
       fixture.root,
@@ -9363,6 +9363,11 @@ describe("first shipment scope after unrelated changes", () => {
 
     const scratch = join(fixture.base, "detached-review-scratch");
     git(fixture.root, ["worktree", "add", "--detach", scratch, "HEAD"]);
+    expect(verifyLoop(fixture.root)).toMatchObject({
+      ok: true,
+      nonBlockingReviewCheckouts: [scratch],
+    });
+    writeFileSync(join(scratch, "review-change.ts"), "const dirty = true;");
     expect(verifyLoop(fixture.root).violations).toContainEqual(
       expect.objectContaining({
         code: "unregistered-worktree",

@@ -1,6 +1,10 @@
 import { changelogAuthorViolations } from "./changelog-authors.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { captureInventory, locateRepository } from "./inventory.ts";
+import {
+  captureInventory,
+  locateRepository,
+  provenCleanWorktree,
+} from "./inventory.ts";
 import {
   concurrentClaimFor,
   controllerLifecycle,
@@ -1162,6 +1166,10 @@ const verificationAgainst = (
     inventory
   );
   const retired = retiredAbsentPaths(lease, inventory);
+  const nonBlockingReviewCheckouts: string[] = [];
+  const reviewTarget = effectiveShipmentScopeFrozenAt(lease)
+    ? resolvedCurrentTargetRevision(lease)
+    : null;
   for (const worktree of inventory.worktrees) {
     if (retired.has(worktree.path)) {
       continue;
@@ -1174,6 +1182,21 @@ const verificationAgainst = (
       targetBranch
     );
     const registered = registeredByPath.get(worktree.path);
+    // A clean detached inspection at the exact target has zero branch, file,
+    // or migration delta. Its checkout is not adopted and is never cleaned.
+    if (
+      reviewTarget &&
+      !registered &&
+      !preparationByPath.has(worktree.path) &&
+      !worktree.branch &&
+      !worktree.isPrimary &&
+      worktree.headSha === reviewTarget &&
+      !pauseBlocker(worktree) &&
+      provenCleanWorktree(worktree)
+    ) {
+      nonBlockingReviewCheckouts.push(worktree.path);
+      continue;
+    }
     violations.push(
       ...currentWorktreeViolations(
         lease,
@@ -1241,6 +1264,7 @@ const verificationAgainst = (
     currentBaselineDigest: inventory.baselineDigest,
     ok: violations.length === 0,
     runId: lease.runId,
+    ...(nonBlockingReviewCheckouts.length ? { nonBlockingReviewCheckouts } : {}),
     violations,
   };
 };

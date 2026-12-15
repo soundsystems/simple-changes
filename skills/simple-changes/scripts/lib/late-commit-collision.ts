@@ -30,14 +30,20 @@ export const boundedLateCommitPaths = (
   if (protectedPaths.length > 2000 || protectedPaths.some((path) => !safePath(path))) {
     return null;
   }
-  // A descendant has a known exact comparison base. Refuse merged/rebased
-  // guesses rather than performing an unbounded merge-base scan.
-  const history = runGit(lease.primaryCheckout, [
-    "rev-list", "--ancestry-path", "--max-count=17",
-    target + ".." + head,
-  ], true);
-  if (history.exitCode !== 0 || history.stdout.split(/\r?\n/).filter(Boolean).length > 16 ||
-      runGit(lease.primaryCheckout, ["merge-base", "--is-ancestor", target, head], true).exitCode !== 0) {
+  // Check at most 16 first-parent steps and require the exact target on
+  // that path. Do not search the whole graph for a possible merge base.
+  const history = runGit(
+    lease.primaryCheckout,
+    ["rev-list", "--first-parent", "--max-count=17", head],
+    true
+  );
+  const revisions = history.stdout.split(/\r?\n/).filter(Boolean);
+  if (
+    history.exitCode !== 0 ||
+    revisions[0] !== head ||
+    revisions.some((revision) => !exactSha.test(revision)) ||
+    !revisions.includes(target)
+  ) {
     return null;
   }
   const diff = runGit(lease.primaryCheckout, [

@@ -9397,6 +9397,30 @@ describe("first shipment scope after unrelated changes", () => {
     );
   });
 
+  test("reports an absent clean preserved checkout only with live reachable HEAD evidence", () => {
+    const { authorPath, fixture, lease } = shipRunWithClaimedAuthor(({ root, base }) => {
+      const preserved = join(base, "preserved-review-fixture");
+      git(root, ["worktree", "add", "-b", "preserved-review-fixture", preserved]);
+      commitFixture(preserved, "private-branch.ts", "export const side = true;\n");
+    });
+    const preserved = join(fixture.base, "preserved-review-fixture");
+    recordShipmentScope(fixture.root, lease.runId, "controller", currentPlan(fixture.root, [authorPath]));
+    expect(finalizeLoop(fixture.root, lease.runId, "controller", "Pause the fixture.")).toMatchObject({
+      lease: { shipmentScopeFrozenAt: expect.any(String) },
+      outcome: "relinquished",
+    });
+    startLoop(fixture.root, "next-controller", "resume");
+    git(fixture.root, ["worktree", "remove", preserved]);
+    expect(verifyLoop(fixture.root)).toMatchObject({
+      ok: true,
+      reachableAbsentPreserved: [preserved],
+    });
+    git(fixture.root, ["branch", "-f", "preserved-review-fixture", "HEAD"]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "missing-preserved-worktree", path: preserved })
+    );
+  });
+
   test("records scope after an unrelated branch commit and a stash", () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor(
       ({ root }) => {

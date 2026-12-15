@@ -2,6 +2,7 @@ import { changelogAuthorViolations } from "./changelog-authors.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
   captureInventory,
+  changeDigestOf,
   locateRepository,
   provenCleanWorktree,
 } from "./inventory.ts";
@@ -119,6 +120,71 @@ const worktreeIsAbsent = (
     (worktree) => worktree.path === path
   );
   return nothingAtPath(path) && (!current || current.prunable);
+};
+
+// A tracked- and untracked-clean opening checkout is not new shipment work.
+// When a live ref still contains its exact commit, verification can ignore a
+// physically absent preserved checkout. This never retires or deletes files,
+// refs, registrations, or claims on disk.
+const reachableAbsentPreserved = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  coordination: WorktreeCoordinationDocument
+): string[] => {
+  const scope = lease.shipmentScope;
+  if (!scope || !effectiveShipmentScopeFrozenAt(lease)) {
+    return [];
+  }
+  const opening = new Map(
+    lease.openingWorktrees?.map((entry) => [entry.path, entry]) ?? []
+  );
+  const cleanDigest = changeDigestOf("", [], new Map(), new Map());
+  const reachableHeads = new Map<string, boolean>();
+  return lease.worktrees.flatMap((entry) => {
+    const before = opening.get(entry.path);
+    if (
+      entry.role !== "preserved" ||
+      entry.createdByRun ||
+      entry.mutationAllowed ||
+      entry.claimId ||
+      entry.coordinationState ||
+      entry.retention ||
+      entry.path === lease.primaryCheckout ||
+      !entry.baselineHeadSha ||
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entry.baselineHeadSha) ||
+      before?.headSha !== entry.baselineHeadSha ||
+      before.branch !== entry.branch ||
+      before.changeDigest !== cleanDigest ||
+      entry.baselineChangeDigest !== cleanDigest ||
+      liveClaimFor(coordination, lease.commonGitDirectory, entry.path) ||
+      scope.plan.units.some((unit) => unit.sourceWorktree === entry.path) ||
+      scope.openingChanges.some((change) => change.worktreePath === entry.path) ||
+      !worktreeIsAbsent(inventory, entry.path)
+    ) {
+      return [];
+    }
+    let reachable = reachableHeads.get(entry.baselineHeadSha);
+    if (reachable === undefined) {
+      const proof = runGit(
+        lease.primaryCheckout,
+        [
+          "for-each-ref",
+          "--contains",
+          entry.baselineHeadSha,
+          "--count=1",
+          "--format=%(refname)",
+          "refs/heads/",
+          "refs/remotes/",
+        ],
+        true
+      );
+      reachable =
+        proof.exitCode === 0 &&
+        /^refs\/(?:heads|remotes)\//.test(proof.stdout);
+      reachableHeads.set(entry.baselineHeadSha, reachable);
+    }
+    return reachable ? [entry.path] : [];
+  });
 };
 
 const retiredAbsentPaths = (
@@ -1212,6 +1278,8 @@ const verificationAgainst = (
     inventory
   );
   const retired = retiredAbsentPaths(lease, inventory);
+  const reachableAbsent = reachableAbsentPreserved(lease, inventory, coordination);
+  for (const path of reachableAbsent) retired.add(path);
   const nonBlockingReviewCheckouts: string[] = [];
   const reviewTarget = effectiveShipmentScopeFrozenAt(lease)
     ? resolvedCurrentTargetRevision(lease)
@@ -1310,6 +1378,7 @@ const verificationAgainst = (
     currentBaselineDigest: inventory.baselineDigest,
     ok: violations.length === 0,
     runId: lease.runId,
+    ...(reachableAbsent.length ? { reachableAbsentPreserved: reachableAbsent } : {}),
     ...(nonBlockingReviewCheckouts.length ? { nonBlockingReviewCheckouts } : {}),
     violations,
   };

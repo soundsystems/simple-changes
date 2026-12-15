@@ -9403,6 +9403,39 @@ describe("first shipment scope after unrelated changes", () => {
     expect(verifyLoop(fixture.root).violations).toContainEqual(
       expect.objectContaining({ code: "unregistered-worktree", path: scratch })
     );
+    const gitlink = join(fixture.base, "detached-review-gitlink");
+    git(fixture.root, ["worktree", "add", "--detach", gitlink, "HEAD"]);
+    const anchor = git(gitlink, ["rev-parse", "HEAD"]);
+    git(gitlink, [
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `160000,${anchor},contact.ts`,
+    ]);
+    writeFixture(
+      gitlink,
+      "ordinary-review.ts",
+      "export const ordinary = true;\n"
+    );
+    git(gitlink, ["add", "ordinary-review.ts"]);
+    git(gitlink, [
+      "commit",
+      "-m",
+      "Fixture edge with protected gitlink and ordinary path",
+    ]);
+    git(fixture.root, ["config", "diff.ignoreSubmodules", "all"]);
+    expect(git(gitlink, ["status", "--porcelain"])).toBe("");
+    expect(
+      git(fixture.root, [
+        "diff",
+        "--name-only",
+        anchor,
+        git(gitlink, ["rev-parse", "HEAD"]),
+      ])
+    ).toBe("ordinary-review.ts");
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: gitlink })
+    );
   });
 
   test("admits an unchanged same-session reclaim only outside the frozen scope", () => {

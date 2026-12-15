@@ -59,6 +59,7 @@ const readEdgePaths = (
         "--no-ext-diff",
         "--name-only",
         "--no-renames",
+        "--ignore-submodules=none",
         "-z",
         parent,
         revision,

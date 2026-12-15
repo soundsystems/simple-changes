@@ -9387,6 +9387,22 @@ describe("first shipment scope after unrelated changes", () => {
     expect(verifyLoop(fixture.root).violations).toContainEqual(
       expect.objectContaining({ code: "unregistered-worktree", path: scratch })
     );
+    git(scratch, [
+      "restore",
+      "--source=HEAD^",
+      "--staged",
+      "--worktree",
+      "--",
+      "contact.ts",
+    ]);
+    git(scratch, [
+      "commit",
+      "-m",
+      "Restore the frozen file without erasing prior overlap",
+    ]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: scratch })
+    );
   });
 
   test("admits an unchanged same-session reclaim only outside the frozen scope", () => {

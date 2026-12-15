@@ -22,6 +22,74 @@ const safePath = (value: string): boolean =>
         TRAILING_DOT_OR_SPACE.test(segment)
     );
 
+const identicalTrees = (checkout: string, left: string, right: string) => {
+  const proof = runGit(
+    checkout,
+    ["rev-parse", `${left}^{tree}`, `${right}^{tree}`],
+    true
+  );
+  const [first, second, ...extra] = proof.stdout.trim().split(LINE_BREAK);
+  return (
+    proof.exitCode === 0 &&
+    Boolean(first && exactSha.test(first)) &&
+    first === second &&
+    extra.length === 0
+  );
+};
+
+const readEdgePaths = (
+  checkout: string,
+  revisions: readonly string[],
+  targetIndex: number
+): Set<string> | null => {
+  const paths = new Set<string>();
+  let bytes = 0;
+  // The end-to-end diff can hide a protected change reverted by a later
+  // commit. Read each first-parent edge and bound the accumulated evidence.
+  for (let i = 0; i < targetIndex; i += 1) {
+    const revision = revisions[i];
+    const parent = revisions[i + 1];
+    if (!(revision && parent)) {
+      return null;
+    }
+    const diff = runGit(
+      checkout,
+      [
+        "diff",
+        "--no-ext-diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        parent,
+        revision,
+        "--",
+      ],
+      true
+    );
+    bytes += Buffer.byteLength(diff.stdout);
+    if (
+      diff.exitCode !== 0 ||
+      bytes > 16_384 ||
+      (diff.stdout !== "" && !diff.stdout.endsWith("\0"))
+    ) {
+      return null;
+    }
+    for (const path of diff.stdout.split("\0").filter(Boolean)) {
+      if (!safePath(path) || migration.test(path)) {
+        return null;
+      }
+      paths.add(path);
+      if (paths.size > 64) {
+        return null;
+      }
+    }
+    if (!(diff.stdout || identicalTrees(checkout, parent, revision))) {
+      return null;
+    }
+  }
+  return paths;
+};
+
 export const boundedLateCommitPaths = (
   lease: LoopLease,
   candidate: WorktreeInventory,
@@ -62,55 +130,17 @@ export const boundedLateCommitPaths = (
   ) {
     return null;
   }
-  const diff = runGit(
+  const paths = readEdgePaths(
     lease.primaryCheckout,
-    [
-      "diff",
-      "--no-ext-diff",
-      "--name-only",
-      "--no-renames",
-      "-z",
-      target,
-      head,
-      "--",
-    ],
-    true
+    revisions,
+    revisions.indexOf(target)
   );
-  if (
-    diff.exitCode !== 0 ||
-    diff.stdout.length > 16_384 ||
-    (diff.stdout !== "" && !diff.stdout.endsWith("\0"))
-  ) {
+  if (!paths) {
     return null;
-  }
-  const paths = diff.stdout.split("\0").filter(Boolean);
-  if (
-    paths.length > 64 ||
-    paths.some((path) => !safePath(path) || migration.test(path))
-  ) {
-    return null;
-  }
-  // No output is allowed only when separate tree evidence establishes that
-  // the two commits actually have identical trees.
-  if (!paths.length && head !== target) {
-    const trees = runGit(
-      lease.primaryCheckout,
-      ["rev-parse", `${target}^{tree}`, `${head}^{tree}`],
-      true
-    )
-      .stdout.trim()
-      .split(LINE_BREAK);
-    if (
-      trees.length !== 2 ||
-      !exactSha.test(trees[0] ?? "") ||
-      trees[0] !== trees[1]
-    ) {
-      return null;
-    }
   }
   const normalized = protectedPaths.map((path) => path.toLowerCase());
   if (
-    paths.some((path) => {
+    [...paths].some((path) => {
       const key = path.toLowerCase();
       return normalized.some(
         (p) => key === p || key.startsWith(`${p}/`) || p.startsWith(`${key}/`)
@@ -119,5 +149,5 @@ export const boundedLateCommitPaths = (
   ) {
     return null;
   }
-  return paths;
+  return [...paths];
 };

@@ -79,6 +79,16 @@ re-check both immediately before merge. Do not convert a policy-required
 non-author merge into an author merge merely because an independent review
 already exists.
 
+Use `loop independent-merge-status --run-id ID --json` to inspect the
+installed adapter. This is read-only and issues no execution handoff.
+If the current runtime cannot authorize the independent executor, report an
+unsupported handoff and keep the proposal open. Do not give the executor an
+author's or controller's identity, bypass the guard, or substitute a manual
+merge. GitLab's source SHA parameter pins only the source. Re-reading the
+target before dispatch cannot enforce an exact target at merge time. A
+workflow requiring that guarantee needs an atomic provider operation that
+checks the expected target and merges together, or must stop without merging.
+
 ## Review identity and the review ledger
 
 Two requirements apply. **Executor independence** is the rule above: the

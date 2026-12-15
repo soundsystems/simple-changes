@@ -8,7 +8,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  archiveLegacyResume,
+  inspectLegacyResumeArchive,
+} from "../../../skills/simple-changes/scripts/lib/loop-lease-recovery.ts";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
+import { inspectIndependentMergeProvider } from "../../../skills/simple-changes/scripts/lib/independent-merge-provider.ts";
 import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import {
   type LoopReplanRequest,
@@ -692,4 +698,117 @@ test("the pure delta accepts exactly one owner release and refuses each other di
     },
   ];
   expect(refused(withReceipt)).toContain("Pause receipts changed.");
+});
+
+test("unfrozen legacy resume does not advertise an unavailable replan", () => {
+  const fixture = createTestRepository();
+  fixtures.push(fixture);
+  startLoop(fixture.root, "controller", "ship");
+  const { commonGitDirectory } = captureInventory(fixture.root).repository;
+  const activePath = loopLeasePath(commonGitDirectory);
+  const stored = JSON.parse(readFileSync(activePath, "utf8")) as LoopLease;
+  stored.mode = "resume";
+  stored.shipmentScopeFrozenAt = null;
+  stored.firstMutationAt = new Date().toISOString();
+  writeFileSync(activePath, JSON.stringify(stored));
+  const status = loopReplanStatus(fixture.root);
+  expect(status.nextCommand).toBeNull();
+  expect(status.blocker).toContain("unfrozen Resume");
+  expect(JSON.parse(readFileSync(activePath, "utf8"))).toEqual(stored);
+});
+
+test("the actual lease cannot turn a GitLab source SHA into a target guard", () => {
+  const fixture = createTestRepository();
+  fixtures.push(fixture);
+  const lease = startLoop(fixture.root, "controller", "ship");
+  git(fixture.root, [
+    "remote",
+    "add",
+    "origin",
+    "https://gitlab.com/fixture/simple-changes-test.git",
+  ]);
+  const guard = inspectIndependentMergeProvider(fixture.root, lease.runId);
+  expect(guard.allowed).toBe(false);
+  expect(guard.reason).toBe("atomic-target-unavailable");
+  expect(guard.targetGuard).toBe("source-only");
+  const cli = fileURLToPath(
+    new URL("../../../skills/simple-changes/scripts/simple-changes.ts", import.meta.url)
+  );
+  const common = captureInventory(fixture.root).repository.commonGitDirectory;
+  const before = readFileSync(loopLeasePath(common), "utf8");
+  const invocation = (runId: string) =>
+    Bun.spawnSync([
+      process.execPath, cli, "loop", "independent-merge-status", "--repo",
+      fixture.root, "--run-id", runId, "--json",
+    ]);
+  const status = invocation(lease.runId);
+  expect(status.exitCode).toBe(0);
+  expect(JSON.parse(status.stdout.toString())).toEqual(guard);
+  expect(invocation("wrong-run").exitCode).not.toBe(0);
+  expect(readFileSync(loopLeasePath(common), "utf8")).toBe(before);
+  expect(existsSync(join(common, "simple-changes", "independent-merge"))).toBe(false);
+  expect(() =>
+    inspectIndependentMergeProvider(fixture.root, "wrong-run")
+  ).toThrow();
+});
+
+const mutatedLegacyFixture = () => {
+  const fixture = createTestRepository();
+  fixtures.push(fixture);
+  startLoop(fixture.root, "controller", "ship");
+  const { commonGitDirectory } = captureInventory(fixture.root).repository;
+  const activePath = loopLeasePath(commonGitDirectory);
+  const stored = JSON.parse(readFileSync(activePath, "utf8")) as LoopLease;
+  stored.mode = "resume";
+  stored.shipmentScopeFrozenAt = null;
+  stored.firstMutationAt = new Date().toISOString();
+  writeFileSync(activePath, JSON.stringify(stored));
+  return { activePath, commonGitDirectory, fixture };
+};
+
+test("legacy archive rejects changed inventory and pending Git operations", () => {
+  const { activePath, commonGitDirectory, fixture } = mutatedLegacyFixture();
+  const observation = inspectLegacyResumeArchive(fixture.root, "controller");
+  writeFixture(fixture.root, "local-edits.txt", "preserve these");
+  expect(() =>
+    archiveLegacyResume(fixture.root, {
+      ...observation,
+      approvalReference: "synthetic-owner-approval",
+      agentId: "controller",
+      approvedBy: "fixture-owner",
+      reason: "No cleanup",
+    })
+  ).toThrow(/fresh exact inventory/u);
+  expect(existsSync(activePath)).toBe(true);
+  writeFileSync(join(commonGitDirectory, "MERGE_HEAD"), "pending");
+  expect(() =>
+    inspectLegacyResumeArchive(fixture.root, "controller")
+  ).toThrow(/no pending operations/u);
+});
+
+test.skipIf(process.platform === "win32")("legacy archive moves only the approved original lease and grants no delivery credit", () => {
+  const { activePath, fixture } = mutatedLegacyFixture();
+  writeFixture(fixture.root, "local-edits.txt", "keep all files");
+  const observation = inspectLegacyResumeArchive(fixture.root, "controller");
+  const original = readFileSync(activePath, "utf8");
+  const before = captureInventory(fixture.root).baselineDigest;
+  const cli = fileURLToPath(
+    new URL("../../../skills/simple-changes/scripts/simple-changes.ts", import.meta.url)
+  );
+  const args = [process.execPath, cli, "loop", "archive-legacy-resume",
+    "--repo", fixture.root, "--agent-id", "controller", "--run-id", observation.runId,
+    "--status-digest", observation.approvalDigest, "--approved-by", "fixture-owner",
+    "--reason", "No cleanup", "--json"];
+  expect(Bun.spawnSync(args).exitCode).not.toBe(0);
+  expect(existsSync(activePath)).toBe(true);
+  const archived = Bun.spawnSync([...args, "--approval-reference", "synthetic-owner-approval"]);
+  expect(archived.exitCode).toBe(0);
+  const result = JSON.parse(archived.stdout.toString());
+  expect(result.outcome).toBe("archived-unfinished");
+  expect(existsSync(activePath)).toBe(false);
+  expect(readFileSync(result.archive, "utf8")).toBe(original);
+  expect(captureInventory(fixture.root).baselineDigest).toBe(before);
+  expect(readFileSync(join(fixture.root, "local-edits.txt"), "utf8")).toBe(
+    "keep all files"
+  );
 });

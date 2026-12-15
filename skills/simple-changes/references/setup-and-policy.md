@@ -410,6 +410,7 @@ says nothing was written means no state changed.
   `proposal-signatures`, `release-gate`, `release-delivery`, `paired-mobile`,
   `validate-changelog-transaction`, `validate-changelog-release-set`,
   `reviewer room`, `hold status`, `loop status`, `loop replan-status`,
+  `loop legacy-archive-status`, `loop independent-merge-status`, `loop queue-status`,
   `loop emergency status`, `worktree status`, `worktree observe`,
   `worktree request`, `worktree equivalence`, and `worktree archives`. The
   command is named from the CLI parser's own reading of the command line,
@@ -643,6 +644,9 @@ one rule.
 | `ledger-write-failed` | A review ledger write that fails leaves the previous ledger unchanged. |
 | `legacy-controller-transfer` | A legacy controller transfer needs an explicit relinquished resume or a user-authorized takeover. |
 | `legacy-remote-inventory` | A legacy GitLab loop without its opening remote inventory is close-only: it ends only through approved post-cleanup recovery or a close as equivalent. |
+| `legacy-resume-archive-approval-changed` | The exact legacy Resume archive status and manifest still match owner approval. |
+| `legacy-resume-archive-attempt-exists` | Preserve an existing archive attempt; do not overwrite it. |
+| `legacy-resume-archive-ineligible` | Only the eligible exact held legacy Resume can be archived without cleanup. |
 | `lineage-approval-invalid` | A replacement-lineage approval comes from this command's approver, after the review, dated validly, not in the future, and recently enough. |
 | `lineage-branch-shared` | A reviewed branch is checked out nowhere else. |
 | `lineage-git-config-unsafe` | A reviewed removal runs only where Git's configuration cannot start a program or a fetch: listed whole, no configured hooks, no virtual filesystem, no partial clone, and confirmed overrides. |

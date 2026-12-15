@@ -3,24 +3,24 @@ import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ensureStateDirectory } from "./git-location.ts";
 import {
-  independentMergeBlocker,
   type IndependentMergePreconditions,
+  independentMergeBlocker,
 } from "./independent-merge-guard.ts";
 import { withLoopStateLock } from "./loop-lease-core.ts";
 
 export interface IndependentMergeBinding {
-  run: string;
+  checkout: string;
+  ciEvidence: string;
   controllerSession: string;
   executorSession: string;
-  checkout: string;
-  shipmentUnit: string;
-  proposal: string;
   head: string;
-  targetRef: string;
-  target: string;
-  reviewEvidence: string;
-  ciEvidence: string;
   holdEvidence: string;
+  proposal: string;
+  reviewEvidence: string;
+  run: string;
+  shipmentUnit: string;
+  target: string;
+  targetRef: string;
 }
 
 interface Snapshot {
@@ -54,8 +54,8 @@ const sameBinding = (
       expected[key] === actual[key]
   );
 
-const validId = (id: string) =>
-  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id);
+const TICKET_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+const validId = (id: string) => TICKET_ID.test(id);
 
 const ledgerDirectory = (commonGitDirectory: string) =>
   ensureStateDirectory(
@@ -112,31 +112,35 @@ export const consumeIndependentMergeTicket = (
   if (!validId(id)) {
     throw new Error("handoff-id-invalid");
   }
-  return withLoopStateLock(commonGitDirectory, "consume independent merge", () => {
-    const directory = ledgerDirectory(commonGitDirectory);
-    const path = join(directory, id);
-    if (!lstatSync(path).isFile()) {
-      throw new Error("handoff-record-invalid");
-    }
-    const ticket = JSON.parse(readFileSync(path, "utf8")) as Ticket;
-    const { binding, evidence } = inspect();
-    demandEligible(evidence, ticket.expiresAtMs);
-    if (!sameBinding(ticket.binding, binding)) {
-      throw new Error("handoff-binding-changed");
-    }
-    try {
-      // Spend before permitting dispatch. Failure/crash never restores a ticket.
-      writeFileSync(join(directory, id + ".spent"), "spent\n", {
-        flag: "wx",
-        flush: true,
-        mode: 0o600,
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-        throw new Error("handoff-used", { cause: error });
+  return withLoopStateLock(
+    commonGitDirectory,
+    "consume independent merge",
+    () => {
+      const directory = ledgerDirectory(commonGitDirectory);
+      const path = join(directory, id);
+      if (!lstatSync(path).isFile()) {
+        throw new Error("handoff-record-invalid");
       }
-      throw error;
+      const ticket = JSON.parse(readFileSync(path, "utf8")) as Ticket;
+      const { binding, evidence } = inspect();
+      demandEligible(evidence, ticket.expiresAtMs);
+      if (!sameBinding(ticket.binding, binding)) {
+        throw new Error("handoff-binding-changed");
+      }
+      try {
+        // Spend before permitting dispatch. Failure/crash never restores a ticket.
+        writeFileSync(join(directory, `${id}.spent`), "spent\n", {
+          flag: "wx",
+          flush: true,
+          mode: 0o600,
+        });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          throw new Error("handoff-used", { cause: error });
+        }
+        throw error;
+      }
+      return binding;
     }
-    return binding;
-  });
+  );
 };

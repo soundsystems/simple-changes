@@ -13,17 +13,21 @@ export const inspectIndependentMergeProvider = (
   runId: string
 ) => {
   const { commonGitDirectory } = locateRepository(repositoryPath).repository;
-  return withLoopStateLock(commonGitDirectory, "inspect independent merge", () => {
-    const inventory = captureInventory(repositoryPath);
-    const lease = requireLease(inventory);
-    assertMatchingRun(lease, runId);
-    const gitlab = targetUsesGitLab(inventory);
-    return {
-      allowed: false as const,
-      reason: "atomic-target-unavailable" as const,
-      runId: lease.runId,
-      targetGuard: gitlab ? ("source-only" as const) : ("unknown" as const),
-      targetRef: inventory.targetRef,
-    };
-  });
+  return withLoopStateLock(
+    commonGitDirectory,
+    "inspect independent merge",
+    () => {
+      const inventory = captureInventory(repositoryPath);
+      const lease = requireLease(inventory);
+      assertMatchingRun(lease, runId);
+      const gitlab = targetUsesGitLab(inventory);
+      return {
+        allowed: false as const,
+        reason: "atomic-target-unavailable" as const,
+        runId: lease.runId,
+        targetGuard: gitlab ? ("source-only" as const) : ("unknown" as const),
+        targetRef: inventory.targetRef,
+      };
+    }
+  );
 };

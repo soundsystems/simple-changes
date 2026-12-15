@@ -2,22 +2,22 @@
 // facts from locked lease state and fresh provider evidence, not user input.
 export interface IndependentMergePreconditions {
   action: string;
-  targetGuard: "atomic-expected-target" | "source-only" | "unknown";
-  effectiveMode: string;
-  independent: boolean;
   checkoutMatches: boolean;
-  scopeMatches: boolean;
-  proposalMatches: boolean;
-  headMatches: boolean;
-  targetMatches: boolean;
-  controllerMatches: boolean;
-  reviewCurrent: boolean;
   ciCurrent: boolean;
-  holdClear: boolean;
-  legacyContinuationAudited: boolean;
-  replayed: boolean;
+  controllerMatches: boolean;
+  effectiveMode: string;
   expiresAtMs: number;
+  headMatches: boolean;
+  holdClear: boolean;
+  independent: boolean;
+  legacyContinuationAudited: boolean;
   nowMs: number;
+  proposalMatches: boolean;
+  replayed: boolean;
+  reviewCurrent: boolean;
+  scopeMatches: boolean;
+  targetGuard: "atomic-expected-target" | "source-only" | "unknown";
+  targetMatches: boolean;
 }
 
 const requiredEvidence = [
@@ -54,8 +54,10 @@ export const independentMergeBlocker = (
     return "handoff-used";
   }
   if (
-    !Number.isFinite(preconditions.expiresAtMs) ||
-    !Number.isFinite(preconditions.nowMs) ||
+    !(
+      Number.isFinite(preconditions.expiresAtMs) &&
+      Number.isFinite(preconditions.nowMs)
+    ) ||
     preconditions.nowMs >= preconditions.expiresAtMs
   ) {
     return "handoff-expired";

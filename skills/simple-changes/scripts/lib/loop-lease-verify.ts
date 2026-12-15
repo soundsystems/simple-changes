@@ -1,4 +1,3 @@
-import { boundedLateCommitPaths } from "./late-commit-collision.ts";
 import { changelogAuthorViolations } from "./changelog-authors.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
@@ -7,6 +6,7 @@ import {
   locateRepository,
   provenCleanWorktree,
 } from "./inventory.ts";
+import { boundedLateCommitPaths } from "./late-commit-collision.ts";
 import {
   concurrentClaimFor,
   controllerLifecycle,
@@ -127,13 +127,15 @@ const worktreeIsAbsent = (
 // When a live ref still contains its exact commit, verification can ignore a
 // physically absent preserved checkout. This never retires or deletes files,
 // refs, registrations, or claims on disk.
+const CANDIDATE_HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const REACHABLE_FROM_NAMED_REF = /^refs\/(?:heads|remotes)\//;
 const reachableAbsentPreserved = (
   lease: LoopLease,
   inventory: RepositoryInventory,
   coordination: WorktreeCoordinationDocument
 ): string[] => {
   const scope = lease.shipmentScope;
-  if (!scope || !effectiveShipmentScopeFrozenAt(lease)) {
+  if (!(scope && effectiveShipmentScopeFrozenAt(lease))) {
     return [];
   }
   const opening = new Map(
@@ -152,14 +154,16 @@ const reachableAbsentPreserved = (
       entry.retention ||
       entry.path === lease.primaryCheckout ||
       !entry.baselineHeadSha ||
-      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entry.baselineHeadSha) ||
+      !CANDIDATE_HEAD.test(entry.baselineHeadSha) ||
       before?.headSha !== entry.baselineHeadSha ||
       before.branch !== entry.branch ||
       before.changeDigest !== cleanDigest ||
       entry.baselineChangeDigest !== cleanDigest ||
       liveClaimFor(coordination, lease.commonGitDirectory, entry.path) ||
       scope.plan.units.some((unit) => unit.sourceWorktree === entry.path) ||
-      scope.openingChanges.some((change) => change.worktreePath === entry.path) ||
+      scope.openingChanges.some(
+        (change) => change.worktreePath === entry.path
+      ) ||
       !worktreeIsAbsent(inventory, entry.path)
     ) {
       return [];
@@ -180,8 +184,7 @@ const reachableAbsentPreserved = (
         true
       );
       reachable =
-        proof.exitCode === 0 &&
-        /^refs\/(?:heads|remotes)\//.test(proof.stdout);
+        proof.exitCode === 0 && REACHABLE_FROM_NAMED_REF.test(proof.stdout);
       reachableHeads.set(entry.baselineHeadSha, reachable);
     }
     return reachable ? [entry.path] : [];
@@ -959,11 +962,13 @@ const exactUnscopedReclaim = (
 ): boolean => {
   const scope = lease.shipmentScope;
   if (
-    !effectiveShipmentScopeFrozenAt(lease) ||
-    !scope ||
-    !linkedClaim ||
-    !concurrentClaim ||
-    !releaseRecorded ||
+    !(
+      effectiveShipmentScopeFrozenAt(lease) &&
+      scope &&
+      linkedClaim &&
+      concurrentClaim &&
+      releaseRecorded
+    ) ||
     linkedClaim.state !== "released" ||
     linkedClaim.releaseReason !== "owner-release" ||
     linkedClaim.claimId === concurrentClaim.claimId ||
@@ -994,7 +999,6 @@ const exactUnscopedReclaim = (
     provenCleanWorktree(worktree)
   );
 };
-
 
 const concurrentClaimViolations = (
   lease: LoopLease,
@@ -1105,6 +1109,22 @@ const unregisteredWorktreeViolations = (
   ];
 };
 
+const isDetachedNonBlockingReview = (
+  lease: LoopLease,
+  worktree: WorktreeInventory,
+  target: string | null,
+  unregistered: boolean
+): boolean =>
+  Boolean(
+    target &&
+      unregistered &&
+      !worktree.branch &&
+      !worktree.isPrimary &&
+      (worktree.headSha === target ||
+        boundedLateCommitPaths(lease, worktree, target) !== null) &&
+      !pauseBlocker(worktree) &&
+      provenCleanWorktree(worktree)
+  );
 const currentWorktreeViolations = (
   lease: LoopLease,
   worktree: WorktreeInventory,
@@ -1225,10 +1245,10 @@ const claimContextFor = (
   };
 };
 
-const verificationAgainst = (
+const bindingViolations = (
   lease: LoopLease,
   inventory: RepositoryInventory
-): LoopVerification => {
+): LoopViolation[] => {
   const violations: LoopViolation[] = [];
   if (inventory.repository.commonGitDirectory !== lease.commonGitDirectory) {
     violations.push({
@@ -1262,6 +1282,14 @@ const verificationAgainst = (
       path: inventory.repository.currentCheckout,
     });
   }
+  return violations;
+};
+
+const verificationAgainst = (
+  lease: LoopLease,
+  inventory: RepositoryInventory
+): LoopVerification => {
+  const violations = bindingViolations(lease, inventory);
   const registeredByPath = new Map(
     lease.worktrees.map((worktree) => [worktree.path, worktree])
   );
@@ -1279,8 +1307,14 @@ const verificationAgainst = (
     inventory
   );
   const retired = retiredAbsentPaths(lease, inventory);
-  const reachableAbsent = reachableAbsentPreserved(lease, inventory, coordination);
-  for (const path of reachableAbsent) retired.add(path);
+  const reachableAbsent = reachableAbsentPreserved(
+    lease,
+    inventory,
+    coordination
+  );
+  for (const path of reachableAbsent) {
+    retired.add(path);
+  }
   const nonBlockingReviewCheckouts: string[] = [];
   const reviewTarget = effectiveShipmentScopeFrozenAt(lease)
     ? resolvedCurrentTargetRevision(lease)
@@ -1300,15 +1334,12 @@ const verificationAgainst = (
     // A clean detached inspection at the exact target has zero branch, file,
     // or migration delta. Its checkout is not adopted and is never cleaned.
     if (
-      reviewTarget &&
-      !registered &&
-      !preparationByPath.has(worktree.path) &&
-      !worktree.branch &&
-      !worktree.isPrimary &&
-      (worktree.headSha === reviewTarget ||
-        boundedLateCommitPaths(lease, worktree, reviewTarget) !== null) &&
-      !pauseBlocker(worktree) &&
-      provenCleanWorktree(worktree)
+      isDetachedNonBlockingReview(
+        lease,
+        worktree,
+        reviewTarget,
+        !(registered || preparationByPath.has(worktree.path))
+      )
     ) {
       nonBlockingReviewCheckouts.push(worktree.path);
       continue;
@@ -1380,8 +1411,12 @@ const verificationAgainst = (
     currentBaselineDigest: inventory.baselineDigest,
     ok: violations.length === 0,
     runId: lease.runId,
-    ...(reachableAbsent.length ? { reachableAbsentPreserved: reachableAbsent } : {}),
-    ...(nonBlockingReviewCheckouts.length ? { nonBlockingReviewCheckouts } : {}),
+    ...(reachableAbsent.length
+      ? { reachableAbsentPreserved: reachableAbsent }
+      : {}),
+    ...(nonBlockingReviewCheckouts.length
+      ? { nonBlockingReviewCheckouts }
+      : {}),
     violations,
   };
 };

@@ -127,11 +127,11 @@ import {
   coordinationEvidence,
   coordinationLinkIsCurrent,
   markCoordinationAdopted,
+  pauseBlocker,
   planAbsentWorktreeClaimRetirementUnderLock,
   readCoordinationDocumentFromCommonDirectory,
   recoverStaleWorktreeCoordinationLock,
   retireAbsentWorktreeClaimsUnderLock,
-  pauseBlocker,
   withWorktreeCoordinationLock,
   worktreeClaimDocumentDigest,
 } from "./worktree-coordination.ts";
@@ -3306,7 +3306,10 @@ export const replanLoop = (
 
 export { archiveRecordedCommand };
 
-const legacyResumeArchiveSnapshot = (repositoryPath: string, agentId: string) => {
+const legacyResumeArchiveSnapshot = (
+  repositoryPath: string,
+  agentId: string
+) => {
   const inventory = captureInventory(repositoryPath);
   const lease = requireReplanLease(inventory);
   const controller = controllerLifecycle(lease);
@@ -3344,7 +3347,9 @@ const legacyResumeArchiveSnapshot = (repositoryPath: string, agentId: string) =>
   }
   const observation = replanObservation(lease, inventory);
   const controllerBinding = readControllerBinding(lease);
-  const leaseDigest = sha256(readReplanLeaseBytes(loopLeasePath(lease.commonGitDirectory)));
+  const leaseDigest = sha256(
+    readReplanLeaseBytes(loopLeasePath(lease.commonGitDirectory))
+  );
   return { controllerBinding, lease, leaseDigest, observation };
 };
 
@@ -3361,10 +3366,16 @@ const withLegacyResumeArchiveLocks = <T>(
   );
 };
 
-export const inspectLegacyResumeArchive = (repositoryPath: string, agentId: string) =>
+export const inspectLegacyResumeArchive = (
+  repositoryPath: string,
+  agentId: string
+) =>
   withLegacyResumeArchiveLocks(repositoryPath, () => {
     const snapshot = legacyResumeArchiveSnapshot(repositoryPath, agentId);
-    return { approvalDigest: sha256Json(snapshot), runId: snapshot.lease.runId };
+    return {
+      approvalDigest: sha256Json(snapshot),
+      runId: snapshot.lease.runId,
+    };
   });
 
 export interface LegacyResumeArchiveApproval {
@@ -3386,11 +3397,17 @@ export const archiveLegacyResume = (
     const runId = requiredRunId(approval.runId);
     const agentId = requiredText(approval.agentId, "controller");
     const approvedBy = requiredText(approval.approvedBy, "approver");
-    const approvalReference = requiredText(approval.approvalReference, "owner approval reference");
+    const approvalReference = requiredText(
+      approval.approvalReference,
+      "owner approval reference"
+    );
     const reason = requiredText(approval.reason, "archive reason");
     const snapshot = legacyResumeArchiveSnapshot(repositoryPath, agentId);
     assertMatchingRun(snapshot.lease, runId);
-    if (approvedBy === agentId || approval.approvalDigest !== sha256Json(snapshot)) {
+    if (
+      approvedBy === agentId ||
+      approval.approvalDigest !== sha256Json(snapshot)
+    ) {
       throw new SimpleChangesError(
         "Legacy Resume archive requires separate approval of fresh exact inventory, coordination and controller evidence.",
         EXIT_CODES.unsafe,
@@ -3399,10 +3416,16 @@ export const archiveLegacyResume = (
     }
     const directory = ensureStateDirectory(
       common,
-      join(common, STATE_DIRECTORY, RECOVERY_HISTORY_DIRECTORY, runId, "legacy-resume")
+      join(
+        common,
+        STATE_DIRECTORY,
+        RECOVERY_HISTORY_DIRECTORY,
+        runId,
+        "legacy-resume"
+      )
     );
-    const archive = join(directory, approval.approvalDigest + ".lease.json");
-    const intent = join(directory, approval.approvalDigest + ".intent.json");
+    const archive = join(directory, `${approval.approvalDigest}.lease.json`);
+    const intent = join(directory, `${approval.approvalDigest}.intent.json`);
     if (replanPathExists(archive) || replanPathExists(intent)) {
       throw new SimpleChangesError(
         "An archive attempt already exists. Inspect its evidence before another action.",
@@ -3411,8 +3434,8 @@ export const archiveLegacyResume = (
       );
     }
     const record = {
-      approvedBy,
       approvalReference,
+      approvedBy,
       kind: "legacy-resume-no-cleanup",
       outcome: "archived-unfinished",
       reason,

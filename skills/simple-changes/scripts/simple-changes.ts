@@ -82,6 +82,7 @@ import {
   parseIdentityReceipt,
   receiptSession,
 } from "./lib/identity-receipt.ts";
+import { inspectIndependentMergeProvider } from "./lib/independent-merge-provider.ts";
 import {
   type InitializationStatus,
   inspectInitialization,
@@ -153,15 +154,14 @@ import type {
   LoopFinalizationResult,
 } from "./lib/loop-lease-finalize.ts";
 import {
+  archiveLegacyResume,
+  inspectLegacyResumeArchive,
+} from "./lib/loop-lease-recovery.ts";
+import {
   type FinalRemoteInventory,
   reconcileRemoteBranchesFromPages,
   reconciliationFailure,
 } from "./lib/loop-lease-remote.ts";
-import { inspectIndependentMergeProvider } from "./lib/independent-merge-provider.ts";
-import {
-  archiveLegacyResume,
-  inspectLegacyResumeArchive,
-} from "./lib/loop-lease-recovery.ts";
 import { isUnmutatedScopelessRun } from "./lib/loop-lease-verify.ts";
 import { auditMarkdown } from "./lib/markdown.ts";
 import {
@@ -5870,12 +5870,19 @@ const runLoopRecoveryAction = (
     const result = archiveLegacyResume(options.repo, {
       agentId: requireCliOption(options.agentId, "--agent-id"),
       approvalDigest: requireCliOption(options.statusDigest, "--status-digest"),
-      approvalReference: requireCliOption(options.approvalReference, "--approval-reference"),
+      approvalReference: requireCliOption(
+        options.approvalReference,
+        "--approval-reference"
+      ),
       approvedBy: requireCliOption(options.approvedBy, "--approved-by"),
       reason: requireCliOption(options.reason, "--reason"),
       runId: requireCliOption(options.runId, "--run-id"),
     });
-    writeOutput(result, options.json, `Archived ${result.runId} unfinished. No checkout, branch or work was cleaned; no delivery was credited.\n`);
+    writeOutput(
+      result,
+      options.json,
+      `Archived ${result.runId} unfinished. No checkout, branch or work was cleaned; no delivery was credited.\n`
+    );
     return true;
   }
   if (action === "independent-merge-status") {
@@ -5883,7 +5890,11 @@ const runLoopRecoveryAction = (
       options.repo,
       requireCliOption(options.runId, "--run-id")
     );
-    writeOutput(status, options.json, `Independent merge unavailable: ${status.reason} (${status.targetGuard}). No handoff issued; no merge attempted.\n`);
+    writeOutput(
+      status,
+      options.json,
+      `Independent merge unavailable: ${status.reason} (${status.targetGuard}). No handoff issued; no merge attempted.\n`
+    );
     return true;
   }
   if (action === "replan-status") {

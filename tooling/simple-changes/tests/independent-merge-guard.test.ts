@@ -3,22 +3,22 @@ import { independentMergeBlocker } from "../../../skills/simple-changes/scripts/
 
 const eligible = {
   action: "provider-merge",
-  targetGuard: "atomic-expected-target",
-  effectiveMode: "ship",
-  independent: true,
   checkoutMatches: true,
-  scopeMatches: true,
-  proposalMatches: true,
-  headMatches: true,
-  targetMatches: true,
-  controllerMatches: true,
-  reviewCurrent: true,
   ciCurrent: true,
-  holdClear: true,
-  legacyContinuationAudited: false,
-  replayed: false,
+  controllerMatches: true,
+  effectiveMode: "ship",
   expiresAtMs: 2000,
+  headMatches: true,
+  holdClear: true,
+  independent: true,
+  legacyContinuationAudited: false,
   nowMs: 1000,
+  proposalMatches: true,
+  replayed: false,
+  reviewCurrent: true,
+  scopeMatches: true,
+  targetGuard: "atomic-expected-target",
+  targetMatches: true,
 } as const;
 
 describe("independent merge handoff preconditions", () => {
@@ -63,15 +63,15 @@ describe("independent merge handoff preconditions", () => {
     ["ciCurrent", "ci-stale"],
     ["holdClear", "hold-active"],
   ] as const)("refuses false %s", (predicate, blocker) => {
-    expect(
-      independentMergeBlocker({ ...eligible, [predicate]: false })
-    ).toBe(blocker);
+    expect(independentMergeBlocker({ ...eligible, [predicate]: false })).toBe(
+      blocker
+    );
   });
 
   test("refuses unrelated action, replay and expiration", () => {
-    expect(
-      independentMergeBlocker({ ...eligible, action: "release" })
-    ).toBe("wrong-action");
+    expect(independentMergeBlocker({ ...eligible, action: "release" })).toBe(
+      "wrong-action"
+    );
     expect(independentMergeBlocker({ ...eligible, replayed: true })).toBe(
       "handoff-used"
     );

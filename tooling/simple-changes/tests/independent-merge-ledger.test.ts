@@ -11,36 +11,36 @@ import {
 const fixture = () =>
   ({
     binding: {
-      run: "run-1",
+      checkout: "registered-path",
+      ciEvidence: "ci-digest",
       controllerSession: "controller-1",
       executorSession: "executor-1",
-      checkout: "registered-path",
-      shipmentUnit: "unit-1",
-      proposal: "proposal-1",
       head: "head",
-      targetRef: "refs/heads/main",
-      target: "target",
-      reviewEvidence: "review-digest",
-      ciEvidence: "ci-digest",
       holdEvidence: "hold-digest",
+      proposal: "proposal-1",
+      reviewEvidence: "review-digest",
+      run: "run-1",
+      shipmentUnit: "unit-1",
+      target: "target",
+      targetRef: "refs/heads/main",
     },
     evidence: {
       action: "provider-merge",
-      targetGuard: "atomic-expected-target",
-      effectiveMode: "ship",
-      independent: true,
       checkoutMatches: true,
-      scopeMatches: true,
-      proposalMatches: true,
-      headMatches: true,
-      targetMatches: true,
-      controllerMatches: true,
-      reviewCurrent: true,
       ciCurrent: true,
-      holdClear: true,
-      legacyContinuationAudited: false,
+      controllerMatches: true,
+      effectiveMode: "ship",
       expiresAtMs: 2000,
+      headMatches: true,
+      holdClear: true,
+      independent: true,
+      legacyContinuationAudited: false,
       nowMs: 1000,
+      proposalMatches: true,
+      reviewCurrent: true,
+      scopeMatches: true,
+      targetGuard: "atomic-expected-target",
+      targetMatches: true,
     },
   }) as const;
 
@@ -50,6 +50,7 @@ const ledger = () => {
   return join(directory, ".git");
 };
 
+const LOCK_MESSAGE = /lock/i;
 test("binds fresh evidence and excludes another contender while spending", () => {
   const directory = ledger();
   const id = issueIndependentMergeTicket(directory, fixture);
@@ -57,7 +58,7 @@ test("binds fresh evidence and excludes another contender while spending", () =>
     consumeIndependentMergeTicket(directory, id, () => {
       expect(() =>
         consumeIndependentMergeTicket(directory, id, fixture)
-      ).toThrow(/lock/i);
+      ).toThrow(LOCK_MESSAGE);
       return fixture();
     })
   ).toEqual(fixture().binding);
@@ -82,7 +83,10 @@ test.each([
   expect(() =>
     consumeIndependentMergeTicket(directory, id, () => {
       const observed = fixture();
-      return { ...observed, binding: { ...observed.binding, [key]: "changed" } };
+      return {
+        ...observed,
+        binding: { ...observed.binding, [key]: "changed" },
+      };
     })
   ).toThrow("handoff-binding-changed");
   expect(consumeIndependentMergeTicket(directory, id, fixture)).toEqual(
@@ -103,7 +107,7 @@ test("refuses degraded provider capability before issuance or consumption", () =
     "atomic-target-unavailable"
   );
   const id = issueIndependentMergeTicket(directory, fixture);
-  expect(() => consumeIndependentMergeTicket(directory, id, sourceOnly)).toThrow(
-    "atomic-target-unavailable"
-  );
+  expect(() =>
+    consumeIndependentMergeTicket(directory, id, sourceOnly)
+  ).toThrow("atomic-target-unavailable");
 });

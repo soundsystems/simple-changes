@@ -419,3 +419,28 @@ withdrawn proposal, changed source, held unit, or unexpected target requires
 rechecking the dependent exact chain. Changing the order requires a new queue;
 the previous receipts remain historical evidence, not permission to merge.
 No source branches or worktrees are deleted.
+
+### Historical import coverage for independent handoffs
+
+The ordinary coverage rule stays in force. To opt in for an exact historical
+import, first land a reviewed repository-owned
+`.simple-changes-historical-imports.json` on the protected target with
+`{"schemaVersion":1,"imports":["<full original commit SHA>"]}`.
+It is a list of eligible historical imports, not an approval. The importing
+proposal cannot opt itself in, and an uncommitted copy is ignored.
+
+For each affected proposal/head, use the existing `proposal waive-coverage`
+command with an exact current authors digest, authorized owner, reason and
+all outstanding imported SHAs, with no replay or uncovered-edit gaps. An
+unlisted commit, additional unknown edit, changed head or authors digest,
+another proposal, or a waiver for another purpose requires a new decision.
+At review planning and recording, the coverage audit separates the unknown
+imports from any effective authors. The internal #54 issue and consume
+gates recompute it against the current target, reviewer and executor and pin
+the accepted review and approval digest. CI, holds, provider proof and
+executor independence do not come from this waiver. Recorded contributors
+remain ineligible; unknown attribution stays unknown.
+
+This contract does not make any provider's source-only condition an atomic
+target guard. GitLab handoff still refuses; no supported live independent
+dispatcher is introduced here.

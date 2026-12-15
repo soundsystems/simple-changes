@@ -50,7 +50,13 @@ import {
   mismatchedSessionMessage,
   resolveHarnessSession,
 } from "./harness-session.ts";
-import { sha256 } from "./hash.ts";
+import { sha256, sha256Json } from "./hash.ts";
+import {
+  evaluateIndependentCoverage,
+  type HistoricalCoverageAudit,
+  type HistoricalCoverageRefusal,
+  readHistoricalImportPolicy,
+} from "./historical-import-coverage.ts";
 import { type IdentityReceipt, receiptSession } from "./identity-receipt.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
 import {
@@ -261,6 +267,7 @@ export interface ReviewLedgerState {
 }
 
 export type ReviewerReason =
+  | HistoricalCoverageRefusal
   | "authoring-repair"
   | "author-identity-missing"
   | "authors-not-recorded"
@@ -275,6 +282,7 @@ export type ReviewerReason =
   | "running-harness-unknown";
 
 export type AcceptanceReason =
+  | HistoricalCoverageRefusal
   | "authoring-repair"
   | "author-identity-missing"
   | "authors-not-recorded"
@@ -294,6 +302,7 @@ export interface ReviewerProposalEvidence {
   fullyCovered: boolean;
   gaps: Record<string, CommitGaps>;
   head: string;
+  historicalCoverage?: HistoricalCoverageAudit;
   proposalId: string;
   reviewedAttemptId: string | null;
   unattributed: string[];
@@ -2501,6 +2510,7 @@ export interface AcceptanceInput {
   ledger: ReviewLedger;
   proposalId: string;
   repairRequired: boolean;
+  repositoryRoot?: string;
   /** The waiver an earlier attempt referenced; omit to use the newest. */
   waiverId?: string | null;
 }
@@ -2511,6 +2521,7 @@ export interface AcceptanceDecision {
   authorsDigest: string | null;
   coverage: HeadCoverage | null;
   coverageWaiverId: string | null;
+  historicalCoverage?: HistoricalCoverageAudit;
 }
 
 // A same-executor veto reads every recorded author, so a completion never
@@ -2553,6 +2564,38 @@ const identityFailure = (
     : "reviewer-not-distinct";
 };
 
+// The ordinary general-purpose waiver remains unchanged unless the recorded
+// target has already opted into strict historical-import coverage.
+const strictReviewCoverage = (
+  input: {
+    currentHead: string;
+    ledger: ReviewLedger;
+    proposalId: string;
+    repositoryRoot?: string;
+    waiverId?: string | null;
+  },
+  head: ProposalHead,
+  decision: CoverageDecision
+) => {
+  const { repositoryRoot } = input;
+  if (
+    !(repositoryRoot && readHistoricalImportPolicy(repositoryRoot, head.base))
+  ) {
+    return null;
+  }
+  return evaluateIndependentCoverage({
+    head: input.currentHead,
+    ledger: input.ledger,
+    proposal: input.proposalId,
+    repository: repositoryRoot,
+    target: head.base,
+    waiverId:
+      input.waiverId === undefined
+        ? (decision.waiver?.waiverId ?? null)
+        : input.waiverId,
+  });
+};
+
 /**
  * The post-return gate. Acceptance is decided against the current head and
  * its current attestations: (0) coverage under either adversarial setting,
@@ -2579,6 +2622,7 @@ export const evaluateReviewAcceptance = (
   }
   const coverage = headCoverage(input.ledger, head.commits);
   const decision = coverageDecision(head, coverage, input.waiverId);
+  const historical = strictReviewCoverage(input, head, decision);
   let reason: AcceptanceReason | null = null;
   if (input.repairRequired) {
     reason = "authoring-repair";
@@ -2589,6 +2633,10 @@ export const evaluateReviewAcceptance = (
     reason = "stale-head";
   } else if (input.attempt.verdict === "failed") {
     reason = "review-failed";
+  } else if (historical && !historical.ok) {
+    ({ reason } = historical);
+  } else if (historical?.audit && uniqueAuthors(coverage).length === 0) {
+    reason = "independence-unproven";
   } else if (decision.covered) {
     reason = identityFailure(
       input,
@@ -2604,6 +2652,9 @@ export const evaluateReviewAcceptance = (
     authorsDigest: coverage.authorsDigest,
     coverage,
     coverageWaiverId: decision.waiver?.waiverId ?? null,
+    ...(historical?.ok && historical.audit
+      ? { historicalCoverage: historical.audit }
+      : {}),
   };
 };
 
@@ -2646,6 +2697,11 @@ const reviewedAttempt = (
     });
     if (decision.authorsDigest !== attempt.authorsDigest) {
       reason = "authors-digest-changed";
+    } else if (
+      sha256Json(attempt.extensions?.historicalImportCoverage ?? null) !==
+      sha256Json(decision.historicalCoverage ?? null)
+    ) {
+      reason = "historical-approval-missing-or-stale";
     } else if (decision.accepted) {
       return { attemptId: attempt.attemptId, reason: null };
     } else {
@@ -3087,6 +3143,14 @@ const verifiedEvidence = (
   }
   const coverage = headCoverage(state.ledger, record.commits);
   const decision = coverageDecision(record, coverage);
+  const historical = strictReviewCoverage(
+    { currentHead: head, ledger: state.ledger, proposalId, repositoryRoot },
+    record,
+    decision
+  );
+  if (historical?.ok && historical.audit) {
+    evidence.historicalCoverage = historical.audit;
+  }
   evidence.authorsDigest = coverage.authorsDigest;
   evidence.coverageWaiverId = decision.waiver?.waiverId ?? null;
   evidence.fullyCovered = coverage.fullyCovered;
@@ -3098,14 +3162,16 @@ const verifiedEvidence = (
     ledger: state.ledger,
     proposalId,
     repairRequired,
+    repositoryRoot,
   }).attemptId;
+  const standardFailure = decision.covered ? null : "coverage-incomplete";
   return {
     attempts,
     authors: uniqueAuthors(coverage),
     commonGitDirectory,
     decisions,
     evidence,
-    failure: decision.covered ? null : "coverage-incomplete",
+    failure: historical && !historical.ok ? historical.reason : standardFailure,
     ledger: state.ledger,
   };
 };
@@ -4972,7 +5038,7 @@ export const recordReviewAttempt = (
           prior.proposalId,
           proposalRecord ? latestRecordedHead(proposalRecord) : null,
           prior.attempt,
-          settings
+          { ...settings, repositoryRoot: cwd }
         );
         return {
           approvalCandidate:
@@ -5011,6 +5077,7 @@ export const recordReviewAttempt = (
         ledger,
         proposalId,
         repairRequired: settings.repairRequired,
+        repositoryRoot: cwd,
       });
       const attempt: ReviewAttempt = {
         ...payload,
@@ -5019,6 +5086,7 @@ export const recordReviewAttempt = (
         attemptId,
         authorsDigest: decision.authorsDigest as string,
         coverageWaiverId: decision.coverageWaiverId,
+        ...historicalAttemptExtension(decision.historicalCoverage),
         headRevision: head,
         recordedAt: new Date().toISOString(),
       };
@@ -5897,12 +5965,21 @@ export interface ReviewLedgerResumeState {
   state: ReviewLedgerState["state"];
 }
 
+const historicalAttemptExtension = (
+  historical: HistoricalCoverageAudit | undefined
+) =>
+  historical ? { extensions: { historicalImportCoverage: historical } } : {};
+
 const revalidateAttempt = (
   ledger: ReviewLedger,
   proposalId: string,
   latestHead: string | null,
   attempt: ReviewAttempt,
-  settings: { adversarial: boolean; repairRequired: boolean }
+  settings: {
+    adversarial: boolean;
+    repairRequired: boolean;
+    repositoryRoot: string;
+  }
 ): ResumedReviewAttempt => {
   const summary = {
     accepted: attempt.accepted,
@@ -5928,6 +6005,12 @@ const revalidateAttempt = (
   let reason: string | null = decision.acceptanceReason;
   if (reason === null && decision.authorsDigest !== attempt.authorsDigest) {
     reason = "authors-digest-changed";
+  } else if (
+    reason === null &&
+    sha256Json(attempt.extensions?.historicalImportCoverage ?? null) !==
+      sha256Json(decision.historicalCoverage ?? null)
+  ) {
+    reason = "historical-approval-missing-or-stale";
   }
   return {
     ...summary,
@@ -6025,13 +6108,10 @@ export const loadReviewLedgerForResume = (
         ? headCoverage(current.ledger, record.commits)
         : null;
       const attempts = proposal.attempts.map((attempt) =>
-        revalidateAttempt(
-          current.ledger,
-          proposalId,
-          latestHead,
-          attempt,
-          settings
-        )
+        revalidateAttempt(current.ledger, proposalId, latestHead, attempt, {
+          ...settings,
+          repositoryRoot: primaryCheckout,
+        })
       );
       const reviewed = [...attempts]
         .reverse()
@@ -6123,20 +6203,15 @@ export const reviewedProposalHeads = (
       continue;
     }
     const reviewedUnder = (settings: typeof gate) =>
-      [...proposal.attempts]
-        .reverse()
-        .find(
-          (attempt) =>
-            attempt.verdict === "clean" &&
-            attempt.headRevision === head &&
-            revalidateAttempt(
-              current.ledger,
-              proposalId,
-              head,
-              attempt,
-              settings
-            ).revalidated
-        );
+      [...proposal.attempts].reverse().find(
+        (attempt) =>
+          attempt.verdict === "clean" &&
+          attempt.headRevision === head &&
+          revalidateAttempt(current.ledger, proposalId, head, attempt, {
+            ...settings,
+            repositoryRoot: primaryCheckout,
+          }).revalidated
+      );
     const covered = (attempt: ReviewAttempt): ReviewedProposalHead => ({
       attemptId: attempt.attemptId,
       base: record.base,

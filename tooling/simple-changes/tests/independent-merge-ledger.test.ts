@@ -24,6 +24,34 @@ const fixture = () =>
       target: "target",
       targetRef: "refs/heads/main",
     },
+    coverage: {
+      head: "head",
+      ledger: {
+        attestations: {},
+        proposals: {
+          "proposal-1": {
+            attempts: [],
+            heads: {
+              head: {
+                authorsDigest: "",
+                base: "target",
+                commits: [],
+                copyAuthors: [],
+                gaps: {},
+                unattributed: [],
+                waivers: [],
+              },
+            },
+          },
+        },
+        replays: {},
+        schemaVersion: 1 as const,
+      },
+      proposal: "proposal-1",
+      repository: "",
+      target: "target",
+      waiverId: null,
+    },
     evidence: {
       action: "provider-merge",
       checkoutMatches: true,
@@ -42,7 +70,19 @@ const fixture = () =>
       targetGuard: "atomic-expected-target",
       targetMatches: true,
     },
-  }) as const;
+    executor: {
+      agent: null,
+      harness: null,
+      instance: null,
+      session: "executor-1",
+    },
+    reviewer: {
+      agent: null,
+      harness: null,
+      instance: null,
+      session: "reviewer-1",
+    },
+  }) satisfies ReturnType<Parameters<typeof issueIndependentMergeTicket>[1]>;
 
 const ledger = () => {
   const directory = mkdtempSync(join(tmpdir(), "sc54-ticket-"));

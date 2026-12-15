@@ -2,11 +2,20 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ensureStateDirectory } from "./git-location.ts";
+import { sha256Json } from "./hash.ts";
+import {
+  evaluateIndependentCoverage,
+  type HistoricalCoverageAudit,
+  type IndependentCoverageInput,
+  knownContributorBlocker,
+} from "./historical-import-coverage.ts";
 import {
   type IndependentMergePreconditions,
   independentMergeBlocker,
 } from "./independent-merge-guard.ts";
+import { locateRepository } from "./inventory.ts";
 import { withLoopStateLock } from "./loop-lease-core.ts";
+import type { RuntimeIdentity } from "./review-ledger.ts";
 
 export interface IndependentMergeBinding {
   checkout: string;
@@ -25,7 +34,12 @@ export interface IndependentMergeBinding {
 
 interface Snapshot {
   binding: IndependentMergeBinding;
+  /** Fresh review ledger and verified target, not user-supplied preflight booleans. */
+  coverage: IndependentCoverageInput;
   evidence: Omit<IndependentMergePreconditions, "replayed">;
+  /** Actual ledger-bound executor and reviewer identity. */
+  executor: RuntimeIdentity;
+  reviewer: RuntimeIdentity;
 }
 
 const bindingKeys = [
@@ -65,6 +79,7 @@ const ledgerDirectory = (commonGitDirectory: string) =>
 
 interface Ticket {
   binding: IndependentMergeBinding;
+  coverage: { audit: HistoricalCoverageAudit | null; authorsDigest: string };
   expiresAtMs: number;
 }
 
@@ -82,6 +97,63 @@ const demandEligible = (
   }
 };
 
+const validateCoverage = (
+  { binding, coverage, executor, reviewer }: Snapshot,
+  commonGitDirectory: string
+): Ticket["coverage"] => {
+  if (
+    coverage.proposal !== binding.proposal ||
+    coverage.head !== binding.head ||
+    coverage.target !== binding.target
+  ) {
+    throw new Error("historical-coverage-binding-changed");
+  }
+  const decision = evaluateIndependentCoverage(coverage);
+  if (!decision.ok) {
+    throw new Error(decision.reason);
+  }
+  if (executor.session !== binding.executorSession) {
+    throw new Error("executor-session-mismatch");
+  }
+  for (const [role, actor] of [
+    ["reviewer", reviewer],
+    ["executor", executor],
+  ] as const) {
+    const blocker = knownContributorBlocker(coverage, actor);
+    if (blocker) {
+      throw new Error(`${role}-${blocker}`);
+    }
+  }
+  if (decision.audit) {
+    if (
+      locateRepository(coverage.repository).repository.commonGitDirectory !==
+      commonGitDirectory
+    ) {
+      throw new Error("historical-coverage-repository-mismatch");
+    }
+    const review = coverage.ledger.proposals[binding.proposal]?.attempts.find(
+      (attempt) =>
+        attempt.accepted &&
+        attempt.verdict === "clean" &&
+        attempt.headRevision === binding.head &&
+        attempt.authorsDigest === decision.authorsDigest &&
+        attempt.coverageWaiverId === decision.audit?.waiverId &&
+        sha256Json(attempt.verified) === sha256Json(reviewer) &&
+        sha256Json(attempt) === binding.reviewEvidence
+    );
+    if (!review) {
+      throw new Error("historical-review-receipt-missing-or-stale");
+    }
+    if (
+      sha256Json(review.extensions?.historicalImportCoverage ?? null) !==
+      sha256Json(decision.audit)
+    ) {
+      throw new Error("historical-coverage-evidence-changed");
+    }
+  }
+  return { audit: decision.audit, authorsDigest: decision.authorsDigest };
+};
+
 // Internal only. inspect must derive the requested binding and all evidence
 // from the active lease and authoritative receipts, not command arguments.
 export const issueIndependentMergeTicket = (
@@ -89,14 +161,20 @@ export const issueIndependentMergeTicket = (
   inspect: () => Snapshot
 ): string =>
   withLoopStateLock(commonGitDirectory, "issue independent merge", () => {
-    const { binding, evidence } = inspect();
+    const snapshot = inspect();
+    const { binding, evidence } = snapshot;
     demandEligible(evidence, evidence.expiresAtMs);
     if (!sameBinding(binding, binding)) {
       throw new Error("handoff-binding-missing");
     }
+    const coverage = validateCoverage(snapshot, commonGitDirectory);
     const directory = ledgerDirectory(commonGitDirectory);
     const id = randomUUID();
-    const ticket: Ticket = { binding, expiresAtMs: evidence.expiresAtMs };
+    const ticket: Ticket = {
+      binding,
+      coverage,
+      expiresAtMs: evidence.expiresAtMs,
+    };
     writeFileSync(join(directory, id), JSON.stringify(ticket), {
       flag: "wx",
       mode: 0o600,
@@ -121,11 +199,24 @@ export const consumeIndependentMergeTicket = (
       if (!lstatSync(path).isFile()) {
         throw new Error("handoff-record-invalid");
       }
-      const ticket = JSON.parse(readFileSync(path, "utf8")) as Ticket;
-      const { binding, evidence } = inspect();
+      const ticket = JSON.parse(readFileSync(path, "utf8")) as Partial<Ticket>;
+      if (!(ticket.binding && typeof ticket.expiresAtMs === "number")) {
+        throw new Error("handoff-record-invalid");
+      }
+      const snapshot = inspect();
+      const { binding, evidence } = snapshot;
       demandEligible(evidence, ticket.expiresAtMs);
       if (!sameBinding(ticket.binding, binding)) {
         throw new Error("handoff-binding-changed");
+      }
+      const coverage = validateCoverage(snapshot, commonGitDirectory);
+      if (
+        !ticket.coverage ||
+        ticket.coverage.authorsDigest !== coverage.authorsDigest ||
+        (ticket.coverage.audit?.approvalDigest ?? null) !==
+          (coverage.audit?.approvalDigest ?? null)
+      ) {
+        throw new Error("historical-coverage-evidence-changed");
       }
       try {
         // Spend before permitting dispatch. Failure/crash never restores a ticket.

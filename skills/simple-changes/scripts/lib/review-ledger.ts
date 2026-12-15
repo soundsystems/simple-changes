@@ -55,7 +55,10 @@ import {
   evaluateIndependentCoverage,
   type HistoricalCoverageAudit,
   type HistoricalCoverageRefusal,
+  type HistoricalOwnerApproval,
+  hasHistoricalSignatureShape,
   readHistoricalImportPolicy,
+  verifiesHistoricalOwner,
 } from "./historical-import-coverage.ts";
 import { type IdentityReceipt, receiptSession } from "./identity-receipt.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
@@ -183,6 +186,7 @@ export interface CoverageWaiver {
   approvedBy: string;
   authorsDigest: string;
   gaps: Record<string, CommitGaps>;
+  ownerApproval?: HistoricalOwnerApproval;
   reason: string;
   recordedAt: string;
   unattributed: string[];
@@ -857,10 +861,18 @@ const checkWaiver = (checker: Checker, value: unknown, path: string): void => {
       "reason",
       "recordedAt",
       "unattributed",
+      ...(Object.hasOwn(value, "ownerApproval") ? ["ownerApproval"] : []),
       "waiverId",
     ],
     path
   );
+  if (Object.hasOwn(value, "ownerApproval")) {
+    checker.check(
+      hasHistoricalSignatureShape(value.ownerApproval),
+      `${path}.ownerApproval`,
+      "must contain a valid approval reference and detached signature"
+    );
+  }
   checker.check(isUuid(value.waiverId), `${path}.waiverId`, "must be a UUID");
   checker.check(
     typeof value.authorsDigest === "string" &&
@@ -2578,10 +2590,15 @@ const strictReviewCoverage = (
   decision: CoverageDecision
 ) => {
   const { repositoryRoot } = input;
-  if (
-    !(repositoryRoot && readHistoricalImportPolicy(repositoryRoot, head.base))
-  ) {
+  if (!repositoryRoot) {
     return null;
+  }
+  const policy = readHistoricalImportPolicy(repositoryRoot, head.base);
+  if (policy === undefined) {
+    return null;
+  }
+  if (policy === null) {
+    return { ok: false, reason: "historical-imports-not-opted-in" } as const;
   }
   return evaluateIndependentCoverage({
     head: input.currentHead,
@@ -5760,12 +5777,21 @@ export interface WaiveCoverageResult {
 
 const parseWaiverReceipt = (
   receipt: unknown
-): Pick<CoverageWaiver, "approvedBy" | "gaps" | "reason" | "unattributed"> => {
+): Pick<
+  CoverageWaiver,
+  "approvedBy" | "gaps" | "ownerApproval" | "reason" | "unattributed"
+> => {
   const checker = new Checker();
   if (checker.object(receipt, "receipt")) {
     checker.keys(
       receipt,
-      ["approvedBy", "gaps", "reason", "unattributed"],
+      [
+        "approvedBy",
+        "gaps",
+        "reason",
+        "unattributed",
+        ...(Object.hasOwn(receipt, "ownerApproval") ? ["ownerApproval"] : []),
+      ],
       "receipt"
     );
     checker.check(
@@ -5778,6 +5804,13 @@ const parseWaiverReceipt = (
       "receipt.reason",
       "must give the reason"
     );
+    if (Object.hasOwn(receipt, "ownerApproval")) {
+      checker.check(
+        hasHistoricalSignatureShape(receipt.ownerApproval),
+        "receipt.ownerApproval",
+        "must contain a valid approval reference and detached signature"
+      );
+    }
     checker.shaList(receipt.unattributed, "receipt.unattributed");
     checker.gapMap(receipt.gaps, "receipt.gaps");
   }
@@ -5790,6 +5823,9 @@ const parseWaiverReceipt = (
   }
   const gaps = receipt.gaps as Record<string, CommitGaps>;
   return {
+    ...(hasHistoricalSignatureShape(receipt.ownerApproval)
+      ? { ownerApproval: { ...receipt.ownerApproval } }
+      : {}),
     approvedBy: (receipt.approvedBy as string).trim(),
     gaps: Object.fromEntries(
       Object.entries(gaps)
@@ -5838,6 +5874,50 @@ const assertWaiverNamesOutstanding = (
   }
 };
 
+const assertHistoricalOwnerApproval = (
+  named: ReturnType<typeof parseWaiverReceipt>,
+  cwd: string,
+  proposal: string,
+  head: string,
+  record: ProposalHead,
+  coverage: HeadCoverage
+): void => {
+  const policy = readHistoricalImportPolicy(cwd, record.base);
+  if (policy === undefined && !named.ownerApproval) {
+    return;
+  }
+  if (
+    policy &&
+    verifiesHistoricalOwner(
+      policy,
+      {
+        approvedBy: named.approvedBy,
+        authorsDigest: coverage.authorsDigest,
+        head,
+        proposal,
+        reason: named.reason,
+        target: record.base,
+        unknownImports: [...named.unattributed].sort(),
+      },
+      named.ownerApproval
+    ) &&
+    Object.keys(named.gaps).length === 0 &&
+    Object.keys(coverage.gaps).length === 0 &&
+    named.unattributed.length === coverage.unattributed.length &&
+    new Set(named.unattributed).size === named.unattributed.length &&
+    coverage.unattributed.every(
+      (sha) => named.unattributed.includes(sha) && policy.imports.includes(sha)
+    )
+  ) {
+    return;
+  }
+  throw new SimpleChangesError(
+    "Historical coverage requires the protected target owner's exact detached approval for all and only these imported SHAs, with no replay gaps.",
+    EXIT_CODES.validation,
+    { guard: "waiver-receipt-invalid" }
+  );
+};
+
 /**
  * `proposal waive-coverage`: records an owner's named, reasoned decision
  * before dispatch, bound to the proposal, the head, and the digest passed on
@@ -5882,11 +5962,21 @@ export const waiveProposalCoverage = (
         );
       }
       assertWaiverNamesOutstanding(named, coverage);
+      assertHistoricalOwnerApproval(
+        named,
+        cwd,
+        proposalId,
+        head,
+        record,
+        coverage
+      );
       const existing = record.waivers.find(
         (item) =>
           item.authorsDigest === coverage.authorsDigest &&
           item.approvedBy === named.approvedBy &&
           item.reason === named.reason &&
+          sha256Json(item.ownerApproval ?? null) ===
+            sha256Json(named.ownerApproval ?? null) &&
           JSON.stringify(item.unattributed) ===
             JSON.stringify(named.unattributed) &&
           JSON.stringify(item.gaps) === JSON.stringify(named.gaps)

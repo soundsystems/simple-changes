@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   evaluateIndependentCoverage,
+  historicalOwnerApprovalDigest,
   type IndependentCoverageInput,
   knownContributorBlocker,
 } from "../../../skills/simple-changes/scripts/lib/historical-import-coverage.ts";
@@ -12,19 +14,22 @@ import {
   issueIndependentMergeTicket,
 } from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
 import { locateRepository } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
+import { withLoopStateLock } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import {
   type Attestation,
   evaluateReviewAcceptance,
   headCoverage,
+  heldLoopLock,
+  type ProposalHead,
   type ReviewAttempt,
   type ReviewLedger,
+  waiveProposalCoverage,
+  writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { createTestRepository, git, writeFixture } from "./helpers.ts";
 
 const proposal = "gitlab:fixtures/imports!99";
-const waiverId = "6ae1dbba-66d0-4a49-9c95-eb4029d0facc";
 const imports = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
-const head = "4".repeat(40);
 const contributor: Attestation = {
   agent: "recorded-model",
   harness: "codex",
@@ -39,14 +44,29 @@ test("exact historical waiver is custody only, bound and recomputed under both h
   try {
     const repo = fixture.root;
     const absent = git(repo, ["rev-parse", "HEAD"]);
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const ownerPublicKey = publicKey
+      .export({ format: "der", type: "spki" })
+      .toString("base64url");
+
     writeFixture(
       repo,
       ".simple-changes-historical-imports.json",
-      JSON.stringify({ imports, schemaVersion: 1 })
+      JSON.stringify({
+        imports,
+        owner: "fixture-owner",
+        ownerPublicKey,
+        schemaVersion: 1,
+      })
     );
     git(repo, ["add", ".simple-changes-historical-imports.json"]);
     git(repo, ["commit", "-qm", "Fixture policy on trusted target"]);
     const target = git(repo, ["rev-parse", "HEAD"]);
+    writeFixture(repo, "followup.ts", "export const followup = true;");
+    git(repo, ["add", "followup.ts"]);
+    git(repo, ["commit", "-qm", "Fixture attributed follow-up"]);
+    const head = git(repo, ["rev-parse", "HEAD"]);
+
     const ledger: ReviewLedger = {
       attestations: { [head]: [contributor] },
       proposals: {},
@@ -57,23 +77,68 @@ test("exact historical waiver is custody only, bound and recomputed under both h
     const current = headCoverage(ledger, commits);
     expect(current.fullyCovered).toBe(false);
     expect(current.unattributed).toEqual(imports);
-    const waiver = {
+    const approvalScope = {
       approvedBy: "fixture-owner",
       authorsDigest: current.authorsDigest,
-      gaps: {},
+      head,
+      proposal,
       reason: "Verified historical source import only",
-      recordedAt: "2026-12-15T00:00:00Z",
-      unattributed: [...imports],
-      waiverId,
+      target,
+      unknownImports: [...imports],
     };
-    const record = {
-      ...current,
+    const reference = "fixture:approval-1";
+    const signature = sign(
+      null,
+      Buffer.from(
+        historicalOwnerApprovalDigest(approvalScope, reference),
+        "ascii"
+      ),
+      privateKey
+    ).toString("base64url");
+    const record: ProposalHead = {
+      authorsDigest: current.authorsDigest,
       base: target,
       commits,
       copyAuthors: [],
-      waivers: [waiver],
+      gaps: current.gaps,
+      unattributed: [...current.unattributed],
+      waivers: [],
     };
     ledger.proposals[proposal] = { attempts: [], heads: { [head]: record } };
+    const { commonGitDirectory: common } = locateRepository(repo).repository;
+    withLoopStateLock(common, "fixture-ledger", () =>
+      writeReviewLedger(heldLoopLock(common, "fixture-ledger"), ledger)
+    );
+    const receipt = {
+      approvedBy: "fixture-owner",
+      gaps: {},
+      ownerApproval: { reference, signature },
+      reason: approvalScope.reason,
+      unattributed: [...imports],
+    };
+    const waive = (candidate: unknown) =>
+      waiveProposalCoverage({
+        authorsDigest: current.authorsDigest,
+        head,
+        proposalId: proposal,
+        receipt: candidate,
+        repositoryPath: repo,
+      });
+    expect(() => waive({ ...receipt, approvedBy: "forged" })).toThrow(
+      "exact detached approval"
+    );
+    expect(() =>
+      waive({
+        ...receipt,
+        ownerApproval: { reference, signature: "A".repeat(86) },
+      })
+    ).toThrow("exact detached approval");
+    const recorded = waive(receipt);
+    expect(recorded.status).toBe("recorded");
+    expect(waive(receipt).status).toBe("unchanged");
+    const { waiver } = recorded;
+    const { waiverId } = waiver;
+    record.waivers = [waiver];
     const raw: IndependentCoverageInput = {
       head,
       ledger,
@@ -206,7 +271,6 @@ test("exact historical waiver is custody only, bound and recomputed under both h
       },
       reviewer,
     });
-    const { commonGitDirectory: common } = locateRepository(repo).repository;
     expect(() =>
       issueIndependentMergeTicket(common, () => ({
         ...snapshot(),
@@ -256,10 +320,24 @@ test("exact historical waiver is custody only, bound and recomputed under both h
       reason: "historical-non-import-gap",
     });
     delete ledger.replays[head];
-    const { reason } = waiver;
+    const { approvedBy, reason } = waiver;
+    waiver.approvedBy = "unverified-owner";
+    expect(evaluateIndependentCoverage(raw)).toMatchObject({
+      reason: "historical-owner-approval-unverified",
+    });
+    waiver.approvedBy = approvedBy;
+    const signed = waiver.ownerApproval;
+    if (!signed) {
+      throw new Error("missing exact signed approval");
+    }
+    signed.reference = "fixture:forged-approval";
+    expect(evaluateIndependentCoverage(raw)).toMatchObject({
+      reason: "historical-owner-approval-unverified",
+    });
+    signed.reference = reference;
     waiver.reason = "Changed approval";
     expect(() => consumeIndependentMergeTicket(common, id, snapshot)).toThrow(
-      "historical-coverage-evidence-changed"
+      "historical-owner-approval-unverified"
     );
     waiver.reason = reason;
 
@@ -283,6 +361,18 @@ test("exact historical waiver is custody only, bound and recomputed under both h
     expect(
       evaluateIndependentCoverage({ ...raw, target: absent })
     ).toMatchObject({ reason: "historical-imports-not-opted-in" });
+    writeFixture(repo, ".simple-changes-historical-imports.json", "not-json");
+    git(repo, ["add", ".simple-changes-historical-imports.json"]);
+    git(repo, [
+      "commit",
+      "-qm",
+      "Malformed policy must not downgrade to ordinary waiver",
+    ]);
+    record.base = git(repo, ["rev-parse", "HEAD"]);
+    expect(evaluateReviewAcceptance(reviewInput)).toMatchObject({
+      acceptanceReason: "historical-imports-not-opted-in",
+      accepted: false,
+    });
     record.base = target;
     expect(consumeIndependentMergeTicket(common, id, snapshot)).toEqual(
       snapshot().binding
@@ -293,4 +383,4 @@ test("exact historical waiver is custody only, bound and recomputed under both h
   } finally {
     fixture.cleanup();
   }
-});
+}, 60_000);

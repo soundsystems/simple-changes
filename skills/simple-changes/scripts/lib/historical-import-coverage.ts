@@ -1,3 +1,4 @@
+import { createPublicKey, verify } from "node:crypto";
 import { sha256Json } from "./hash.ts";
 import { runGit } from "./process.ts";
 import { withReadOnlyGit } from "./read-only-git.ts";
@@ -11,10 +12,17 @@ import {
 } from "./review-ledger.ts";
 
 const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+const OWNER = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$/u;
+const APPROVAL_REF = /^[A-Za-z0-9][A-Za-z0-9_.:@/+#-]{0,199}$/u;
+const PUBLIC_KEY = /^[A-Za-z0-9_-]{59}$/u;
+const SIGNATURE = /^[A-Za-z0-9_-]{86}$/u;
 const POLICY_PATH = ".simple-changes-historical-imports.json";
+const POLICY_BLOB = /^100(?:644|755) blob [0-9a-f]+\t/u;
 
 interface TrustedPolicy {
   imports: string[];
+  owner: string;
+  ownerPublicKey: string;
   target: string;
 }
 
@@ -25,11 +33,45 @@ const validImports = (imports: unknown): imports is string[] =>
   imports.every((sha) => typeof sha === "string" && COMMIT.test(sha)) &&
   new Set(imports).size === imports.length;
 
+const parseTrustedPolicy = (
+  raw: string,
+  target: string
+): TrustedPolicy | null => {
+  try {
+    const record: unknown = JSON.parse(raw);
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      return null;
+    }
+    const { schemaVersion, imports, owner, ownerPublicKey } = record as Record<
+      string,
+      unknown
+    >;
+    if (
+      Object.keys(record).length !== 4 ||
+      schemaVersion !== 1 ||
+      !validImports(imports)
+    ) {
+      return null;
+    }
+    if (
+      typeof owner !== "string" ||
+      !OWNER.test(owner) ||
+      typeof ownerPublicKey !== "string" ||
+      !PUBLIC_KEY.test(ownerPublicKey)
+    ) {
+      return null;
+    }
+    return { imports: [...imports].sort(), owner, ownerPublicKey, target };
+  } catch {
+    return null;
+  }
+};
+
 /** Reads an opt-in only from the exact independently verified target, never source or working files. */
 export const readHistoricalImportPolicy = (
   repository: string,
   target: string
-): TrustedPolicy | null =>
+): TrustedPolicy | null | undefined =>
   withReadOnlyGit(() => {
     if (!COMMIT.test(target)) {
       return null;
@@ -40,6 +82,27 @@ export const readHistoricalImportPolicy = (
       true
     );
     if (type.exitCode || type.stdout.trim() !== "commit") {
+      return null;
+    }
+    const entry = runGit(
+      repository,
+      [
+        "--no-replace-objects",
+        "ls-tree",
+        "--full-tree",
+        target,
+        "--",
+        POLICY_PATH,
+      ],
+      true
+    );
+    if (entry.exitCode) {
+      return null;
+    }
+    if (!entry.stdout) {
+      return; // Known target, intentionally no opt-in.
+    }
+    if (!POLICY_BLOB.test(entry.stdout)) {
       return null;
     }
     const path = `${target}:${POLICY_PATH}`;
@@ -63,30 +126,89 @@ export const readHistoricalImportPolicy = (
     if (result.exitCode || Buffer.byteLength(result.stdout) > 16_384) {
       return null;
     }
-    try {
-      const record: unknown = JSON.parse(result.stdout);
-      if (!record || typeof record !== "object" || Array.isArray(record)) {
-        return null;
-      }
-      const { schemaVersion, imports } = record as Record<string, unknown>;
-      if (
-        Object.keys(record).length !== 2 ||
-        schemaVersion !== 1 ||
-        !validImports(imports)
-      ) {
-        return null;
-      }
-      return { imports: [...imports].sort(), target };
-    } catch {
-      return null;
-    }
+    return parseTrustedPolicy(result.stdout, target);
   });
+
+export interface HistoricalOwnerApproval {
+  reference: string;
+  signature: string;
+}
+
+export const hasHistoricalSignatureShape = (
+  input: unknown
+): input is HistoricalOwnerApproval => {
+  if (
+    !input ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    Object.keys(input).length !== 2
+  ) {
+    return false;
+  }
+  const { reference, signature } = input as Record<string, unknown>;
+  return (
+    typeof reference === "string" &&
+    APPROVAL_REF.test(reference) &&
+    typeof signature === "string" &&
+    SIGNATURE.test(signature)
+  );
+};
+
+type SignedApproval = Omit<
+  HistoricalCoverageAudit,
+  "approvalDigest" | "waiverId" | "ownerApprovalRef"
+>;
+
+export const historicalOwnerApprovalDigest = (
+  scope: SignedApproval,
+  reference: string
+): string =>
+  sha256Json({
+    domain: "simple-changes.historical-import-owner-approval.v1",
+    reference,
+    ...scope,
+  });
+
+export const verifiesHistoricalOwner = (
+  policy: TrustedPolicy,
+  scope: SignedApproval,
+  approval: HistoricalOwnerApproval | undefined
+): approval is HistoricalOwnerApproval => {
+  if (
+    !hasHistoricalSignatureShape(approval) ||
+    policy.owner !== scope.approvedBy
+  ) {
+    return false;
+  }
+  try {
+    const der = Buffer.from(policy.ownerPublicKey, "base64url");
+    const signature = Buffer.from(approval.signature, "base64url");
+    const key = createPublicKey({ format: "der", key: der, type: "spki" });
+    return (
+      key.asymmetricKeyType === "ed25519" &&
+      der.toString("base64url") === policy.ownerPublicKey &&
+      signature.toString("base64url") === approval.signature &&
+      verify(
+        null,
+        Buffer.from(
+          historicalOwnerApprovalDigest(scope, approval.reference),
+          "ascii"
+        ),
+        key,
+        signature
+      )
+    );
+  } catch {
+    return false;
+  }
+};
 
 export interface HistoricalCoverageAudit {
   approvalDigest: string;
   approvedBy: string;
   authorsDigest: string;
   head: string;
+  ownerApprovalRef: string;
   proposal: string;
   reason: string;
   target: string;
@@ -127,6 +249,7 @@ export type HistoricalCoverageRefusal =
   | "historical-approval-missing-or-stale"
   | "historical-authors-not-current"
   | "historical-imports-not-opted-in"
+  | "historical-owner-approval-unverified"
   | "historical-non-import-gap"
   | "historical-unapproved-import"
   | "historical-waiver-scope-mismatch"
@@ -209,10 +332,17 @@ export const evaluateIndependentCoverage = (
     reason: waiver.reason,
     target: policy.target,
     unknownImports: [...coverage.unattributed].sort(),
+  };
+  if (!verifiesHistoricalOwner(policy, approved, waiver.ownerApproval)) {
+    return refuse("historical-owner-approval-unverified");
+  }
+  const audit = {
+    ...approved,
+    ownerApprovalRef: waiver.ownerApproval.reference,
     waiverId: waiver.waiverId,
   };
   return {
-    audit: { ...approved, approvalDigest: sha256Json(approved) },
+    audit: { ...audit, approvalDigest: sha256Json(audit) },
     authorsDigest: coverage.authorsDigest,
     ok: true,
   };

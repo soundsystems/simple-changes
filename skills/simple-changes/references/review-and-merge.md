@@ -425,13 +425,19 @@ No source branches or worktrees are deleted.
 The ordinary coverage rule stays in force. To opt in for an exact historical
 import, first land a reviewed repository-owned
 `.simple-changes-historical-imports.json` on the protected target with
-`{"schemaVersion":1,"imports":["<full original commit SHA>"]}`.
+`{"schemaVersion":1,"imports":["<full original commit SHA>"],"owner":"<stable owner ID>","ownerPublicKey":"<base64url Ed25519 SPKI DER>"}`.
 It is a list of eligible historical imports, not an approval. The importing
 proposal cannot opt itself in, and an uncommitted copy is ignored.
 
 For each affected proposal/head, use the existing `proposal waive-coverage`
 command with an exact current authors digest, authorized owner, reason and
-all outstanding imported SHAs, with no replay or uncovered-edit gaps. An
+all outstanding imported SHAs, with no replay or uncovered-edit gaps. Include
+`ownerApproval: { reference, signature }` in the receipt. The trusted owner
+signs the ASCII hexadecimal SHA-256 canonical JSON digest returned by
+`historicalOwnerApprovalDigest` (domain, proposal, head, target, authors
+digest, owner, reason, sorted import SHAs and approval reference), as a
+base64url Ed25519 detached signature. Never share the private key with the
+controller. A typed name or pasted reference is not proof. An
 unlisted commit, additional unknown edit, changed head or authors digest,
 another proposal, or a waiver for another purpose requires a new decision.
 At review planning and recording, the coverage audit separates the unknown

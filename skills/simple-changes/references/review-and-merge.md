@@ -379,3 +379,43 @@ the model the reviewer reported, never the configured preference. Author and
 reviewer signatures from
 the same model name and version still do not make a review independent; the
 independence rule above is decided by executor identity, not by signatures.
+
+## Ordered parallel check preparation
+
+Order independently reviewed changes before starting bounded parallel CI
+preparation. Review and live holds still apply to each unit. Check
+preparation does not authorize a merge. Actual integration remains serialized
+on the protected target, and ordinary non-author and approval gates still run.
+
+A preflight-only receipt says checks ran for a source. It is never merge-ready
+evidence. Apply the ordinary serial verification against the current target.
+If separately reviewed changes can be combined, approve the compatible batch
+and verify the single actual integration candidate against its real target.
+Do not include held units or alter project merge settings to manufacture
+an exact candidate.
+
+An exact receipt binds the provider, project, target, ordered predecessor
+chain, source SHA, independent review and required checks to a provider-prepared
+commit. Before merging, the provider must support conditional dispatch on the
+exact source **and** target and identify the existing owned CI check on restart.
+GitLab's source-SHA predicate is not a target condition; without an additional
+verified atomic provider capability, use the preflight-only route. Never pass
+a predicted hash, tree match, or local prefetch off as an exact receipt.
+
+The active Ship controller can inspect the ordered local snapshot with
+`simple-changes loop queue-status --run-id ID --agent-id ID --json`. Pass the
+same `--authoring-request` if one set stricter review rules for the run. It
+excludes held units and only marks an exact locally scoped, independently
+reviewed proposal as `preflight-only`. It does not access the provider, start
+CI, or authorize a merge. Reported target SHA comes from local Git state.
+
+No production queue dispatch command or provider adapter is wired. The
+experimental queue ledger and bounded dispatch are covered by fixture tests.
+The local repository lock serializes cooperating controllers sharing that
+common Git directory. Separate clones require authority and target concurrency
+coordination at dispatch, not a local lock alone. Check providers must create
+or recover runs idempotently by the candidate binding. A failed predecessor,
+withdrawn proposal, changed source, held unit, or unexpected target requires
+rechecking the dependent exact chain. Changing the order requires a new queue;
+the previous receipts remain historical evidence, not permission to merge.
+No source branches or worktrees are deleted.

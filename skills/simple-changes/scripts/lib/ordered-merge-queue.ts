@@ -1,0 +1,505 @@
+import { sha256Json } from "./hash.ts";
+
+const commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const maxCandidates = 24;
+const maxParallel = 4;
+const kindVersion = 1;
+
+export interface OrderedMergeTarget {
+  project: string;
+  provider: string;
+  target: string;
+}
+
+export interface OrderedMergeChange {
+  id: string;
+  independentReviewDigest: string;
+  requiredChecksDigest: string;
+  sourceSha: string;
+}
+
+export interface LiveQueueChange extends OrderedMergeChange {
+  eligibility: "eligible" | "failed" | "held" | "withdrawn";
+}
+
+interface QueueInput {
+  openingSha: string;
+  orderedChanges: readonly OrderedMergeChange[];
+  parallelism: number;
+  queueId: string;
+  target: OrderedMergeTarget;
+}
+
+interface Candidate {
+  binding: string;
+  integrationSha: string | null;
+  mode: "preflight" | "exact";
+  predecessorSha: string | null;
+  source: OrderedMergeChange;
+}
+
+interface RunReceipt {
+  candidate: Candidate;
+  ownedCheckId: string | null;
+  result: "waiting" | "passed" | "failed";
+}
+
+interface QueueState {
+  activeQueue: string;
+  confirmed: Record<string, string>;
+  mergeIntent: string | null;
+  orderedInput: string;
+  priorQueues: string[];
+  receipts: Record<string, RunReceipt>;
+  target: OrderedMergeTarget;
+  version: 1;
+}
+
+export interface OrderedQueueStore {
+  // Must serialize every queue for this provider/project/target, including
+  // concurrently running controllers. The backing writer must commit atomically.
+  exclusive: <T>(
+    target: OrderedMergeTarget,
+    operation: (record: {
+      read: () => QueueState | null;
+      save: (state: QueueState) => void;
+    }) => Promise<T>
+  ) => Promise<T>;
+}
+
+type Capabilities =
+  | { mode: "preflight-only"; reason: string }
+  | {
+      mode: "provider-exact";
+      atomicTargetAndSource: true;
+      ownedChecksIdempotent: true;
+    };
+
+interface OwnedCheckEvidence {
+  candidateBinding: string;
+  id: string;
+  result: RunReceipt["result"];
+}
+
+export interface OrderedQueueProvider {
+  // Called only while holding target serialization, just before the CAS merge.
+  // The consumer must run the real existing review/CI/hold/non-author gate.
+  authorizeMerge: (
+    target: OrderedMergeTarget,
+    candidate: Candidate,
+    receipt: RunReceipt
+  ) => Promise<boolean>;
+  capabilities: Capabilities;
+  // Read-only lookup for a terminal receipt even if the source is now held,
+  // stale or withdrawn. Must never dispatch a run.
+  inspectOwnedCheck?: (
+    target: OrderedMergeTarget,
+    candidate: Candidate
+  ) => Promise<OwnedCheckEvidence | null>;
+  mergeExactly: (
+    target: OrderedMergeTarget,
+    candidate: Candidate
+  ) => Promise<string>;
+  // The backend must find or start only this project/target's owned exact
+  // check. It must not start a duplicate after interruption for the same key.
+  ownCheck: (
+    target: OrderedMergeTarget,
+    candidate: Candidate
+  ) => Promise<{
+    id: string;
+    candidateBinding: string;
+    result: RunReceipt["result"];
+  }>;
+  // This method must return an actual prepared provider object, not a locally
+  // predicted hash or tree. A provider without this guarantee is preflight-only.
+  prepareExact: (
+    target: OrderedMergeTarget,
+    source: OrderedMergeChange,
+    predecessorSha: string
+  ) => Promise<{
+    commitSha: string;
+    sourceSha: string;
+    predecessorSha: string;
+  }>;
+  readChange: (
+    target: OrderedMergeTarget,
+    id: string
+  ) => Promise<LiveQueueChange | null>;
+  readTarget: (target: OrderedMergeTarget) => Promise<string>;
+}
+
+const validRevision = (sha: string) =>
+  typeof sha === "string" && commit.test(sha);
+
+const sameTarget = (a: OrderedMergeTarget, b: OrderedMergeTarget) =>
+  a.provider === b.provider && a.project === b.project && a.target === b.target;
+
+const sameSource = (a: OrderedMergeChange, b: OrderedMergeChange) =>
+  a.id === b.id &&
+  a.sourceSha === b.sourceSha &&
+  a.independentReviewDigest === b.independentReviewDigest &&
+  a.requiredChecksDigest === b.requiredChecksDigest;
+
+const validated = (input: QueueInput) => {
+  if (
+    !(
+      input.queueId.trim() &&
+      input.target.provider.trim() &&
+      input.target.project.trim() &&
+      input.target.target.trim() &&
+      validRevision(input.openingSha) &&
+      Number.isInteger(input.parallelism)
+    ) ||
+    input.parallelism < 1 ||
+    input.parallelism > maxParallel ||
+    input.orderedChanges.length > maxCandidates ||
+    new Set(input.orderedChanges.map(({ id }) => id)).size !==
+      input.orderedChanges.length ||
+    input.orderedChanges.some(
+      (source) =>
+        !(
+          source.id.trim() &&
+          validRevision(source.sourceSha) &&
+          validRevision(source.independentReviewDigest) &&
+          validRevision(source.requiredChecksDigest)
+        )
+    )
+  ) {
+    throw new Error("Invalid bounded ordered merge queue");
+  }
+};
+
+const exactCapable = (provider: OrderedQueueProvider) =>
+  provider.capabilities.mode === "provider-exact" &&
+  provider.capabilities.atomicTargetAndSource === true &&
+  provider.capabilities.ownedChecksIdempotent === true;
+
+const getState = (input: QueueInput, state: QueueState | null): QueueState => {
+  if (!state) {
+    return {
+      activeQueue: input.queueId,
+      confirmed: {},
+      mergeIntent: null,
+      orderedInput: sha256Json(input),
+      priorQueues: [],
+      receipts: {},
+      target: input.target,
+      version: kindVersion,
+    };
+  }
+  if (
+    state.version !== kindVersion ||
+    !sameTarget(state.target, input.target)
+  ) {
+    throw new Error("Target or ledger schema mismatch");
+  }
+  const orderedInput = sha256Json(input);
+  if (state.orderedInput !== orderedInput) {
+    if (state.activeQueue === input.queueId) {
+      throw new Error("Queue changed; start a new explicit queue to replan");
+    }
+    if (state.mergeIntent) {
+      throw new Error(
+        "An unresolved merge attempt needs provider reconciliation"
+      );
+    }
+    // Keep older receipts for audit. They cannot merge under a new queue ID.
+    if (
+      Object.values(state.receipts).some(({ result }) => result === "waiting")
+    ) {
+      throw new Error(
+        "Ordered queue still owns waiting checks; reconcile before reordering"
+      );
+    }
+    if (state.priorQueues.includes(input.queueId)) {
+      throw new Error("Ordered queue ID was retired by a replan");
+    }
+    return {
+      ...state,
+      activeQueue: input.queueId,
+      confirmed: {},
+      orderedInput,
+      priorQueues: [...state.priorQueues, state.activeQueue],
+    };
+  }
+  return state;
+};
+
+function bindingFor(
+  input: QueueInput,
+  index: number,
+  candidate: Omit<Candidate, "binding">
+) {
+  return sha256Json({
+    openingSha: input.openingSha,
+    prefix: input.orderedChanges.slice(0, index + 1),
+    queueId: input.queueId,
+    target: input.target,
+    ...candidate,
+  });
+}
+
+interface CandidatePlan {
+  blocker?: string;
+  candidates: Candidate[];
+}
+
+async function prepareCandidate(
+  provider: OrderedQueueProvider,
+  target: OrderedMergeTarget,
+  source: OrderedMergeChange,
+  exactBase: string | null
+): Promise<Omit<Candidate, "binding"> | null> {
+  if (exactBase === null) {
+    return {
+      integrationSha: null,
+      mode: "preflight",
+      predecessorSha: null,
+      source,
+    };
+  }
+  const evidence = await provider.prepareExact(target, source, exactBase);
+  if (
+    !validRevision(evidence.commitSha) ||
+    evidence.predecessorSha !== exactBase ||
+    evidence.sourceSha !== source.sourceSha
+  ) {
+    return null;
+  }
+  return {
+    integrationSha: evidence.commitSha,
+    mode: "exact",
+    predecessorSha: exactBase,
+    source,
+  };
+}
+async function candidatesFor(
+  input: QueueInput,
+  provider: OrderedQueueProvider,
+  state: QueueState
+): Promise<CandidatePlan> {
+  const liveTarget = await provider.readTarget(input.target);
+  const exact = exactCapable(provider);
+  const candidates: Candidate[] = [];
+  let base: string | null = input.openingSha;
+  let confirmedTarget: string = input.openingSha;
+  for (const [index, source] of input.orderedChanges.entries()) {
+    // Confirmed prefixes are not eligible again. Tying the confirmed record to
+    // a numeric queue position avoids special property names in proposal IDs.
+    const known = state.confirmed[String(index)];
+    if (known) {
+      if (!validRevision(known)) {
+        return { blocker: "invalid-confirmed-predecessor", candidates: [] };
+      }
+      base = known;
+      confirmedTarget = known;
+      continue;
+    }
+    if (confirmedTarget !== liveTarget) {
+      return { blocker: "live-target-drift", candidates: [] };
+    }
+    // biome-ignore lint/performance/noAwaitInLoops: stop at the first stale or ineligible member without reading later units
+    const current = await provider.readChange(input.target, source.id);
+    if (current?.eligibility !== "eligible" || !sameSource(current, source)) {
+      return { blocker: `rebuild-after-${source.id}`, candidates };
+    }
+    // Exact candidates are intentionally constructed in predecessor order.
+    const spec = await prepareCandidate(
+      provider,
+      input.target,
+      source,
+      exact ? base : null
+    );
+    if (!spec) {
+      return { blocker: "provider-exact-candidate-unverified", candidates };
+    }
+    base = spec.integrationSha ?? base;
+    const candidate = { ...spec, binding: bindingFor(input, index, spec) };
+    if (state.receipts[candidate.binding]?.result === "failed") {
+      return { blocker: `failed-check-${source.id}`, candidates };
+    }
+    candidates.push(candidate);
+  }
+  return { candidates };
+}
+
+async function refreshWaitingChecks(
+  input: QueueInput,
+  provider: OrderedQueueProvider,
+  state: QueueState
+): Promise<void> {
+  const inspect = provider.inspectOwnedCheck;
+  if (!inspect) {
+    return;
+  }
+  const waiting = Object.values(state.receipts).filter(
+    ({ result }) => result === "waiting"
+  );
+  await Promise.all(
+    waiting.map(async (receipt) => {
+      const observed = await inspect(input.target, receipt.candidate);
+      if (
+        observed?.id &&
+        observed.candidateBinding === receipt.candidate.binding &&
+        (receipt.ownedCheckId === null ||
+          observed.id === receipt.ownedCheckId) &&
+        (observed.result === "passed" || observed.result === "failed")
+      ) {
+        state.receipts[receipt.candidate.binding] = {
+          ...receipt,
+          ownedCheckId: observed.id,
+          result: observed.result,
+        };
+      }
+    })
+  );
+}
+
+export const prepareOrderedQueue = (
+  input: QueueInput,
+  store: OrderedQueueStore,
+  provider: OrderedQueueProvider
+) => {
+  validated(input);
+  return store.exclusive(input.target, async (record) => {
+    const stored = record.read();
+    if (stored && sameTarget(stored.target, input.target)) {
+      await refreshWaitingChecks(input, provider, stored);
+      record.save(stored);
+    }
+    const state = getState(input, stored);
+    record.save(state);
+    const plan = await candidatesFor(input, provider, state);
+    const newChecks = plan.candidates.filter(
+      ({ binding }) => state.receipts[binding]?.result !== "passed"
+    );
+    // At most one bounded dispatch wave per invocation. The target lock also
+    // prevents duplicate waves from concurrent controllers on the same target.
+    const wave = newChecks.slice(0, input.parallelism);
+    for (const candidate of wave) {
+      state.receipts[candidate.binding] ??= {
+        candidate,
+        ownedCheckId: null,
+        result: "waiting",
+      };
+    }
+    if (wave.length) {
+      record.save(state);
+    }
+    const evidence = await Promise.allSettled(
+      wave.map(async (candidate) => {
+        const owned = await provider.ownCheck(input.target, candidate);
+        if (
+          !owned.id ||
+          owned.candidateBinding !== candidate.binding ||
+          !["waiting", "passed", "failed"].includes(owned.result) ||
+          (state.receipts[candidate.binding]?.ownedCheckId &&
+            state.receipts[candidate.binding]?.ownedCheckId !== owned.id)
+        ) {
+          throw new Error("Owned check did not match exact candidate");
+        }
+        return {
+          candidate,
+          ownedCheckId: owned.id,
+          result: owned.result,
+        } satisfies RunReceipt;
+      })
+    );
+    for (const result of evidence) {
+      if (result.status === "fulfilled") {
+        state.receipts[result.value.candidate.binding] = result.value;
+      }
+    }
+    record.save(state);
+    return {
+      blocker: evidence.some((item) => item.status === "rejected")
+        ? "owned-check-unverified"
+        : plan.blocker,
+      checks: plan.candidates.map(
+        (item) =>
+          state.receipts[item.binding] ?? {
+            candidate: item,
+            result: "not-started" as const,
+          }
+      ),
+      mode: exactCapable(provider) ? "exact" : "preflight-only",
+      reason:
+        provider.capabilities.mode === "preflight-only"
+          ? provider.capabilities.reason
+          : null,
+    };
+  });
+};
+
+async function stillMergeable(
+  provider: OrderedQueueProvider,
+  target: OrderedMergeTarget,
+  candidate: Candidate,
+  receipt: RunReceipt
+): Promise<boolean> {
+  if (!(await provider.authorizeMerge(target, candidate, receipt))) {
+    return false;
+  }
+  // Re-read after authorization. Provider dispatch must also enforce exact
+  // target and source: this read cannot stand in for an atomic condition.
+  const current = await provider.readChange(target, candidate.source.id);
+  return (
+    current?.eligibility === "eligible" &&
+    sameSource(current, candidate.source) &&
+    (await provider.readTarget(target)) === candidate.predecessorSha
+  );
+}
+
+export const mergeNextOrderedCandidate = (
+  input: QueueInput,
+  store: OrderedQueueStore,
+  provider: OrderedQueueProvider
+) => {
+  validated(input);
+  if (!exactCapable(provider)) {
+    return Promise.resolve({ outcome: "serial-fallback" as const });
+  }
+  return store.exclusive(input.target, async (record) => {
+    const stored = record.read();
+    const state = getState(input, stored);
+    if (!stored || stored.orderedInput !== state.orderedInput) {
+      return { outcome: "needs-preflight" as const };
+    }
+    if (state.mergeIntent) {
+      return { outcome: "blocked" as const };
+    }
+    const [candidate] = (await candidatesFor(input, provider, state))
+      .candidates;
+    if (!candidate) {
+      return { outcome: "blocked" as const };
+    }
+    const receipt = state.receipts[candidate.binding];
+    if (!receipt?.ownedCheckId || receipt.result !== "passed") {
+      return { outcome: "needs-verification" as const };
+    }
+    if (!(await stillMergeable(provider, input.target, candidate, receipt))) {
+      return { outcome: "blocked" as const };
+    }
+    state.mergeIntent = candidate.binding;
+    record.save(state);
+    const merged = await provider.mergeExactly(input.target, candidate);
+    const observed = await provider.readTarget(input.target);
+    if (
+      merged !== candidate.integrationSha ||
+      observed !== candidate.integrationSha
+    ) {
+      if (validRevision(merged) && observed === merged) {
+        state.mergeIntent = null;
+        record.save(state);
+      }
+      return { outcome: "target-mismatch" as const };
+    }
+    const position = input.orderedChanges.findIndex(
+      ({ id }) => id === candidate.source.id
+    );
+    state.confirmed[String(position)] = merged;
+    state.mergeIntent = null;
+    record.save(state);
+    return { id: candidate.source.id, outcome: "merged" as const, sha: merged };
+  });
+};

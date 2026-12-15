@@ -9377,6 +9377,26 @@ describe("first shipment scope after unrelated changes", () => {
     );
   });
 
+  test("admits an unchanged same-session reclaim only outside the frozen scope", () => {
+    const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();
+    const outside = join(fixture.base, "outside-frozen-scope");
+    git(fixture.root, ["worktree", "add", "-b", "outside-frozen-scope", outside]);
+    const original = claimWorktree(fixture.root, "outside-author", outside, "codex", "same-session");
+    recordShipmentScope(fixture.root, lease.runId, "controller", currentPlan(fixture.root, [authorPath]));
+    expect(finalizeLoop(fixture.root, lease.runId, "controller", "Pause the fixture.")).toMatchObject({
+      lease: { shipmentScopeFrozenAt: expect.any(String) },
+      outcome: "relinquished",
+    });
+    startLoop(fixture.root, "next-controller", "resume");
+    releaseWorktreeClaim(fixture.root, "outside-author", original.claimId);
+    claimWorktree(fixture.root, "outside-author", outside, "codex", "same-session");
+    expect(verifyLoop(fixture.root).violations).toEqual([]);
+    commitFixture(outside, "outside-edit.ts", "export const outsideEdit = true;\n");
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "coordination-claim-stale", path: outside })
+    );
+  });
+
   test("records scope after an unrelated branch commit and a stash", () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor(
       ({ root }) => {

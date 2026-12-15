@@ -884,6 +884,51 @@ const staleAdoptedLinkCause = (
   return "The adopted worktree claim or pause receipt no longer matches current coordination and Git evidence.";
 };
 
+const exactUnscopedReclaim = (
+  lease: LoopLease,
+  registered: LoopWorktreeLease,
+  worktree: WorktreeInventory,
+  { concurrentClaim, linkedClaim, releaseRecorded }: WorktreeClaimContext
+): boolean => {
+  const scope = lease.shipmentScope;
+  if (
+    !effectiveShipmentScopeFrozenAt(lease) ||
+    !scope ||
+    !linkedClaim ||
+    !concurrentClaim ||
+    !releaseRecorded ||
+    linkedClaim.state !== "released" ||
+    linkedClaim.releaseReason !== "owner-release" ||
+    linkedClaim.claimId === concurrentClaim.claimId ||
+    linkedClaim.owner.agentId !== registered.agentId ||
+    !linkedClaim.owner.ownerRef ||
+    concurrentClaim.owner.agentId !== linkedClaim.owner.agentId ||
+    concurrentClaim.owner.adapter !== linkedClaim.owner.adapter ||
+    concurrentClaim.owner.ownerRef !== linkedClaim.owner.ownerRef ||
+    linkedClaim.path !== worktree.path ||
+    linkedClaim.branch !== worktree.branch ||
+    registered.branch !== worktree.branch ||
+    !worktree.headSha ||
+    linkedClaim.headSha !== worktree.headSha ||
+    concurrentClaim.headSha !== worktree.headSha ||
+    linkedClaim.changeDigest !== worktree.changeDigest ||
+    concurrentClaim.changeDigest !== worktree.changeDigest ||
+    scope.plan.units.some((unit) => unit.sourceWorktree === worktree.path) ||
+    scope.openingChanges.some((change) => change.worktreePath === worktree.path)
+  ) {
+    return false;
+  }
+  // Also require the original frozen baseline. A replacement claim is not
+  // an opportunity to introduce edits, migrate files or repoint a source.
+  return (
+    registered.baselineHeadSha === worktree.headSha &&
+    registered.baselineChangeDigest === worktree.changeDigest &&
+    !pauseBlocker(worktree) &&
+    provenCleanWorktree(worktree)
+  );
+};
+
+
 const concurrentClaimViolations = (
   lease: LoopLease,
   registered: LoopWorktreeLease,
@@ -893,6 +938,7 @@ const concurrentClaimViolations = (
   const { concurrentClaim, linkedClaim } = claims;
   if (
     registered.role !== "concurrent-author" ||
+    exactUnscopedReclaim(lease, registered, worktree, claims) ||
     completedReleaseMatches(registered, linkedClaim, worktree, claims) ||
     (concurrentClaim &&
       concurrentClaim.claimId === registered.claimId &&

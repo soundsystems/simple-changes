@@ -1,6 +1,12 @@
+import { boundedLateCommitPaths } from "./late-commit-collision.ts";
 import { changelogAuthorViolations } from "./changelog-authors.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { captureInventory, locateRepository } from "./inventory.ts";
+import {
+  captureInventory,
+  changeDigestOf,
+  locateRepository,
+  provenCleanWorktree,
+} from "./inventory.ts";
 import {
   concurrentClaimFor,
   controllerLifecycle,
@@ -115,6 +121,71 @@ const worktreeIsAbsent = (
     (worktree) => worktree.path === path
   );
   return nothingAtPath(path) && (!current || current.prunable);
+};
+
+// A tracked- and untracked-clean opening checkout is not new shipment work.
+// When a live ref still contains its exact commit, verification can ignore a
+// physically absent preserved checkout. This never retires or deletes files,
+// refs, registrations, or claims on disk.
+const reachableAbsentPreserved = (
+  lease: LoopLease,
+  inventory: RepositoryInventory,
+  coordination: WorktreeCoordinationDocument
+): string[] => {
+  const scope = lease.shipmentScope;
+  if (!scope || !effectiveShipmentScopeFrozenAt(lease)) {
+    return [];
+  }
+  const opening = new Map(
+    lease.openingWorktrees?.map((entry) => [entry.path, entry]) ?? []
+  );
+  const cleanDigest = changeDigestOf("", [], new Map(), new Map());
+  const reachableHeads = new Map<string, boolean>();
+  return lease.worktrees.flatMap((entry) => {
+    const before = opening.get(entry.path);
+    if (
+      entry.role !== "preserved" ||
+      entry.createdByRun ||
+      entry.mutationAllowed ||
+      entry.claimId ||
+      entry.coordinationState ||
+      entry.retention ||
+      entry.path === lease.primaryCheckout ||
+      !entry.baselineHeadSha ||
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entry.baselineHeadSha) ||
+      before?.headSha !== entry.baselineHeadSha ||
+      before.branch !== entry.branch ||
+      before.changeDigest !== cleanDigest ||
+      entry.baselineChangeDigest !== cleanDigest ||
+      liveClaimFor(coordination, lease.commonGitDirectory, entry.path) ||
+      scope.plan.units.some((unit) => unit.sourceWorktree === entry.path) ||
+      scope.openingChanges.some((change) => change.worktreePath === entry.path) ||
+      !worktreeIsAbsent(inventory, entry.path)
+    ) {
+      return [];
+    }
+    let reachable = reachableHeads.get(entry.baselineHeadSha);
+    if (reachable === undefined) {
+      const proof = runGit(
+        lease.primaryCheckout,
+        [
+          "for-each-ref",
+          "--contains",
+          entry.baselineHeadSha,
+          "--count=1",
+          "--format=%(refname)",
+          "refs/heads/",
+          "refs/remotes/",
+        ],
+        true
+      );
+      reachable =
+        proof.exitCode === 0 &&
+        /^refs\/(?:heads|remotes)\//.test(proof.stdout);
+      reachableHeads.set(entry.baselineHeadSha, reachable);
+    }
+    return reachable ? [entry.path] : [];
+  });
 };
 
 const retiredAbsentPaths = (
@@ -880,6 +951,51 @@ const staleAdoptedLinkCause = (
   return "The adopted worktree claim or pause receipt no longer matches current coordination and Git evidence.";
 };
 
+const exactUnscopedReclaim = (
+  lease: LoopLease,
+  registered: LoopWorktreeLease,
+  worktree: WorktreeInventory,
+  { concurrentClaim, linkedClaim, releaseRecorded }: WorktreeClaimContext
+): boolean => {
+  const scope = lease.shipmentScope;
+  if (
+    !effectiveShipmentScopeFrozenAt(lease) ||
+    !scope ||
+    !linkedClaim ||
+    !concurrentClaim ||
+    !releaseRecorded ||
+    linkedClaim.state !== "released" ||
+    linkedClaim.releaseReason !== "owner-release" ||
+    linkedClaim.claimId === concurrentClaim.claimId ||
+    linkedClaim.owner.agentId !== registered.agentId ||
+    !linkedClaim.owner.ownerRef ||
+    concurrentClaim.owner.agentId !== linkedClaim.owner.agentId ||
+    concurrentClaim.owner.adapter !== linkedClaim.owner.adapter ||
+    concurrentClaim.owner.ownerRef !== linkedClaim.owner.ownerRef ||
+    linkedClaim.path !== worktree.path ||
+    linkedClaim.branch !== worktree.branch ||
+    registered.branch !== worktree.branch ||
+    !worktree.headSha ||
+    linkedClaim.headSha !== worktree.headSha ||
+    concurrentClaim.headSha !== worktree.headSha ||
+    linkedClaim.changeDigest !== worktree.changeDigest ||
+    concurrentClaim.changeDigest !== worktree.changeDigest ||
+    scope.plan.units.some((unit) => unit.sourceWorktree === worktree.path) ||
+    scope.openingChanges.some((change) => change.worktreePath === worktree.path)
+  ) {
+    return false;
+  }
+  // Also require the original frozen baseline. A replacement claim is not
+  // an opportunity to introduce edits, migrate files or repoint a source.
+  return (
+    registered.baselineHeadSha === worktree.headSha &&
+    registered.baselineChangeDigest === worktree.changeDigest &&
+    !pauseBlocker(worktree) &&
+    provenCleanWorktree(worktree)
+  );
+};
+
+
 const concurrentClaimViolations = (
   lease: LoopLease,
   registered: LoopWorktreeLease,
@@ -889,6 +1005,7 @@ const concurrentClaimViolations = (
   const { concurrentClaim, linkedClaim } = claims;
   if (
     registered.role !== "concurrent-author" ||
+    exactUnscopedReclaim(lease, registered, worktree, claims) ||
     completedReleaseMatches(registered, linkedClaim, worktree, claims) ||
     (concurrentClaim &&
       concurrentClaim.claimId === registered.claimId &&
@@ -1162,6 +1279,12 @@ const verificationAgainst = (
     inventory
   );
   const retired = retiredAbsentPaths(lease, inventory);
+  const reachableAbsent = reachableAbsentPreserved(lease, inventory, coordination);
+  for (const path of reachableAbsent) retired.add(path);
+  const nonBlockingReviewCheckouts: string[] = [];
+  const reviewTarget = effectiveShipmentScopeFrozenAt(lease)
+    ? resolvedCurrentTargetRevision(lease)
+    : null;
   for (const worktree of inventory.worktrees) {
     if (retired.has(worktree.path)) {
       continue;
@@ -1174,6 +1297,22 @@ const verificationAgainst = (
       targetBranch
     );
     const registered = registeredByPath.get(worktree.path);
+    // A clean detached inspection at the exact target has zero branch, file,
+    // or migration delta. Its checkout is not adopted and is never cleaned.
+    if (
+      reviewTarget &&
+      !registered &&
+      !preparationByPath.has(worktree.path) &&
+      !worktree.branch &&
+      !worktree.isPrimary &&
+      (worktree.headSha === reviewTarget ||
+        boundedLateCommitPaths(lease, worktree, reviewTarget) !== null) &&
+      !pauseBlocker(worktree) &&
+      provenCleanWorktree(worktree)
+    ) {
+      nonBlockingReviewCheckouts.push(worktree.path);
+      continue;
+    }
     violations.push(
       ...currentWorktreeViolations(
         lease,
@@ -1241,6 +1380,8 @@ const verificationAgainst = (
     currentBaselineDigest: inventory.baselineDigest,
     ok: violations.length === 0,
     runId: lease.runId,
+    ...(reachableAbsent.length ? { reachableAbsentPreserved: reachableAbsent } : {}),
+    ...(nonBlockingReviewCheckouts.length ? { nonBlockingReviewCheckouts } : {}),
     violations,
   };
 };

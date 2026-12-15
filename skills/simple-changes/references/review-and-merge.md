@@ -392,8 +392,15 @@ GitLab's source-SHA predicate is not a target condition; without an additional
 verified atomic provider capability, use the preflight-only route. Never pass
 a predicted hash, tree match, or local prefetch off as an exact receipt.
 
-The experimental queue engine has no production command or provider adapter
-wired. Its local ledger and bounded dispatch are covered by fixture tests.
+The active Ship controller can inspect the ordered local snapshot with
+`simple-changes loop queue-status --run-id ID --agent-id ID --json`. Pass the
+same `--authoring-request` if one set stricter review rules for the run. It
+excludes held units and only marks an exact locally scoped, independently
+reviewed proposal as `preflight-only`. It does not access the provider, start
+CI, or authorize a merge. Reported target SHA comes from local Git state.
+
+No production queue dispatch command or provider adapter is wired. The
+experimental queue ledger and bounded dispatch are covered by fixture tests.
 The local repository lock serializes cooperating controllers sharing that
 common Git directory. Separate clones require authority and target concurrency
 coordination at dispatch, not a local lock alone. Check providers must create

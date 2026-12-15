@@ -178,6 +178,7 @@ import {
   pendingChangelogInstallOffer,
   type SetupScope,
 } from "./lib/onboarding.ts";
+import { inspectOrderedQueue } from "./lib/ordered-merge-status.ts";
 import { pairedMobileDecision } from "./lib/paired-mobile.ts";
 import { assertSafeRelativePath } from "./lib/path-safety.ts";
 import {
@@ -486,6 +487,7 @@ Usage:
     [--opening-remote-inventory FILE] [--authoring-request JSON|@FILE]
     [--policy-request JSON|@FILE] [--json] [--repo PATH]
   simple-changes loop status [--json] [--repo PATH]
+  simple-changes loop queue-status --run-id ID --agent-id ID [--authoring-request JSON|@FILE] [--json] [--repo PATH]
   simple-changes loop replan-status [--json] [--repo PATH]
   simple-changes loop archive-recorded --run-id ID --agent-id ID
     --manifest-digest SHA256 --status-digest SHA256
@@ -5775,6 +5777,20 @@ const runLoopStatus = (options: CliOptions): void => {
 };
 
 const runLoopOpeningAction = (action: string, options: CliOptions): boolean => {
+  if (action === "queue-status") {
+    const report = withReadOnlyGit(() =>
+      inspectOrderedQueue(
+        options.repo,
+        requireCliOption(options.runId, "--run-id"),
+        requireCliOption(options.agentId, "--agent-id"),
+        options.authoringRequest === undefined
+          ? undefined
+          : parseAuthoringRequest(options.authoringRequest)
+      )
+    );
+    writeOutput(report, options.json, `${JSON.stringify(report, null, 2)}\n`);
+    return true;
+  }
   if (action === "draft-outcome") {
     // Read-only from its first Git call, including the lease lookup.
     withReadOnlyGit(() =>
@@ -6113,7 +6129,7 @@ const runLoopCommand = async (options: CliOptions): Promise<void> => {
   const [action] = options.positional;
   if (!action) {
     throw new SimpleChangesError(
-      "loop requires start, status, verify, record-scope, refresh-scope, draft-outcome, record-outcome, hold-unit, guard, exec, recover, recover-post-cleanup, close-equivalent, replan-status, replan, archive-recorded, takeover, rebaseline, allow, dispose-worktree, retain-worktree, retire-absent-worktree, adopt-worktree, accept-paused-change, reconcile-remote-branches, emergency, end, finalize, or turn-check",
+      "loop requires start, status, queue-status, verify, record-scope, refresh-scope, draft-outcome, record-outcome, hold-unit, guard, exec, recover, recover-post-cleanup, close-equivalent, replan-status, replan, archive-recorded, takeover, rebaseline, allow, dispose-worktree, retain-worktree, retire-absent-worktree, adopt-worktree, accept-paused-change, reconcile-remote-branches, emergency, end, finalize, or turn-check",
       EXIT_CODES.usage
     );
   }

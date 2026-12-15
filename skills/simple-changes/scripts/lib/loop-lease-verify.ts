@@ -1,3 +1,4 @@
+import { boundedLateCommitPaths } from "./late-commit-collision.ts";
 import { changelogAuthorViolations } from "./changelog-authors.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
@@ -1304,7 +1305,8 @@ const verificationAgainst = (
       !preparationByPath.has(worktree.path) &&
       !worktree.branch &&
       !worktree.isPrimary &&
-      worktree.headSha === reviewTarget &&
+      (worktree.headSha === reviewTarget ||
+        boundedLateCommitPaths(lease, worktree, reviewTarget) !== null) &&
       !pauseBlocker(worktree) &&
       provenCleanWorktree(worktree)
     ) {

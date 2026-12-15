@@ -9367,6 +9367,11 @@ describe("first shipment scope after unrelated changes", () => {
       ok: true,
       nonBlockingReviewCheckouts: [scratch],
     });
+    commitFixture(scratch, "review-only.ts", "export const review = true;\n");
+    expect(verifyLoop(fixture.root)).toMatchObject({
+      ok: true,
+      nonBlockingReviewCheckouts: [scratch],
+    });
     writeFileSync(join(scratch, "review-change.ts"), "const dirty = true;");
     expect(verifyLoop(fixture.root).violations).toContainEqual(
       expect.objectContaining({
@@ -9374,6 +9379,13 @@ describe("first shipment scope after unrelated changes", () => {
         message: expect.stringContaining("This checkout has no branch"),
         path: scratch,
       })
+    );
+    git(scratch, ["add", "review-change.ts"]);
+    writeFixture(scratch, "contact.ts", "export const collision = true;\n");
+    git(scratch, ["add", "contact.ts"]);
+    git(scratch, ["commit", "-m", "Add a frozen-scope collision"]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: scratch })
     );
   });
 

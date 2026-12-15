@@ -5859,9 +5859,11 @@ const runLoopRecoveryAction = (
   options: CliOptions
 ): boolean => {
   if (action === "legacy-archive-status") {
-    const status = inspectLegacyResumeArchive(
-      options.repo,
-      requireCliOption(options.agentId, "--agent-id")
+    const status = withReadOnlyGit(() =>
+      inspectLegacyResumeArchive(
+        options.repo,
+        requireCliOption(options.agentId, "--agent-id")
+      )
     );
     writeOutput(status, options.json, `${JSON.stringify(status, null, 2)}\n`);
     return true;
@@ -5886,9 +5888,11 @@ const runLoopRecoveryAction = (
     return true;
   }
   if (action === "independent-merge-status") {
-    const status = inspectIndependentMergeProvider(
-      options.repo,
-      requireCliOption(options.runId, "--run-id")
+    const status = withReadOnlyGit(() =>
+      inspectIndependentMergeProvider(
+        options.repo,
+        requireCliOption(options.runId, "--run-id")
+      )
     );
     writeOutput(
       status,

@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnSync } from "bun";
+import { spawnSync, which } from "bun";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import { inspectIndependentMergeProvider } from "../../../skills/simple-changes/scripts/lib/independent-merge-provider.ts";
 import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
@@ -780,6 +780,79 @@ const mutatedLegacyFixture = () => {
   writeFileSync(activePath, JSON.stringify(stored));
   return { activePath, commonGitDirectory, fixture };
 };
+
+test.skipIf(process.platform === "win32")(
+  "both status commands dispatch only no-lock/no-lazy-fetch Git with fsmonitor disabled",
+  () => {
+    const { activePath, commonGitDirectory, fixture } = mutatedLegacyFixture();
+    const { runId } = JSON.parse(readFileSync(activePath, "utf8")) as LoopLease;
+    const index = join(commonGitDirectory, "index");
+    const before = readFileSync(index);
+    const shimDir = join(fixture.base, "inspection-git");
+    mkdirSync(shimDir);
+    const marker = join(shimDir, "git-invoked");
+    const trace = join(shimDir, "ambient-trace");
+    // A fixture-local shim verifies the environment for every real Git child.
+    writeFileSync(
+      join(shimDir, "git"),
+      [
+        "#!/bin/sh",
+        '[ "$GIT_OPTIONAL_LOCKS" = 0 ] && [ "$GIT_NO_LAZY_FETCH" = 1 ] &&',
+        '  [ "$GIT_CONFIG_KEY_0" = core.fsmonitor ] && [ "$GIT_CONFIG_VALUE_0" = false ] || exit 101',
+        'printf invoked >> "$SC_TEST_GIT_MARKER"',
+        'exec "$SC_TEST_REAL_GIT" "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o700 }
+    );
+    const cli = fileURLToPath(
+      new URL(
+        "../../../skills/simple-changes/scripts/simple-changes.ts",
+        import.meta.url
+      )
+    );
+    const realGit = which("git");
+    if (!realGit) {
+      throw new Error("Git fixture requires Git on PATH");
+    }
+    for (const [command, flag, value] of [
+      ["legacy-archive-status", "--agent-id", "controller"],
+      ["independent-merge-status", "--run-id", runId],
+    ] as const) {
+      const invocation = spawnSync(
+        [
+          process.execPath,
+          cli,
+          "loop",
+          command,
+          "--repo",
+          fixture.root,
+          flag,
+          value,
+          "--json",
+        ],
+        {
+          env: {
+            ...process.env,
+            GIT_NO_LAZY_FETCH: "0",
+            GIT_OPTIONAL_LOCKS: "1",
+            GIT_TRACE2_EVENT: trace,
+            PATH: `${shimDir}:${process.env.PATH}`,
+            SC_TEST_GIT_MARKER: marker,
+            SC_TEST_REAL_GIT: realGit,
+          },
+        }
+      );
+      expect(invocation.stderr.toString()).toBe("");
+      expect(invocation.exitCode).toBe(0);
+      expect(readFileSync(marker, "utf8")).not.toBe("");
+      rmSync(marker);
+      expect(existsSync(trace)).toBe(false);
+      expect(readFileSync(index)).toEqual(before);
+      expect(existsSync(`${index}.lock`)).toBe(false);
+    }
+  }
+);
 
 test("legacy archive rejects changed inventory and pending Git operations", () => {
   const { activePath, commonGitDirectory, fixture } = mutatedLegacyFixture();

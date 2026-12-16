@@ -70,8 +70,14 @@ import {
   readLeaseFromCommonDirectory,
   withLoopStateLockBounded,
 } from "./loop-lease-core.ts";
-import { gitExecutable, runGit, runGitWithInput } from "./process.ts";
+import {
+  gitExecutable,
+  runGit,
+  runGitWithInput,
+  withGitDeadline,
+} from "./process.ts";
 import { proposalSourceAt, recordProposalSource } from "./proposal-sources.ts";
+import { redactSecrets } from "./redact.ts";
 import type { RefusalGuardId } from "./refusal-guards.ts";
 import type {
   LoopControllerSession,
@@ -86,6 +92,7 @@ import {
   claimSessionRefusal,
   claimTakeoverState,
   readCoordinationDocumentFromCommonDirectory,
+  withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
 
 // The review ledger: durable, proposal-scoped evidence of who wrote each
@@ -1778,7 +1785,9 @@ const assertOutsideLoopExec = (commonGitDirectory: string): void => {
  * changed. The copy is the whole parsed ledger and changes edit it in place,
  * so every `extensions` member is written back as it was read; the writer
  * refuses a write that could not keep them byte for byte. Lock order stays
- * loop lock, then coordination lock; this never takes the coordination lock.
+ * loop lock, then coordination lock. Ordinary writes take only the loop lock;
+ * the commit helper also holds the coordination lock through claim-protected
+ * Git and through its later durable author write.
  *
  * Without `wait`, any `loop exec` holder refuses the write at once, as it
  * always has. A bounded wait (`--wait-lock`) refuses at once only a holder
@@ -1789,7 +1798,8 @@ const withLedgerTransaction = <T>(
   commonGitDirectory: string,
   operation: string,
   mutate: (ledger: ReviewLedger, lock: HeldLoopLock) => T,
-  wait?: LoopLockWait
+  wait?: LoopLockWait,
+  holdClaim = false
 ): T => {
   assertStateDestination(commonGitDirectory, {
     repository: commonGitDirectory,
@@ -1797,29 +1807,33 @@ const withLedgerTransaction = <T>(
   if (!wait) {
     assertOutsideLoopExec(commonGitDirectory);
   }
+  const update = (): T => {
+    const lock = heldLoopLock(commonGitDirectory, operation);
+    const file = readLedgerFile(commonGitDirectory, {});
+    const current = file.state;
+    if (current.state === "malformed") {
+      throw new SimpleChangesError(
+        `The review ledger at ${current.path} is malformed (${current.reason}): ${current.errors.join("; ")}. Repair or remove it; it is never repaired silently.`,
+        EXIT_CODES.validation,
+        { guard: "ledger-malformed" }
+      );
+    }
+    const before = JSON.stringify(current.ledger);
+    const ledger = structuredClone(current.ledger);
+    const result = mutate(ledger, lock);
+    refreshDerivedRecords(ledger);
+    if (JSON.stringify(ledger) !== before) {
+      writeLedger(lock, ledger, file);
+    }
+    return result;
+  };
   return withLoopStateLockBounded(
     commonGitDirectory,
     operation,
-    () => {
-      const lock = heldLoopLock(commonGitDirectory, operation);
-      const file = readLedgerFile(commonGitDirectory, {});
-      const current = file.state;
-      if (current.state === "malformed") {
-        throw new SimpleChangesError(
-          `The review ledger at ${current.path} is malformed (${current.reason}): ${current.errors.join("; ")}. Repair or remove it; it is never repaired silently.`,
-          EXIT_CODES.validation,
-          { guard: "ledger-malformed" }
-        );
-      }
-      const before = JSON.stringify(current.ledger);
-      const ledger = structuredClone(current.ledger);
-      const result = mutate(ledger, lock);
-      refreshDerivedRecords(ledger);
-      if (JSON.stringify(ledger) !== before) {
-        writeLedger(lock, ledger, file);
-      }
-      return result;
-    },
+    () =>
+      holdClaim
+        ? withWorktreeCoordinationLock(commonGitDirectory, operation, update)
+        : update(),
     wait
   );
 };
@@ -3578,6 +3592,8 @@ export interface AuthorCommitResult {
   commit: string;
 }
 
+const AUTHOR_COMMIT_GIT_TIMEOUT_MS = 120_000;
+
 const REPLAY_IN_PROGRESS = [
   "BISECT_LOG",
   "MERGE_HEAD",
@@ -3665,12 +3681,29 @@ const createAuthorCommit = (
   const stagedTree = runGit(cwd, ["write-tree"]).stdout.trim();
   // Deliberately allow no git arguments beyond the message. This commits
   // the index only, leaves hooks/signing enabled, and cannot amend or stage.
-  runGit(cwd, ["commit", "-m", message]);
+  const result = withGitDeadline(AUTHOR_COMMIT_GIT_TIMEOUT_MS, () =>
+    runGit(cwd, ["commit", "-m", message], true)
+  );
   const commit = runGit(cwd, [
     "rev-parse",
     "--verify",
     "HEAD^{commit}",
   ]).stdout.trim();
+  if (result.exitCode !== 0) {
+    const detail = redactSecrets(result.stderr.trim() || result.stdout.trim());
+    throw new SimpleChangesError(
+      commit === headSha
+        ? `git commit failed or stopped before updating HEAD${detail ? `: ${detail}` : ""}.`
+        : `Git did not report success but HEAD moved to ${commit}. No attestation was written; inspect the preserved work before retrying.`,
+      EXIT_CODES.inventory,
+      {
+        guard:
+          commit === headSha
+            ? "git-command-failed"
+            : "author-commit-unattested",
+      }
+    );
+  }
   try {
     const ref = runGit(cwd, ["symbolic-ref", "--quiet", "HEAD"], true);
     const committedTree = runGit(cwd, [
@@ -3734,7 +3767,8 @@ export const commitAndAttest = (
         `${identity.harness}:${identity.session}`,
         input.message
       ),
-    input.lockWait
+    input.lockWait,
+    true
   );
   // Do not enter author attest while the commit-step lock is held.
   if (!verified) {
@@ -4641,7 +4675,8 @@ export const attestCommits = (input: AuthorAttestInput): AuthorAttestResult => {
         replay,
       };
     },
-    input.lockWait
+    input.lockWait,
+    input.authorCommitClaimId !== undefined
   );
 };
 

@@ -213,7 +213,10 @@ reported model is not a signed identity. The
 helper checks the live session binding, commits only the index with normal
 Git hooks and signing, and then attests the resulting SHA after releasing
 the commit-step lock. It rechecks the claim and HEAD before writing
-attribution; this does not make raw external Git commands atomic.
+attribution. Both writes serialize with claim transitions. Git gets up to
+120 seconds for hooks and signing under the protected commit step; a hook
+should not wait for a claim change. This does not make raw external Git
+commands atomic.
 It takes no arbitrary Git options, does not stage files, and is not for
 amends, merges or replay. Use the existing raw commit and explicit attestation
 steps for those operations. If attribution cannot be confirmed, it preserves

@@ -91,6 +91,7 @@ import {
 import {
   claimWorktree,
   releaseWorktreeClaim,
+  withWorktreeCoordinationLock,
   worktreeCoordinationPath,
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { renderResumedReviews } from "../../../skills/simple-changes/scripts/simple-changes.ts";
@@ -468,6 +469,35 @@ describe("author commit", () => {
       headCoverage(readReviewLedger(commonDirectory(run.root)).ledger, [commit])
         .fullyCovered
     ).toBe(false);
+  });
+
+  test("serializes the Git write and strict ledger write with worktree transitions", () => {
+    const run = preparedRun();
+    const claimId = claimAsAuthor(run);
+    const common = commonDirectory(run.root);
+    stageAuthorChange(run);
+    const input = identityFor(run);
+    const expectedBusy = "Worktree coordination state is busy";
+    withWorktreeCoordinationLock(common, "test transition", () => {
+      expect(() => commitAndAttest(input)).toThrow(expectedBusy);
+    });
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(run.base);
+
+    // Test the boundary between commit and evidence recording independently.
+    const commit = commitFile(run.author, "separate.txt", "b\n");
+    const record = () =>
+      attestCommits({
+        ...input,
+        authorCommitClaimId: claimId,
+        commits: [commit],
+      });
+    withWorktreeCoordinationLock(common, "test transition", () => {
+      expect(record).toThrow(expectedBusy);
+    });
+    expect(
+      headCoverage(readReviewLedger(common).ledger, [commit]).fullyCovered
+    ).toBe(false);
+    expect(record().attestations[0]?.status).toBe("recorded");
   });
 
   test("commits only the index and records real same-session coverage", () => {

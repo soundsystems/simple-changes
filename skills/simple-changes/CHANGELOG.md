@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- Record who wrote a change when committing staged work. If recording fails,
+  Simple Changes keeps the commit and tells its author how to recover before
+  handing it off.
+
 ## 0.51.0 - 2026-12-14
 
 ### Improvements

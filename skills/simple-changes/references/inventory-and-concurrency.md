@@ -505,9 +505,10 @@ branch onto the updated target through `loop exec`.
    merge, release, deployment, or cleanup, and never touches another worktree,
    branch, stash, or tag. The runtime still lets any run-prepared author use
    the guarded executor, so this boundary lives in the brief. Required in
-   every brief: after every commit, run the `author attest` command
-   `prepare-agent` printed as `afterEveryCommit`, beside `worktree claim` for
-   a claimed checkout ([review ledger steps](change-requests.md#review-ledger-steps)).
+   every brief: use the `commitAndAttest` command printed by `prepare-agent`
+   for staged commits, with the actual model ID from the executing harness.
+   For a raw commit, run its `afterEveryCommit` command immediately, beside
+   `worktree claim` for a claimed checkout ([review ledger steps](change-requests.md#review-ledger-steps)).
    Also required in every brief: the agent's scratch files, captured output,
    and notes go only in its own `workDir`; it deletes nothing outside that
    directory, including in a harness scratch directory it shares with the

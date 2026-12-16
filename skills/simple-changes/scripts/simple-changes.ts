@@ -285,6 +285,7 @@ import {
   type AuthorAttestResult,
   attestCommits,
   type CommitGaps,
+  commitAndAttest,
   identityReasonHint,
   primaryCheckoutOf,
   type RecordAuthorsResult,
@@ -670,6 +671,9 @@ Usage:
     [--worktree PATH] [--instance ID] [--agent MODEL_ID] [--complete-identity]
     [--harness ID | --identity-receipt JSON|@FILE]
     [--wait-lock [--timeout-ms N]] [--json] [--repo PATH]
+  simple-changes author commit [--agent-id ID] [--instance ID] [--agent MODEL_ID]
+    [--harness ID | --identity-receipt JSON|@FILE]
+    [--wait-lock [--timeout-ms N]] [--json] [--repo PATH] -- MESSAGE
   simple-changes author coverage --base REF --head REF [--json] [--repo PATH]
   simple-changes reviewer room --would-author HARNESS/MODEL_ID
     [--would-author HARNESS/MODEL_ID ...] [--base REF --head REF]
@@ -4599,13 +4603,47 @@ const controllerIdentityOptions = (
 
 // `author attest` is a public command that takes the loop lock itself, so it
 // runs after `loop exec` returns and never inside it.
+const runAuthorCommit = (options: CliOptions): CommandResult => {
+  const [, message] = options.positional;
+  if (
+    options.positional.length !== 2 ||
+    !message ||
+    options.commits.length > 0 ||
+    options.replays !== undefined ||
+    options.worktreePath !== undefined ||
+    options.contribution !== undefined ||
+    options.completeIdentity
+  ) {
+    throw new SimpleChangesError(
+      "Use author commit [identity options] -- MESSAGE for a new staged-only commit; use author attest for existing commits or replays.",
+      EXIT_CODES.usage
+    );
+  }
+  const result = commitAndAttest({
+    ...controllerIdentityOptions(options),
+    ...lockWaitInput(options),
+    ...(options.agentId === undefined ? {} : { logicalId: options.agentId }),
+    message,
+    repositoryPath: options.repo,
+  });
+  writeOutput(
+    result,
+    options.json,
+    `Committed and attested ${result.commit}.\n`
+  );
+  return EXIT_CODES.success;
+};
+
 const runAuthorCommand = (options: CliOptions): CommandResult => {
+  if (options.positional[0] === "commit") {
+    return runAuthorCommit(options);
+  }
   if (options.positional.length === 1 && options.positional[0] === "coverage") {
     return runAuthorCoverage(options);
   }
   if (options.positional.length !== 1 || options.positional[0] !== "attest") {
     throw new SimpleChangesError(
-      "author requires attest or coverage",
+      "author requires commit, attest, or coverage",
       EXIT_CODES.usage
     );
   }
@@ -7351,14 +7389,20 @@ const runPrepareAgent = (options: CliOptions): void => {
       ? value
       : `'${value.replaceAll("'", "'\\''")}'`;
   const afterEveryCommit = `simple-changes author attest --commit <sha> --agent-id ${shellWord(prepared.agentId)} --repo ${shellWord(prepared.path)} --json`;
+  const commitAndAttestCommand = `simple-changes author commit --agent-id ${shellWord(prepared.agentId)} --repo ${shellWord(prepared.path)} --agent <reported-model-id> -- <message>`;
   writeOutput(
-    { ...prepared, afterEveryCommit, workDir },
+    {
+      ...prepared,
+      afterEveryCommit,
+      commitAndAttest: commitAndAttestCommand,
+      workDir,
+    },
     options.json,
     `${prepared.created ? "Created" : "Reused"} ${prepared.path}\nBranch: ${prepared.branch}\nRun: ${prepared.runId}\n${
       prepared.changelogAuthor
         ? `Changelog author for unit ${prepared.changelogAuthor.unitId}: change only ${prepared.changelogAuthor.releaseSurfaces.join(", ")}.\n`
         : ""
-    }Work directory: ${workDir}\nRequired after every commit: ${afterEveryCommit}\n`
+    }Work directory: ${workDir}\nPreferred for new staged commits: ${commitAndAttestCommand}\nRequired after a raw commit: ${afterEveryCommit}\n`
   );
 };
 
@@ -7679,6 +7723,7 @@ const runHarnessCommand = (options: CliOptions): void => {
 // `worktree release` takes it only with --ready-receipt.
 const LOCK_WAIT_COMMANDS = new Set([
   "author attest",
+  "author commit",
   "loop record-outcome",
   "loop record-scope",
   "loop refresh-scope",
@@ -7745,6 +7790,7 @@ const lockWaitInput = (options: CliOptions): { lockWait?: LoopLockWait } => {
 // one it needs no session.
 const SESSION_COMMANDS = new Set([
   "author attest",
+  "author commit",
   "loop start",
   "loop takeover",
   "loop turn-check",

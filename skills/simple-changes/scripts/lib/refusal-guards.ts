@@ -52,6 +52,8 @@ export const REFUSAL_GUARD_IDS = [
   "attest-worktree-still-claimed",
   "attest-worktree-unregistered",
   "audit-event-not-regular",
+  "author-commit-unattested",
+  "author-commit-unsafe",
   "author-coverage-incomplete",
   "authoring-answer-invalid",
   "authoring-lock-busy",

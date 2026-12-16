@@ -47,6 +47,7 @@ import {
 } from "./git-location.ts";
 import {
   ambiguousSessionMessage,
+  isSessionHarness,
   mismatchedSessionMessage,
   resolveHarnessSession,
 } from "./harness-session.ts";
@@ -3562,6 +3563,188 @@ export interface AuthorAttestInput extends ExecutingIdentityInput {
   /** A controller replay: the released or handed-off delegated worktree. */
   worktreePath?: string;
 }
+
+export interface AuthorCommitInput extends ExecutingIdentityInput {
+  lockWait?: LoopLockWait;
+  message: string;
+  repositoryPath: string;
+}
+
+export interface AuthorCommitResult {
+  attestation: AuthorAttestResult;
+  commit: string;
+}
+
+const REPLAY_IN_PROGRESS = [
+  "BISECT_LOG",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "SQUASH_MSG",
+  "rebase-apply",
+  "rebase-merge",
+  "sequencer",
+] as const;
+
+const hasOperationState = (gitDirectory: string): boolean =>
+  REPLAY_IN_PROGRESS.some((name) => {
+    try {
+      lstatSync(join(gitDirectory, name));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return false;
+      }
+      throw error;
+    }
+  });
+
+const commitRefusal = (message: string): SimpleChangesError =>
+  new SimpleChangesError(message, EXIT_CODES.unsafe, {
+    guard: "author-commit-unsafe",
+  });
+
+const assertAuthorCommitWorktree = (
+  inventory: RepositoryInventory,
+  logicalId: string,
+  session: string
+): void => {
+  const { currentCheckout, commonGitDirectory } = inventory.repository;
+  const lease = readLeaseFromCommonDirectory(commonGitDirectory);
+  const coordination =
+    readCoordinationDocumentFromCommonDirectory(commonGitDirectory);
+  const live = coordination.claims.find(
+    (claim) =>
+      claim.path === currentCheckout && !ENDED_CLAIM_STATES.has(claim.state)
+  );
+  // A registration is not permission to write over a live claim.
+  if (
+    live &&
+    (live.owner.agentId !== logicalId ||
+      claimHeldByAnotherSession(coordination, live, session))
+  ) {
+    throw commitRefusal("Commit from the session holding this worktree claim.");
+  }
+  const candidates = authorWorktrees(
+    inventory,
+    lease,
+    coordination,
+    logicalId,
+    session
+  );
+  if (!candidates.some((candidate) => candidate.path === currentCheckout)) {
+    throw commitRefusal("The executing author does not own this worktree.");
+  }
+};
+
+const createAuthorCommit = (
+  cwd: string,
+  logicalId: string,
+  session: string,
+  message: string
+): { commit: string; verified: boolean } => {
+  const inventory = captureInventory(cwd);
+  const { branch, gitDirectory, headSha } = inventory.repository;
+  assertAuthorCommitWorktree(inventory, logicalId, session);
+  const target = inventory.targetRef;
+  if (
+    !(branch && headSha) ||
+    target === branch ||
+    target === `refs/heads/${branch}` ||
+    target === `${inventory.repository.targetRemote}/${branch}` ||
+    target === `refs/remotes/${inventory.repository.targetRemote}/${branch}` ||
+    hasOperationState(gitDirectory)
+  ) {
+    throw commitRefusal(
+      "Use author commit on an attached feature branch with no Git operation in progress; record rewrites separately with author attest --replays."
+    );
+  }
+  const stagedTree = runGit(cwd, ["write-tree"]).stdout.trim();
+  // Deliberately allow no git arguments beyond the message. This commits
+  // the index only, leaves hooks/signing enabled, and cannot amend or stage.
+  runGit(cwd, ["commit", "-m", message]);
+  const commit = runGit(cwd, [
+    "rev-parse",
+    "--verify",
+    "HEAD^{commit}",
+  ]).stdout.trim();
+  const ref = runGit(cwd, ["symbolic-ref", "--quiet", "HEAD"], true);
+  const committedTree = runGit(cwd, [
+    "rev-parse",
+    `${commit}^{tree}`,
+  ]).stdout.trim();
+  const parents = commitParents(cwd, commit);
+  return {
+    commit,
+    verified:
+      isCommitSha(commit) &&
+      commit !== headSha &&
+      ref.stdout.trim() === `refs/heads/${branch}` &&
+      parents.length === 1 &&
+      parents[0] === headSha &&
+      committedTree === stagedTree,
+  };
+};
+
+/**
+ * Keep the commit if recording fails. The command is deliberately not
+ * replay/amend automation and never guesses a different author's identity.
+ */
+export const commitAndAttest = (
+  input: AuthorCommitInput
+): AuthorCommitResult => {
+  if (!input.message.trim()) {
+    throw new SimpleChangesError(
+      "author commit needs a commit message.",
+      EXIT_CODES.usage
+    );
+  }
+  const { identity, logicalId } = executingIdentity(input, "author commit");
+  const modelId = canonicalModelId(identity.agent);
+  if (
+    !(logicalId && identity.harness && identity.session && modelId) ||
+    isSessionHarness(modelId)
+  ) {
+    throw commitRefusal(
+      "author commit needs the actual executing harness session, author id and reported model ID. Use --identity-receipt or the harness-reported --agent."
+    );
+  }
+  const cwd = input.repositoryPath;
+  const { commonGitDirectory } = locateRepository(cwd).repository;
+  const { commit, verified } = withLedgerTransaction(
+    commonGitDirectory,
+    "author commit",
+    () =>
+      createAuthorCommit(
+        cwd,
+        logicalId,
+        `${identity.harness}:${identity.session}`,
+        input.message
+      ),
+    input.lockWait
+  );
+  // Do not enter author attest while the commit-step lock is held.
+  if (!verified) {
+    throw new SimpleChangesError(
+      `HEAD is now ${commit}, but it did not match the staged tree, branch and parent. No attestation was recorded. Inspect the preserved commit before attributing it or handing it off.`,
+      EXIT_CODES.unsafe,
+      { guard: "author-commit-unattested" }
+    );
+  }
+  try {
+    return {
+      attestation: attestCommits({ ...input, commits: [commit] }),
+      commit,
+    };
+  } catch (error) {
+    throw SimpleChangesError.withCause(
+      `Commit ${commit} was kept, but attribution was not confirmed. Do not commit again. In this same author session, restore ledger access and retry author attest --commit ${commit} with the same author id and identity options before handing off. ${(error as Error).message}`,
+      EXIT_CODES.unsafe,
+      error,
+      { guard: "author-commit-unattested" }
+    );
+  }
+};
 
 export interface ReplayCheck {
   detail: string;

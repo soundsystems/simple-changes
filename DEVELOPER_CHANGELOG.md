@@ -1,5 +1,11 @@
 # Developer changelog
 
+## Unreleased
+
+- Add an opt-in staged-only `author commit` command and expose its invocation
+  from `prepare-agent`. Reuse the exact-head ledger, claim and review gates;
+  do not export attribution, grant provider access, or loosen legacy waivers.
+
 ## 0.51.0 - 2026-12-14
 
 - Record explicitly kept provider branches using exact head, protection and

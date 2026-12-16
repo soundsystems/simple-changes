@@ -519,6 +519,8 @@ one rule.
 | `attest-worktree-still-claimed` | A delegated worktree is attested by the controller only after its claim is released or handed off. |
 | `attest-worktree-unregistered` | `author attest --worktree` names a delegated worktree registered in the run, with a released or handed-off claim and a branch to check. |
 | `audit-event-not-regular` | A recovery audit event is an existing regular file, never a link or special file. |
+| `author-commit-unattested` | A new commit is preserved but attribution was not confirmed. Inspect the exact SHA and, only if it is your own commit, retry attestation in the same session; never recommit just to recover attribution. |
+| `author-commit-unsafe` | The staged commit helper requires the executing author's identity and eligible feature worktree, not a target, detached checkout or Git operation in progress. |
 | `author-coverage-incomplete` | `author coverage` found a range whose authors are not fully recorded or waived (a returned exit code). |
 | `authoring-answer-invalid` | An authoring answer matches its schema. |
 | `authoring-lock-busy` | One authoring write at a time holds the authoring sidecar lock. |

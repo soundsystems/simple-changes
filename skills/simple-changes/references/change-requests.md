@@ -203,6 +203,19 @@ is never rejected for that reason alone.
 Review independence is checked against what agents record at the time;
 nothing is reconstructed later. Record it whatever `proposalSignatures` says:
 
+**For an ordinary staged commit**, prefer
+`simple-changes author commit --agent-id <id> --agent <reported-model-id> -- "message"`
+in the author's own harness session and prepared or claimed feature worktree.
+The harness may supply its identity receipt instead of a model flag. The
+helper checks eligibility, commits only the index with normal Git hooks and
+signing, and then attests the resulting SHA after releasing the commit-step
+lock. It takes no arbitrary Git options, does not stage files, and is not for
+amends, merges or replay. Use the existing raw commit and explicit attestation
+steps for those operations. If attribution cannot be confirmed, it preserves
+the commit and reports the exact SHA and recovery step. Do not run it again
+to repair the same commit. Draft work may be preserved, but do not mark it
+ready or hand it off until exact author coverage passes.
+
 1. **After every commit**, the agent that made it runs `simple-changes author
    attest --commit <sha> --agent-id <id> [--instance <id>] [--agent <model
    ID>]` in its own session. `--instance` and `--agent` are what the harness

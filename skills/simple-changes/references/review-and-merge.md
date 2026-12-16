@@ -7,6 +7,7 @@ Contents:
 - Disputed historical review evidence
 - Review rounds
 - Signing reviews and merges
+- Ordered parallel check preparation
 
 Review eligibility comes from fresh provider and repository evidence:
 
@@ -78,6 +79,16 @@ the author, record the approved revision and executor identity separately and
 re-check both immediately before merge. Do not convert a policy-required
 non-author merge into an author merge merely because an independent review
 already exists.
+
+Use `loop independent-merge-status --run-id ID --json` to inspect the
+installed adapter. This is read-only and issues no execution handoff.
+If the current runtime cannot authorize the independent executor, report an
+unsupported handoff and keep the proposal open. Do not give the executor an
+author's or controller's identity, bypass the guard, or substitute a manual
+merge. GitLab's source SHA parameter pins only the source. Re-reading the
+target before dispatch cannot enforce an exact target at merge time. A
+workflow requiring that guarantee needs an atomic provider operation that
+checks the expected target and merges together, or must stop without merging.
 
 ## Review identity and the review ledger
 
@@ -369,3 +380,106 @@ the model the reviewer reported, never the configured preference. Author and
 reviewer signatures from
 the same model name and version still do not make a review independent; the
 independence rule above is decided by executor identity, not by signatures.
+
+## Ordered parallel check preparation
+
+Order independently reviewed changes before starting bounded parallel CI
+preparation. Review and live holds still apply to each unit. Check
+preparation does not authorize a merge. Actual integration remains serialized
+on the protected target, and ordinary non-author and approval gates still run.
+
+A one-use merge handoff and durable ordered-queue state require confirmed file
+and containing-directory synchronization, including newly created ledger
+ancestors. If the filesystem rejects directory synchronization, no merge
+authority or provider dispatch follows from that write. A spend marker
+remains in place on uncertainty. A failed issuance may leave a digest-named
+audit file, but the bearer nonce is never recorded there or returned after a
+failed durability or deadline check. A successful synchronization does not
+extend the authorization deadline: the next clock sample must not precede
+the verified pre-write sample or reach expiry. Exact queue preparation and
+check dispatch stop if the provider withdraws exact capability, preserving
+any older reservations whose provider outcome is still unknown.
+
+A preflight-only receipt says checks ran for a source. It is never merge-ready
+evidence. Apply the ordinary serial verification against the current target.
+If separately reviewed changes can be combined, approve the compatible batch
+and verify the single actual integration candidate against its real target.
+Do not include held units or alter project merge settings to manufacture
+an exact candidate.
+
+An exact receipt binds the provider, project, target, ordered predecessor
+chain, source SHA, independent review and required checks to a provider-prepared
+commit. Before merging, the provider must support conditional dispatch on the
+exact source **and** target and identify the existing owned CI check on restart.
+GitLab's source-SHA predicate is not a target condition; without an additional
+verified atomic provider capability, use the preflight-only route. Never pass
+a predicted hash, tree match, or local prefetch off as an exact receipt.
+
+The active Ship controller can inspect the ordered local snapshot with
+`simple-changes loop queue-status --run-id ID --agent-id ID --json`. Pass the
+same `--authoring-request` if one set stricter review rules for the run. It
+excludes held units and only marks an exact locally scoped, independently
+reviewed proposal as `preflight-only`. It does not access the provider, start
+CI, or authorize a merge. A signed historical review must be revalidated
+by the normal live review gate before it can be counted. Reported target SHA
+comes from local Git state. When the target provider cannot be resolved,
+every scoped unit still appears: held units stay held and other units are
+provider-unverified.
+
+No production queue dispatch command or provider adapter is wired. The
+experimental queue ledger and bounded dispatch are covered by fixture tests.
+The local repository lock serializes cooperating controllers sharing that
+common Git directory. Separate clones require authority and target concurrency
+coordination at dispatch, not a local lock alone. Check providers must create
+or recover runs idempotently by the candidate binding. Unknown check ownership
+keeps its reservation. An internal adapter can reconcile it only with matching
+terminal evidence or an authoritative guarantee an unidentified check was never
+accepted and cannot still start; a missing response is not that guarantee.
+A failed predecessor, withdrawn proposal, changed source, held unit, or
+unexpected target requires
+rechecking the dependent exact chain. Changing the order requires a new queue;
+the previous receipts remain historical evidence, not permission to merge.
+No source branches or worktrees are deleted.
+
+### Historical import coverage for independent handoffs
+
+Signed records require independently authenticated protected-target evidence.
+The read-only adapter supports same-project GitLab.com proposals on the
+repository's configured remote-tracking integration branch only. It verifies
+the authenticated account, exact project and proposal, the separately read
+protected target branch at the signed base, and that the proposal did not
+move during those reads. Missing permission, an unsupported forge or remote,
+a moving target or proposal, or a failed read holds the signed record. The
+controller revalidates at receipt intake, review, and handoff issue and
+consumption. It never falls back to an ordinary waiver for a signed record.
+Ordinary unsigned waivers stay unchanged when their exact unresolved
+commits and edits do not overlap the target policy's listed historical imports.
+
+The ordinary coverage rule stays in force. To opt in for an exact historical
+import, first land a reviewed repository-owned
+`.simple-changes-historical-imports.json` on the protected target with
+`{"schemaVersion":1,"imports":["<full original commit SHA>"],"owner":"<stable owner ID>","ownerPublicKey":"<base64url Ed25519 SPKI DER>"}`.
+It is a list of eligible historical imports, not an approval. The importing
+proposal cannot opt itself in, and an uncommitted copy is ignored.
+
+For each affected proposal/head, use the existing `proposal waive-coverage`
+command with an exact current authors digest, authorized owner, reason and
+all outstanding imported SHAs, with no replay or uncovered-edit gaps. Include
+`ownerApproval: { reference, signature }` in the receipt. The trusted owner
+signs the ASCII hexadecimal SHA-256 canonical JSON digest returned by
+`historicalOwnerApprovalDigest` (domain, proposal, head, target, authors
+digest, owner, reason, sorted import SHAs and approval reference), as a
+base64url Ed25519 detached signature. Never share the private key with the
+controller. A typed name or pasted reference is not proof. An
+unlisted commit, additional unknown edit, changed head or authors digest,
+another proposal, or a waiver for another purpose requires a new decision.
+At review planning and recording, the coverage audit separates the unknown
+imports from any effective authors. The internal #54 issue and consume
+gates recompute it against the current target, reviewer and executor and pin
+the accepted review and approval digest. CI, holds, provider proof and
+executor independence do not come from this waiver. Recorded contributors
+remain ineligible; unknown attribution stays unknown.
+
+This contract does not make any provider's source-only condition an atomic
+target guard. GitLab handoff still refuses; no supported live independent
+dispatcher is introduced here.

@@ -410,6 +410,7 @@ says nothing was written means no state changed.
   `proposal-signatures`, `release-gate`, `release-delivery`, `paired-mobile`,
   `validate-changelog-transaction`, `validate-changelog-release-set`,
   `reviewer room`, `hold status`, `loop status`, `loop replan-status`,
+  `loop legacy-archive-status`, `loop independent-merge-status`, `loop queue-status`,
   `loop emergency status`, `worktree status`, `worktree observe`,
   `worktree request`, `worktree equivalence`, and `worktree archives`. The
   command is named from the CLI parser's own reading of the command line,
@@ -518,6 +519,8 @@ one rule.
 | `attest-worktree-still-claimed` | A delegated worktree is attested by the controller only after its claim is released or handed off. |
 | `attest-worktree-unregistered` | `author attest --worktree` names a delegated worktree registered in the run, with a released or handed-off claim and a branch to check. |
 | `audit-event-not-regular` | A recovery audit event is an existing regular file, never a link or special file. |
+| `author-commit-unattested` | A new commit is preserved but attribution was not confirmed. Inspect the exact SHA and, only if it is your own commit, retry attestation in the same session; never recommit just to recover attribution. |
+| `author-commit-unsafe` | The staged commit helper requires the executing author's identity and session-bound active feature claim, not a target, detached checkout or Git operation in progress. |
 | `author-coverage-incomplete` | `author coverage` found a range whose authors are not fully recorded or waived (a returned exit code). |
 | `authoring-answer-invalid` | An authoring answer matches its schema. |
 | `authoring-lock-busy` | One authoring write at a time holds the authoring sidecar lock. |
@@ -643,6 +646,9 @@ one rule.
 | `ledger-write-failed` | A review ledger write that fails leaves the previous ledger unchanged. |
 | `legacy-controller-transfer` | A legacy controller transfer needs an explicit relinquished resume or a user-authorized takeover. |
 | `legacy-remote-inventory` | A legacy GitLab loop without its opening remote inventory is close-only: it ends only through approved post-cleanup recovery or a close as equivalent. |
+| `legacy-resume-archive-approval-changed` | The exact legacy Resume archive status and manifest still match owner approval. |
+| `legacy-resume-archive-attempt-exists` | Preserve an existing archive attempt; do not overwrite it. |
+| `legacy-resume-archive-ineligible` | Only the eligible exact held legacy Resume can be archived without cleanup. |
 | `lineage-approval-invalid` | A replacement-lineage approval comes from this command's approver, after the review, dated validly, not in the future, and recently enough. |
 | `lineage-branch-shared` | A reviewed branch is checked out nowhere else. |
 | `lineage-git-config-unsafe` | A reviewed removal runs only where Git's configuration cannot start a program or a fetch: listed whole, no configured hooks, no virtual filesystem, no partial clone, and confirmed overrides. |
@@ -670,6 +676,8 @@ one rule.
 | `manifest-violations` | The run's manifest verification is clean before it closes and before a guarded step, such as a mutation, scope, reconciliation, or disposition, proceeds. |
 | `markdown-audit-failed` | A Markdown file passes the audit. |
 | `merged-ancestry-unverified` | A merged-head ancestry proof holds only when the initial head is the merged head or its ancestor and the target contains the merged head. |
+| `merge-retention-unverified` | Refuses a GitLab merge before dispatch unless the existing controller and exact immediate command have verified effective source-branch retention. |
+| `merge-retention-unverified-after` | Requires checking GitLab before any retry when the command reports success but the exact merged MR and surviving source branch cannot both be verified. |
 | `merged-deletion-unverified` | A merged branch whose proposal was open at the opening inventory is deleted only once the target contains its merged head. |
 | `migration-adapter-failed` | A consumed migration adapter that cannot start or exits nonzero is reported as failed. |
 | `migration-authorization-consumed` | A migration authorization is consumed once. |

@@ -174,6 +174,39 @@ describe("repository execGuard", () => {
     expect(fixture.childRan()).toBe(false);
   });
 
+  test("the exact GitLab retention path cannot bypass a refusing repository guard", async () => {
+    const fixture = guardedRepository(GUARD);
+    const lease = startLoop(fixture.root, "controller", "ship");
+    const command = [
+      "glab",
+      "mr",
+      "merge",
+      "10",
+      "--repo",
+      "https://gitlab.com/fixture/project",
+      "--sha",
+      git(fixture.root, ["rev-parse", "HEAD"]).trim(),
+      "--auto-merge=false",
+      "--remove-source-branch=false",
+      "--yes",
+    ];
+    setEnvironment("EXEC_GUARD_TEST_EXIT", "3");
+    await expect(
+      executeLoopMutation(fixture.root, lease.runId, "controller", command)
+    ).rejects.toThrow("without starting it");
+    expect(fixture.records().map((record) => record.argv)).toEqual([command]);
+    setEnvironment("EXEC_GUARD_TEST_EXIT", "0");
+    // The isolated fixture has no canonical GitLab project, so an allowing
+    // repository guard still cannot cause provider I/O or spawn a merge.
+    await expect(
+      executeLoopMutation(fixture.root, lease.runId, "controller", command)
+    ).rejects.toThrow("GitLab source retention not verified");
+    expect(fixture.records().map((record) => record.argv)).toEqual([
+      command,
+      command,
+    ]);
+  });
+
   test("without execGuard, loop exec runs no guard", async () => {
     const fixture = guardedRepository();
     setEnvironment("EXEC_GUARD_TEST_EXIT", "3");

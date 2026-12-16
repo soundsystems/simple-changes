@@ -9327,7 +9327,7 @@ describe("first shipment scope after unrelated changes", () => {
     );
   }, 60_000);
 
-  test("allows active sibling authors through the frozen scope but still blocks detached scratch", () => {
+  test("allows clean detached review at target but still blocks dirty scratch", () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();
     recordShipmentScope(
       fixture.root,
@@ -9363,11 +9363,220 @@ describe("first shipment scope after unrelated changes", () => {
 
     const scratch = join(fixture.base, "detached-review-scratch");
     git(fixture.root, ["worktree", "add", "--detach", scratch, "HEAD"]);
+    expect(verifyLoop(fixture.root)).toMatchObject({
+      nonBlockingReviewCheckouts: [scratch],
+      ok: true,
+    });
+    commitFixture(scratch, "review-only.ts", "export const review = true;\n");
+    expect(verifyLoop(fixture.root)).toMatchObject({
+      nonBlockingReviewCheckouts: [scratch],
+      ok: true,
+    });
+    writeFileSync(join(scratch, "review-change.ts"), "const dirty = true;");
     expect(verifyLoop(fixture.root).violations).toContainEqual(
       expect.objectContaining({
         code: "unregistered-worktree",
         message: expect.stringContaining("This checkout has no branch"),
         path: scratch,
+      })
+    );
+    git(scratch, ["add", "review-change.ts"]);
+    writeFixture(scratch, "contact.ts", "export const collision = true;\n");
+    git(scratch, ["add", "contact.ts"]);
+    git(scratch, ["commit", "-m", "Add a frozen-scope collision"]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: scratch })
+    );
+    git(scratch, [
+      "restore",
+      "--source=HEAD^",
+      "--staged",
+      "--worktree",
+      "--",
+      "contact.ts",
+    ]);
+    git(scratch, [
+      "commit",
+      "-m",
+      "Restore the frozen file without erasing prior overlap",
+    ]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: scratch })
+    );
+    const claimed = join(fixture.base, "claimed-then-detached");
+    git(fixture.root, [
+      "worktree",
+      "add",
+      "-b",
+      "claimed-then-detached",
+      claimed,
+    ]);
+    claimWorktree(
+      fixture.root,
+      "claimed-agent",
+      claimed,
+      "codex",
+      "task-claim"
+    );
+    git(claimed, ["checkout", "--detach", "HEAD"]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: claimed })
+    );
+    const merged = join(fixture.base, "detached-merged-review");
+    git(fixture.root, ["worktree", "add", "--detach", merged, "HEAD"]);
+    git(merged, ["switch", "-c", "fixture-review-side"]);
+    commitFixture(merged, "side-review.ts", "export const side = true;\n");
+    git(merged, ["checkout", "--detach", "HEAD^"]);
+    git(merged, [
+      "merge",
+      "--no-ff",
+      "-m",
+      "Review fixture merge",
+      "fixture-review-side",
+    ]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: merged })
+    );
+
+    const gitlink = join(fixture.base, "detached-review-gitlink");
+    git(fixture.root, ["worktree", "add", "--detach", gitlink, "HEAD"]);
+    const anchor = git(gitlink, ["rev-parse", "HEAD"]);
+    git(gitlink, [
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `160000,${anchor},contact.ts`,
+    ]);
+    writeFixture(
+      gitlink,
+      "ordinary-review.ts",
+      "export const ordinary = true;\n"
+    );
+    git(gitlink, ["add", "ordinary-review.ts"]);
+    git(gitlink, [
+      "commit",
+      "-m",
+      "Fixture edge with protected gitlink and ordinary path",
+    ]);
+    git(fixture.root, ["config", "diff.ignoreSubmodules", "all"]);
+    expect(git(gitlink, ["status", "--porcelain"])).toBe("");
+    expect(
+      git(fixture.root, [
+        "diff",
+        "--name-only",
+        anchor,
+        git(gitlink, ["rev-parse", "HEAD"]),
+      ])
+    ).toBe("ordinary-review.ts");
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: gitlink })
+    );
+  });
+
+  test("admits an unchanged same-session reclaim only outside the frozen scope", () => {
+    const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();
+    const outside = join(fixture.base, "outside-frozen-scope");
+    git(fixture.root, [
+      "worktree",
+      "add",
+      "-b",
+      "outside-frozen-scope",
+      outside,
+    ]);
+    const original = claimWorktree(
+      fixture.root,
+      "outside-author",
+      outside,
+      "codex",
+      "same-session"
+    );
+    recordShipmentScope(
+      fixture.root,
+      lease.runId,
+      "controller",
+      currentPlan(fixture.root, [authorPath])
+    );
+    expect(
+      finalizeLoop(
+        fixture.root,
+        lease.runId,
+        "controller",
+        "Pause the fixture."
+      )
+    ).toMatchObject({
+      lease: { shipmentScopeFrozenAt: expect.any(String) },
+      outcome: "relinquished",
+    });
+    startLoop(fixture.root, "next-controller", "resume");
+    releaseWorktreeClaim(fixture.root, "outside-author", original.claimId);
+    claimWorktree(
+      fixture.root,
+      "outside-author",
+      outside,
+      "codex",
+      "same-session"
+    );
+    expect(verifyLoop(fixture.root).violations).toEqual([]);
+    commitFixture(
+      outside,
+      "outside-edit.ts",
+      "export const outsideEdit = true;\n"
+    );
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({
+        code: "coordination-claim-stale",
+        path: outside,
+      })
+    );
+  });
+
+  test("reports an absent clean preserved checkout only with live reachable HEAD evidence", () => {
+    const { authorPath, fixture, lease } = shipRunWithClaimedAuthor(
+      ({ root, base }) => {
+        const preserved = join(base, "preserved-review-fixture");
+        git(root, [
+          "worktree",
+          "add",
+          "-b",
+          "preserved-review-fixture",
+          preserved,
+        ]);
+        commitFixture(
+          preserved,
+          "private-branch.ts",
+          "export const side = true;\n"
+        );
+      }
+    );
+    const preserved = join(fixture.base, "preserved-review-fixture");
+    recordShipmentScope(
+      fixture.root,
+      lease.runId,
+      "controller",
+      currentPlan(fixture.root, [authorPath])
+    );
+    expect(
+      finalizeLoop(
+        fixture.root,
+        lease.runId,
+        "controller",
+        "Pause the fixture."
+      )
+    ).toMatchObject({
+      lease: { shipmentScopeFrozenAt: expect.any(String) },
+      outcome: "relinquished",
+    });
+    startLoop(fixture.root, "next-controller", "resume");
+    git(fixture.root, ["worktree", "remove", preserved]);
+    expect(verifyLoop(fixture.root)).toMatchObject({
+      ok: true,
+      reachableAbsentPreserved: [preserved],
+    });
+    git(fixture.root, ["branch", "-f", "preserved-review-fixture", "HEAD"]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({
+        code: "missing-preserved-worktree",
+        path: preserved,
       })
     );
   });

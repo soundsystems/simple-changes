@@ -55,6 +55,7 @@ import {
   applyReplayRecord,
   attestCommits,
   type CoverageWaiver,
+  commitAndAttest,
   emptyReviewLedger,
   escalatedEffort,
   escalatingAttempt,
@@ -90,6 +91,7 @@ import {
 import {
   claimWorktree,
   releaseWorktreeClaim,
+  withWorktreeCoordinationLock,
   worktreeCoordinationPath,
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { renderResumedReviews } from "../../../skills/simple-changes/scripts/simple-changes.ts";
@@ -381,6 +383,301 @@ const lines = (count: number, changed?: number): string =>
   Array.from({ length: count }, (_, index) =>
     index === changed ? `line ${index} changed` : `line ${index}`
   ).join("\n");
+
+describe("author commit", () => {
+  const identityFor = (run: PreparedRun) => ({
+    agent: "model-alpha",
+    environment: ENV_A,
+    instance: "instance-a",
+    logicalId: "author-a",
+    message: "Record my staged work",
+    repositoryPath: run.author,
+  });
+
+  const stageAuthorChange = (run: PreparedRun): void => {
+    writeFixture(run.author, "authored.txt", "staged change\n");
+    git(run.author, ["add", "authored.txt"]);
+  };
+
+  const claimAsAuthor = (run: PreparedRun): string => {
+    const result = spawnSync(
+      [
+        process.execPath,
+        cliPath,
+        "worktree",
+        "claim",
+        "--agent-id",
+        "author-a",
+        "--worktree",
+        run.author,
+        "--adapter",
+        "test",
+        "--harness",
+        "claude-code",
+        "--repo",
+        run.root,
+        "--json",
+      ],
+      { env: { ...process.env, ...ENV_A }, stderr: "pipe", stdout: "pipe" }
+    );
+    expect(decoder.decode(result.stderr)).toBe("");
+    expect(result.exitCode).toBe(0);
+    return (
+      JSON.parse(decoder.decode(result.stdout)) as {
+        claim: { claimId: string };
+      }
+    ).claim.claimId;
+  };
+
+  test("does not accept a registration, unbound legacy claim, or wrong session", () => {
+    const run = preparedRun();
+    stageAuthorChange(run);
+    const input = identityFor(run);
+    expect(() => commitAndAttest(input)).toThrow("active claim bound");
+    claimWorktree(run.root, "author-a", run.author, "test");
+    expect(() => commitAndAttest(input)).toThrow("active claim bound");
+    claimAsAuthor(run);
+    expect(() => commitAndAttest({ ...input, environment: ENV_B })).toThrow(
+      "active claim bound"
+    );
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(run.base);
+    expect(
+      readReviewLedger(commonDirectory(run.root)).ledger.attestations
+    ).toEqual({});
+  });
+
+  test("a session-bound claim cannot override a checkout's denied loop mutation authority", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    stageAuthorChange(run);
+    const before = git(run.author, ["status", "--porcelain"]);
+    const path = loopLeasePath(commonDirectory(run.root));
+    const lease = JSON.parse(readFileSync(path, "utf8")) as {
+      worktrees: Array<{ path: string; mutationAllowed: boolean }>;
+    };
+    const registration = lease.worktrees.find(
+      (entry) => entry.path === run.author
+    );
+    if (!registration?.mutationAllowed) {
+      throw new Error("fixture requires a normally mutable prepared author");
+    }
+    registration.mutationAllowed = false;
+    writeFileSync(
+      path,
+      `${JSON.stringify(lease)}
+`
+    );
+    expect(() => commitAndAttest(identityFor(run))).toThrow(
+      "active loop has not authorized this checkout"
+    );
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(run.base);
+    expect(git(run.author, ["status", "--porcelain"])).toBe(before);
+    expect(
+      readReviewLedger(commonDirectory(run.root)).ledger.attestations
+    ).toEqual({});
+  });
+
+  test("rechecks the exact claim and tip in the attestation transaction", () => {
+    const run = preparedRun();
+    const claimId = claimAsAuthor(run);
+    const commit = commitFile(run.author, "authored.txt", "a\n");
+    expect(() =>
+      attestCommits({
+        ...identityFor(run),
+        authorCommitClaimId: "changed-claim",
+        commits: [commit],
+      })
+    ).toThrow("claim or exact checkout head changed");
+    commitFile(run.author, "later.txt", "another checkpoint\n");
+    expect(() =>
+      attestCommits({
+        ...identityFor(run),
+        authorCommitClaimId: claimId,
+        commits: [commit],
+      })
+    ).toThrow("claim or exact checkout head changed");
+    expect(
+      headCoverage(readReviewLedger(commonDirectory(run.root)).ledger, [commit])
+        .fullyCovered
+    ).toBe(false);
+  });
+
+  test("serializes the Git write and strict ledger write with worktree transitions", () => {
+    const run = preparedRun();
+    const claimId = claimAsAuthor(run);
+    const common = commonDirectory(run.root);
+    stageAuthorChange(run);
+    const input = identityFor(run);
+    const expectedBusy = "Worktree coordination state is busy";
+    withWorktreeCoordinationLock(common, "test transition", () => {
+      expect(() => commitAndAttest(input)).toThrow(expectedBusy);
+    });
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(run.base);
+
+    // Test the boundary between commit and evidence recording independently.
+    const commit = commitFile(run.author, "separate.txt", "b\n");
+    const record = () =>
+      attestCommits({
+        ...input,
+        authorCommitClaimId: claimId,
+        commits: [commit],
+      });
+    withWorktreeCoordinationLock(common, "test transition", () => {
+      expect(record).toThrow(expectedBusy);
+    });
+    expect(
+      headCoverage(readReviewLedger(common).ledger, [commit]).fullyCovered
+    ).toBe(false);
+    expect(record().attestations[0]?.status).toBe("recorded");
+  });
+
+  test("commits only the index and records real same-session coverage", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    stageAuthorChange(run);
+    writeFixture(run.author, "authored.txt", "uncommitted later edit\n");
+    const result = commitAndAttest(identityFor(run));
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(result.commit);
+    expect(git(run.author, ["show", "HEAD:authored.txt"])).toBe(
+      "staged change"
+    );
+    expect(git(run.author, ["status", "--porcelain"])).toBe("M authored.txt");
+    expect(result.attestation.identity).toEqual({
+      agent: "model-alpha",
+      harness: "claude-code",
+      instance: "instance-a",
+      logicalId: "author-a",
+      session: "session-a",
+    });
+    const { ledger } = readReviewLedger(commonDirectory(run.root));
+    expect(headCoverage(ledger, [result.commit]).fullyCovered).toBe(true);
+  });
+
+  test("refuses unknown identities, a foreign worktree, and a replay before writing", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    stageAuthorChange(run);
+    const input = identityFor(run);
+    expect(() => commitAndAttest({ ...input, environment: {} })).toThrow(
+      "actual executing harness session"
+    );
+    expect(() =>
+      commitAndAttest({ ...input, environment: { ...ENV_A, ...ENV_B } })
+    ).toThrow("session");
+    expect(() => commitAndAttest({ ...input, agent: "Codex" })).toThrow(
+      "reported model ID"
+    );
+    expect(() =>
+      commitAndAttest({ ...input, repositoryPath: run.root })
+    ).toThrow("active claim bound");
+    const dir = git(run.author, ["rev-parse", "--absolute-git-dir"]);
+    writeFileSync(join(dir, "CHERRY_PICK_HEAD"), `${run.base}\n`);
+    expect(() => commitAndAttest(input)).toThrow(
+      "no Git operation in progress"
+    );
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(run.base);
+    expect(
+      readReviewLedger(commonDirectory(run.root)).ledger.attestations
+    ).toEqual({});
+  });
+
+  test("a failed Git commit creates no record", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    expect(() => commitAndAttest(identityFor(run))).toThrow(
+      "nothing to commit"
+    );
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(run.base);
+    expect(
+      readReviewLedger(commonDirectory(run.root)).ledger.attestations
+    ).toEqual({});
+  });
+
+  test("refuses the Git result if a hook changed the staged tree", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    stageAuthorChange(run);
+    const common = commonDirectory(run.root);
+    const hook = join(common, "hooks", "pre-commit");
+    writeFileSync(
+      hook,
+      '#!/bin/sh\nprintf "unexpected hook content\\n" > hook.txt\ngit add hook.txt\n'
+    );
+    chmodSync(hook, 0o755);
+    expect(() => commitAndAttest(identityFor(run))).toThrow(
+      "did not match the staged tree, branch and parent"
+    );
+    const sha = git(run.author, ["rev-parse", "HEAD"]);
+    expect(sha).not.toBe(run.base);
+    expect(
+      headCoverage(readReviewLedger(common).ledger, [sha]).fullyCovered
+    ).toBe(false);
+  });
+
+  test("reports an unverified commit when the first post-commit HEAD read fails", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    stageAuthorChange(run);
+    const common = commonDirectory(run.root);
+    const checkoutGit = git(run.author, ["rev-parse", "--absolute-git-dir"]);
+    const headPath = join(checkoutGit, "HEAD");
+    const hook = join(common, "hooks", "post-commit");
+    const headBefore = readFileSync(headPath, "utf8");
+    writeFileSync(
+      hook,
+      '#!/bin/sh\nprintf "unavailable fixture HEAD\\n" > "$(git rev-parse --git-path HEAD)"\n'
+    );
+    chmodSync(hook, 0o755);
+    try {
+      expect(() => commitAndAttest(identityFor(run))).toThrow(
+        "do not commit again"
+      );
+    } finally {
+      writeFileSync(headPath, headBefore);
+    }
+    const commit = git(run.author, ["rev-parse", "HEAD"]);
+    expect(commit).not.toBe(run.base);
+    expect(
+      headCoverage(readReviewLedger(common).ledger, [commit]).fullyCovered
+    ).toBe(false);
+  });
+
+  test("keeps the exact commit on ledger failure; only attest to recover", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    stageAuthorChange(run);
+    const common = commonDirectory(run.root);
+    const ledgerFile = reviewLedgerPath(common);
+    const hooks = join(common, "hooks");
+    const hook = join(hooks, "post-commit");
+    writeFileSync(
+      hook,
+      '#!/bin/sh\ndir=$(git rev-parse --git-common-dir)\nprintf "{" > "$dir/simple-changes/review-ledger.json"\n'
+    );
+    chmodSync(hook, 0o755);
+    const input = identityFor(run);
+    let failure: unknown;
+    try {
+      commitAndAttest(input);
+    } catch (error) {
+      failure = error;
+    }
+    const sha = git(run.author, ["rev-parse", "HEAD"]);
+    expect(sha).not.toBe(run.base);
+    expect(String(failure)).toContain(`Commit ${sha} was kept`);
+    expect(String(failure)).toContain(`author attest --commit ${sha}`);
+    fs.rmSync(ledgerFile); // Deliberately malformed test fixture only.
+    expect(
+      headCoverage(readReviewLedger(common).ledger, [sha]).fullyCovered
+    ).toBe(false);
+    const once = attestCommits({ ...input, commits: [sha] });
+    expect(once.attestations[0]?.status).toBe("recorded");
+    expect(
+      attestCommits({ ...input, commits: [sha] }).attestations[0]?.status
+    ).toBe("unchanged");
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(sha);
+  });
+});
 
 describe("author attest", () => {
   test("fills session and harness from the executing session, refuses disagreeing arguments, and appends only new identities", () => {
@@ -3429,10 +3726,14 @@ describe("schema parity and the command line", () => {
     expect(prepared.exitCode).toBe(0);
     const preparation = JSON.parse(prepared.stdout) as {
       afterEveryCommit: string;
+      commitAndAttest: string;
       path: string;
     };
     expect(preparation.afterEveryCommit).toBe(
       `simple-changes author attest --commit <sha> --agent-id unit-author --repo ${preparation.path} --json`
+    );
+    expect(preparation.commitAndAttest).toBe(
+      `simple-changes author commit --agent-id unit-author --repo ${preparation.path} --agent <reported-model-id> -- <message>`
     );
     const commit = commitFile(preparation.path, "a.txt", "a\n");
     const refused = cli([

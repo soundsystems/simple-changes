@@ -1,5 +1,18 @@
 # Developer changelog
 
+## Unreleased
+
+- Harden historical coverage, bounded checkout admission, ticket expiry, queue
+  slot accounting, and staged commit recovery. Verify protected targets for
+  same-project GitLab.com historical imports with bounded authenticated reads;
+  refuse unsupported routes and leave the atomic-merge precondition in force.
+- Preserve disjoint ordinary coverage and keep ordered queue status offline.
+  Reconcile queue reservations only from exact terminal provider observations,
+  and reject nonfinite refreshed ticket deadlines.
+- Add an opt-in staged-only `author commit` command and expose its invocation
+  from `prepare-agent`. Reuse the exact-head ledger, claim and review gates;
+  do not export attribution, grant provider access, or loosen legacy waivers.
+
 ## 0.51.0 - 2026-12-14
 
 - Record explicitly kept provider branches using exact head, protection and

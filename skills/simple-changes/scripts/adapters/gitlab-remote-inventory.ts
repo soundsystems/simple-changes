@@ -22,7 +22,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { spawnSync } from "bun";
+import { spawnSync, which } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "../lib/errors.ts";
 import { redactSecrets } from "../lib/redact.ts";
 import {
@@ -259,7 +259,11 @@ const glabEnvironment = (): Record<string, string> =>
   );
 
 const glabGet =
-  (options: FetchOptions, deadline: number, callTimeoutMs: number): GitLabGet =>
+  (
+    options: Pick<FetchOptions, "glab" | "hostname" | "workingDirectory">,
+    deadline: number,
+    callTimeoutMs: number
+  ): GitLabGet =>
   (endpoint) => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
@@ -993,6 +997,264 @@ export const fetchGitLabRemoteInventory = (
     targetBranch: options.targetBranch,
   };
   return validateSchema<RemoteInventoryPages>("remote-inventory-pages", pages);
+};
+
+export interface GitLabProtectedTargetRequest {
+  base: string;
+  branch: string;
+  head: string;
+  hostname: string;
+  iid: number;
+  project: string;
+  workingDirectory: string;
+}
+
+const PROTECTED_TARGET_TIMEOUT_MS = 10_000;
+
+const protectedTargetRow = (get: GitLabGet, endpoint: string) => {
+  const response = get(endpoint);
+  requireStatus(response, endpoint, 200);
+  if (response.body.byteLength > 1_048_576) {
+    return null;
+  }
+  const body = parseJson(response.body, "protected target evidence");
+  return isRecord(body) ? body : null;
+};
+
+export interface GitLabSourceRetentionRequest
+  extends GitLabProtectedTargetRequest {
+  sourceBranch: string;
+}
+
+export type GitLabSourceRetentionObservation =
+  | "retention-observed"
+  | "deletion-configured"
+  | "unverified";
+
+/** A bounded authenticated observation, not atomic authority to merge. */
+export const observeGitLabSourceRetention = (
+  request: GitLabSourceRetentionRequest,
+  injected?: GitLabGet,
+  now: () => number = Date.now,
+  phase: "before-merge" | "after-merge" = "before-merge"
+): GitLabSourceRetentionObservation => {
+  if (
+    request.hostname !== "gitlab.com" ||
+    !isPositiveId(request.iid) ||
+    !HEAD_PATTERN.test(request.head) ||
+    !HEAD_PATTERN.test(request.base) ||
+    request.base === request.head ||
+    request.sourceBranch === request.branch ||
+    !request.sourceBranch ||
+    !request.branch
+  ) {
+    return "unverified";
+  }
+  const started = now();
+  const deadline = started + PROTECTED_TARGET_TIMEOUT_MS;
+  try {
+    const executable = injected
+      ? null
+      : which("glab", { PATH: process.env.PATH ?? "" });
+    const get =
+      injected ??
+      (executable
+        ? glabGet(
+            { ...request, glab: executable },
+            deadline,
+            PROTECTED_TARGET_TIMEOUT_MS
+          )
+        : null);
+    if (!get) {
+      return "unverified";
+    }
+    const viewer = protectedTargetRow(get, "user");
+    if (!(viewer && isPositiveId(viewer.id))) {
+      return "unverified";
+    }
+    const project = protectedTargetRow(
+      get,
+      `projects/${encodeURIComponent(request.project)}`
+    );
+    if (
+      !(project && isPositiveId(project.id)) ||
+      project.path_with_namespace !== request.project
+    ) {
+      return "unverified";
+    }
+    const projectId = project.id;
+    const endpoint = `projects/${projectId}/merge_requests/${request.iid}`;
+    const readProposal = () => {
+      const row = protectedTargetRow(get, endpoint);
+      if (
+        !(
+          row &&
+          matchesExactTargetProposal(
+            row,
+            request,
+            projectId,
+            phase === "after-merge" ? "merged" : "opened"
+          )
+        ) ||
+        row.source_branch !== request.sourceBranch ||
+        row.draft !== false
+      ) {
+        return "unverified";
+      }
+      if (phase === "after-merge") {
+        return "retention-observed";
+      }
+      if (
+        row.force_remove_source_branch === true ||
+        row.should_remove_source_branch === true
+      ) {
+        return "deletion-configured";
+      }
+      return row.force_remove_source_branch === false &&
+        row.should_remove_source_branch === false
+        ? "retention-observed"
+        : "unverified";
+    };
+    const first = readProposal();
+    if (first !== "retention-observed") {
+      return first;
+    }
+    const matchesBranch = (name: string, head: string) => {
+      const encoded = encodeURIComponent(name).replaceAll(".", "%2E");
+      const row = protectedTargetRow(
+        get,
+        `projects/${project.id}/repository/branches/${encoded}`
+      );
+      return (
+        row?.name === name && isRecord(row.commit) && row.commit.id === head
+      );
+    };
+    if (
+      !(
+        matchesBranch(request.sourceBranch, request.head) &&
+        (phase === "after-merge" || matchesBranch(request.branch, request.base))
+      )
+    ) {
+      return "unverified";
+    }
+    const second = readProposal();
+    const ended = now();
+    return ended >= started && ended < deadline ? second : "unverified";
+  } catch {
+    return "unverified";
+  }
+};
+
+const matchesExactTargetProposal = (
+  row: Record<string, unknown> | null,
+  request: GitLabProtectedTargetRequest,
+  projectId: number,
+  state: "opened" | "merged" = "opened"
+): boolean => {
+  if (!(row && isRecord(row.diff_refs))) {
+    return false;
+  }
+  const refs = row.diff_refs;
+  return (
+    row.iid === request.iid &&
+    row.state === state &&
+    row.source_project_id === projectId &&
+    row.target_project_id === projectId &&
+    row.target_branch === request.branch &&
+    row.sha === request.head &&
+    refs.head_sha === request.head &&
+    refs.base_sha === request.base &&
+    refs.start_sha === request.base
+  );
+};
+
+/** Only GitLab.com and same-project proposals are supported. Production uses
+ * the fixed authenticated GET transport; tests may inject response rows. */
+export const observeGitLabProtectedTarget = (
+  request: GitLabProtectedTargetRequest,
+  injected?: GitLabGet,
+  now: () => number = Date.now
+): string | null => {
+  if (
+    request.hostname !== "gitlab.com" ||
+    !isPositiveId(request.iid) ||
+    !HEAD_PATTERN.test(request.head) ||
+    !HEAD_PATTERN.test(request.base) ||
+    request.base === request.head
+  ) {
+    return null;
+  }
+  const started = now();
+  const deadline = started + PROTECTED_TARGET_TIMEOUT_MS;
+  try {
+    const executable = injected
+      ? null
+      : which("glab", { PATH: process.env.PATH ?? "" });
+    const get =
+      injected ??
+      (executable
+        ? glabGet(
+            { ...request, glab: executable },
+            deadline,
+            PROTECTED_TARGET_TIMEOUT_MS
+          )
+        : null);
+    if (!get) {
+      return null;
+    }
+    const viewer = protectedTargetRow(get, "user");
+    if (!(viewer && isPositiveId(viewer.id))) {
+      return null;
+    }
+    const project = protectedTargetRow(
+      get,
+      `projects/${encodeURIComponent(request.project)}`
+    );
+    if (
+      !(project && isPositiveId(project.id)) ||
+      project.path_with_namespace !== request.project
+    ) {
+      return null;
+    }
+    const endpoint = `projects/${project.id}/merge_requests/${request.iid}`;
+    if (
+      !matchesExactTargetProposal(
+        protectedTargetRow(get, endpoint),
+        request,
+        project.id
+      )
+    ) {
+      return null;
+    }
+    const row = protectedTargetRow(
+      get,
+      `projects/${project.id}/repository/branches/${encodeURIComponent(request.branch)}`
+    );
+    if (
+      !row ||
+      row.name !== request.branch ||
+      row.protected !== true ||
+      !isRecord(row.commit) ||
+      row.commit.id !== request.base
+    ) {
+      return null;
+    }
+    if (
+      !matchesExactTargetProposal(
+        protectedTargetRow(get, endpoint),
+        request,
+        project.id
+      )
+    ) {
+      return null;
+    }
+    const ended = now();
+    return ended >= started && ended < deadline ? row.commit.id : null;
+  } catch {
+    // Do not carry raw provider payloads, credentials or configuration into
+    // the review ledger. Every missing or failed read stays unavailable.
+    return null;
+  }
 };
 
 const VALUED_FLAGS = [

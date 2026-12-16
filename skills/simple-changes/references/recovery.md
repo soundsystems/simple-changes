@@ -527,3 +527,19 @@ and its record has kind `loop-archive-recorded` and outcome
 shipment or delivery; report it as archived bookkeeping. All historical
 receipts, refs, claims, and worktrees stay as they were, and a matching retry
 never removes a successor run.
+
+### Unfrozen legacy Resume leases
+
+For a mutated, unfrozen Resume lease with no active holds, preparations,
+pending Git operations or recorded outcome, the exact registered controller
+checkout may run `loop legacy-archive-status --agent-id ID --json`. Ask the
+owner separately to approve the returned run and digest for a no-cleanup
+archive. Do not proceed from a general keep-files or ship approval.
+
+After that exact approval, run `loop archive-legacy-resume --run-id ID --agent-id ID
+--status-digest SHA256 --approved-by OWNER --approval-reference MESSAGE --reason TEXT`.
+The controller and current evidence must still match. The approval reference
+identifies the actual owner decision; never invent it. Only the lease is
+archived, with its original bytes and an intent receipt. This grants no
+delivery credit and does not alter checkouts, refs, claims or approvals.
+If refused or interrupted, preserve artifacts and inspect the receipt first.

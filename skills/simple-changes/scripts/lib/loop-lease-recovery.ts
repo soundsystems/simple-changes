@@ -127,6 +127,7 @@ import {
   coordinationEvidence,
   coordinationLinkIsCurrent,
   markCoordinationAdopted,
+  pauseBlocker,
   planAbsentWorktreeClaimRetirementUnderLock,
   readCoordinationDocumentFromCommonDirectory,
   recoverStaleWorktreeCoordinationLock,
@@ -2387,6 +2388,21 @@ export const loopReplanStatus = (repositoryPath: string) => {
           const observation = replanObservation(lease, inventory);
           const manifestDigest = loopManifestDigest(lease);
           const statusDigest = sha256Json(observation);
+          if (
+            lease.mode === "resume" &&
+            !effectiveShipmentScopeFrozenAt(lease)
+          ) {
+            return {
+              agentId: lease.ownerAgentId,
+              blocker:
+                "This unfrozen Resume lease cannot be archived by replan: it has neither a frozen scope nor the scoped Ship takeover required for the exception. No cleanup or changes were made.",
+              manifestDigest,
+              nextCommand: null,
+              observation,
+              runId: lease.runId,
+              statusDigest,
+            };
+          }
           recordStatusObservation(lease, statusDigest, observation);
           // Only the next command differs: a recorded outcome refuses
           // `loop replan`, leaving the approved `loop archive-recorded`.
@@ -3289,3 +3305,157 @@ export const replanLoop = (
 };
 
 export { archiveRecordedCommand };
+
+const legacyResumeArchiveSnapshot = (
+  repositoryPath: string,
+  agentId: string
+) => {
+  const inventory = captureInventory(repositoryPath);
+  const lease = requireReplanLease(inventory);
+  const controller = controllerLifecycle(lease);
+  const registered = lease.worktrees.find(
+    (entry) =>
+      entry.path === inventory.repository.currentCheckout &&
+      entry.role === "controller" &&
+      entry.agentId === agentId &&
+      entry.mutationAllowed
+  );
+  if (
+    lease.mode !== "resume" ||
+    effectiveShipmentScopeFrozenAt(lease) ||
+    lease.firstMutationAt === null ||
+    lease.ownerAgentId !== agentId ||
+    controller.status !== "active" ||
+    !registered ||
+    registered.branch !== inventory.repository.branch ||
+    lease.shipmentOutcome ||
+    lease.closeEquivalentOutcome ||
+    lease.emergencyShipping ||
+    lease.heldUnits ||
+    lease.preparations.length ||
+    lease.dispositions?.some((entry) => entry.status !== "completed") ||
+    replanPathExists(
+      recoveryHistoryPath(lease.commonGitDirectory, lease.runId, "intent")
+    ) ||
+    inventory.worktrees.some((entry) => !entry.bare && pauseBlocker(entry))
+  ) {
+    throw new SimpleChangesError(
+      "Legacy archive requires the exact active controller checkout, a mutated unfrozen Resume lease, and no pending operations, holds, or outcomes.",
+      EXIT_CODES.unsafe,
+      { guard: "legacy-resume-archive-ineligible" }
+    );
+  }
+  const observation = replanObservation(lease, inventory);
+  const controllerBinding = readControllerBinding(lease);
+  const leaseDigest = sha256(
+    readReplanLeaseBytes(loopLeasePath(lease.commonGitDirectory))
+  );
+  return { controllerBinding, lease, leaseDigest, observation };
+};
+
+const withLegacyResumeArchiveLocks = <T>(
+  repositoryPath: string,
+  action: (common: string) => T
+): T => {
+  const { commonGitDirectory } = locateRepository(repositoryPath).repository;
+  const operation = "archive legacy Resume";
+  return withStateLock(commonGitDirectory, operation, () =>
+    withWorktreeCoordinationLock(commonGitDirectory, operation, () =>
+      action(commonGitDirectory)
+    )
+  );
+};
+
+export const inspectLegacyResumeArchive = (
+  repositoryPath: string,
+  agentId: string
+) =>
+  withLegacyResumeArchiveLocks(repositoryPath, () => {
+    const snapshot = legacyResumeArchiveSnapshot(repositoryPath, agentId);
+    return {
+      approvalDigest: sha256Json(snapshot),
+      runId: snapshot.lease.runId,
+    };
+  });
+
+export interface LegacyResumeArchiveApproval {
+  agentId: string;
+  approvalDigest: string;
+  approvalReference: string;
+  approvedBy: string;
+  reason: string;
+  runId: string;
+}
+
+// Internal only. The caller must obtain approval of this exact digest. Only
+// the live lease pointer moves; the handoff grants no external authority.
+export const archiveLegacyResume = (
+  repositoryPath: string,
+  approval: LegacyResumeArchiveApproval
+) =>
+  withLegacyResumeArchiveLocks(repositoryPath, (common) => {
+    const runId = requiredRunId(approval.runId);
+    const agentId = requiredText(approval.agentId, "controller");
+    const approvedBy = requiredText(approval.approvedBy, "approver");
+    const approvalReference = requiredText(
+      approval.approvalReference,
+      "owner approval reference"
+    );
+    const reason = requiredText(approval.reason, "archive reason");
+    const snapshot = legacyResumeArchiveSnapshot(repositoryPath, agentId);
+    assertMatchingRun(snapshot.lease, runId);
+    if (
+      approvedBy === agentId ||
+      approval.approvalDigest !== sha256Json(snapshot)
+    ) {
+      throw new SimpleChangesError(
+        "Legacy Resume archive requires separate approval of fresh exact inventory, coordination and controller evidence.",
+        EXIT_CODES.unsafe,
+        { guard: "legacy-resume-archive-approval-changed" }
+      );
+    }
+    const directory = ensureStateDirectory(
+      common,
+      join(
+        common,
+        STATE_DIRECTORY,
+        RECOVERY_HISTORY_DIRECTORY,
+        runId,
+        "legacy-resume"
+      )
+    );
+    const archive = join(directory, `${approval.approvalDigest}.lease.json`);
+    const intent = join(directory, `${approval.approvalDigest}.intent.json`);
+    if (replanPathExists(archive) || replanPathExists(intent)) {
+      throw new SimpleChangesError(
+        "An archive attempt already exists. Inspect its evidence before another action.",
+        EXIT_CODES.unsafe,
+        { guard: "legacy-resume-archive-attempt-exists" }
+      );
+    }
+    const record = {
+      approvalReference,
+      approvedBy,
+      kind: "legacy-resume-no-cleanup",
+      outcome: "archived-unfinished",
+      reason,
+      snapshot,
+    } as const;
+    publishReplanFile(intent, common, record);
+    if (
+      sha256Json(legacyResumeArchiveSnapshot(repositoryPath, agentId)) !==
+      approval.approvalDigest
+    ) {
+      throw new SimpleChangesError(
+        "Legacy Resume archive evidence changed after the recorded intent. No lease moved.",
+        EXIT_CODES.unsafe,
+        { guard: "legacy-resume-archive-approval-changed" }
+      );
+    }
+    const active = loopLeasePath(common);
+    renameSync(active, archive);
+    syncReplanPath(archive);
+    syncReplanPath(directory);
+    syncReplanPath(dirname(active));
+    return { archive, outcome: record.outcome, runId };
+  });

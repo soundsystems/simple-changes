@@ -1769,7 +1769,9 @@ export interface LoopVerification {
   active: boolean;
   checkedAt: string;
   currentBaselineDigest: string | null;
+  nonBlockingReviewCheckouts?: string[];
   ok: boolean;
+  reachableAbsentPreserved?: string[];
   runId: string | null;
   violations: LoopViolation[];
 }

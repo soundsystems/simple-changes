@@ -47,21 +47,40 @@ import {
 } from "./git-location.ts";
 import {
   ambiguousSessionMessage,
+  isSessionHarness,
   mismatchedSessionMessage,
   resolveHarnessSession,
 } from "./harness-session.ts";
-import { sha256 } from "./hash.ts";
+import { sha256, sha256Json } from "./hash.ts";
+import {
+  evaluateIndependentCoverage,
+  type HistoricalCoverageAudit,
+  type HistoricalCoverageRefusal,
+  type HistoricalOwnerApproval,
+  hasHistoricalSignatureShape,
+  readHistoricalImportPolicy,
+  verifiesHistoricalOwner,
+} from "./historical-import-coverage.ts";
+import { observeHistoricalProtectedTarget } from "./historical-target-provider.ts";
 import { type IdentityReceipt, receiptSession } from "./identity-receipt.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
 import {
+  assertControllerActive,
+  assertShipmentScopeRecorded,
   type LoopLockWait,
   loopLockPath,
   readControllerBinding,
   readLeaseFromCommonDirectory,
   withLoopStateLockBounded,
 } from "./loop-lease-core.ts";
-import { gitExecutable, runGit, runGitWithInput } from "./process.ts";
+import {
+  gitExecutable,
+  runGit,
+  runGitWithInput,
+  withGitDeadline,
+} from "./process.ts";
 import { proposalSourceAt, recordProposalSource } from "./proposal-sources.ts";
+import { redactSecrets } from "./redact.ts";
 import type { RefusalGuardId } from "./refusal-guards.ts";
 import type {
   LoopControllerSession,
@@ -71,10 +90,12 @@ import type {
   WorktreeCoordinationDocument,
 } from "./types.ts";
 import {
+  claimBelongsToSession,
   claimHeldByAnotherSession,
   claimSessionRefusal,
   claimTakeoverState,
   readCoordinationDocumentFromCommonDirectory,
+  withWorktreeCoordinationLock,
 } from "./worktree-coordination.ts";
 
 // The review ledger: durable, proposal-scoped evidence of who wrote each
@@ -177,6 +198,7 @@ export interface CoverageWaiver {
   approvedBy: string;
   authorsDigest: string;
   gaps: Record<string, CommitGaps>;
+  ownerApproval?: HistoricalOwnerApproval;
   reason: string;
   recordedAt: string;
   unattributed: string[];
@@ -261,6 +283,7 @@ export interface ReviewLedgerState {
 }
 
 export type ReviewerReason =
+  | HistoricalCoverageRefusal
   | "authoring-repair"
   | "author-identity-missing"
   | "authors-not-recorded"
@@ -275,6 +298,7 @@ export type ReviewerReason =
   | "running-harness-unknown";
 
 export type AcceptanceReason =
+  | HistoricalCoverageRefusal
   | "authoring-repair"
   | "author-identity-missing"
   | "authors-not-recorded"
@@ -294,6 +318,7 @@ export interface ReviewerProposalEvidence {
   fullyCovered: boolean;
   gaps: Record<string, CommitGaps>;
   head: string;
+  historicalCoverage?: HistoricalCoverageAudit;
   proposalId: string;
   reviewedAttemptId: string | null;
   unattributed: string[];
@@ -848,10 +873,18 @@ const checkWaiver = (checker: Checker, value: unknown, path: string): void => {
       "reason",
       "recordedAt",
       "unattributed",
+      ...(Object.hasOwn(value, "ownerApproval") ? ["ownerApproval"] : []),
       "waiverId",
     ],
     path
   );
+  if (Object.hasOwn(value, "ownerApproval")) {
+    checker.check(
+      hasHistoricalSignatureShape(value.ownerApproval),
+      `${path}.ownerApproval`,
+      "must contain a valid approval reference and detached signature"
+    );
+  }
   checker.check(isUuid(value.waiverId), `${path}.waiverId`, "must be a UUID");
   checker.check(
     typeof value.authorsDigest === "string" &&
@@ -1755,7 +1788,9 @@ const assertOutsideLoopExec = (commonGitDirectory: string): void => {
  * changed. The copy is the whole parsed ledger and changes edit it in place,
  * so every `extensions` member is written back as it was read; the writer
  * refuses a write that could not keep them byte for byte. Lock order stays
- * loop lock, then coordination lock; this never takes the coordination lock.
+ * loop lock, then coordination lock. Ordinary writes take only the loop lock;
+ * the commit helper also holds the coordination lock through claim-protected
+ * Git and through its later durable author write.
  *
  * Without `wait`, any `loop exec` holder refuses the write at once, as it
  * always has. A bounded wait (`--wait-lock`) refuses at once only a holder
@@ -1766,7 +1801,8 @@ const withLedgerTransaction = <T>(
   commonGitDirectory: string,
   operation: string,
   mutate: (ledger: ReviewLedger, lock: HeldLoopLock) => T,
-  wait?: LoopLockWait
+  wait?: LoopLockWait,
+  holdClaim = false
 ): T => {
   assertStateDestination(commonGitDirectory, {
     repository: commonGitDirectory,
@@ -1774,29 +1810,33 @@ const withLedgerTransaction = <T>(
   if (!wait) {
     assertOutsideLoopExec(commonGitDirectory);
   }
+  const update = (): T => {
+    const lock = heldLoopLock(commonGitDirectory, operation);
+    const file = readLedgerFile(commonGitDirectory, {});
+    const current = file.state;
+    if (current.state === "malformed") {
+      throw new SimpleChangesError(
+        `The review ledger at ${current.path} is malformed (${current.reason}): ${current.errors.join("; ")}. Repair or remove it; it is never repaired silently.`,
+        EXIT_CODES.validation,
+        { guard: "ledger-malformed" }
+      );
+    }
+    const before = JSON.stringify(current.ledger);
+    const ledger = structuredClone(current.ledger);
+    const result = mutate(ledger, lock);
+    refreshDerivedRecords(ledger);
+    if (JSON.stringify(ledger) !== before) {
+      writeLedger(lock, ledger, file);
+    }
+    return result;
+  };
   return withLoopStateLockBounded(
     commonGitDirectory,
     operation,
-    () => {
-      const lock = heldLoopLock(commonGitDirectory, operation);
-      const file = readLedgerFile(commonGitDirectory, {});
-      const current = file.state;
-      if (current.state === "malformed") {
-        throw new SimpleChangesError(
-          `The review ledger at ${current.path} is malformed (${current.reason}): ${current.errors.join("; ")}. Repair or remove it; it is never repaired silently.`,
-          EXIT_CODES.validation,
-          { guard: "ledger-malformed" }
-        );
-      }
-      const before = JSON.stringify(current.ledger);
-      const ledger = structuredClone(current.ledger);
-      const result = mutate(ledger, lock);
-      refreshDerivedRecords(ledger);
-      if (JSON.stringify(ledger) !== before) {
-        writeLedger(lock, ledger, file);
-      }
-      return result;
-    },
+    () =>
+      holdClaim
+        ? withWorktreeCoordinationLock(commonGitDirectory, operation, update)
+        : update(),
     wait
   );
 };
@@ -2498,9 +2538,12 @@ export interface AcceptanceInput {
   adversarial: boolean;
   attempt: Pick<ReviewAttempt, "headRevision" | "verdict" | "verified">;
   currentHead: string;
+  /** Local-only status cannot treat cached signed coverage as live proof. */
+  historicalProviderReads?: "disabled";
   ledger: ReviewLedger;
   proposalId: string;
   repairRequired: boolean;
+  repositoryRoot?: string;
   /** The waiver an earlier attempt referenced; omit to use the newest. */
   waiverId?: string | null;
 }
@@ -2511,6 +2554,7 @@ export interface AcceptanceDecision {
   authorsDigest: string | null;
   coverage: HeadCoverage | null;
   coverageWaiverId: string | null;
+  historicalCoverage?: HistoricalCoverageAudit;
 }
 
 // A same-executor veto reads every recorded author, so a completion never
@@ -2553,6 +2597,80 @@ const identityFailure = (
     : "reviewer-not-distinct";
 };
 
+const touchesHistoricalImports = (
+  imports: readonly string[],
+  waiver: Pick<CoverageWaiver, "gaps" | "unattributed">
+): boolean => {
+  const listed = new Set(imports);
+  return (
+    waiver.unattributed.some((sha) => listed.has(sha)) ||
+    Object.entries(waiver.gaps).some(
+      ([commit, gap]) =>
+        listed.has(commit) ||
+        gap.uncoveredEdits.some((sha) => listed.has(sha)) ||
+        gap.unresolvedSources.some((sha) => listed.has(sha))
+    )
+  );
+};
+
+// Never interpret a historical signature as an ordinary waiver when fresh
+// independent provider evidence is unavailable.
+const strictReviewCoverage = (
+  input: {
+    currentHead: string;
+    ledger: ReviewLedger;
+    proposalId: string;
+    repositoryRoot?: string;
+    historicalProviderReads?: "disabled";
+  },
+  head: ProposalHead,
+  decision: CoverageDecision
+): ReturnType<typeof evaluateIndependentCoverage> | null => {
+  if (!decision.waiver) {
+    return null;
+  }
+  const { repositoryRoot } = input;
+  const signed = decision.waiver?.ownerApproval !== undefined;
+  if (!repositoryRoot) {
+    return signed
+      ? { ok: false, reason: "historical-target-proof-unavailable" }
+      : null;
+  }
+  const policy = readHistoricalImportPolicy(repositoryRoot, head.base);
+  if (policy === undefined && !signed) {
+    return null;
+  }
+  if (!policy) {
+    return { ok: false, reason: "historical-imports-not-opted-in" };
+  }
+  if (!(signed || touchesHistoricalImports(policy.imports, decision.waiver))) {
+    return null;
+  }
+  if (input.historicalProviderReads === "disabled") {
+    return { ok: false, reason: "historical-target-proof-unavailable" };
+  }
+  const evidence = evaluateIndependentCoverage({
+    head: input.currentHead,
+    ledger: input.ledger,
+    proposal: input.proposalId,
+    repository: repositoryRoot,
+    target: head.base,
+    waiverId: decision.waiver?.waiverId ?? null,
+  });
+  if (
+    evidence.ok &&
+    observeHistoricalProtectedTarget(
+      repositoryRoot,
+      input.proposalId,
+      input.currentHead,
+      head.base
+    ) !== head.base
+  ) {
+    return { ok: false, reason: "historical-target-proof-unavailable" };
+  }
+  return evidence;
+};
+
 /**
  * The post-return gate. Acceptance is decided against the current head and
  * its current attestations: (0) coverage under either adversarial setting,
@@ -2579,6 +2697,7 @@ export const evaluateReviewAcceptance = (
   }
   const coverage = headCoverage(input.ledger, head.commits);
   const decision = coverageDecision(head, coverage, input.waiverId);
+  const historical = strictReviewCoverage(input, head, decision);
   let reason: AcceptanceReason | null = null;
   if (input.repairRequired) {
     reason = "authoring-repair";
@@ -2589,6 +2708,10 @@ export const evaluateReviewAcceptance = (
     reason = "stale-head";
   } else if (input.attempt.verdict === "failed") {
     reason = "review-failed";
+  } else if (historical && !historical.ok) {
+    ({ reason } = historical);
+  } else if (historical?.audit && uniqueAuthors(coverage).length === 0) {
+    reason = "independence-unproven";
   } else if (decision.covered) {
     reason = identityFailure(
       input,
@@ -2604,6 +2727,9 @@ export const evaluateReviewAcceptance = (
     authorsDigest: coverage.authorsDigest,
     coverage,
     coverageWaiverId: decision.waiver?.waiverId ?? null,
+    ...(historical?.ok && historical.audit
+      ? { historicalCoverage: historical.audit }
+      : {}),
   };
 };
 
@@ -2646,6 +2772,11 @@ const reviewedAttempt = (
     });
     if (decision.authorsDigest !== attempt.authorsDigest) {
       reason = "authors-digest-changed";
+    } else if (
+      sha256Json(attempt.extensions?.historicalImportCoverage ?? null) !==
+      sha256Json(decision.historicalCoverage ?? null)
+    ) {
+      reason = "historical-approval-missing-or-stale";
     } else if (decision.accepted) {
       return { attemptId: attempt.attemptId, reason: null };
     } else {
@@ -3087,6 +3218,14 @@ const verifiedEvidence = (
   }
   const coverage = headCoverage(state.ledger, record.commits);
   const decision = coverageDecision(record, coverage);
+  const historical = strictReviewCoverage(
+    { currentHead: head, ledger: state.ledger, proposalId, repositoryRoot },
+    record,
+    decision
+  );
+  if (historical?.ok && historical.audit) {
+    evidence.historicalCoverage = historical.audit;
+  }
   evidence.authorsDigest = coverage.authorsDigest;
   evidence.coverageWaiverId = decision.waiver?.waiverId ?? null;
   evidence.fullyCovered = coverage.fullyCovered;
@@ -3098,14 +3237,16 @@ const verifiedEvidence = (
     ledger: state.ledger,
     proposalId,
     repairRequired,
+    repositoryRoot,
   }).attemptId;
+  const standardFailure = decision.covered ? null : "coverage-incomplete";
   return {
     attempts,
     authors: uniqueAuthors(coverage),
     commonGitDirectory,
     decisions,
     evidence,
-    failure: decision.covered ? null : "coverage-incomplete",
+    failure: historical && !historical.ok ? historical.reason : standardFailure,
     ledger: state.ledger,
   };
 };
@@ -3464,6 +3605,8 @@ export const executingIdentity = (
 // author attest
 
 export interface AuthorAttestInput extends ExecutingIdentityInput {
+  /** Internal: recheck the live bound claim used to create this commit. */
+  authorCommitClaimId?: string;
   commits: readonly string[];
   /**
    * `--complete-identity`: the executing agent states that earlier
@@ -3479,6 +3622,283 @@ export interface AuthorAttestInput extends ExecutingIdentityInput {
   /** A controller replay: the released or handed-off delegated worktree. */
   worktreePath?: string;
 }
+
+export interface AuthorCommitInput extends ExecutingIdentityInput {
+  lockWait?: LoopLockWait;
+  message: string;
+  repositoryPath: string;
+}
+
+export interface AuthorCommitResult {
+  attestation: AuthorAttestResult;
+  commit: string;
+}
+
+const AUTHOR_COMMIT_GIT_TIMEOUT_MS = 120_000;
+
+const REPLAY_IN_PROGRESS = [
+  "BISECT_LOG",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "SQUASH_MSG",
+  "rebase-apply",
+  "rebase-merge",
+  "sequencer",
+] as const;
+
+const hasOperationState = (gitDirectory: string): boolean =>
+  REPLAY_IN_PROGRESS.some((name) => {
+    try {
+      lstatSync(join(gitDirectory, name));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return false;
+      }
+      throw error;
+    }
+  });
+
+const commitRefusal = (message: string): SimpleChangesError =>
+  new SimpleChangesError(message, EXIT_CODES.unsafe, {
+    guard: "author-commit-unsafe",
+  });
+
+const requireAuthorCommitClaim = (
+  inventory: RepositoryInventory,
+  coordination: WorktreeCoordinationDocument,
+  logicalId: string,
+  session: string | null
+): WorktreeClaim => {
+  const { currentCheckout, branch } = inventory.repository;
+  const live = coordination.claims.find(
+    (claim) => claim.path === currentCheckout && claim.state === "active"
+  );
+  // A registration and an unbound legacy claim provide no positive evidence
+  // about the executing session. Leave ordinary attest and recovery unchanged.
+  if (
+    !(live && session) ||
+    live.owner.agentId !== logicalId ||
+    live.branch !== branch ||
+    !claimBelongsToSession(coordination, live, session)
+  ) {
+    throw commitRefusal(
+      "author commit requires this feature worktree's active claim bound to the executing session; claim it in your own session before committing."
+    );
+  }
+  return live;
+};
+
+// Attribution eligibility is not authority to change a checkout. A local
+// author commit is distinct from integration dispatch, but it must respect
+// an existing loop's registered checkout and concurrent-author policy.
+const assertAuthorCommitLease = (
+  inventory: RepositoryInventory,
+  lease: LoopLease | null,
+  claim: WorktreeClaim
+): void => {
+  if (!lease) {
+    return;
+  }
+  assertControllerActive(lease);
+  const registration = lease.worktrees.find(
+    (worktree) => worktree.path === inventory.repository.currentCheckout
+  );
+  if (
+    !registration ||
+    registration.agentId !== claim.owner.agentId ||
+    registration.branch !== claim.branch
+  ) {
+    throw commitRefusal(
+      "The active loop has not authorized this checkout and author to commit."
+    );
+  }
+  if (
+    registration.role === "concurrent-author" &&
+    lease.concurrentWork === "allow-claimed" &&
+    registration.claimId === claim.claimId
+  ) {
+    return;
+  }
+  if (
+    !registration.mutationAllowed ||
+    (registration.role !== "author" && registration.role !== "controller")
+  ) {
+    throw commitRefusal(
+      "The active loop has not authorized this checkout and author to commit."
+    );
+  }
+  assertShipmentScopeRecorded(lease);
+};
+
+const createAuthorCommit = (
+  cwd: string,
+  logicalId: string,
+  session: string,
+  message: string
+): { claimId: string; commit: string; verified: boolean } => {
+  const inventory = captureInventory(cwd);
+  const { branch, gitDirectory, headSha } = inventory.repository;
+  const coordination = readCoordinationDocumentFromCommonDirectory(
+    inventory.repository.commonGitDirectory
+  );
+  const claim = requireAuthorCommitClaim(
+    inventory,
+    coordination,
+    logicalId,
+    session
+  );
+  assertAuthorCommitLease(
+    inventory,
+    readLeaseFromCommonDirectory(inventory.repository.commonGitDirectory),
+    claim
+  );
+  const { claimId } = claim;
+  const target = inventory.targetRef;
+  if (
+    !(branch && headSha) ||
+    target === branch ||
+    target === `refs/heads/${branch}` ||
+    target === `${inventory.repository.targetRemote}/${branch}` ||
+    target === `refs/remotes/${inventory.repository.targetRemote}/${branch}` ||
+    hasOperationState(gitDirectory)
+  ) {
+    throw commitRefusal(
+      "Use author commit on an attached feature branch with no Git operation in progress; record rewrites separately with author attest --replays."
+    );
+  }
+  const stagedTree = runGit(cwd, ["write-tree"]).stdout.trim();
+  // Deliberately allow no git arguments beyond the message. This commits
+  // the index only, leaves hooks/signing enabled, and cannot amend or stage.
+  const result = withGitDeadline(AUTHOR_COMMIT_GIT_TIMEOUT_MS, () =>
+    runGit(cwd, ["commit", "-m", message], true)
+  );
+  let commit: string;
+  try {
+    commit = runGit(cwd, [
+      "rev-parse",
+      "--verify",
+      "HEAD^{commit}",
+    ]).stdout.trim();
+    if (!isCommitSha(commit)) {
+      throw new Error("Git did not report an exact commit");
+    }
+  } catch (error) {
+    throw SimpleChangesError.withCause(
+      "The commit was dispatched, but its resulting HEAD could not be verified. No attestation was written. Inspect your worktree and do not commit again until you know whether Git already created the commit.",
+      EXIT_CODES.unsafe,
+      error,
+      { guard: "author-commit-unattested" }
+    );
+  }
+  if (result.exitCode !== 0) {
+    const detail = redactSecrets(result.stderr.trim() || result.stdout.trim());
+    throw new SimpleChangesError(
+      commit === headSha
+        ? `git commit failed or stopped before updating HEAD${detail ? `: ${detail}` : ""}.`
+        : `Git did not report success but HEAD moved to ${commit}. No attestation was written; inspect the preserved work before retrying.`,
+      EXIT_CODES.inventory,
+      {
+        guard:
+          commit === headSha
+            ? "git-command-failed"
+            : "author-commit-unattested",
+      }
+    );
+  }
+  try {
+    const ref = runGit(cwd, ["symbolic-ref", "--quiet", "HEAD"], true);
+    const committedTree = runGit(cwd, [
+      "rev-parse",
+      `${commit}^{tree}`,
+    ]).stdout.trim();
+    const parents = commitParents(cwd, commit);
+    return {
+      claimId,
+      commit,
+      verified:
+        isCommitSha(commit) &&
+        commit !== headSha &&
+        ref.stdout.trim() === `refs/heads/${branch}` &&
+        parents.length === 1 &&
+        parents[0] === headSha &&
+        committedTree === stagedTree,
+    };
+  } catch (error) {
+    throw SimpleChangesError.withCause(
+      `HEAD was ${commit} after the commit, but verification could not finish. No attestation was written. Inspect the preserved commit and retry attestation only after verifying its ownership and contents.`,
+      EXIT_CODES.unsafe,
+      error,
+      { guard: "author-commit-unattested" }
+    );
+  }
+};
+
+/**
+ * Keep the commit if recording fails. The command is deliberately not
+ * replay/amend automation and never guesses a different author's identity.
+ */
+export const commitAndAttest = (
+  input: AuthorCommitInput
+): AuthorCommitResult => {
+  if (!input.message.trim()) {
+    throw new SimpleChangesError(
+      "author commit needs a commit message.",
+      EXIT_CODES.usage
+    );
+  }
+  const { identity, logicalId } = executingIdentity(input, "author commit");
+  const modelId = canonicalModelId(identity.agent);
+  if (
+    !(logicalId && identity.harness && identity.session && modelId) ||
+    isSessionHarness(modelId)
+  ) {
+    throw commitRefusal(
+      "author commit needs the actual executing harness session, author id and reported model ID. Use --identity-receipt or the harness-reported --agent."
+    );
+  }
+  const cwd = input.repositoryPath;
+  const { commonGitDirectory } = locateRepository(cwd).repository;
+  const { claimId, commit, verified } = withLedgerTransaction(
+    commonGitDirectory,
+    "author commit",
+    () =>
+      createAuthorCommit(
+        cwd,
+        logicalId,
+        `${identity.harness}:${identity.session}`,
+        input.message
+      ),
+    input.lockWait,
+    true
+  );
+  // Do not enter author attest while the commit-step lock is held.
+  if (!verified) {
+    throw new SimpleChangesError(
+      `HEAD is now ${commit}, but it did not match the staged tree, branch and parent. No attestation was recorded. Inspect the preserved commit before attributing it or handing it off.`,
+      EXIT_CODES.unsafe,
+      { guard: "author-commit-unattested" }
+    );
+  }
+  try {
+    return {
+      attestation: attestCommits({
+        ...input,
+        authorCommitClaimId: claimId,
+        commits: [commit],
+      }),
+      commit,
+    };
+  } catch (error) {
+    throw SimpleChangesError.withCause(
+      `Commit ${commit} was kept, but attribution was not confirmed. Do not commit again. In this same author session, restore ledger access and retry author attest --commit ${commit} with the same author id and identity options before handing off. ${(error as Error).message}`,
+      EXIT_CODES.unsafe,
+      error,
+      { guard: "author-commit-unattested" }
+    );
+  }
+};
 
 export interface ReplayCheck {
   detail: string;
@@ -4213,6 +4633,36 @@ const assertAttestInput = (input: AuthorAttestInput): void => {
   }
 };
 
+const assertAuthorCommitAttestation = (
+  inventory: RepositoryInventory,
+  lease: LoopLease | null,
+  coordination: WorktreeCoordinationDocument,
+  logicalId: string,
+  session: string | null,
+  expectedClaimId: string | undefined,
+  commits: readonly string[]
+): void => {
+  if (expectedClaimId === undefined) {
+    return;
+  }
+  const claim = requireAuthorCommitClaim(
+    inventory,
+    coordination,
+    logicalId,
+    session
+  );
+  assertAuthorCommitLease(inventory, lease, claim);
+  if (
+    claim.claimId !== expectedClaimId ||
+    commits.length !== 1 ||
+    inventory.repository.headSha !== commits[0]
+  ) {
+    throw commitRefusal(
+      "The recorded claim or exact checkout head changed since author commit. Attribution was not written."
+    );
+  }
+};
+
 /**
  * `author attest`: the agent that made a commit records, immediately and in
  * its own session, that it wrote that commit's implementation. With
@@ -4244,17 +4694,22 @@ export const attestCommits = (input: AuthorAttestInput): AuthorAttestResult => {
           input.commits.map((commit) => resolveCommit(cwd, commit, "--commit"))
         ),
       ];
+      const session =
+        identity.harness && identity.session
+          ? `${identity.harness}:${identity.session}`
+          : null;
+      assertAuthorCommitAttestation(
+        inventory,
+        lease,
+        coordination,
+        logicalId,
+        session,
+        input.authorCommitClaimId,
+        commits
+      );
       const candidates =
         input.worktreePath === undefined
-          ? authorWorktrees(
-              inventory,
-              lease,
-              coordination,
-              logicalId,
-              identity.harness && identity.session
-                ? `${identity.harness}:${identity.session}`
-                : null
-            )
+          ? authorWorktrees(inventory, lease, coordination, logicalId, session)
           : [
               controllerReplayWorktree(
                 inventory,
@@ -4326,7 +4781,8 @@ export const attestCommits = (input: AuthorAttestInput): AuthorAttestResult => {
         replay,
       };
     },
-    input.lockWait
+    input.lockWait,
+    input.authorCommitClaimId !== undefined
   );
 };
 
@@ -4972,7 +5428,7 @@ export const recordReviewAttempt = (
           prior.proposalId,
           proposalRecord ? latestRecordedHead(proposalRecord) : null,
           prior.attempt,
-          settings
+          { ...settings, repositoryRoot: cwd }
         );
         return {
           approvalCandidate:
@@ -5011,6 +5467,7 @@ export const recordReviewAttempt = (
         ledger,
         proposalId,
         repairRequired: settings.repairRequired,
+        repositoryRoot: cwd,
       });
       const attempt: ReviewAttempt = {
         ...payload,
@@ -5019,6 +5476,7 @@ export const recordReviewAttempt = (
         attemptId,
         authorsDigest: decision.authorsDigest as string,
         coverageWaiverId: decision.coverageWaiverId,
+        ...historicalAttemptExtension(decision.historicalCoverage),
         headRevision: head,
         recordedAt: new Date().toISOString(),
       };
@@ -5692,12 +6150,21 @@ export interface WaiveCoverageResult {
 
 const parseWaiverReceipt = (
   receipt: unknown
-): Pick<CoverageWaiver, "approvedBy" | "gaps" | "reason" | "unattributed"> => {
+): Pick<
+  CoverageWaiver,
+  "approvedBy" | "gaps" | "ownerApproval" | "reason" | "unattributed"
+> => {
   const checker = new Checker();
   if (checker.object(receipt, "receipt")) {
     checker.keys(
       receipt,
-      ["approvedBy", "gaps", "reason", "unattributed"],
+      [
+        "approvedBy",
+        "gaps",
+        "reason",
+        "unattributed",
+        ...(Object.hasOwn(receipt, "ownerApproval") ? ["ownerApproval"] : []),
+      ],
       "receipt"
     );
     checker.check(
@@ -5710,6 +6177,13 @@ const parseWaiverReceipt = (
       "receipt.reason",
       "must give the reason"
     );
+    if (Object.hasOwn(receipt, "ownerApproval")) {
+      checker.check(
+        hasHistoricalSignatureShape(receipt.ownerApproval),
+        "receipt.ownerApproval",
+        "must contain a valid approval reference and detached signature"
+      );
+    }
     checker.shaList(receipt.unattributed, "receipt.unattributed");
     checker.gapMap(receipt.gaps, "receipt.gaps");
   }
@@ -5722,6 +6196,9 @@ const parseWaiverReceipt = (
   }
   const gaps = receipt.gaps as Record<string, CommitGaps>;
   return {
+    ...(hasHistoricalSignatureShape(receipt.ownerApproval)
+      ? { ownerApproval: { ...receipt.ownerApproval } }
+      : {}),
     approvedBy: (receipt.approvedBy as string).trim(),
     gaps: Object.fromEntries(
       Object.entries(gaps)
@@ -5770,6 +6247,64 @@ const assertWaiverNamesOutstanding = (
   }
 };
 
+const assertHistoricalOwnerApproval = (
+  named: ReturnType<typeof parseWaiverReceipt>,
+  cwd: string,
+  proposal: string,
+  head: string,
+  record: ProposalHead,
+  coverage: HeadCoverage
+): void => {
+  const policy = readHistoricalImportPolicy(cwd, record.base);
+  if (
+    !named.ownerApproval &&
+    (policy === undefined ||
+      (policy && !touchesHistoricalImports(policy.imports, named)))
+  ) {
+    return;
+  }
+  if (
+    policy &&
+    verifiesHistoricalOwner(
+      policy,
+      {
+        approvedBy: named.approvedBy,
+        authorsDigest: coverage.authorsDigest,
+        head,
+        proposal,
+        reason: named.reason,
+        target: record.base,
+        unknownImports: [...named.unattributed].sort(),
+      },
+      named.ownerApproval
+    ) &&
+    Object.keys(named.gaps).length === 0 &&
+    Object.keys(coverage.gaps).length === 0 &&
+    named.unattributed.length === coverage.unattributed.length &&
+    new Set(named.unattributed).size === named.unattributed.length &&
+    coverage.unattributed.every(
+      (sha) => named.unattributed.includes(sha) && policy.imports.includes(sha)
+    )
+  ) {
+    if (
+      observeHistoricalProtectedTarget(cwd, proposal, head, record.base) ===
+      record.base
+    ) {
+      return;
+    }
+    throw new SimpleChangesError(
+      "Historical owner signature is valid, but independent protected-target proof is unavailable. Ordinary waivers cannot replace it.",
+      EXIT_CODES.unsafe,
+      { guard: "waiver-receipt-invalid" }
+    );
+  }
+  throw new SimpleChangesError(
+    "Historical coverage requires the protected target owner's exact detached approval for all and only these imported SHAs, with no replay gaps.",
+    EXIT_CODES.validation,
+    { guard: "waiver-receipt-invalid" }
+  );
+};
+
 /**
  * `proposal waive-coverage`: records an owner's named, reasoned decision
  * before dispatch, bound to the proposal, the head, and the digest passed on
@@ -5814,11 +6349,21 @@ export const waiveProposalCoverage = (
         );
       }
       assertWaiverNamesOutstanding(named, coverage);
+      assertHistoricalOwnerApproval(
+        named,
+        cwd,
+        proposalId,
+        head,
+        record,
+        coverage
+      );
       const existing = record.waivers.find(
         (item) =>
           item.authorsDigest === coverage.authorsDigest &&
           item.approvedBy === named.approvedBy &&
           item.reason === named.reason &&
+          sha256Json(item.ownerApproval ?? null) ===
+            sha256Json(named.ownerApproval ?? null) &&
           JSON.stringify(item.unattributed) ===
             JSON.stringify(named.unattributed) &&
           JSON.stringify(item.gaps) === JSON.stringify(named.gaps)
@@ -5897,12 +6442,22 @@ export interface ReviewLedgerResumeState {
   state: ReviewLedgerState["state"];
 }
 
+const historicalAttemptExtension = (
+  historical: HistoricalCoverageAudit | undefined
+) =>
+  historical ? { extensions: { historicalImportCoverage: historical } } : {};
+
 const revalidateAttempt = (
   ledger: ReviewLedger,
   proposalId: string,
   latestHead: string | null,
   attempt: ReviewAttempt,
-  settings: { adversarial: boolean; repairRequired: boolean }
+  settings: {
+    adversarial: boolean;
+    historicalProviderReads?: "disabled";
+    repairRequired: boolean;
+    repositoryRoot: string;
+  }
 ): ResumedReviewAttempt => {
   const summary = {
     accepted: attempt.accepted,
@@ -5928,6 +6483,12 @@ const revalidateAttempt = (
   let reason: string | null = decision.acceptanceReason;
   if (reason === null && decision.authorsDigest !== attempt.authorsDigest) {
     reason = "authors-digest-changed";
+  } else if (
+    reason === null &&
+    sha256Json(attempt.extensions?.historicalImportCoverage ?? null) !==
+      sha256Json(decision.historicalCoverage ?? null)
+  ) {
+    reason = "historical-approval-missing-or-stale";
   }
   return {
     ...summary,
@@ -6025,13 +6586,10 @@ export const loadReviewLedgerForResume = (
         ? headCoverage(current.ledger, record.commits)
         : null;
       const attempts = proposal.attempts.map((attempt) =>
-        revalidateAttempt(
-          current.ledger,
-          proposalId,
-          latestHead,
-          attempt,
-          settings
-        )
+        revalidateAttempt(current.ledger, proposalId, latestHead, attempt, {
+          ...settings,
+          repositoryRoot: primaryCheckout,
+        })
       );
       const reviewed = [...attempts]
         .reverse()
@@ -6093,7 +6651,10 @@ export interface ReviewedProposalHeads {
 export const reviewedProposalHeads = (
   lock: HeldLoopLock,
   primaryCheckout: string,
-  options: { request?: AuthoringSidecar } = {}
+  options: {
+    request?: AuthoringSidecar;
+    historicalProviderReads?: "disabled";
+  } = {}
 ): ReviewedProposalHeads => {
   heldLoopLock(lock.commonGitDirectory, lock.operation);
   const current = readReviewLedger(lock.commonGitDirectory);
@@ -6123,20 +6684,18 @@ export const reviewedProposalHeads = (
       continue;
     }
     const reviewedUnder = (settings: typeof gate) =>
-      [...proposal.attempts]
-        .reverse()
-        .find(
-          (attempt) =>
-            attempt.verdict === "clean" &&
-            attempt.headRevision === head &&
-            revalidateAttempt(
-              current.ledger,
-              proposalId,
-              head,
-              attempt,
-              settings
-            ).revalidated
-        );
+      [...proposal.attempts].reverse().find(
+        (attempt) =>
+          attempt.verdict === "clean" &&
+          attempt.headRevision === head &&
+          revalidateAttempt(current.ledger, proposalId, head, attempt, {
+            ...settings,
+            ...(options.historicalProviderReads === undefined
+              ? {}
+              : { historicalProviderReads: options.historicalProviderReads }),
+            repositoryRoot: primaryCheckout,
+          }).revalidated
+      );
     const covered = (attempt: ReviewAttempt): ReviewedProposalHead => ({
       attemptId: attempt.attemptId,
       base: record.base,

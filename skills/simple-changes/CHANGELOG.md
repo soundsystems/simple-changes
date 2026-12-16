@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- Require fresh protected-target evidence for signed historical waivers on
+  GitLab.com. Hold them when the evidence is missing or the target moves.
+- Keep queue status offline and leave unrelated ordinary waivers unchanged.
+- Keep pending checks within the configured concurrency limit and report when
+  a commit may need manual recovery.
+
+- Record who wrote a change when committing staged work. If recording fails,
+  Simple Changes keeps the commit and tells its author how to recover before
+  handing it off.
+
 ## 0.51.0 - 2026-12-14
 
 ### Improvements

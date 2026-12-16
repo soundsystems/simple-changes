@@ -398,8 +398,81 @@ describe("author commit", () => {
     git(run.author, ["add", "authored.txt"]);
   };
 
+  const claimAsAuthor = (run: PreparedRun): string => {
+    const result = spawnSync(
+      [
+        process.execPath,
+        cliPath,
+        "worktree",
+        "claim",
+        "--agent-id",
+        "author-a",
+        "--worktree",
+        run.author,
+        "--adapter",
+        "test",
+        "--harness",
+        "claude-code",
+        "--repo",
+        run.root,
+        "--json",
+      ],
+      { env: { ...process.env, ...ENV_A }, stderr: "pipe", stdout: "pipe" }
+    );
+    expect(decoder.decode(result.stderr)).toBe("");
+    expect(result.exitCode).toBe(0);
+    return (
+      JSON.parse(decoder.decode(result.stdout)) as {
+        claim: { claimId: string };
+      }
+    ).claim.claimId;
+  };
+
+  test("does not accept a registration, unbound legacy claim, or wrong session", () => {
+    const run = preparedRun();
+    stageAuthorChange(run);
+    const input = identityFor(run);
+    expect(() => commitAndAttest(input)).toThrow("active claim bound");
+    claimWorktree(run.root, "author-a", run.author, "test");
+    expect(() => commitAndAttest(input)).toThrow("active claim bound");
+    claimAsAuthor(run);
+    expect(() => commitAndAttest({ ...input, environment: ENV_B })).toThrow(
+      "active claim bound"
+    );
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(run.base);
+    expect(
+      readReviewLedger(commonDirectory(run.root)).ledger.attestations
+    ).toEqual({});
+  });
+
+  test("rechecks the exact claim and tip in the attestation transaction", () => {
+    const run = preparedRun();
+    const claimId = claimAsAuthor(run);
+    const commit = commitFile(run.author, "authored.txt", "a\n");
+    expect(() =>
+      attestCommits({
+        ...identityFor(run),
+        authorCommitClaimId: "changed-claim",
+        commits: [commit],
+      })
+    ).toThrow("claim or exact checkout head changed");
+    commitFile(run.author, "later.txt", "another checkpoint\n");
+    expect(() =>
+      attestCommits({
+        ...identityFor(run),
+        authorCommitClaimId: claimId,
+        commits: [commit],
+      })
+    ).toThrow("claim or exact checkout head changed");
+    expect(
+      headCoverage(readReviewLedger(commonDirectory(run.root)).ledger, [commit])
+        .fullyCovered
+    ).toBe(false);
+  });
+
   test("commits only the index and records real same-session coverage", () => {
     const run = preparedRun();
+    claimAsAuthor(run);
     stageAuthorChange(run);
     writeFixture(run.author, "authored.txt", "uncommitted later edit\n");
     const result = commitAndAttest(identityFor(run));
@@ -421,6 +494,7 @@ describe("author commit", () => {
 
   test("refuses unknown identities, a foreign worktree, and a replay before writing", () => {
     const run = preparedRun();
+    claimAsAuthor(run);
     stageAuthorChange(run);
     const input = identityFor(run);
     expect(() => commitAndAttest({ ...input, environment: {} })).toThrow(
@@ -434,7 +508,7 @@ describe("author commit", () => {
     );
     expect(() =>
       commitAndAttest({ ...input, repositoryPath: run.root })
-    ).toThrow("does not own this worktree");
+    ).toThrow("active claim bound");
     const dir = git(run.author, ["rev-parse", "--absolute-git-dir"]);
     writeFileSync(join(dir, "CHERRY_PICK_HEAD"), `${run.base}\n`);
     expect(() => commitAndAttest(input)).toThrow(
@@ -448,6 +522,7 @@ describe("author commit", () => {
 
   test("a failed Git commit creates no record", () => {
     const run = preparedRun();
+    claimAsAuthor(run);
     expect(() => commitAndAttest(identityFor(run))).toThrow(
       "nothing to commit"
     );
@@ -459,6 +534,7 @@ describe("author commit", () => {
 
   test("refuses the Git result if a hook changed the staged tree", () => {
     const run = preparedRun();
+    claimAsAuthor(run);
     stageAuthorChange(run);
     const common = commonDirectory(run.root);
     const hook = join(common, "hooks", "pre-commit");
@@ -479,6 +555,7 @@ describe("author commit", () => {
 
   test("keeps the exact commit on ledger failure; only attest to recover", () => {
     const run = preparedRun();
+    claimAsAuthor(run);
     stageAuthorChange(run);
     const common = commonDirectory(run.root);
     const ledgerFile = reviewLedgerPath(common);

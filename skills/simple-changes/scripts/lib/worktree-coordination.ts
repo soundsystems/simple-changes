@@ -543,6 +543,14 @@ export const sessionMatchesMark = (session: string, mark: string): boolean =>
     (harness) => claimSessionDigest(`${harness}:${session}`) === mark
   );
 
+/** A live operation may require an affirmative session mark, not merely no conflict. */
+export const claimBelongsToSession = (
+  document: WorktreeCoordinationDocument,
+  claim: Pick<WorktreeClaim, "claimId" | "owner">,
+  session: string
+): boolean =>
+  claimSessionBinding(document, claim) === claimSessionDigest(session);
+
 /**
  * Whether a claim belongs to a harness session other than `session`: it is
  * bound to one, and the command reports no session or a different one.

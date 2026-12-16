@@ -81,6 +81,7 @@ import type {
   WorktreeCoordinationDocument,
 } from "./types.ts";
 import {
+  claimBelongsToSession,
   claimHeldByAnotherSession,
   claimSessionRefusal,
   claimTakeoverState,
@@ -3548,6 +3549,8 @@ export const executingIdentity = (
 // author attest
 
 export interface AuthorAttestInput extends ExecutingIdentityInput {
+  /** Internal: recheck the live bound claim used to create this commit. */
+  authorCommitClaimId?: string;
   commits: readonly string[];
   /**
    * `--complete-identity`: the executing agent states that earlier
@@ -3604,37 +3607,29 @@ const commitRefusal = (message: string): SimpleChangesError =>
     guard: "author-commit-unsafe",
   });
 
-const assertAuthorCommitWorktree = (
+const requireAuthorCommitClaim = (
   inventory: RepositoryInventory,
+  coordination: WorktreeCoordinationDocument,
   logicalId: string,
-  session: string
-): void => {
-  const { currentCheckout, commonGitDirectory } = inventory.repository;
-  const lease = readLeaseFromCommonDirectory(commonGitDirectory);
-  const coordination =
-    readCoordinationDocumentFromCommonDirectory(commonGitDirectory);
+  session: string | null
+): WorktreeClaim => {
+  const { currentCheckout, branch } = inventory.repository;
   const live = coordination.claims.find(
-    (claim) =>
-      claim.path === currentCheckout && !ENDED_CLAIM_STATES.has(claim.state)
+    (claim) => claim.path === currentCheckout && claim.state === "active"
   );
-  // A registration is not permission to write over a live claim.
+  // A registration and an unbound legacy claim provide no positive evidence
+  // about the executing session. Leave ordinary attest and recovery unchanged.
   if (
-    live &&
-    (live.owner.agentId !== logicalId ||
-      claimHeldByAnotherSession(coordination, live, session))
+    !(live && session) ||
+    live.owner.agentId !== logicalId ||
+    live.branch !== branch ||
+    !claimBelongsToSession(coordination, live, session)
   ) {
-    throw commitRefusal("Commit from the session holding this worktree claim.");
+    throw commitRefusal(
+      "author commit requires this feature worktree's active claim bound to the executing session; claim it in your own session before committing."
+    );
   }
-  const candidates = authorWorktrees(
-    inventory,
-    lease,
-    coordination,
-    logicalId,
-    session
-  );
-  if (!candidates.some((candidate) => candidate.path === currentCheckout)) {
-    throw commitRefusal("The executing author does not own this worktree.");
-  }
+  return live;
 };
 
 const createAuthorCommit = (
@@ -3642,10 +3637,18 @@ const createAuthorCommit = (
   logicalId: string,
   session: string,
   message: string
-): { commit: string; verified: boolean } => {
+): { claimId: string; commit: string; verified: boolean } => {
   const inventory = captureInventory(cwd);
   const { branch, gitDirectory, headSha } = inventory.repository;
-  assertAuthorCommitWorktree(inventory, logicalId, session);
+  const coordination = readCoordinationDocumentFromCommonDirectory(
+    inventory.repository.commonGitDirectory
+  );
+  const { claimId } = requireAuthorCommitClaim(
+    inventory,
+    coordination,
+    logicalId,
+    session
+  );
   const target = inventory.targetRef;
   if (
     !(branch && headSha) ||
@@ -3668,22 +3671,32 @@ const createAuthorCommit = (
     "--verify",
     "HEAD^{commit}",
   ]).stdout.trim();
-  const ref = runGit(cwd, ["symbolic-ref", "--quiet", "HEAD"], true);
-  const committedTree = runGit(cwd, [
-    "rev-parse",
-    `${commit}^{tree}`,
-  ]).stdout.trim();
-  const parents = commitParents(cwd, commit);
-  return {
-    commit,
-    verified:
-      isCommitSha(commit) &&
-      commit !== headSha &&
-      ref.stdout.trim() === `refs/heads/${branch}` &&
-      parents.length === 1 &&
-      parents[0] === headSha &&
-      committedTree === stagedTree,
-  };
+  try {
+    const ref = runGit(cwd, ["symbolic-ref", "--quiet", "HEAD"], true);
+    const committedTree = runGit(cwd, [
+      "rev-parse",
+      `${commit}^{tree}`,
+    ]).stdout.trim();
+    const parents = commitParents(cwd, commit);
+    return {
+      claimId,
+      commit,
+      verified:
+        isCommitSha(commit) &&
+        commit !== headSha &&
+        ref.stdout.trim() === `refs/heads/${branch}` &&
+        parents.length === 1 &&
+        parents[0] === headSha &&
+        committedTree === stagedTree,
+    };
+  } catch (error) {
+    throw SimpleChangesError.withCause(
+      `HEAD was ${commit} after the commit, but verification could not finish. No attestation was written. Inspect the preserved commit and retry attestation only after verifying its ownership and contents.`,
+      EXIT_CODES.unsafe,
+      error,
+      { guard: "author-commit-unattested" }
+    );
+  }
 };
 
 /**
@@ -3711,7 +3724,7 @@ export const commitAndAttest = (
   }
   const cwd = input.repositoryPath;
   const { commonGitDirectory } = locateRepository(cwd).repository;
-  const { commit, verified } = withLedgerTransaction(
+  const { claimId, commit, verified } = withLedgerTransaction(
     commonGitDirectory,
     "author commit",
     () =>
@@ -3733,7 +3746,11 @@ export const commitAndAttest = (
   }
   try {
     return {
-      attestation: attestCommits({ ...input, commits: [commit] }),
+      attestation: attestCommits({
+        ...input,
+        authorCommitClaimId: claimId,
+        commits: [commit],
+      }),
       commit,
     };
   } catch (error) {
@@ -4479,6 +4496,34 @@ const assertAttestInput = (input: AuthorAttestInput): void => {
   }
 };
 
+const assertAuthorCommitAttestation = (
+  inventory: RepositoryInventory,
+  coordination: WorktreeCoordinationDocument,
+  logicalId: string,
+  session: string | null,
+  expectedClaimId: string | undefined,
+  commits: readonly string[]
+): void => {
+  if (expectedClaimId === undefined) {
+    return;
+  }
+  const claim = requireAuthorCommitClaim(
+    inventory,
+    coordination,
+    logicalId,
+    session
+  );
+  if (
+    claim.claimId !== expectedClaimId ||
+    commits.length !== 1 ||
+    inventory.repository.headSha !== commits[0]
+  ) {
+    throw commitRefusal(
+      "The recorded claim or exact checkout head changed since author commit. Attribution was not written."
+    );
+  }
+};
+
 /**
  * `author attest`: the agent that made a commit records, immediately and in
  * its own session, that it wrote that commit's implementation. With
@@ -4510,17 +4555,21 @@ export const attestCommits = (input: AuthorAttestInput): AuthorAttestResult => {
           input.commits.map((commit) => resolveCommit(cwd, commit, "--commit"))
         ),
       ];
+      const session =
+        identity.harness && identity.session
+          ? `${identity.harness}:${identity.session}`
+          : null;
+      assertAuthorCommitAttestation(
+        inventory,
+        coordination,
+        logicalId,
+        session,
+        input.authorCommitClaimId,
+        commits
+      );
       const candidates =
         input.worktreePath === undefined
-          ? authorWorktrees(
-              inventory,
-              lease,
-              coordination,
-              logicalId,
-              identity.harness && identity.session
-                ? `${identity.harness}:${identity.session}`
-                : null
-            )
+          ? authorWorktrees(inventory, lease, coordination, logicalId, session)
           : [
               controllerReplayWorktree(
                 inventory,

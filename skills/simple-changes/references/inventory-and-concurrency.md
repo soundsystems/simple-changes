@@ -506,7 +506,8 @@ branch onto the updated target through `loop exec`.
    branch, stash, or tag. The runtime still lets any run-prepared author use
    the guarded executor, so this boundary lives in the brief. Required in
    every brief: use the `commitAndAttest` command printed by `prepare-agent`
-   for staged commits, with the actual model ID from the executing harness.
+   for staged commits after binding the checkout with `worktree claim` in
+   the same session, with the actual model ID from the executing harness.
    For a raw commit, run its `afterEveryCommit` command immediately, beside
    `worktree claim` for a claimed checkout ([review ledger steps](change-requests.md#review-ledger-steps)).
    Also required in every brief: the agent's scratch files, captured output,

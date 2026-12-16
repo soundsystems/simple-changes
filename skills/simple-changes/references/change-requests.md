@@ -205,18 +205,23 @@ nothing is reconstructed later. Record it whatever `proposalSignatures` says:
 
 **For an ordinary staged commit**, prefer
 `simple-changes author commit --agent-id <id> --agent <reported-model-id> -- "message"`
-in the author's own harness session and prepared or claimed feature worktree.
-The harness may supply its identity receipt instead of a model flag. The
-helper checks eligibility, commits only the index with normal Git hooks and
-signing, and then attests the resulting SHA after releasing the commit-step
-lock. It takes no arbitrary Git options, does not stage files, and is not for
+in the author's own harness session in an actively claimed feature worktree.
+After `prepare-agent`, run `worktree claim` in the same session before this
+command; a registration or unbound legacy claim is not sufficient.
+The harness may supply its identity receipt instead of a model flag. A
+reported model is not a signed identity. The
+helper checks the live session binding, commits only the index with normal
+Git hooks and signing, and then attests the resulting SHA after releasing
+the commit-step lock. It rechecks the claim and HEAD before writing
+attribution; this does not make raw external Git commands atomic.
+It takes no arbitrary Git options, does not stage files, and is not for
 amends, merges or replay. Use the existing raw commit and explicit attestation
 steps for those operations. If attribution cannot be confirmed, it preserves
 the commit and reports the exact SHA and recovery step. Do not run it again
 to repair the same commit. Draft work may be preserved, but do not mark it
 ready or hand it off until exact author coverage passes.
 
-1. **After every commit**, the agent that made it runs `simple-changes author
+1. **After every raw commit**, the agent that made it runs `simple-changes author
    attest --commit <sha> --agent-id <id> [--instance <id>] [--agent <model
    ID>]` in its own session. `--instance` and `--agent` are what the harness
    reports for this agent; omit what it does not report. `--agent` is the

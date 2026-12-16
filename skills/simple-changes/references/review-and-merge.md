@@ -392,7 +392,9 @@ A one-use merge handoff and durable ordered-queue state require confirmed file
 and containing-directory synchronization, including newly created ledger
 ancestors. If the filesystem rejects directory synchronization, no merge
 authority or provider dispatch follows from that write. A spend marker
-remains in place on uncertainty. A successful synchronization does not
+remains in place on uncertainty. A failed issuance may leave a digest-named
+audit file, but the bearer nonce is never recorded there or returned after a
+failed durability or deadline check. A successful synchronization does not
 extend the authorization deadline: the next clock sample must not precede
 the verified pre-write sample or reach expiry. Exact queue preparation and
 check dispatch stop if the provider withdraws exact capability, preserving
@@ -420,7 +422,9 @@ excludes held units and only marks an exact locally scoped, independently
 reviewed proposal as `preflight-only`. It does not access the provider, start
 CI, or authorize a merge. A signed historical review must be revalidated
 by the normal live review gate before it can be counted. Reported target SHA
-comes from local Git state.
+comes from local Git state. When the target provider cannot be resolved,
+every scoped unit still appears: held units stay held and other units are
+provider-unverified.
 
 No production queue dispatch command or provider adapter is wired. The
 experimental queue ledger and bounded dispatch are covered by fixture tests.

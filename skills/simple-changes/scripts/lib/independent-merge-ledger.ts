@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -6,7 +6,7 @@ import {
   writeExclusiveAuthorityFile,
 } from "./durable-authority-state.ts";
 import { ensureStateDirectory } from "./git-location.ts";
-import { sha256Json } from "./hash.ts";
+import { sha256, sha256Json } from "./hash.ts";
 import {
   evaluateIndependentCoverage,
   type HistoricalCoverageAudit,
@@ -73,8 +73,11 @@ const sameBinding = (
       expected[key] === actual[key]
   );
 
-const TICKET_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+const TICKET_ID = /^[0-9a-f]{64}$/u;
 const validId = (id: string) => TICKET_ID.test(id);
+// Never persist the bearer token itself. A failed issuance may leave an
+// audit file, but cannot give the caller the nonce needed to locate it.
+const ticketFile = (id: string) => `ticket-v2-${sha256(id)}`;
 
 const ledgerDirectory = (commonGitDirectory: string) =>
   ensureStateDirectory(
@@ -206,7 +209,7 @@ export const issueIndependentMergeTicket = (
     }
     const coverage = validateCoverage(snapshot, commonGitDirectory);
     const directory = ledgerDirectory(commonGitDirectory);
-    const id = randomUUID();
+    const id = randomBytes(32).toString("hex");
     const ticket: Ticket = {
       binding,
       coverage,
@@ -219,11 +222,33 @@ export const issueIndependentMergeTicket = (
       startedAtMs,
       clock
     );
-    writeExclusiveAuthorityFile(join(directory, id), payload);
+    writeExclusiveAuthorityFile(join(directory, ticketFile(id)), payload);
     sync(commonGitDirectory, directory);
     recheckEligibility(evidence, ticket.expiresAtMs, checkedAt, clock);
     return id;
   });
+
+const readTicket = (path: string) => {
+  try {
+    if (!lstatSync(path).isFile()) {
+      throw new Error("handoff-record-invalid");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error("handoff-record-invalid", { cause: error });
+    }
+    throw error;
+  }
+  const ticket = JSON.parse(readFileSync(path, "utf8")) as Partial<Ticket>;
+  if (!(ticket.binding && typeof ticket.expiresAtMs === "number")) {
+    throw new Error("handoff-record-invalid");
+  }
+  return {
+    ...ticket,
+    binding: ticket.binding,
+    expiresAtMs: ticket.expiresAtMs,
+  };
+};
 
 export const consumeIndependentMergeTicket = (
   commonGitDirectory: string,
@@ -240,14 +265,8 @@ export const consumeIndependentMergeTicket = (
     "consume independent merge",
     () => {
       const directory = ledgerDirectory(commonGitDirectory);
-      const path = join(directory, id);
-      if (!lstatSync(path).isFile()) {
-        throw new Error("handoff-record-invalid");
-      }
-      const ticket = JSON.parse(readFileSync(path, "utf8")) as Partial<Ticket>;
-      if (!(ticket.binding && typeof ticket.expiresAtMs === "number")) {
-        throw new Error("handoff-record-invalid");
-      }
+      const path = join(directory, ticketFile(id));
+      const ticket = readTicket(path);
       const snapshot = inspect();
       const { binding, evidence } = snapshot;
       if (
@@ -283,7 +302,7 @@ export const consumeIndependentMergeTicket = (
       );
       try {
         // Spend before permitting dispatch. Never remove uncertain markers.
-        writeExclusiveAuthorityFile(join(directory, `${id}.spent`), "spent\n");
+        writeExclusiveAuthorityFile(`${path}.spent`, "spent\n");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST") {
           throw new Error("handoff-used", { cause: error });

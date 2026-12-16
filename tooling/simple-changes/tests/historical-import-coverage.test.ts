@@ -9,7 +9,10 @@ import {
 } from "node:fs";
 import { delimiter, join } from "node:path";
 import { which } from "bun";
-import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
+import {
+  sha256,
+  sha256Json,
+} from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   evaluateIndependentCoverage,
   historicalOwnerApprovalDigest,
@@ -552,7 +555,9 @@ test("exact historical waiver is custody only, bound and recomputed under both h
           )
         ).toThrow("handoff-expired");
         expect(consumeTimes).toEqual([]);
-        expect(existsSync(join(directory, `${id}.spent`))).toBe(false);
+        expect(
+          existsSync(join(directory, `ticket-v2-${sha256(id)}.spent`))
+        ).toBe(false);
         provider.setProtection(false);
         expect(
           verifyReview("4d3c144c-fe14-4ee1-b0be-e3f64022bd40").attempt

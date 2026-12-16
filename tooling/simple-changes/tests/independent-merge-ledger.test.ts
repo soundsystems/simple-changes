@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sha256 } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   consumeIndependentMergeTicket as consumeTicket,
   issueIndependentMergeTicket as issueTicket,
@@ -252,6 +253,52 @@ test("directory persistence failure withholds authority and preserves the spend 
   expect(() => consumeIndependentMergeTicket(directory, id, fixture)).toThrow(
     "handoff-used"
   );
+});
+
+const HASHED_AUDIT_FILE = /^ticket-v2-[0-9a-f]{64}$/u;
+
+test.each(["directory-sync", "clock-rollback"] as const)(
+  "failed issuance (%s) leaves only an unusable digest on disk",
+  (failure) => {
+    const directory = ledger();
+    const audit = join(directory, "simple-changes", "independent-merge");
+    const samples = [1000, 1500, 1400];
+    if (failure === "directory-sync") {
+      expect(() =>
+        issueTicket(directory, fixture, fixtureClock, () => {
+          throw new Error("directory sync unavailable");
+        })
+      ).toThrow("directory sync unavailable");
+    } else {
+      expect(() =>
+        issueTicket(directory, fixture, () => samples.shift() ?? 1400)
+      ).toThrow("handoff-expired");
+    }
+    const names = readdirSync(audit);
+    expect(names).toHaveLength(1);
+    const [stored] = names;
+    expect(stored).toMatch(HASHED_AUDIT_FILE);
+    expect(() =>
+      consumeIndependentMergeTicket(directory, stored ?? "", fixture)
+    ).toThrow("handoff-id-invalid");
+    const apparentToken = stored?.slice("ticket-v2-".length) ?? "";
+    expect(() =>
+      consumeIndependentMergeTicket(directory, apparentToken, fixture)
+    ).toThrow("handoff-record-invalid");
+  }
+);
+
+test("only a successfully returned nonce resolves its durable ticket", () => {
+  const directory = ledger();
+  const audit = join(directory, "simple-changes", "independent-merge");
+  const id = issueIndependentMergeTicket(directory, fixture);
+  const filename = `ticket-v2-${sha256(id)}`;
+  expect(readdirSync(audit)).toEqual([filename]);
+  expect(readFileSync(join(audit, filename), "utf8")).not.toContain(id);
+  expect(consumeIndependentMergeTicket(directory, id, fixture)).toEqual(
+    fixture().binding
+  );
+  expect(readdirSync(audit).sort()).toEqual([filename, `${filename}.spent`]);
 });
 
 test("refuses degraded provider capability before issuance or consumption", () => {

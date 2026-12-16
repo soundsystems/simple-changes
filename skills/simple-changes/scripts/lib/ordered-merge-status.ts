@@ -188,7 +188,15 @@ export const inspectOrderedQueue = (
       return {
         ...report,
         next: "Verify the target provider/project in the existing serial Ship workflow. Nothing was dispatched.",
-        units,
+        units: [
+          ...scope.plan.units
+            .filter(({ id }) => !held.some(({ unit }) => unit.id === id))
+            .map(({ id }) => ({
+              status: "provider-unverified" as const,
+              unit: id,
+            })),
+          ...units,
+        ],
       };
     }
     const gate = reviewedProposalHeads(

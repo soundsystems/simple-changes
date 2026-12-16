@@ -116,6 +116,56 @@ test("real queue-status CLI keeps held units out of the preflight cohort", async
   ]);
 });
 
+test.each(["unknown-provider", "held-unit"] as const)(
+  "queue-status retains each scoped unit without a resolvable provider: %s",
+  async (condition) => {
+    const { common, root, runId, status, unit } = await scoped();
+    if (condition === "held-unit") {
+      const request = {
+        agentId: owner,
+        readinessEvidence: [`${unit.id}: fixture review observation`],
+        reason: "Review needs changes",
+        runId,
+        unitId: unit.id,
+      };
+      const pending = holdScopedUnit(root, request);
+      holdScopedUnit(root, {
+        ...request,
+        approval: {
+          approvalReference: "fixture:approved",
+          approvedBy: "owner",
+          observationDigest: pending.observationDigest,
+        },
+      });
+    }
+    // Change only a synthetic checkout's local binding. This status does
+    // not use the fixture provider or access this reserved invalid domain.
+    git(root, [
+      "remote",
+      "set-url",
+      "origin",
+      "https://example.invalid/project",
+    ]);
+    const leasePath = loopLeasePath(common);
+    const before = readFileSync(leasePath, "utf8");
+    const result = status();
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      hostedCI: "not-checked",
+      liveTargetVerified: false,
+      mergeAuthorized: false,
+      mode: "preflight-only",
+      units: [
+        {
+          status: condition === "held-unit" ? "held" : "provider-unverified",
+          unit: unit.id,
+        },
+      ],
+    });
+    expect(readFileSync(leasePath, "utf8")).toBe(before);
+  }
+);
+
 test("real queue-status CLI requires exact accepted independent review, never treats it as current CI", async () => {
   const { common, openingHead, root, status, unit } = await scoped();
   git(root, ["add", "contact.ts"]);

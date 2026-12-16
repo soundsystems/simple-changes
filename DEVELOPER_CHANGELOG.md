@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.52.0 - 2026-12-16
+
 - Harden historical coverage, bounded checkout admission, ticket expiry, queue
   slot accounting, and staged commit recovery. Verify protected targets for
   same-project GitLab.com historical imports with bounded authenticated reads;
@@ -12,6 +14,7 @@
 - Add an opt-in staged-only `author commit` command and expose its invocation
   from `prepare-agent`. Reuse the exact-head ledger, claim and review gates;
   do not export attribution, grant provider access, or loosen legacy waivers.
+<!-- simple-changelogs-signature agent="Codex" at="2026-12-16T22:18:04Z" -->
 
 ## 0.51.0 - 2026-12-14
 

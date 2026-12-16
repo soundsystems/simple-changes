@@ -497,6 +497,45 @@ async function stillMergeable(
   );
 }
 
+const reserveMergeDispatch = (
+  provider: OrderedQueueProvider,
+  candidate: Candidate,
+  state: QueueState,
+  save: (next: QueueState) => void
+): boolean => {
+  if (candidate.mode !== "exact" || !exactCapable(provider)) {
+    return false;
+  }
+  state.mergeIntent = candidate.binding;
+  save(state);
+  if (exactCapable(provider)) {
+    return true;
+  }
+  // We know the provider was never called, so there is no ambiguous
+  // dispatch intent to retain when capability changes during this write.
+  state.mergeIntent = null;
+  save(state);
+  return false;
+};
+
+const dispatchExactCandidate = async (
+  provider: OrderedQueueProvider,
+  target: OrderedMergeTarget,
+  candidate: Candidate,
+  receipt: RunReceipt,
+  state: QueueState,
+  save: (next: QueueState) => void
+): Promise<{ refused: "blocked" | "serial-fallback" } | { merged: string }> => {
+  if (!(await stillMergeable(provider, target, candidate, receipt))) {
+    return { refused: "blocked" };
+  }
+  if (!reserveMergeDispatch(provider, candidate, state, save)) {
+    return { refused: "serial-fallback" };
+  }
+  // No asynchronous step between the final capability check and dispatch.
+  return { merged: await provider.mergeExactly(target, candidate) };
+};
+
 export const mergeNextOrderedCandidate = (
   input: QueueInput,
   store: OrderedQueueStore,
@@ -524,12 +563,18 @@ export const mergeNextOrderedCandidate = (
     if (!receipt?.ownedCheckId || receipt.result !== "passed") {
       return { outcome: "needs-verification" as const };
     }
-    if (!(await stillMergeable(provider, input.target, candidate, receipt))) {
-      return { outcome: "blocked" as const };
+    const dispatched = await dispatchExactCandidate(
+      provider,
+      input.target,
+      candidate,
+      receipt,
+      state,
+      (next) => record.save(next)
+    );
+    if ("refused" in dispatched) {
+      return { outcome: dispatched.refused };
     }
-    state.mergeIntent = candidate.binding;
-    record.save(state);
-    const merged = await provider.mergeExactly(input.target, candidate);
+    const { merged } = dispatched;
     const observed = await provider.readTarget(input.target);
     if (
       merged !== candidate.integrationSha ||

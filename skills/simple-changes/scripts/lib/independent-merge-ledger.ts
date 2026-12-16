@@ -278,6 +278,9 @@ export const consumeIndependentMergeTicket = (
         }
         throw error;
       }
+      // A successful flush can outlast the deadline. Do not return
+      // authority then, but leave the durable one-use marker in place.
+      recheckEligibility(evidence, expiresAtMs, startedAtMs, clock);
       return binding;
     }
   );

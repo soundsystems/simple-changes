@@ -65,6 +65,8 @@ import { observeHistoricalProtectedTarget } from "./historical-target-provider.t
 import { type IdentityReceipt, receiptSession } from "./identity-receipt.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
 import {
+  assertControllerActive,
+  assertShipmentScopeRecorded,
   type LoopLockWait,
   loopLockPath,
   readControllerBinding,
@@ -3688,6 +3690,48 @@ const requireAuthorCommitClaim = (
   return live;
 };
 
+// Attribution eligibility is not authority to change a checkout. A local
+// author commit is distinct from integration dispatch, but it must respect
+// an existing loop's registered checkout and concurrent-author policy.
+const assertAuthorCommitLease = (
+  inventory: RepositoryInventory,
+  lease: LoopLease | null,
+  claim: WorktreeClaim
+): void => {
+  if (!lease) {
+    return;
+  }
+  assertControllerActive(lease);
+  const registration = lease.worktrees.find(
+    (worktree) => worktree.path === inventory.repository.currentCheckout
+  );
+  if (
+    !registration ||
+    registration.agentId !== claim.owner.agentId ||
+    registration.branch !== claim.branch
+  ) {
+    throw commitRefusal(
+      "The active loop has not authorized this checkout and author to commit."
+    );
+  }
+  if (
+    registration.role === "concurrent-author" &&
+    lease.concurrentWork === "allow-claimed" &&
+    registration.claimId === claim.claimId
+  ) {
+    return;
+  }
+  if (
+    !registration.mutationAllowed ||
+    (registration.role !== "author" && registration.role !== "controller")
+  ) {
+    throw commitRefusal(
+      "The active loop has not authorized this checkout and author to commit."
+    );
+  }
+  assertShipmentScopeRecorded(lease);
+};
+
 const createAuthorCommit = (
   cwd: string,
   logicalId: string,
@@ -3699,12 +3743,18 @@ const createAuthorCommit = (
   const coordination = readCoordinationDocumentFromCommonDirectory(
     inventory.repository.commonGitDirectory
   );
-  const { claimId } = requireAuthorCommitClaim(
+  const claim = requireAuthorCommitClaim(
     inventory,
     coordination,
     logicalId,
     session
   );
+  assertAuthorCommitLease(
+    inventory,
+    readLeaseFromCommonDirectory(inventory.repository.commonGitDirectory),
+    claim
+  );
+  const { claimId } = claim;
   const target = inventory.targetRef;
   if (
     !(branch && headSha) ||
@@ -4585,6 +4635,7 @@ const assertAttestInput = (input: AuthorAttestInput): void => {
 
 const assertAuthorCommitAttestation = (
   inventory: RepositoryInventory,
+  lease: LoopLease | null,
   coordination: WorktreeCoordinationDocument,
   logicalId: string,
   session: string | null,
@@ -4600,6 +4651,7 @@ const assertAuthorCommitAttestation = (
     logicalId,
     session
   );
+  assertAuthorCommitLease(inventory, lease, claim);
   if (
     claim.claimId !== expectedClaimId ||
     commits.length !== 1 ||
@@ -4648,6 +4700,7 @@ export const attestCommits = (input: AuthorAttestInput): AuthorAttestResult => {
           : null;
       assertAuthorCommitAttestation(
         inventory,
+        lease,
         coordination,
         logicalId,
         session,

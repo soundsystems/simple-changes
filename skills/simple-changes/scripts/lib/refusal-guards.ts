@@ -208,6 +208,8 @@ export const REFUSAL_GUARD_IDS = [
   "manifest-digest-changed",
   "manifest-violations",
   "markdown-audit-failed",
+  "merge-retention-unverified",
+  "merge-retention-unverified-after",
   "merged-ancestry-unverified",
   "merged-deletion-unverified",
   "migration-adapter-failed",

@@ -446,6 +446,37 @@ describe("author commit", () => {
     ).toEqual({});
   });
 
+  test("a session-bound claim cannot override a checkout's denied loop mutation authority", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    stageAuthorChange(run);
+    const before = git(run.author, ["status", "--porcelain"]);
+    const path = loopLeasePath(commonDirectory(run.root));
+    const lease = JSON.parse(readFileSync(path, "utf8")) as {
+      worktrees: Array<{ path: string; mutationAllowed: boolean }>;
+    };
+    const registration = lease.worktrees.find(
+      (entry) => entry.path === run.author
+    );
+    if (!registration?.mutationAllowed) {
+      throw new Error("fixture requires a normally mutable prepared author");
+    }
+    registration.mutationAllowed = false;
+    writeFileSync(
+      path,
+      `${JSON.stringify(lease)}
+`
+    );
+    expect(() => commitAndAttest(identityFor(run))).toThrow(
+      "active loop has not authorized this checkout"
+    );
+    expect(git(run.author, ["rev-parse", "HEAD"])).toBe(run.base);
+    expect(git(run.author, ["status", "--porcelain"])).toBe(before);
+    expect(
+      readReviewLedger(commonDirectory(run.root)).ledger.attestations
+    ).toEqual({});
+  });
+
   test("rechecks the exact claim and tip in the attestation transaction", () => {
     const run = preparedRun();
     const claimId = claimAsAuthor(run);

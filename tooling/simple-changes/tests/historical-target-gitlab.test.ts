@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   type GitLabGet,
   observeGitLabProtectedTarget,
+  observeGitLabSourceRetention,
 } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
 
 const target = {
@@ -141,4 +142,138 @@ test("does not read project data if GitLab cannot identify an authenticated acco
     )
   ).toBeNull();
   expect(paths).toEqual(["user"]);
+});
+
+const retention = { ...target, sourceBranch: "feature/example.v2" };
+const sourcePath = "projects/17/repository/branches/feature%2Fexample%2Ev2";
+const retainingProposal = {
+  ...exactMr,
+  draft: false,
+  force_remove_source_branch: false,
+  should_remove_source_branch: false,
+  source_branch: retention.sourceBranch,
+};
+const retainingRows = {
+  ...rows,
+  [mr]: retainingProposal,
+  [sourcePath]: {
+    commit: { id: retention.head },
+    name: retention.sourceBranch,
+  },
+};
+const retentionFixture = (url: string) =>
+  retainingRows[url as keyof typeof retainingRows];
+
+test("retention observation reads two exact MR records and both live refs", () => {
+  const paths: string[] = [];
+  expect(
+    observeGitLabSourceRetention(retention, transport(paths, retentionFixture))
+  ).toBe("retention-observed");
+  expect(paths).toEqual(["user", project, mr, sourcePath, branch, mr]);
+});
+
+test.each(["force_remove_source_branch", "should_remove_source_branch"])(
+  "refuses explicit deletion or missing %s independently",
+  (field) => {
+    for (const value of [true, undefined]) {
+      const get = transport([], (url) =>
+        url === mr
+          ? { ...retainingProposal, [field]: value }
+          : retentionFixture(url)
+      );
+      expect(observeGitLabSourceRetention(retention, get)).toBe(
+        value === true ? "deletion-configured" : "unverified"
+      );
+    }
+  }
+);
+
+test("retention observation refuses a fork, source drift, and later preference change", () => {
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport([], (url) =>
+        url === mr
+          ? { ...retainingProposal, source_project_id: 45 }
+          : retentionFixture(url)
+      )
+    )
+  ).toBe("unverified");
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport([], (url) =>
+        url === sourcePath
+          ? { ...retainingRows[sourcePath], commit: { id: target.base } }
+          : retentionFixture(url)
+      )
+    )
+  ).toBe("unverified");
+  let calls = 0;
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport([], (url) => {
+        if (url === mr) {
+          calls += 1;
+          if (calls === 2) {
+            return { ...retainingProposal, force_remove_source_branch: true };
+          }
+        }
+        return retentionFixture(url);
+      })
+    )
+  ).toBe("deletion-configured");
+});
+
+test("retention observation refuses missing authentication and stale results", () => {
+  const paths: string[] = [];
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport(paths, () => undefined)
+    )
+  ).toBe("unverified");
+  expect(paths).toEqual(["user"]);
+  const stamps = [0, 10_000];
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport([], retentionFixture),
+      () => stamps.shift() ?? 10_000
+    )
+  ).toBe("unverified");
+});
+
+test("successful command is corroborated with a merged MR and the exact still-present source", () => {
+  const postMerge = (url: string) =>
+    url === mr
+      ? { ...retainingProposal, state: "merged" }
+      : retentionFixture(url);
+  const paths: string[] = [];
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport(paths, postMerge),
+      Date.now,
+      "after-merge"
+    )
+  ).toBe("retention-observed");
+  expect(paths).toEqual(["user", project, mr, sourcePath, mr]);
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport([], (url) => (url === sourcePath ? undefined : postMerge(url))),
+      Date.now,
+      "after-merge"
+    )
+  ).toBe("unverified");
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport([], retentionFixture),
+      Date.now,
+      "after-merge"
+    )
+  ).toBe("unverified");
 });

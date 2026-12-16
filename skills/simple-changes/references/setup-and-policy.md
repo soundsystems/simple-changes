@@ -676,6 +676,8 @@ one rule.
 | `manifest-violations` | The run's manifest verification is clean before it closes and before a guarded step, such as a mutation, scope, reconciliation, or disposition, proceeds. |
 | `markdown-audit-failed` | A Markdown file passes the audit. |
 | `merged-ancestry-unverified` | A merged-head ancestry proof holds only when the initial head is the merged head or its ancestor and the target contains the merged head. |
+| `merge-retention-unverified` | Refuses a GitLab merge before dispatch unless the existing controller and exact immediate command have verified effective source-branch retention. |
+| `merge-retention-unverified-after` | Requires checking GitLab before any retry when the command reports success but the exact merged MR and surviving source branch cannot both be verified. |
 | `merged-deletion-unverified` | A merged branch whose proposal was open at the opening inventory is deleted only once the target contains its merged head. |
 | `migration-adapter-failed` | A consumed migration adapter that cannot start or exits nonzero is reported as failed. |
 | `migration-authorization-consumed` | A migration authorization is consumed once. |

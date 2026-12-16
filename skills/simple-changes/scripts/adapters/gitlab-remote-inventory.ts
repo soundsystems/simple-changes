@@ -1021,10 +1021,135 @@ const protectedTargetRow = (get: GitLabGet, endpoint: string) => {
   return isRecord(body) ? body : null;
 };
 
+export interface GitLabSourceRetentionRequest
+  extends GitLabProtectedTargetRequest {
+  sourceBranch: string;
+}
+
+export type GitLabSourceRetentionObservation =
+  | "retention-observed"
+  | "deletion-configured"
+  | "unverified";
+
+/** A bounded authenticated observation, not atomic authority to merge. */
+export const observeGitLabSourceRetention = (
+  request: GitLabSourceRetentionRequest,
+  injected?: GitLabGet,
+  now: () => number = Date.now,
+  phase: "before-merge" | "after-merge" = "before-merge"
+): GitLabSourceRetentionObservation => {
+  if (
+    request.hostname !== "gitlab.com" ||
+    !isPositiveId(request.iid) ||
+    !HEAD_PATTERN.test(request.head) ||
+    !HEAD_PATTERN.test(request.base) ||
+    request.base === request.head ||
+    request.sourceBranch === request.branch ||
+    !request.sourceBranch ||
+    !request.branch
+  ) {
+    return "unverified";
+  }
+  const started = now();
+  const deadline = started + PROTECTED_TARGET_TIMEOUT_MS;
+  try {
+    const executable = injected
+      ? null
+      : which("glab", { PATH: process.env.PATH ?? "" });
+    const get =
+      injected ??
+      (executable
+        ? glabGet(
+            { ...request, glab: executable },
+            deadline,
+            PROTECTED_TARGET_TIMEOUT_MS
+          )
+        : null);
+    if (!get) {
+      return "unverified";
+    }
+    const viewer = protectedTargetRow(get, "user");
+    if (!(viewer && isPositiveId(viewer.id))) {
+      return "unverified";
+    }
+    const project = protectedTargetRow(
+      get,
+      `projects/${encodeURIComponent(request.project)}`
+    );
+    if (
+      !(project && isPositiveId(project.id)) ||
+      project.path_with_namespace !== request.project
+    ) {
+      return "unverified";
+    }
+    const projectId = project.id;
+    const endpoint = `projects/${projectId}/merge_requests/${request.iid}`;
+    const readProposal = () => {
+      const row = protectedTargetRow(get, endpoint);
+      if (
+        !(
+          row &&
+          matchesExactTargetProposal(
+            row,
+            request,
+            projectId,
+            phase === "after-merge" ? "merged" : "opened"
+          )
+        ) ||
+        row.source_branch !== request.sourceBranch ||
+        row.draft !== false
+      ) {
+        return "unverified";
+      }
+      if (phase === "after-merge") {
+        return "retention-observed";
+      }
+      if (
+        row.force_remove_source_branch === true ||
+        row.should_remove_source_branch === true
+      ) {
+        return "deletion-configured";
+      }
+      return row.force_remove_source_branch === false &&
+        row.should_remove_source_branch === false
+        ? "retention-observed"
+        : "unverified";
+    };
+    const first = readProposal();
+    if (first !== "retention-observed") {
+      return first;
+    }
+    const matchesBranch = (name: string, head: string) => {
+      const encoded = encodeURIComponent(name).replaceAll(".", "%2E");
+      const row = protectedTargetRow(
+        get,
+        `projects/${project.id}/repository/branches/${encoded}`
+      );
+      return (
+        row?.name === name && isRecord(row.commit) && row.commit.id === head
+      );
+    };
+    if (
+      !(
+        matchesBranch(request.sourceBranch, request.head) &&
+        (phase === "after-merge" || matchesBranch(request.branch, request.base))
+      )
+    ) {
+      return "unverified";
+    }
+    const second = readProposal();
+    const ended = now();
+    return ended >= started && ended < deadline ? second : "unverified";
+  } catch {
+    return "unverified";
+  }
+};
+
 const matchesExactTargetProposal = (
   row: Record<string, unknown> | null,
   request: GitLabProtectedTargetRequest,
-  projectId: number
+  projectId: number,
+  state: "opened" | "merged" = "opened"
 ): boolean => {
   if (!(row && isRecord(row.diff_refs))) {
     return false;
@@ -1032,7 +1157,7 @@ const matchesExactTargetProposal = (
   const refs = row.diff_refs;
   return (
     row.iid === request.iid &&
-    row.state === "opened" &&
+    row.state === state &&
     row.source_project_id === projectId &&
     row.target_project_id === projectId &&
     row.target_branch === request.branch &&

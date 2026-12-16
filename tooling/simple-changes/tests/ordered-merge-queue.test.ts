@@ -399,6 +399,26 @@ test("target advance after the existing guards pass still prevents merge", async
   expect(state.dispatched).toEqual([]);
 });
 
+test("provider capability withdrawn during authorization never dispatches a merge", async () => {
+  const { common, input, provider, state } = setup();
+  const store = orderedMergeQueueFileStore(common);
+  await prepareOrderedQueue(input, store, provider);
+  const initial = provider.capabilities;
+  provider.authorizeMerge = () => {
+    provider.capabilities = { mode: "preflight-only", reason: "source-only" };
+    return Promise.resolve(true);
+  };
+  expect(
+    (await mergeNextOrderedCandidate(input, store, provider)).outcome
+  ).toBe("serial-fallback");
+  expect(state.dispatched).toEqual([]);
+  provider.capabilities = initial;
+  provider.authorizeMerge = async () => true;
+  expect(
+    (await mergeNextOrderedCandidate(input, store, provider)).outcome
+  ).toBe("merged");
+});
+
 test("an interrupted dispatch intent survives, then reordering waits for read-only reconciliation", async () => {
   const { common, input, provider } = setup();
   const store = orderedMergeQueueFileStore(common);

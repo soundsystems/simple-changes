@@ -5,6 +5,7 @@ import {
 } from "./emergency-shipping.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { assertExecGuardAllows, execGuardFor } from "./exec-guard.ts";
+import { guardedGitLabRetention } from "./gitlab-merge-retention.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
 import {
   assertControllerActive,
@@ -536,8 +537,16 @@ export const withGuardedLoopCommands = <T>(
             runId,
           });
         }
+        // Only after the controller, pins, and project guard have allowed the
+        // exact argv, verify GitLab's effective source-retention policy.
+        const verifyRetention = guardedGitLabRetention(
+          argv,
+          requireLease(inventory),
+          agentIdInput,
+          { ...process.env, ...input.environment }
+        );
         context.markChildStarting();
-        return runInProcessGroup(
+        const result = await runInProcessGroup(
           command,
           args,
           checkout,
@@ -548,6 +557,10 @@ export const withGuardedLoopCommands = <T>(
             streamOutputToStderr: false,
           }
         );
+        if (result.exitCode === 0) {
+          verifyRetention?.();
+        }
+        return result;
       };
       return operation(runGuarded, inventory);
     }

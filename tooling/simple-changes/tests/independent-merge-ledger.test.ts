@@ -206,6 +206,23 @@ test("does not issue or spend a ticket after a backwards clock sample", () => {
   );
 });
 
+test("a durable ticket that outlasts its expiration is spent but returns no authority", () => {
+  const directory = ledger();
+  const id = issueIndependentMergeTicket(directory, fixture);
+  const times = [1000, 1500, 2000];
+  expect(() =>
+    consumeIndependentMergeTicket(
+      directory,
+      id,
+      fixture,
+      () => times.shift() ?? 2000
+    )
+  ).toThrow("handoff-expired");
+  expect(() => consumeIndependentMergeTicket(directory, id, fixture)).toThrow(
+    "handoff-used"
+  );
+});
+
 test("refuses degraded provider capability before issuance or consumption", () => {
   const directory = ledger();
   const sourceOnly = () => {

@@ -2,6 +2,7 @@
 
 Contents:
 
+- Source-branch preservation before merge
 - Remote inventory fetcher
 - Gate merges on hosted CI
 - Recover a passed pipeline whose publication failed
@@ -35,6 +36,44 @@ gate proves that exact head obsolete. After every bounded deletion, refresh
 evidence, then paginate all branches again and record the final remote-branch
 reconciliation receipt. The receipt's `project`, `targetBranch`, and
 `targetRevision` must describe the refreshed project target exactly.
+
+## Source-branch preservation before merge
+
+The GitLab merge flag is a request, not evidence that GitLab will keep a
+source branch. When a source ref must be kept, check the exact open MR before
+any merge. Bind the result to GitLab's authenticated project identity, MR IID,
+source and target branches, and exact live source and target revisions. Both
+`force_remove_source_branch` and `should_remove_source_branch` must be
+explicitly false. Treat true as a refusal, not as a reason to silently edit
+the MR or project. Treat missing fields, unsupported forks, stale reads, and
+inconsistent refs as unverified.
+
+The guarded immediate GitLab merge accepts only the exact integration or
+shipping controller and requires the verified opening inventory to bind that
+MR, source ref and head. The command must be explicit:
+
+```sh
+glab mr merge IID --repo https://gitlab.com/GROUP/PROJECT --sha FULL_HEAD \
+  --auto-merge=false --remove-source-branch=false --yes
+```
+
+The project execution guard still runs first. If the effective provider state
+does not prove retention, no merge command starts. On success, the controller
+requires independent GitLab reads that show the MR merged at the same source
+head and the original branch still at that exact head. If readback is
+inconclusive, inspect the provider outcome before retrying; the merge may
+already have happened. This guard applies to this controller path, not raw
+GitLab browser or CLI actions, shell wrappers, raw API calls or arbitrary
+client aliases. The built-in `glab mr accept` alias and noncanonical
+repository selector placement refuse, rather than implying retention.
+
+The read-only adapter can establish an observation, not an atomic guarantee.
+GitLab documents a source SHA merge precondition and a no-removal request,
+but no precondition that prevents a retention preference from changing
+between the read and the merge. Do not treat this observation as permission
+to dispatch when the release requires atomic retention. A merge result and
+an actual post-merge, exact-head source ref read are separate evidence; seeing
+a commit in the merge graph never proves its original branch survived.
 
 ## Remote inventory fetcher
 

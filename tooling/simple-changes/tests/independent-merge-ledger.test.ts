@@ -223,6 +223,43 @@ test("a durable ticket that outlasts its expiration is spent but returns no auth
   );
 });
 
+test("a partial clock rollback after durable spending withholds authority", () => {
+  const directory = ledger();
+  const id = issueIndependentMergeTicket(directory, fixture);
+  const times = [1000, 1700, 1500];
+  expect(() =>
+    consumeIndependentMergeTicket(
+      directory,
+      id,
+      fixture,
+      () => times.shift() ?? 1500
+    )
+  ).toThrow("handoff-expired");
+  expect(() => consumeIndependentMergeTicket(directory, id, fixture)).toThrow(
+    "handoff-used"
+  );
+});
+
+test("directory persistence failure withholds authority and preserves the spend marker", () => {
+  const directory = ledger();
+  const id = issueIndependentMergeTicket(directory, fixture);
+  const unavailable = () => {
+    throw new Error("directory sync unavailable");
+  };
+  expect(() =>
+    consumeTicket(
+      directory,
+      id,
+      fixture,
+      () => 1000,
+      unavailable
+    )
+  ).toThrow("directory sync unavailable");
+  expect(() => consumeIndependentMergeTicket(directory, id, fixture)).toThrow(
+    "handoff-used"
+  );
+});
+
 test("refuses degraded provider capability before issuance or consumption", () => {
   const directory = ledger();
   const sourceOnly = () => {

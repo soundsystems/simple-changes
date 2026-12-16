@@ -419,6 +419,90 @@ test("provider capability withdrawn during authorization never dispatches a merg
   ).toBe("merged");
 });
 
+test.each(["read-change", "prepare-exact"] as const)(
+  "withdrawn capability during %s never submits checks",
+  (phase) => {
+    const { common, input, provider, state } = setup();
+    const read = provider.readChange;
+    const prepare = provider.prepareExact;
+    let prepared = 0;
+    const downgrade = () => {
+      provider.capabilities = { mode: "preflight-only", reason: "source-only" };
+    };
+    provider.readChange = async (...args) => {
+      const value = await read(...args);
+      if (phase === "read-change") {
+        downgrade();
+      }
+      return value;
+    };
+    provider.prepareExact = async (...args) => {
+      prepared += 1;
+      const value = await prepare(...args);
+      if (phase === "prepare-exact") {
+        downgrade();
+      }
+      return value;
+    };
+    return prepareOrderedQueue(
+      input,
+      orderedMergeQueueFileStore(common),
+      provider
+    ).then((result) => {
+      expect(result).toMatchObject({
+        blocker: "provider-capability-changed",
+        checks: [],
+        mode: "preflight-only",
+      });
+      expect(prepared).toBe(phase === "read-change" ? 0 : 1);
+      expect(state.started).toEqual([]);
+    });
+  }
+);
+
+test("a downgrade after durable reservation releases only undispatched local reservations", async () => {
+  const { common, input, provider, state } = setup();
+  const initial = provider.capabilities;
+  let saves = 0;
+  // Trigger the change immediately after the second, reservation-bearing,
+  // publication. The fixture later restores capability to verify recovery.
+  const store = orderedMergeQueueFileStore(common, () => {
+    saves += 1;
+    if (saves === 2) {
+      provider.capabilities = { mode: "preflight-only", reason: "source-only" };
+    }
+  });
+  const halted = await prepareOrderedQueue(input, store, provider);
+  expect(halted).toMatchObject({
+    blocker: "provider-capability-changed",
+    mode: "preflight-only",
+  });
+  expect(halted.checks.every(({ result }) => result === "not-started")).toBe(
+    true
+  );
+  expect(state.started).toEqual([]);
+  provider.capabilities = initial;
+  const resumed = await prepareOrderedQueue(input, store, provider);
+  expect(resumed.checks[0]?.result).toBe("passed");
+  expect(state.started.length).toBeGreaterThan(0);
+});
+
+test("an unconfirmed durable queue write never dispatches a merge", async () => {
+  const { common, input, provider, state } = setup();
+  const store = orderedMergeQueueFileStore(common);
+  await prepareOrderedQueue(input, store, provider);
+  const refused = orderedMergeQueueFileStore(common, () => {
+    throw new Error("directory sync unavailable");
+  });
+  await expect(
+    mergeNextOrderedCandidate(input, refused, provider)
+  ).rejects.toThrow("directory sync unavailable");
+  expect(state.dispatched).toEqual([]);
+  expect(
+    (await mergeNextOrderedCandidate(input, store, provider)).outcome
+  ).toBe("blocked");
+});
+
 test("an interrupted dispatch intent survives, then reordering waits for read-only reconciliation", async () => {
   const { common, input, provider } = setup();
   const store = orderedMergeQueueFileStore(common);

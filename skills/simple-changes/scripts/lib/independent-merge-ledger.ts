@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  syncAuthorityDirectory,
+  writeExclusiveAuthorityFile,
+} from "./durable-authority-state.ts";
 import { ensureStateDirectory } from "./git-location.ts";
 import { sha256Json } from "./hash.ts";
 import {
@@ -105,12 +109,13 @@ const recheckEligibility = (
   expiresAtMs: number,
   startedAtMs: number,
   clock: () => number
-): void => {
+): number => {
   const nowMs = clock();
   if (nowMs < startedAtMs) {
     throw new Error("handoff-expired");
   }
   demandEligible(evidence, expiresAtMs, nowMs);
+  return nowMs;
 };
 
 const validateCoverage = (
@@ -188,7 +193,8 @@ const validateCoverage = (
 export const issueIndependentMergeTicket = (
   commonGitDirectory: string,
   inspect: () => Snapshot,
-  clock: () => number = Date.now
+  clock: () => number = Date.now,
+  sync = syncAuthorityDirectory
 ): string =>
   withLoopStateLock(commonGitDirectory, "issue independent merge", () => {
     const snapshot = inspect();
@@ -207,11 +213,15 @@ export const issueIndependentMergeTicket = (
       expiresAtMs: evidence.expiresAtMs,
     };
     const payload = JSON.stringify(ticket);
-    recheckEligibility(evidence, ticket.expiresAtMs, startedAtMs, clock);
-    writeFileSync(join(directory, id), payload, {
-      flag: "wx",
-      mode: 0o600,
-    });
+    const checkedAt = recheckEligibility(
+      evidence,
+      ticket.expiresAtMs,
+      startedAtMs,
+      clock
+    );
+    writeExclusiveAuthorityFile(join(directory, id), payload);
+    sync(commonGitDirectory, directory);
+    recheckEligibility(evidence, ticket.expiresAtMs, checkedAt, clock);
     return id;
   });
 
@@ -219,7 +229,8 @@ export const consumeIndependentMergeTicket = (
   commonGitDirectory: string,
   id: string,
   inspect: () => Snapshot,
-  clock: () => number = Date.now
+  clock: () => number = Date.now,
+  sync = syncAuthorityDirectory
 ): IndependentMergeBinding => {
   if (!validId(id)) {
     throw new Error("handoff-id-invalid");
@@ -264,23 +275,25 @@ export const consumeIndependentMergeTicket = (
       }
       // Protected-target proof can require a bounded provider observation.
       // Do not spend the ticket if its original or fresh deadline elapsed.
-      recheckEligibility(evidence, expiresAtMs, startedAtMs, clock);
+      const checkedAt = recheckEligibility(
+        evidence,
+        expiresAtMs,
+        startedAtMs,
+        clock
+      );
       try {
-        // Spend before permitting dispatch. Failure/crash never restores a ticket.
-        writeFileSync(join(directory, `${id}.spent`), "spent\n", {
-          flag: "wx",
-          flush: true,
-          mode: 0o600,
-        });
+        // Spend before permitting dispatch. Never remove uncertain markers.
+        writeExclusiveAuthorityFile(join(directory, `${id}.spent`), "spent\n");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST") {
           throw new Error("handoff-used", { cause: error });
         }
         throw error;
       }
+      sync(commonGitDirectory, directory);
       // A successful flush can outlast the deadline. Do not return
       // authority then, but leave the durable one-use marker in place.
-      recheckEligibility(evidence, expiresAtMs, startedAtMs, clock);
+      recheckEligibility(evidence, expiresAtMs, checkedAt, clock);
       return binding;
     }
   );

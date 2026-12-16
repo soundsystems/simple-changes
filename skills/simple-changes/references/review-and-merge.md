@@ -388,6 +388,16 @@ preparation. Review and live holds still apply to each unit. Check
 preparation does not authorize a merge. Actual integration remains serialized
 on the protected target, and ordinary non-author and approval gates still run.
 
+A one-use merge handoff and durable ordered-queue state require confirmed file
+and containing-directory synchronization, including newly created ledger
+ancestors. If the filesystem rejects directory synchronization, no merge
+authority or provider dispatch follows from that write. A spend marker
+remains in place on uncertainty. A successful synchronization does not
+extend the authorization deadline: the next clock sample must not precede
+the verified pre-write sample or reach expiry. Exact queue preparation and
+check dispatch stop if the provider withdraws exact capability, preserving
+any older reservations whose provider outcome is still unknown.
+
 A preflight-only receipt says checks ran for a source. It is never merge-ready
 evidence. Apply the ordinary serial verification against the current target.
 If separately reviewed changes can be combined, approve the compatible batch

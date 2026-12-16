@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import {
+  syncAuthorityDirectory,
+  writeExclusiveAuthorityFile,
+} from "./durable-authority-state.ts";
 import { ensureStateDirectory } from "./git-location.ts";
 import { sha256Json } from "./hash.ts";
 import { withAsyncStateLock } from "./loop-lease-core.ts";
 import type { OrderedQueueStore } from "./ordered-merge-queue.ts";
 
 export const orderedMergeQueueFileStore = (
-  commonGitDirectory: string
+  commonGitDirectory: string,
+  sync = syncAuthorityDirectory
 ): OrderedQueueStore => ({
   exclusive: (target, operation) =>
     withAsyncStateLock(commonGitDirectory, "ordered merge queue", async () => {
@@ -36,12 +41,12 @@ export const orderedMergeQueueFileStore = (
         },
         save(state) {
           const temporary = `${filename}.${randomUUID()}.tmp`;
-          writeFileSync(
+          writeExclusiveAuthorityFile(
             temporary,
-            JSON.stringify({ digest: sha256Json(state), state }),
-            { flag: "wx", flush: true, mode: 0o600 }
+            JSON.stringify({ digest: sha256Json(state), state })
           );
           renameSync(temporary, filename);
+          sync(commonGitDirectory, directory);
         },
       });
     }),

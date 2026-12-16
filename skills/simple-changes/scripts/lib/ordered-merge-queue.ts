@@ -249,14 +249,21 @@ function bindingFor(
 interface CandidatePlan {
   blocker?: string;
   candidates: Candidate[];
+  exact: boolean;
 }
+
+const changedCapabilityPlan = (): CandidatePlan => ({
+  blocker: "provider-capability-changed",
+  candidates: [],
+  exact: false,
+});
 
 async function prepareCandidate(
   provider: OrderedQueueProvider,
   target: OrderedMergeTarget,
   source: OrderedMergeChange,
   exactBase: string | null
-): Promise<Omit<Candidate, "binding"> | null> {
+): Promise<Omit<Candidate, "binding"> | "provider-capability-changed" | null> {
   if (exactBase === null) {
     return {
       integrationSha: null,
@@ -265,7 +272,13 @@ async function prepareCandidate(
       source,
     };
   }
+  if (!exactCapable(provider)) {
+    return "provider-capability-changed";
+  }
   const evidence = await provider.prepareExact(target, source, exactBase);
+  if (!exactCapable(provider)) {
+    return "provider-capability-changed";
+  }
   if (
     !validRevision(evidence.commitSha) ||
     evidence.predecessorSha !== exactBase ||
@@ -296,19 +309,23 @@ async function candidatesFor(
     const known = state.confirmed[String(index)];
     if (known) {
       if (!validRevision(known)) {
-        return { blocker: "invalid-confirmed-predecessor", candidates: [] };
+        return {
+          blocker: "invalid-confirmed-predecessor",
+          candidates: [],
+          exact,
+        };
       }
       base = known;
       confirmedTarget = known;
       continue;
     }
     if (confirmedTarget !== liveTarget) {
-      return { blocker: "live-target-drift", candidates: [] };
+      return { blocker: "live-target-drift", candidates: [], exact };
     }
     // biome-ignore lint/performance/noAwaitInLoops: stop at the first stale or ineligible member without reading later units
     const current = await provider.readChange(input.target, source.id);
     if (current?.eligibility !== "eligible" || !sameSource(current, source)) {
-      return { blocker: `rebuild-after-${source.id}`, candidates };
+      return { blocker: `rebuild-after-${source.id}`, candidates, exact };
     }
     // Exact candidates are intentionally constructed in predecessor order.
     const spec = await prepareCandidate(
@@ -317,18 +334,25 @@ async function candidatesFor(
       source,
       exact ? base : null
     );
+    if (spec === "provider-capability-changed") {
+      return changedCapabilityPlan();
+    }
     if (!spec) {
-      return { blocker: "provider-exact-candidate-unverified", candidates };
+      return {
+        blocker: "provider-exact-candidate-unverified",
+        candidates,
+        exact,
+      };
     }
     base = spec.integrationSha ?? base;
     const candidate = { ...spec, binding: bindingFor(input, index, spec) };
     const result = state.receipts[candidate.binding]?.result;
     if (result === "failed" || result === "cancelled") {
-      return { blocker: `failed-check-${source.id}`, candidates };
+      return { blocker: `failed-check-${source.id}`, candidates, exact };
     }
     candidates.push(candidate);
   }
-  return { candidates };
+  return { candidates, exact };
 }
 
 function reconcileWaitingReceipt(
@@ -414,6 +438,58 @@ function reserveCheckWave(
   return wave;
 }
 
+const submitOwnedCheck = async (
+  provider: OrderedQueueProvider,
+  target: OrderedMergeTarget,
+  candidate: Candidate,
+  previous: RunReceipt | undefined
+): Promise<RunReceipt | null> => {
+  // Revalidate immediately before this provider call, not when the wave
+  // was generated or reserved. Previous reservations were never released.
+  if (candidate.mode === "exact" && !exactCapable(provider)) {
+    return null;
+  }
+  const owned = await provider.ownCheck(target, candidate);
+  if (
+    !owned.id ||
+    owned.candidateBinding !== candidate.binding ||
+    !["waiting", "passed", "failed"].includes(owned.result) ||
+    (previous?.ownedCheckId && previous.ownedCheckId !== owned.id)
+  ) {
+    throw new Error("Owned check did not match exact candidate");
+  }
+  return { candidate, ownedCheckId: owned.id, result: owned.result };
+};
+
+const settleCheckWave = (
+  state: QueueState,
+  prior: QueueState["receipts"],
+  wave: readonly Candidate[],
+  evidence: readonly PromiseSettledResult<RunReceipt | null>[]
+): boolean => {
+  let withheld = false;
+  for (const [index, result] of evidence.entries()) {
+    const reserved = wave[index];
+    if (result.status !== "fulfilled" || !reserved) {
+      continue;
+    }
+    if (result.value) {
+      state.receipts[result.value.candidate.binding] = result.value;
+    } else {
+      // This invocation knows it didn't call the provider for this
+      // candidate. Preserve older reservations, not our own new one.
+      withheld = true;
+      const old = prior[reserved.binding];
+      if (old) {
+        state.receipts[reserved.binding] = old;
+      } else {
+        delete state.receipts[reserved.binding];
+      }
+    }
+  }
+  return withheld;
+};
+
 export const prepareOrderedQueue = (
   input: QueueInput,
   store: OrderedQueueStore,
@@ -428,40 +504,33 @@ export const prepareOrderedQueue = (
     }
     const state = getState(input, stored);
     record.save(state);
-    const plan = await candidatesFor(input, provider, state);
+    const observed = await candidatesFor(input, provider, state);
+    const plan =
+      observed.exact && !exactCapable(provider)
+        ? changedCapabilityPlan()
+        : observed;
+    const prior = { ...state.receipts };
     const wave = reserveCheckWave(state, plan.candidates, input.parallelism);
     if (wave.length) {
       record.save(state);
     }
     const evidence = await Promise.allSettled(
-      wave.map(async (candidate) => {
-        const owned = await provider.ownCheck(input.target, candidate);
-        if (
-          !owned.id ||
-          owned.candidateBinding !== candidate.binding ||
-          !["waiting", "passed", "failed"].includes(owned.result) ||
-          (state.receipts[candidate.binding]?.ownedCheckId &&
-            state.receipts[candidate.binding]?.ownedCheckId !== owned.id)
-        ) {
-          throw new Error("Owned check did not match exact candidate");
-        }
-        return {
+      wave.map((candidate) =>
+        submitOwnedCheck(
+          provider,
+          input.target,
           candidate,
-          ownedCheckId: owned.id,
-          result: owned.result,
-        } satisfies RunReceipt;
-      })
+          prior[candidate.binding]
+        )
+      )
     );
-    for (const result of evidence) {
-      if (result.status === "fulfilled") {
-        state.receipts[result.value.candidate.binding] = result.value;
-      }
-    }
+    const withheld = settleCheckWave(state, prior, wave, evidence);
+    const blocker = withheld ? "provider-capability-changed" : plan.blocker;
     record.save(state);
     return {
       blocker: evidence.some((item) => item.status === "rejected")
         ? "owned-check-unverified"
-        : plan.blocker,
+        : blocker,
       checks: plan.candidates.map(
         (item) =>
           state.receipts[item.binding] ?? {
@@ -469,7 +538,10 @@ export const prepareOrderedQueue = (
             result: "not-started" as const,
           }
       ),
-      mode: exactCapable(provider) ? "exact" : "preflight-only",
+      mode:
+        plan.exact && exactCapable(provider) && !withheld
+          ? "exact"
+          : "preflight-only",
       reason:
         provider.capabilities.mode === "preflight-only"
           ? provider.capabilities.reason

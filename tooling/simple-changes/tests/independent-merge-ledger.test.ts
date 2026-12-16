@@ -247,13 +247,7 @@ test("directory persistence failure withholds authority and preserves the spend 
     throw new Error("directory sync unavailable");
   };
   expect(() =>
-    consumeTicket(
-      directory,
-      id,
-      fixture,
-      () => 1000,
-      unavailable
-    )
+    consumeTicket(directory, id, fixture, () => 1000, unavailable)
   ).toThrow("directory sync unavailable");
   expect(() => consumeIndependentMergeTicket(directory, id, fixture)).toThrow(
     "handoff-used"

@@ -293,6 +293,9 @@ async function prepareCandidate(
     source,
   };
 }
+const terminalCheckFailure = (result: RunReceipt["result"] | undefined) =>
+  result === "failed" || result === "cancelled";
+
 async function candidatesFor(
   input: QueueInput,
   provider: OrderedQueueProvider,
@@ -347,7 +350,7 @@ async function candidatesFor(
     base = spec.integrationSha ?? base;
     const candidate = { ...spec, binding: bindingFor(input, index, spec) };
     const result = state.receipts[candidate.binding]?.result;
-    if (result === "failed" || result === "cancelled") {
+    if (terminalCheckFailure(result)) {
       return { blocker: `failed-check-${source.id}`, candidates, exact };
     }
     candidates.push(candidate);

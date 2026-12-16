@@ -134,6 +134,24 @@ test.each([
   );
 });
 
+test("consumption honors a shorter freshly observed expiration", () => {
+  const directory = ledger();
+  const id = issueIndependentMergeTicket(directory, fixture);
+  const freshlyExpired = () => {
+    const observed = fixture();
+    return {
+      ...observed,
+      evidence: { ...observed.evidence, expiresAtMs: observed.evidence.nowMs },
+    };
+  };
+  expect(() =>
+    consumeIndependentMergeTicket(directory, id, freshlyExpired)
+  ).toThrow("handoff-expired");
+  expect(consumeIndependentMergeTicket(directory, id, fixture)).toEqual(
+    fixture().binding
+  );
+});
+
 test("refuses degraded provider capability before issuance or consumption", () => {
   const directory = ledger();
   const sourceOnly = () => {

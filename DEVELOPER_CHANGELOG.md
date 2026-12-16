@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Harden historical coverage, bounded checkout admission, ticket expiry, queue
+  slot accounting, and staged commit recovery. Signed historical imports remain
+  held until an independent protected-target verifier is available.
 - Add an opt-in staged-only `author commit` command and expose its invocation
   from `prepare-agent`. Reuse the exact-head ledger, claim and review gates;
   do not export attribution, grant provider access, or loosen legacy waivers.

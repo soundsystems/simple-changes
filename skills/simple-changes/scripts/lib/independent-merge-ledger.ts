@@ -150,6 +150,9 @@ const validateCoverage = (
     ) {
       throw new Error("historical-coverage-evidence-changed");
     }
+    // A prior review or locally recorded base cannot independently prove
+    // this target is provider-protected; old signed records stay held too.
+    throw new Error("historical-target-proof-unavailable");
   }
   return { audit: decision.audit, authorsDigest: decision.authorsDigest };
 };
@@ -205,7 +208,10 @@ export const consumeIndependentMergeTicket = (
       }
       const snapshot = inspect();
       const { binding, evidence } = snapshot;
-      demandEligible(evidence, ticket.expiresAtMs);
+      demandEligible(
+        evidence,
+        Math.min(ticket.expiresAtMs, evidence.expiresAtMs)
+      );
       if (!sameBinding(ticket.binding, binding)) {
         throw new Error("handoff-binding-changed");
       }

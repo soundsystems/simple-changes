@@ -9403,6 +9403,41 @@ describe("first shipment scope after unrelated changes", () => {
     expect(verifyLoop(fixture.root).violations).toContainEqual(
       expect.objectContaining({ code: "unregistered-worktree", path: scratch })
     );
+    const claimed = join(fixture.base, "claimed-then-detached");
+    git(fixture.root, [
+      "worktree",
+      "add",
+      "-b",
+      "claimed-then-detached",
+      claimed,
+    ]);
+    claimWorktree(
+      fixture.root,
+      "claimed-agent",
+      claimed,
+      "codex",
+      "task-claim"
+    );
+    git(claimed, ["checkout", "--detach", "HEAD"]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: claimed })
+    );
+    const merged = join(fixture.base, "detached-merged-review");
+    git(fixture.root, ["worktree", "add", "--detach", merged, "HEAD"]);
+    git(merged, ["switch", "-c", "fixture-review-side"]);
+    commitFixture(merged, "side-review.ts", "export const side = true;\n");
+    git(merged, ["checkout", "--detach", "HEAD^"]);
+    git(merged, [
+      "merge",
+      "--no-ff",
+      "-m",
+      "Review fixture merge",
+      "fixture-review-side",
+    ]);
+    expect(verifyLoop(fixture.root).violations).toContainEqual(
+      expect.objectContaining({ code: "unregistered-worktree", path: merged })
+    );
+
     const gitlink = join(fixture.base, "detached-review-gitlink");
     git(fixture.root, ["worktree", "add", "--detach", gitlink, "HEAD"]);
     const anchor = git(gitlink, ["rev-parse", "HEAD"]);

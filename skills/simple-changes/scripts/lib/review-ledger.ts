@@ -53,7 +53,7 @@ import {
 } from "./harness-session.ts";
 import { sha256, sha256Json } from "./hash.ts";
 import {
-  evaluateIndependentCoverage,
+  type evaluateIndependentCoverage,
   type HistoricalCoverageAudit,
   type HistoricalCoverageRefusal,
   type HistoricalOwnerApproval,
@@ -2592,41 +2592,32 @@ const identityFailure = (
     : "reviewer-not-distinct";
 };
 
-// The ordinary general-purpose waiver remains unchanged unless the recorded
-// target has already opted into strict historical-import coverage.
+// The candidate does not yet have an authoritative provider adapter for
+// protected-target evidence. Never interpret a historical signature as an
+// ordinary waiver when that independent evidence is unavailable.
 const strictReviewCoverage = (
-  input: {
-    currentHead: string;
-    ledger: ReviewLedger;
-    proposalId: string;
-    repositoryRoot?: string;
-    waiverId?: string | null;
-  },
+  input: { repositoryRoot?: string },
   head: ProposalHead,
   decision: CoverageDecision
-) => {
-  const { repositoryRoot } = input;
-  if (!repositoryRoot) {
+): ReturnType<typeof evaluateIndependentCoverage> | null => {
+  if (decision.covered && !decision.waiver) {
     return null;
+  }
+  const { repositoryRoot } = input;
+  const signed = decision.waiver?.ownerApproval !== undefined;
+  if (!repositoryRoot) {
+    return signed
+      ? { ok: false, reason: "historical-target-proof-unavailable" }
+      : null;
   }
   const policy = readHistoricalImportPolicy(repositoryRoot, head.base);
-  if (policy === undefined) {
+  if (policy === undefined && !signed) {
     return null;
   }
-  if (policy === null) {
-    return { ok: false, reason: "historical-imports-not-opted-in" } as const;
+  if (!policy) {
+    return { ok: false, reason: "historical-imports-not-opted-in" };
   }
-  return evaluateIndependentCoverage({
-    head: input.currentHead,
-    ledger: input.ledger,
-    proposal: input.proposalId,
-    repository: repositoryRoot,
-    target: head.base,
-    waiverId:
-      input.waiverId === undefined
-        ? (decision.waiver?.waiverId ?? null)
-        : input.waiverId,
-  });
+  return { ok: false, reason: "historical-target-proof-unavailable" };
 };
 
 /**
@@ -3176,11 +3167,7 @@ const verifiedEvidence = (
   }
   const coverage = headCoverage(state.ledger, record.commits);
   const decision = coverageDecision(record, coverage);
-  const historical = strictReviewCoverage(
-    { currentHead: head, ledger: state.ledger, proposalId, repositoryRoot },
-    record,
-    decision
-  );
+  const historical = strictReviewCoverage({ repositoryRoot }, record, decision);
   if (historical?.ok && historical.audit) {
     evidence.historicalCoverage = historical.audit;
   }
@@ -3684,11 +3671,24 @@ const createAuthorCommit = (
   const result = withGitDeadline(AUTHOR_COMMIT_GIT_TIMEOUT_MS, () =>
     runGit(cwd, ["commit", "-m", message], true)
   );
-  const commit = runGit(cwd, [
-    "rev-parse",
-    "--verify",
-    "HEAD^{commit}",
-  ]).stdout.trim();
+  let commit: string;
+  try {
+    commit = runGit(cwd, [
+      "rev-parse",
+      "--verify",
+      "HEAD^{commit}",
+    ]).stdout.trim();
+    if (!isCommitSha(commit)) {
+      throw new Error("Git did not report an exact commit");
+    }
+  } catch (error) {
+    throw SimpleChangesError.withCause(
+      "The commit was dispatched, but its resulting HEAD could not be verified. No attestation was written. Inspect your worktree and do not commit again until you know whether Git already created the commit.",
+      EXIT_CODES.unsafe,
+      error,
+      { guard: "author-commit-unattested" }
+    );
+  }
   if (result.exitCode !== 0) {
     const detail = redactSecrets(result.stderr.trim() || result.stdout.trim());
     throw new SimpleChangesError(
@@ -6176,7 +6176,11 @@ const assertHistoricalOwnerApproval = (
       (sha) => named.unattributed.includes(sha) && policy.imports.includes(sha)
     )
   ) {
-    return;
+    throw new SimpleChangesError(
+      "Historical owner signature is valid, but independent protected-target proof is unavailable. Ordinary waivers cannot replace it.",
+      EXIT_CODES.unsafe,
+      { guard: "waiver-receipt-invalid" }
+    );
   }
   throw new SimpleChangesError(
     "Historical coverage requires the protected target owner's exact detached approval for all and only these imported SHAs, with no replay gaps.",

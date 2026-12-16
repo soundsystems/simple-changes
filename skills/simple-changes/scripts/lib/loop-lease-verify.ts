@@ -1338,7 +1338,16 @@ const verificationAgainst = (
         lease,
         worktree,
         reviewTarget,
-        !(registered || preparationByPath.has(worktree.path))
+        !(
+          registered ||
+          preparationByPath.has(worktree.path) ||
+          coordination.claims.some(
+            (claim) =>
+              claim.path === worktree.path &&
+              claim.state !== "released" &&
+              claim.state !== "stale"
+          )
+        )
       )
     ) {
       nonBlockingReviewCheckouts.push(worktree.path);

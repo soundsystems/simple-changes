@@ -226,6 +226,31 @@ test("restart reattaches to an owned waiting run only when its binding matches",
   expect(state.dispatched).toEqual([]);
 });
 
+test("replacement bindings wait for existing checks to release capacity", async () => {
+  const { common, input, provider, state } = setup();
+  const store = orderedMergeQueueFileStore(common);
+  const initialCheck = provider.ownCheck;
+  const prepare = provider.prepareExact;
+  provider.ownCheck = async (...args) => ({
+    ...(await initialCheck(...args)),
+    result: "waiting",
+  });
+  await prepareOrderedQueue(input, store, provider);
+  provider.prepareExact = async (...args) => ({
+    ...(await prepare(...args)),
+    commitSha: args[1].id === "MR-A" ? sha("e") : sha("f"),
+  });
+  await prepareOrderedQueue(input, store, provider);
+  expect(state.started).toEqual(["MR-A", "MR-B"]);
+  provider.inspectOwnedCheck = async (_, candidate) => ({
+    candidateBinding: candidate.binding,
+    id: candidate.source.id === "MR-A" ? "check-1" : "check-2",
+    result: "passed",
+  });
+  await prepareOrderedQueue(input, store, provider);
+  expect(state.started).toEqual(["MR-A", "MR-B", "MR-A", "MR-B"]);
+});
+
 test("reordering cannot silently reuse the old exact chain", async () => {
   const { common, input, provider } = setup();
   const store = orderedMergeQueueFileStore(common);

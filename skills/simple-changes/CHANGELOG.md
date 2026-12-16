@@ -4,6 +4,10 @@
 
 ### Improvements
 
+- Hold signed historical waivers until protected-target evidence is available.
+- Keep pending checks within the configured concurrency limit and report when
+  a commit may need manual recovery.
+
 - Record who wrote a change when committing staged work. If recording fails,
   Simple Changes keeps the commit and tells its author how to recover before
   handing it off.

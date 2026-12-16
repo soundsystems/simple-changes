@@ -37,6 +37,25 @@ const identicalTrees = (checkout: string, left: string, right: string) => {
   );
 };
 
+// The first-parent walk cannot verify a merge's side-history paths.
+const singleParentEdge = (
+  checkout: string,
+  revision: string | undefined,
+  parent: string | undefined
+): boolean => {
+  if (!(revision && parent)) {
+    return false;
+  }
+  const result = runGit(
+    checkout,
+    ["rev-list", "--parents", "--max-count=1", revision],
+    true
+  );
+  return (
+    result.exitCode === 0 && result.stdout.trim() === `${revision} ${parent}`
+  );
+};
+
 const readEdgePaths = (
   checkout: string,
   revisions: readonly string[],
@@ -49,7 +68,7 @@ const readEdgePaths = (
   for (let i = 0; i < targetIndex; i += 1) {
     const revision = revisions[i];
     const parent = revisions[i + 1];
-    if (!(revision && parent)) {
+    if (!(revision && parent && singleParentEdge(checkout, revision, parent))) {
       return null;
     }
     const diff = runGit(

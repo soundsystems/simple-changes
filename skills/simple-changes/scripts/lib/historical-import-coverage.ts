@@ -249,6 +249,7 @@ export type HistoricalCoverageRefusal =
   | "historical-approval-missing-or-stale"
   | "historical-authors-not-current"
   | "historical-imports-not-opted-in"
+  | "historical-target-proof-unavailable"
   | "historical-owner-approval-unverified"
   | "historical-non-import-gap"
   | "historical-unapproved-import"

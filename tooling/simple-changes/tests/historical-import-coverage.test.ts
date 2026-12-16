@@ -1,7 +1,5 @@
 import { expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   evaluateIndependentCoverage,
@@ -9,10 +7,7 @@ import {
   type IndependentCoverageInput,
   knownContributorBlocker,
 } from "../../../skills/simple-changes/scripts/lib/historical-import-coverage.ts";
-import {
-  consumeIndependentMergeTicket,
-  issueIndependentMergeTicket,
-} from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
+import { issueIndependentMergeTicket } from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
 import { locateRepository } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import { withLoopStateLock } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import {
@@ -133,11 +128,19 @@ test("exact historical waiver is custody only, bound and recomputed under both h
         ownerApproval: { reference, signature: "A".repeat(86) },
       })
     ).toThrow("exact detached approval");
-    const recorded = waive(receipt);
-    expect(recorded.status).toBe("recorded");
-    expect(waive(receipt).status).toBe("unchanged");
-    const { waiver } = recorded;
-    const { waiverId } = waiver;
+    expect(() => waive(receipt)).toThrow(
+      "protected-target proof is unavailable"
+    );
+    expect(record.waivers).toEqual([]);
+    // A quarantined fixture for testing signature scope and refusal of
+    // already-recorded historical evidence, not a controller-issued waiver.
+    const waiverId = "4d3c144c-fe14-4ee1-b0be-e3f64022bd38";
+    const waiver = {
+      ...receipt,
+      authorsDigest: current.authorsDigest,
+      recordedAt: "2026-01-01T00:00:00.000Z",
+      waiverId,
+    };
     record.waivers = [waiver];
     const raw: IndependentCoverageInput = {
       head,
@@ -197,21 +200,24 @@ test("exact historical waiver is custody only, bound and recomputed under both h
       repairRequired: false,
       repositoryRoot: repo,
     };
-    const accepted = evaluateReviewAcceptance(reviewInput);
-    expect(accepted).toMatchObject({
-      accepted: true,
-      coverageWaiverId: waiverId,
-      historicalCoverage: allowed.audit,
-    });
+    const { repositoryRoot: _, ...withoutRepository } = reviewInput;
+    for (const input of [reviewInput, withoutRepository]) {
+      expect(evaluateReviewAcceptance(input)).toMatchObject({
+        acceptanceReason: "historical-target-proof-unavailable",
+        accepted: false,
+        coverageWaiverId: waiverId,
+      });
+    }
+    const fullyCoveredLedger = {
+      ...ledger,
+      attestations: {
+        ...ledger.attestations,
+        ...Object.fromEntries(imports.map((sha) => [sha, [contributor]])),
+      },
+    };
     expect(
-      evaluateReviewAcceptance({
-        ...reviewInput,
-        attempt: { ...reviewInput.attempt, verified: contributor },
-      })
-    ).toMatchObject({
-      acceptanceReason: "reviewer-not-independent",
-      accepted: false,
-    });
+      evaluateReviewAcceptance({ ...reviewInput, ledger: fullyCoveredLedger })
+    ).toMatchObject({ accepted: true, coverageWaiverId: null });
     const checked: ReviewAttempt = {
       acceptanceReason: null,
       accepted: true,
@@ -283,32 +289,9 @@ test("exact historical waiver is custody only, bound and recomputed under both h
         evidence: { ...snapshot().evidence, independent: false },
       }))
     ).toThrow("independence-unproven");
-    const id = issueIndependentMergeTicket(common, snapshot);
-    const saved = JSON.parse(
-      readFileSync(
-        join(common, "simple-changes", "independent-merge", id),
-        "utf8"
-      )
+    expect(() => issueIndependentMergeTicket(common, snapshot)).toThrow(
+      "historical-target-proof-unavailable"
     );
-    expect(saved.coverage.audit).toEqual(allowed.audit);
-    expect(() =>
-      consumeIndependentMergeTicket(common, id, () => ({
-        ...snapshot(),
-        evidence: { ...snapshot().evidence, holdClear: false },
-      }))
-    ).toThrow("hold-active");
-    expect(() =>
-      consumeIndependentMergeTicket(common, id, () => ({
-        ...snapshot(),
-        evidence: { ...snapshot().evidence, ciCurrent: false },
-      }))
-    ).toThrow("ci-stale");
-    expect(() =>
-      consumeIndependentMergeTicket(common, id, () => ({
-        ...snapshot(),
-        executor: { ...contributor, session: "external-executor" },
-      }))
-    ).toThrow("executor-known-contributor");
     ledger.replays[head] = {
       inheritedGaps: { uncoveredEdits: [head], unresolvedSources: [] },
       ownGaps: { uncoveredEdit: true, unresolvedSources: [] },
@@ -336,14 +319,14 @@ test("exact historical waiver is custody only, bound and recomputed under both h
     });
     signed.reference = reference;
     waiver.reason = "Changed approval";
-    expect(() => consumeIndependentMergeTicket(common, id, snapshot)).toThrow(
+    expect(() => issueIndependentMergeTicket(common, snapshot)).toThrow(
       "historical-owner-approval-unverified"
     );
     waiver.reason = reason;
 
     const fourth = "5".repeat(40);
     commits.push(fourth);
-    expect(() => consumeIndependentMergeTicket(common, id, snapshot)).toThrow(
+    expect(() => issueIndependentMergeTicket(common, snapshot)).toThrow(
       "historical-approval-missing-or-stale"
     );
     waiver.authorsDigest = headCoverage(ledger, commits).authorsDigest;
@@ -374,11 +357,8 @@ test("exact historical waiver is custody only, bound and recomputed under both h
       accepted: false,
     });
     record.base = target;
-    expect(consumeIndependentMergeTicket(common, id, snapshot)).toEqual(
-      snapshot().binding
-    );
-    expect(() => consumeIndependentMergeTicket(common, id, snapshot)).toThrow(
-      "handoff-used"
+    expect(() => issueIndependentMergeTicket(common, snapshot)).toThrow(
+      "historical-target-proof-unavailable"
     );
   } finally {
     fixture.cleanup();

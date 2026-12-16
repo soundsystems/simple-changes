@@ -583,6 +583,34 @@ describe("author commit", () => {
     ).toBe(false);
   });
 
+  test("reports an unverified commit when the first post-commit HEAD read fails", () => {
+    const run = preparedRun();
+    claimAsAuthor(run);
+    stageAuthorChange(run);
+    const common = commonDirectory(run.root);
+    const checkoutGit = git(run.author, ["rev-parse", "--absolute-git-dir"]);
+    const headPath = join(checkoutGit, "HEAD");
+    const hook = join(common, "hooks", "post-commit");
+    const headBefore = readFileSync(headPath, "utf8");
+    writeFileSync(
+      hook,
+      '#!/bin/sh\nprintf "unavailable fixture HEAD\\n" > "$(git rev-parse --git-path HEAD)"\n'
+    );
+    chmodSync(hook, 0o755);
+    try {
+      expect(() => commitAndAttest(identityFor(run))).toThrow(
+        "do not commit again"
+      );
+    } finally {
+      writeFileSync(headPath, headBefore);
+    }
+    const commit = git(run.author, ["rev-parse", "HEAD"]);
+    expect(commit).not.toBe(run.base);
+    expect(
+      headCoverage(readReviewLedger(common).ledger, [commit]).fullyCovered
+    ).toBe(false);
+  });
+
   test("keeps the exact commit on ledger failure; only attest to recover", () => {
     const run = preparedRun();
     claimAsAuthor(run);

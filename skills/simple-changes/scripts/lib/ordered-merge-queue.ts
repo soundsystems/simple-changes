@@ -370,12 +370,21 @@ export const prepareOrderedQueue = (
     const state = getState(input, stored);
     record.save(state);
     const plan = await candidatesFor(input, provider, state);
-    const newChecks = plan.candidates.filter(
-      ({ binding }) => state.receipts[binding]?.result !== "passed"
+    // Replacement bindings must not spend capacity already reserved by
+    // waiting receipts, including a dispatch with uncertain acknowledgement.
+    const outstanding = Object.values(state.receipts).filter(
+      ({ result }) => result === "waiting"
+    ).length;
+    const recovery = plan.candidates.filter(
+      ({ binding }) => state.receipts[binding]?.result === "waiting"
     );
-    // At most one bounded dispatch wave per invocation. The target lock also
-    // prevents duplicate waves from concurrent controllers on the same target.
-    const wave = newChecks.slice(0, input.parallelism);
+    const availableSlots = Math.max(0, input.parallelism - outstanding);
+    const newChecks = plan.candidates
+      .filter(({ binding }) => !state.receipts[binding])
+      .slice(0, availableSlots);
+    // Reattaching to an existing binding must be idempotent. It uses
+    // its original reservation and never starts work on a replacement.
+    const wave = [...recovery, ...newChecks].slice(0, input.parallelism);
     for (const candidate of wave) {
       state.receipts[candidate.binding] ??= {
         candidate,

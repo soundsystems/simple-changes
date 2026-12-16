@@ -423,6 +423,12 @@ No source branches or worktrees are deleted.
 
 ### Historical import coverage for independent handoffs
 
+This is a staged validation contract, not available for live signed waivers or
+historical handoffs yet. The current controller refuses signed records until
+an independently authenticated provider adapter can verify the exact protected
+target. It never falls back to an ordinary waiver for a signed record. Ordinary
+unsigned coverage waivers outside the historical import flow stay unchanged.
+
 The ordinary coverage rule stays in force. To opt in for an exact historical
 import, first land a reviewed repository-owned
 `.simple-changes-historical-imports.json` on the protected target with

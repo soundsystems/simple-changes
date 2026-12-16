@@ -408,15 +408,21 @@ The active Ship controller can inspect the ordered local snapshot with
 same `--authoring-request` if one set stricter review rules for the run. It
 excludes held units and only marks an exact locally scoped, independently
 reviewed proposal as `preflight-only`. It does not access the provider, start
-CI, or authorize a merge. Reported target SHA comes from local Git state.
+CI, or authorize a merge. A signed historical review must be revalidated
+by the normal live review gate before it can be counted. Reported target SHA
+comes from local Git state.
 
 No production queue dispatch command or provider adapter is wired. The
 experimental queue ledger and bounded dispatch are covered by fixture tests.
 The local repository lock serializes cooperating controllers sharing that
 common Git directory. Separate clones require authority and target concurrency
 coordination at dispatch, not a local lock alone. Check providers must create
-or recover runs idempotently by the candidate binding. A failed predecessor,
-withdrawn proposal, changed source, held unit, or unexpected target requires
+or recover runs idempotently by the candidate binding. Unknown check ownership
+keeps its reservation. An internal adapter can reconcile it only with matching
+terminal evidence or an authoritative guarantee an unidentified check was never
+accepted and cannot still start; a missing response is not that guarantee.
+A failed predecessor, withdrawn proposal, changed source, held unit, or
+unexpected target requires
 rechecking the dependent exact chain. Changing the order requires a new queue;
 the previous receipts remain historical evidence, not permission to merge.
 No source branches or worktrees are deleted.
@@ -432,7 +438,8 @@ move during those reads. Missing permission, an unsupported forge or remote,
 a moving target or proposal, or a failed read holds the signed record. The
 controller revalidates at receipt intake, review, and handoff issue and
 consumption. It never falls back to an ordinary waiver for a signed record.
-Ordinary unsigned coverage waivers outside this flow stay unchanged.
+Ordinary unsigned waivers stay unchanged when their exact unresolved
+commits and edits do not overlap the target policy's listed historical imports.
 
 The ordinary coverage rule stays in force. To opt in for an exact historical
 import, first land a reviewed repository-owned

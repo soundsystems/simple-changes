@@ -6,6 +6,7 @@
 
 - Require fresh protected-target evidence for signed historical waivers on
   GitLab.com. Hold them when the evidence is missing or the target moves.
+- Keep queue status offline and leave unrelated ordinary waivers unchanged.
 - Keep pending checks within the configured concurrency limit and report when
   a commit may need manual recovery.
 

@@ -251,6 +251,69 @@ test("replacement bindings wait for existing checks to release capacity", async 
   expect(state.started).toEqual(["MR-A", "MR-B", "MR-A", "MR-B"]);
 });
 
+test("keeps an uncertain superseded reservation until the provider confirms it never started", async () => {
+  const { common, input, provider, state } = setup();
+  const store = orderedMergeQueueFileStore(common);
+  const prepare = provider.prepareExact;
+  const own = provider.ownCheck;
+  provider.ownCheck = () =>
+    Promise.reject(new Error("Fixture acknowledgement unavailable"));
+  expect((await prepareOrderedQueue(input, store, provider)).blocker).toBe(
+    "owned-check-unverified"
+  );
+  provider.ownCheck = own;
+  provider.prepareExact = async (...args) => ({
+    ...(await prepare(...args)),
+    commitSha: args[1].id === "MR-A" ? sha("e") : sha("f"),
+  });
+  provider.inspectOwnedCheck = async () => null;
+  await prepareOrderedQueue(input, store, provider);
+  expect(state.started).toEqual([]);
+  provider.inspectOwnedCheck = function (_, candidate) {
+    expect(this).toBe(provider);
+    return Promise.resolve({
+      candidateBinding: candidate.binding,
+      id: null,
+      result: "never-created",
+    });
+  };
+  await prepareOrderedQueue(input, store, provider);
+  expect(state.started).toEqual(["MR-A", "MR-B"]);
+});
+
+test("does not discard a known waiting check on absence, but accepts its exact cancellation", async () => {
+  const { common, input, provider, state } = setup();
+  const store = orderedMergeQueueFileStore(common);
+  const prepare = provider.prepareExact;
+  const own = provider.ownCheck;
+  provider.ownCheck = async (...args) => ({
+    ...(await own(...args)),
+    result: "waiting",
+  });
+  await prepareOrderedQueue(input, store, provider);
+  provider.ownCheck = own;
+  provider.prepareExact = async (...args) => ({
+    ...(await prepare(...args)),
+    commitSha: args[1].id === "MR-A" ? sha("e") : sha("f"),
+  });
+  provider.inspectOwnedCheck = async (_, candidate) => ({
+    candidateBinding: candidate.binding,
+    id: null,
+    result: "never-created",
+  });
+  await prepareOrderedQueue(input, store, provider);
+  expect(state.started).toEqual(["MR-A", "MR-B"]);
+  provider.inspectOwnedCheck = async (_, candidate) => ({
+    candidateBinding: candidate.binding,
+    id: candidate.source.id === "MR-A" ? "foreign-check" : "check-2",
+    result: "cancelled",
+  });
+  expect(
+    (await prepareOrderedQueue(input, store, provider)).checks
+  ).toHaveLength(2);
+  expect(state.started).toHaveLength(3);
+});
+
 test("reordering cannot silently reuse the old exact chain", async () => {
   const { common, input, provider } = setup();
   const store = orderedMergeQueueFileStore(common);

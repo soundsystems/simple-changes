@@ -2536,6 +2536,8 @@ export interface AcceptanceInput {
   adversarial: boolean;
   attempt: Pick<ReviewAttempt, "headRevision" | "verdict" | "verified">;
   currentHead: string;
+  /** Local-only status cannot treat cached signed coverage as live proof. */
+  historicalProviderReads?: "disabled";
   ledger: ReviewLedger;
   proposalId: string;
   repairRequired: boolean;
@@ -2593,6 +2595,22 @@ const identityFailure = (
     : "reviewer-not-distinct";
 };
 
+const touchesHistoricalImports = (
+  imports: readonly string[],
+  waiver: Pick<CoverageWaiver, "gaps" | "unattributed">
+): boolean => {
+  const listed = new Set(imports);
+  return (
+    waiver.unattributed.some((sha) => listed.has(sha)) ||
+    Object.entries(waiver.gaps).some(
+      ([commit, gap]) =>
+        listed.has(commit) ||
+        gap.uncoveredEdits.some((sha) => listed.has(sha)) ||
+        gap.unresolvedSources.some((sha) => listed.has(sha))
+    )
+  );
+};
+
 // Never interpret a historical signature as an ordinary waiver when fresh
 // independent provider evidence is unavailable.
 const strictReviewCoverage = (
@@ -2601,11 +2619,12 @@ const strictReviewCoverage = (
     ledger: ReviewLedger;
     proposalId: string;
     repositoryRoot?: string;
+    historicalProviderReads?: "disabled";
   },
   head: ProposalHead,
   decision: CoverageDecision
 ): ReturnType<typeof evaluateIndependentCoverage> | null => {
-  if (decision.covered && !decision.waiver) {
+  if (!decision.waiver) {
     return null;
   }
   const { repositoryRoot } = input;
@@ -2621,6 +2640,12 @@ const strictReviewCoverage = (
   }
   if (!policy) {
     return { ok: false, reason: "historical-imports-not-opted-in" };
+  }
+  if (!(signed || touchesHistoricalImports(policy.imports, decision.waiver))) {
+    return null;
+  }
+  if (input.historicalProviderReads === "disabled") {
+    return { ok: false, reason: "historical-target-proof-unavailable" };
   }
   const evidence = evaluateIndependentCoverage({
     head: input.currentHead,
@@ -6178,7 +6203,11 @@ const assertHistoricalOwnerApproval = (
   coverage: HeadCoverage
 ): void => {
   const policy = readHistoricalImportPolicy(cwd, record.base);
-  if (policy === undefined && !named.ownerApproval) {
+  if (
+    !named.ownerApproval &&
+    (policy === undefined ||
+      (policy && !touchesHistoricalImports(policy.imports, named)))
+  ) {
     return;
   }
   if (
@@ -6372,6 +6401,7 @@ const revalidateAttempt = (
   attempt: ReviewAttempt,
   settings: {
     adversarial: boolean;
+    historicalProviderReads?: "disabled";
     repairRequired: boolean;
     repositoryRoot: string;
   }
@@ -6568,7 +6598,10 @@ export interface ReviewedProposalHeads {
 export const reviewedProposalHeads = (
   lock: HeldLoopLock,
   primaryCheckout: string,
-  options: { request?: AuthoringSidecar } = {}
+  options: {
+    request?: AuthoringSidecar;
+    historicalProviderReads?: "disabled";
+  } = {}
 ): ReviewedProposalHeads => {
   heldLoopLock(lock.commonGitDirectory, lock.operation);
   const current = readReviewLedger(lock.commonGitDirectory);
@@ -6604,6 +6637,9 @@ export const reviewedProposalHeads = (
           attempt.headRevision === head &&
           revalidateAttempt(current.ledger, proposalId, head, attempt, {
             ...settings,
+            ...(options.historicalProviderReads === undefined
+              ? {}
+              : { historicalProviderReads: options.historicalProviderReads }),
             repositoryRoot: primaryCheckout,
           }).revalidated
       );

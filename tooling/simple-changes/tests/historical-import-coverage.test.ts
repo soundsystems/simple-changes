@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+} from "node:fs";
 import { delimiter, join } from "node:path";
 import { which } from "bun";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
@@ -25,6 +31,7 @@ import {
   type ReviewAttempt,
   type ReviewLedger,
   recordReviewAttempt,
+  reviewedProposalHeads,
   waiveProposalCoverage,
   writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
@@ -75,6 +82,7 @@ const stubProtectedProvider = (
   const bin = join(directory, "protected-provider-fixture");
   mkdirSync(bin);
   const fake = join(bin, "glab");
+  const reads = join(bin, "calls.txt");
   const exact = JSON.stringify({
     diff_refs: { base_sha: base, head_sha: head, start_sha: base },
     iid: 99,
@@ -97,6 +105,7 @@ const stubProtectedProvider = (
       [
         "#!/bin/sh",
         '[ "$1 $2 $3 $4" = "api --hostname gitlab.com --include" ] || exit 2',
+        `printf '%s\\n' "$5" >> ${JSON.stringify(reads)}`,
         'case "$5" in',
         `  user) body='{"id":22}';;`,
         `  projects/fixtures%2Fimports) body='{"id":17,"path_with_namespace":"fixtures/imports"}';;`,
@@ -115,6 +124,7 @@ const stubProtectedProvider = (
   process.env.PATH = `${bin}${delimiter}${previous ?? ""}`;
   return {
     fake,
+    providerReads: () => readFileSync(reads, "utf8"),
     restore: () => {
       if (previous === undefined) {
         delete process.env.PATH;
@@ -499,6 +509,20 @@ test("exact historical waiver is custody only, bound and recomputed under both h
         ).toThrow("historical-target-proof-unavailable");
         // The read-only provider fixture runs between the two clock samples.
         // Advance a deterministic clock instead of sleeping or making HTTP calls.
+        const reads = provider.providerReads();
+        expect(
+          withLoopStateLock(common, "fixture offline heads", () =>
+            reviewedProposalHeads(
+              heldLoopLock(common, "fixture offline heads"),
+              repo,
+              {
+                historicalProviderReads: "disabled",
+                request: { harnesses: {}, roles: {}, schemaVersion: 1 },
+              }
+            )
+          )
+        ).toEqual({ heads: [], needRequest: [] });
+        expect(provider.providerReads()).toBe(reads);
         const issueTimes = [1000, 2000];
         expect(() =>
           issueIndependentMergeTicket(
@@ -555,3 +579,108 @@ test("exact historical waiver is custody only, bound and recomputed under both h
     fixture.cleanup();
   }
 }, 60_000);
+
+test("ordinary unsigned gaps outside the historical policy remain reviewable", () => {
+  const fixture = createTestRepository();
+  try {
+    const repo = fixture.root;
+    const { publicKey } = generateKeyPairSync("ed25519");
+    writeFixture(
+      repo,
+      ".simple-changes-historical-imports.json",
+      JSON.stringify({
+        imports,
+        owner: "fixture-owner",
+        ownerPublicKey: publicKey
+          .export({ format: "der", type: "spki" })
+          .toString("base64url"),
+        schemaVersion: 1,
+      })
+    );
+    git(repo, ["add", ".simple-changes-historical-imports.json"]);
+    git(repo, ["commit", "-qm", "Fixture policy"]);
+    const base = git(repo, ["rev-parse", "HEAD"]);
+    writeFixture(repo, "ordinary.ts", "export const ordinary = true;\n");
+    git(repo, ["add", "ordinary.ts"]);
+    git(repo, ["commit", "-qm", "Fixture unrelated change"]);
+    const head = git(repo, ["rev-parse", "HEAD"]);
+    const source = "7".repeat(40);
+    const replay = "8".repeat(40);
+    const commits = [head, replay];
+    const ledger: ReviewLedger = {
+      attestations: { [head]: [contributor] },
+      proposals: {},
+      replays: {
+        [replay]: {
+          inheritedGaps: {
+            uncoveredEdits: [replay],
+            unresolvedSources: [source],
+          },
+          ownGaps: { uncoveredEdit: true, unresolvedSources: [source] },
+          recordedAt: contributor.recordedAt,
+          sources: [source],
+          verification: "inconclusive",
+        },
+      },
+      schemaVersion: 1,
+    };
+    const coverage = headCoverage(ledger, commits);
+    expect(Object.keys(coverage.gaps)).not.toEqual([]);
+    const branchReceipt: ProposalHead = {
+      authorsDigest: coverage.authorsDigest,
+      base,
+      commits,
+      copyAuthors: [],
+      gaps: coverage.gaps,
+      unattributed: coverage.unattributed,
+      waivers: [],
+    };
+    ledger.proposals[proposal] = {
+      attempts: [],
+      heads: { [head]: branchReceipt },
+    };
+    const { commonGitDirectory: common } = locateRepository(repo).repository;
+    withLoopStateLock(common, "fixture ordinary ledger", () =>
+      writeReviewLedger(heldLoopLock(common, "fixture ordinary ledger"), ledger)
+    );
+    const recorded = waiveProposalCoverage({
+      authorsDigest: coverage.authorsDigest,
+      head,
+      proposalId: proposal,
+      receipt: {
+        approvedBy: "fixture-owner",
+        gaps: coverage.gaps,
+        reason: "Unrelated ordinary coverage",
+        unattributed: coverage.unattributed,
+      },
+      repositoryPath: repo,
+    });
+    expect(recorded.covers).toBe(true);
+    branchReceipt.waivers = [recorded.waiver];
+    expect(
+      evaluateReviewAcceptance({
+        adversarial: false,
+        attempt: {
+          headRevision: head,
+          verdict: "clean",
+          verified: {
+            agent: null,
+            harness: "codex",
+            instance: "another",
+            session: "another",
+          },
+        },
+        currentHead: head,
+        ledger,
+        proposalId: proposal,
+        repairRequired: false,
+        repositoryRoot: repo,
+      })
+    ).toMatchObject({
+      accepted: true,
+      coverageWaiverId: recorded.waiver.waiverId,
+    });
+  } finally {
+    fixture.cleanup();
+  }
+});

@@ -239,6 +239,14 @@ export const consumeIndependentMergeTicket = (
       }
       const snapshot = inspect();
       const { binding, evidence } = snapshot;
+      if (
+        !(
+          Number.isFinite(ticket.expiresAtMs) &&
+          Number.isFinite(evidence.expiresAtMs)
+        )
+      ) {
+        throw new Error("handoff-expired");
+      }
       const expiresAtMs = Math.min(ticket.expiresAtMs, evidence.expiresAtMs);
       const startedAtMs = clock();
       demandEligible(evidence, expiresAtMs, startedAtMs);

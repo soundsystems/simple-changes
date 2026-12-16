@@ -41,8 +41,10 @@ interface Candidate {
 interface RunReceipt {
   candidate: Candidate;
   ownedCheckId: string | null;
-  result: "waiting" | "passed" | "failed";
+  result: OwnedCheckResult | "never-created" | "cancelled";
 }
+
+type OwnedCheckResult = "waiting" | "passed" | "failed";
 
 interface QueueState {
   activeQueue: string;
@@ -75,11 +77,13 @@ type Capabilities =
       ownedChecksIdempotent: true;
     };
 
-interface OwnedCheckEvidence {
-  candidateBinding: string;
-  id: string;
-  result: RunReceipt["result"];
-}
+type OwnedCheckEvidence =
+  | {
+      candidateBinding: string;
+      id: string;
+      result: OwnedCheckResult | "cancelled";
+    }
+  | { candidateBinding: string; id: null; result: "never-created" };
 
 export interface OrderedQueueProvider {
   // Called only while holding target serialization, just before the CAS merge.
@@ -90,8 +94,11 @@ export interface OrderedQueueProvider {
     receipt: RunReceipt
   ) => Promise<boolean>;
   capabilities: Capabilities;
-  // Read-only lookup for a terminal receipt even if the source is now held,
-  // stale or withdrawn. Must never dispatch a run.
+  // Read-only lookup for exact records even if the source is held, stale or
+  // withdrawn. Never dispatch. "never-created" needs authoritative evidence
+  // that this key was not accepted and cannot still be accepted later; a
+  // missing/404/uncertain response must be null. "cancelled" is terminal
+  // provider evidence for the exact owned run, never a local cancel request.
   inspectOwnedCheck?: (
     target: OrderedMergeTarget,
     candidate: Candidate
@@ -108,7 +115,7 @@ export interface OrderedQueueProvider {
   ) => Promise<{
     id: string;
     candidateBinding: string;
-    result: RunReceipt["result"];
+    result: OwnedCheckResult;
   }>;
   // This method must return an actual prepared provider object, not a locally
   // predicted hash or tree. A provider without this guarantee is preflight-only.
@@ -315,7 +322,8 @@ async function candidatesFor(
     }
     base = spec.integrationSha ?? base;
     const candidate = { ...spec, binding: bindingFor(input, index, spec) };
-    if (state.receipts[candidate.binding]?.result === "failed") {
+    const result = state.receipts[candidate.binding]?.result;
+    if (result === "failed" || result === "cancelled") {
       return { blocker: `failed-check-${source.id}`, candidates };
     }
     candidates.push(candidate);
@@ -323,13 +331,34 @@ async function candidatesFor(
   return { candidates };
 }
 
+function reconcileWaitingReceipt(
+  receipt: RunReceipt,
+  observed: OwnedCheckEvidence | null
+): RunReceipt | null {
+  if (observed?.candidateBinding !== receipt.candidate.binding) {
+    return null;
+  }
+  if (observed.result === "never-created") {
+    return receipt.ownedCheckId === null && observed.id === null
+      ? { ...receipt, result: "never-created" }
+      : null;
+  }
+  if (
+    !observed.id ||
+    (receipt.ownedCheckId !== null && receipt.ownedCheckId !== observed.id) ||
+    !["waiting", "passed", "failed", "cancelled"].includes(observed.result)
+  ) {
+    return null;
+  }
+  return { ...receipt, ownedCheckId: observed.id, result: observed.result };
+}
+
 async function refreshWaitingChecks(
   input: QueueInput,
   provider: OrderedQueueProvider,
   state: QueueState
 ): Promise<void> {
-  const inspect = provider.inspectOwnedCheck;
-  if (!inspect) {
+  if (!provider.inspectOwnedCheck) {
     return;
   }
   const waiting = Object.values(state.receipts).filter(
@@ -337,22 +366,52 @@ async function refreshWaitingChecks(
   );
   await Promise.all(
     waiting.map(async (receipt) => {
-      const observed = await inspect(input.target, receipt.candidate);
-      if (
-        observed?.id &&
-        observed.candidateBinding === receipt.candidate.binding &&
-        (receipt.ownedCheckId === null ||
-          observed.id === receipt.ownedCheckId) &&
-        (observed.result === "passed" || observed.result === "failed")
-      ) {
-        state.receipts[receipt.candidate.binding] = {
-          ...receipt,
-          ownedCheckId: observed.id,
-          result: observed.result,
-        };
+      const observed = await provider.inspectOwnedCheck?.(
+        input.target,
+        receipt.candidate
+      );
+      const reconciled = reconcileWaitingReceipt(receipt, observed ?? null);
+      if (reconciled) {
+        state.receipts[receipt.candidate.binding] = reconciled;
       }
     })
   );
+}
+
+function reserveCheckWave(
+  state: QueueState,
+  candidates: Candidate[],
+  parallelism: number
+): Candidate[] {
+  // Replacement bindings must not spend capacity already reserved by
+  // waiting receipts, including a dispatch with uncertain acknowledgement.
+  const outstanding = Object.values(state.receipts).filter(
+    ({ result }) => result === "waiting"
+  ).length;
+  const recovery = candidates.filter(
+    ({ binding }) => state.receipts[binding]?.result === "waiting"
+  );
+  const availableSlots = Math.max(0, parallelism - outstanding);
+  const newChecks = candidates
+    .filter(({ binding }) => {
+      const receipt = state.receipts[binding];
+      return !receipt || receipt.result === "never-created";
+    })
+    .slice(0, availableSlots);
+  // Reattaching to an existing binding must be idempotent. It uses
+  // its original reservation and never starts work on a replacement.
+  const wave = [...recovery, ...newChecks].slice(0, parallelism);
+  for (const candidate of wave) {
+    const receipt = state.receipts[candidate.binding];
+    if (!receipt || receipt.result === "never-created") {
+      state.receipts[candidate.binding] = {
+        candidate,
+        ownedCheckId: null,
+        result: "waiting",
+      };
+    }
+  }
+  return wave;
 }
 
 export const prepareOrderedQueue = (
@@ -370,28 +429,7 @@ export const prepareOrderedQueue = (
     const state = getState(input, stored);
     record.save(state);
     const plan = await candidatesFor(input, provider, state);
-    // Replacement bindings must not spend capacity already reserved by
-    // waiting receipts, including a dispatch with uncertain acknowledgement.
-    const outstanding = Object.values(state.receipts).filter(
-      ({ result }) => result === "waiting"
-    ).length;
-    const recovery = plan.candidates.filter(
-      ({ binding }) => state.receipts[binding]?.result === "waiting"
-    );
-    const availableSlots = Math.max(0, input.parallelism - outstanding);
-    const newChecks = plan.candidates
-      .filter(({ binding }) => !state.receipts[binding])
-      .slice(0, availableSlots);
-    // Reattaching to an existing binding must be idempotent. It uses
-    // its original reservation and never starts work on a replacement.
-    const wave = [...recovery, ...newChecks].slice(0, input.parallelism);
-    for (const candidate of wave) {
-      state.receipts[candidate.binding] ??= {
-        candidate,
-        ownedCheckId: null,
-        result: "waiting",
-      };
-    }
+    const wave = reserveCheckWave(state, plan.candidates, input.parallelism);
     if (wave.length) {
       record.save(state);
     }

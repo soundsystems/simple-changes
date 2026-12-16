@@ -194,7 +194,10 @@ export const inspectOrderedQueue = (
     const gate = reviewedProposalHeads(
       heldLoopLock(commonGitDirectory, operation),
       lease.primaryCheckout,
-      request === undefined ? {} : { request }
+      {
+        historicalProviderReads: "disabled",
+        ...(request === undefined ? {} : { request }),
+      }
     );
     const observer: StatusContext = {
       base,

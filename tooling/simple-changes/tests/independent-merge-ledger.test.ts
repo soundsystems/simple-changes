@@ -164,6 +164,23 @@ test("consumption honors a shorter freshly observed expiration", () => {
   );
 });
 
+test.each([Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN])(
+  "never spends when the independently refreshed deadline is nonfinite (%s)",
+  (expiresAtMs) => {
+    const directory = ledger();
+    const id = issueIndependentMergeTicket(directory, fixture);
+    expect(() =>
+      consumeIndependentMergeTicket(directory, id, () => {
+        const observed = fixture();
+        return { ...observed, evidence: { ...observed.evidence, expiresAtMs } };
+      })
+    ).toThrow("handoff-expired");
+    expect(consumeIndependentMergeTicket(directory, id, fixture)).toEqual(
+      fixture().binding
+    );
+  }
+);
+
 test("does not issue or spend a ticket after a backwards clock sample", () => {
   const directory = ledger();
   const issueTimes = [1000, 999];

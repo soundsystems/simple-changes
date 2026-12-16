@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { which } from "bun";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
@@ -11,8 +11,8 @@ import {
   knownContributorBlocker,
 } from "../../../skills/simple-changes/scripts/lib/historical-import-coverage.ts";
 import {
-  consumeIndependentMergeTicket,
-  issueIndependentMergeTicket,
+  consumeIndependentMergeTicket as consumeTicket,
+  issueIndependentMergeTicket as issueTicket,
 } from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
 import { locateRepository } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import { withLoopStateLock } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
@@ -29,6 +29,19 @@ import {
   writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { createTestRepository, git, writeFixture } from "./helpers.ts";
+
+const fixtureClock = () => 1000;
+const issueIndependentMergeTicket = (
+  directory: string,
+  inspect: Parameters<typeof issueTicket>[1],
+  clock = fixtureClock
+) => issueTicket(directory, inspect, clock);
+const consumeIndependentMergeTicket = (
+  directory: string,
+  id: string,
+  inspect: Parameters<typeof consumeTicket>[2],
+  clock = fixtureClock
+) => consumeTicket(directory, id, inspect, clock);
 
 const proposal = "gitlab:fixtures/imports!99";
 const imports = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
@@ -341,7 +354,6 @@ test("exact historical waiver is custody only, bound and recomputed under both h
         holdClear: true,
         independent: true,
         legacyContinuationAudited: false,
-        nowMs: 1000,
         proposalMatches: true,
         reviewCurrent: true,
         scopeMatches: true,
@@ -485,7 +497,38 @@ test("exact historical waiver is custody only, bound and recomputed under both h
             },
           }))
         ).toThrow("historical-target-proof-unavailable");
+        // The read-only provider fixture runs between the two clock samples.
+        // Advance a deterministic clock instead of sleeping or making HTTP calls.
+        const issueTimes = [1000, 2000];
+        expect(() =>
+          issueIndependentMergeTicket(
+            common,
+            snapshot,
+            () => issueTimes.shift() ?? 2000
+          )
+        ).toThrow("handoff-expired");
+        expect(issueTimes).toEqual([]);
+        const directory = join(common, "simple-changes", "independent-merge");
+        expect(readdirSync(directory)).toEqual([]);
         const id = issueIndependentMergeTicket(common, snapshot);
+        const consumeTimes = [1000, 1500];
+        const shorterFreshWindow = () => {
+          const observed = snapshot();
+          return {
+            ...observed,
+            evidence: { ...observed.evidence, expiresAtMs: 1500 },
+          };
+        };
+        expect(() =>
+          consumeIndependentMergeTicket(
+            common,
+            id,
+            shorterFreshWindow,
+            () => consumeTimes.shift() ?? 1500
+          )
+        ).toThrow("handoff-expired");
+        expect(consumeTimes).toEqual([]);
+        expect(existsSync(join(directory, `${id}.spent`))).toBe(false);
         provider.setProtection(false);
         expect(
           verifyReview("4d3c144c-fe14-4ee1-b0be-e3f64022bd40").attempt

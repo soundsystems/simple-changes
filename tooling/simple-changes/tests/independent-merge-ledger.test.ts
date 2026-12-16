@@ -4,9 +4,22 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  consumeIndependentMergeTicket,
-  issueIndependentMergeTicket,
+  consumeIndependentMergeTicket as consumeTicket,
+  issueIndependentMergeTicket as issueTicket,
 } from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
+
+const fixtureClock = () => 1000;
+const issueIndependentMergeTicket = (
+  directory: string,
+  inspect: Parameters<typeof issueTicket>[1],
+  clock = fixtureClock
+) => issueTicket(directory, inspect, clock);
+const consumeIndependentMergeTicket = (
+  directory: string,
+  id: string,
+  inspect: Parameters<typeof consumeTicket>[2],
+  clock = fixtureClock
+) => consumeTicket(directory, id, inspect, clock);
 
 const fixture = () =>
   ({
@@ -63,7 +76,6 @@ const fixture = () =>
       holdClear: true,
       independent: true,
       legacyContinuationAudited: false,
-      nowMs: 1000,
       proposalMatches: true,
       reviewCurrent: true,
       scopeMatches: true,
@@ -141,11 +153,36 @@ test("consumption honors a shorter freshly observed expiration", () => {
     const observed = fixture();
     return {
       ...observed,
-      evidence: { ...observed.evidence, expiresAtMs: observed.evidence.nowMs },
+      evidence: { ...observed.evidence, expiresAtMs: fixtureClock() },
     };
   };
   expect(() =>
     consumeIndependentMergeTicket(directory, id, freshlyExpired)
+  ).toThrow("handoff-expired");
+  expect(consumeIndependentMergeTicket(directory, id, fixture)).toEqual(
+    fixture().binding
+  );
+});
+
+test("does not issue or spend a ticket after a backwards clock sample", () => {
+  const directory = ledger();
+  const issueTimes = [1000, 999];
+  expect(() =>
+    issueIndependentMergeTicket(
+      directory,
+      fixture,
+      () => issueTimes.shift() ?? 999
+    )
+  ).toThrow("handoff-expired");
+  const id = issueIndependentMergeTicket(directory, fixture);
+  const consumeTimes = [1000, 999];
+  expect(() =>
+    consumeIndependentMergeTicket(
+      directory,
+      id,
+      fixture,
+      () => consumeTimes.shift() ?? 999
+    )
   ).toThrow("handoff-expired");
   expect(consumeIndependentMergeTicket(directory, id, fixture)).toEqual(
     fixture().binding

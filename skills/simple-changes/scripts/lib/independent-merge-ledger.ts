@@ -37,7 +37,7 @@ interface Snapshot {
   binding: IndependentMergeBinding;
   /** Fresh review ledger and verified target, not user-supplied preflight booleans. */
   coverage: IndependentCoverageInput;
-  evidence: Omit<IndependentMergePreconditions, "replayed">;
+  evidence: Omit<IndependentMergePreconditions, "nowMs" | "replayed">;
   /** Actual ledger-bound executor and reviewer identity. */
   executor: RuntimeIdentity;
   reviewer: RuntimeIdentity;
@@ -86,16 +86,31 @@ interface Ticket {
 
 const demandEligible = (
   evidence: Snapshot["evidence"],
-  expiresAtMs: number
+  expiresAtMs: number,
+  nowMs: number
 ) => {
   const blocker = independentMergeBlocker({
     ...evidence,
     expiresAtMs,
+    nowMs,
     replayed: false,
   });
   if (blocker) {
     throw new Error(blocker);
   }
+};
+
+const recheckEligibility = (
+  evidence: Snapshot["evidence"],
+  expiresAtMs: number,
+  startedAtMs: number,
+  clock: () => number
+): void => {
+  const nowMs = clock();
+  if (nowMs < startedAtMs) {
+    throw new Error("handoff-expired");
+  }
+  demandEligible(evidence, expiresAtMs, nowMs);
 };
 
 const validateCoverage = (
@@ -172,12 +187,14 @@ const validateCoverage = (
 // from the active lease and authoritative receipts, not command arguments.
 export const issueIndependentMergeTicket = (
   commonGitDirectory: string,
-  inspect: () => Snapshot
+  inspect: () => Snapshot,
+  clock: () => number = Date.now
 ): string =>
   withLoopStateLock(commonGitDirectory, "issue independent merge", () => {
     const snapshot = inspect();
     const { binding, evidence } = snapshot;
-    demandEligible(evidence, evidence.expiresAtMs);
+    const startedAtMs = clock();
+    demandEligible(evidence, evidence.expiresAtMs, startedAtMs);
     if (!sameBinding(binding, binding)) {
       throw new Error("handoff-binding-missing");
     }
@@ -189,7 +206,9 @@ export const issueIndependentMergeTicket = (
       coverage,
       expiresAtMs: evidence.expiresAtMs,
     };
-    writeFileSync(join(directory, id), JSON.stringify(ticket), {
+    const payload = JSON.stringify(ticket);
+    recheckEligibility(evidence, ticket.expiresAtMs, startedAtMs, clock);
+    writeFileSync(join(directory, id), payload, {
       flag: "wx",
       mode: 0o600,
     });
@@ -199,7 +218,8 @@ export const issueIndependentMergeTicket = (
 export const consumeIndependentMergeTicket = (
   commonGitDirectory: string,
   id: string,
-  inspect: () => Snapshot
+  inspect: () => Snapshot,
+  clock: () => number = Date.now
 ): IndependentMergeBinding => {
   if (!validId(id)) {
     throw new Error("handoff-id-invalid");
@@ -219,10 +239,9 @@ export const consumeIndependentMergeTicket = (
       }
       const snapshot = inspect();
       const { binding, evidence } = snapshot;
-      demandEligible(
-        evidence,
-        Math.min(ticket.expiresAtMs, evidence.expiresAtMs)
-      );
+      const expiresAtMs = Math.min(ticket.expiresAtMs, evidence.expiresAtMs);
+      const startedAtMs = clock();
+      demandEligible(evidence, expiresAtMs, startedAtMs);
       if (!sameBinding(ticket.binding, binding)) {
         throw new Error("handoff-binding-changed");
       }
@@ -235,6 +254,9 @@ export const consumeIndependentMergeTicket = (
       ) {
         throw new Error("historical-coverage-evidence-changed");
       }
+      // Protected-target proof can require a bounded provider observation.
+      // Do not spend the ticket if its original or fresh deadline elapsed.
+      recheckEligibility(evidence, expiresAtMs, startedAtMs, clock);
       try {
         // Spend before permitting dispatch. Failure/crash never restores a ticket.
         writeFileSync(join(directory, `${id}.spent`), "spent\n", {

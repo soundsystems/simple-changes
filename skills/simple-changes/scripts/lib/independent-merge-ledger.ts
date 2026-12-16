@@ -9,6 +9,7 @@ import {
   type IndependentCoverageInput,
   knownContributorBlocker,
 } from "./historical-import-coverage.ts";
+import { observeHistoricalProtectedTarget } from "./historical-target-provider.ts";
 import {
   type IndependentMergePreconditions,
   independentMergeBlocker,
@@ -151,8 +152,18 @@ const validateCoverage = (
       throw new Error("historical-coverage-evidence-changed");
     }
     // A prior review or locally recorded base cannot independently prove
-    // this target is provider-protected; old signed records stay held too.
-    throw new Error("historical-target-proof-unavailable");
+    // this target is provider-protected, including at ticket consumption.
+    if (
+      observeHistoricalProtectedTarget(
+        coverage.repository,
+        binding.proposal,
+        binding.head,
+        binding.target,
+        binding.targetRef
+      ) !== binding.target
+    ) {
+      throw new Error("historical-target-proof-unavailable");
+    }
   }
   return { audit: decision.audit, authorsDigest: decision.authorsDigest };
 };

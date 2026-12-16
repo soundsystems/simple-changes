@@ -423,11 +423,16 @@ No source branches or worktrees are deleted.
 
 ### Historical import coverage for independent handoffs
 
-This is a staged validation contract, not available for live signed waivers or
-historical handoffs yet. The current controller refuses signed records until
-an independently authenticated provider adapter can verify the exact protected
-target. It never falls back to an ordinary waiver for a signed record. Ordinary
-unsigned coverage waivers outside the historical import flow stay unchanged.
+Signed records require independently authenticated protected-target evidence.
+The read-only adapter supports same-project GitLab.com proposals on the
+repository's configured remote-tracking integration branch only. It verifies
+the authenticated account, exact project and proposal, the separately read
+protected target branch at the signed base, and that the proposal did not
+move during those reads. Missing permission, an unsupported forge or remote,
+a moving target or proposal, or a failed read holds the signed record. The
+controller revalidates at receipt intake, review, and handoff issue and
+consumption. It never falls back to an ordinary waiver for a signed record.
+Ordinary unsigned coverage waivers outside this flow stay unchanged.
 
 The ordinary coverage rule stays in force. To opt in for an exact historical
 import, first land a reviewed repository-owned

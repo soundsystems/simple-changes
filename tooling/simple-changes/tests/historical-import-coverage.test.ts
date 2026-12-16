@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
+import { chmodSync, mkdirSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { which } from "bun";
 import { sha256Json } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   evaluateIndependentCoverage,
@@ -7,7 +10,10 @@ import {
   type IndependentCoverageInput,
   knownContributorBlocker,
 } from "../../../skills/simple-changes/scripts/lib/historical-import-coverage.ts";
-import { issueIndependentMergeTicket } from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
+import {
+  consumeIndependentMergeTicket,
+  issueIndependentMergeTicket,
+} from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
 import { locateRepository } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import { withLoopStateLock } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import {
@@ -18,6 +24,7 @@ import {
   type ProposalHead,
   type ReviewAttempt,
   type ReviewLedger,
+  recordReviewAttempt,
   waiveProposalCoverage,
   writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
@@ -32,6 +39,78 @@ const contributor: Attestation = {
   logicalId: "maintainer",
   recordedAt: "2026-12-15T00:00:00Z",
   session: "contributor-session",
+};
+
+const stubProtectedProvider = (
+  repo: string,
+  directory: string,
+  head: string,
+  base: string
+) => {
+  git(repo, [
+    "remote",
+    "add",
+    "origin",
+    "https://gitlab.com/fixtures/imports.git",
+  ]);
+  git(repo, ["update-ref", "refs/remotes/origin/main", base]);
+  git(repo, [
+    "symbolic-ref",
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+  ]);
+  const bin = join(directory, "protected-provider-fixture");
+  mkdirSync(bin);
+  const fake = join(bin, "glab");
+  const exact = JSON.stringify({
+    diff_refs: { base_sha: base, head_sha: head, start_sha: base },
+    iid: 99,
+    sha: head,
+    source_project_id: 17,
+    state: "opened",
+    target_branch: "main",
+    target_project_id: 17,
+  });
+  const protectedRow = (protectedValue: boolean) =>
+    JSON.stringify({
+      commit: { id: base },
+      name: "main",
+      protected: protectedValue,
+    });
+  const setProtection = (protectedValue: boolean) => {
+    writeFixture(
+      bin,
+      "glab",
+      [
+        "#!/bin/sh",
+        '[ "$1 $2 $3 $4" = "api --hostname gitlab.com --include" ] || exit 2',
+        'case "$5" in',
+        `  user) body='{"id":22}';;`,
+        `  projects/fixtures%2Fimports) body='{"id":17,"path_with_namespace":"fixtures/imports"}';;`,
+        `  projects/17/merge_requests/99) body='${exact}';;`,
+        `  projects/17/repository/branches/main) body='${protectedRow(protectedValue)}';;`,
+        "  *) exit 2;;",
+        "esac",
+        String.raw`printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$body"`,
+        "",
+      ].join("\n")
+    );
+    chmodSync(fake, 0o755);
+  };
+  setProtection(true);
+  const previous = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${previous ?? ""}`;
+  return {
+    fake,
+    restore: () => {
+      if (previous === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = previous;
+      }
+    },
+    setProtection,
+  };
 };
 
 test("exact historical waiver is custody only, bound and recomputed under both handoff gates", () => {
@@ -360,6 +439,75 @@ test("exact historical waiver is custody only, bound and recomputed under both h
     expect(() => issueIndependentMergeTicket(common, snapshot)).toThrow(
       "historical-target-proof-unavailable"
     );
+    // The file-backed POSIX stub exercises the production transport and
+    // canonical remote without contacting a real provider.
+    if (process.platform !== "win32") {
+      const provider = stubProtectedProvider(repo, fixture.base, head, target);
+      try {
+        expect(which("glab", { PATH: process.env.PATH ?? "" })).toBe(
+          provider.fake
+        );
+        expect(waive(receipt).status).toBe("recorded");
+        const verifyReview = (attemptId: string) =>
+          recordReviewAttempt({
+            attemptId,
+            head,
+            proposalId: proposal,
+            receipt: {
+              effort: "xhigh",
+              effortSource: "configured",
+              findingsCount: 0,
+              requested: {
+                effort: "xhigh",
+                harness: "codex",
+                model: "fixture",
+              },
+              verdict: "clean",
+              verified: reviewer,
+            },
+            repositoryPath: repo,
+          });
+        expect(
+          verifyReview("4d3c144c-fe14-4ee1-b0be-e3f64022bd39").attempt
+        ).toMatchObject({
+          accepted: true,
+        });
+        expect(evaluateReviewAcceptance(reviewInput)).toMatchObject({
+          accepted: true,
+          historicalCoverage: allowed.audit,
+        });
+        expect(() =>
+          issueIndependentMergeTicket(common, () => ({
+            ...snapshot(),
+            binding: {
+              ...snapshot().binding,
+              targetRef: "refs/heads/elsewhere",
+            },
+          }))
+        ).toThrow("historical-target-proof-unavailable");
+        const id = issueIndependentMergeTicket(common, snapshot);
+        provider.setProtection(false);
+        expect(
+          verifyReview("4d3c144c-fe14-4ee1-b0be-e3f64022bd40").attempt
+        ).toMatchObject({
+          acceptanceReason: "historical-target-proof-unavailable",
+          accepted: false,
+        });
+        expect(evaluateReviewAcceptance(reviewInput)).toMatchObject({
+          acceptanceReason: "historical-target-proof-unavailable",
+          accepted: false,
+        });
+        expect(() =>
+          consumeIndependentMergeTicket(common, id, snapshot)
+        ).toThrow("historical-target-proof-unavailable");
+        provider.setProtection(true);
+        expect(consumeIndependentMergeTicket(common, id, snapshot)).toEqual(
+          snapshot().binding
+        );
+      } finally {
+        provider.restore();
+      }
+    }
   } finally {
     fixture.cleanup();
   }

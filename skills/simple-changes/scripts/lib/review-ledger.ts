@@ -53,7 +53,7 @@ import {
 } from "./harness-session.ts";
 import { sha256, sha256Json } from "./hash.ts";
 import {
-  type evaluateIndependentCoverage,
+  evaluateIndependentCoverage,
   type HistoricalCoverageAudit,
   type HistoricalCoverageRefusal,
   type HistoricalOwnerApproval,
@@ -61,6 +61,7 @@ import {
   readHistoricalImportPolicy,
   verifiesHistoricalOwner,
 } from "./historical-import-coverage.ts";
+import { observeHistoricalProtectedTarget } from "./historical-target-provider.ts";
 import { type IdentityReceipt, receiptSession } from "./identity-receipt.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
 import {
@@ -2592,11 +2593,15 @@ const identityFailure = (
     : "reviewer-not-distinct";
 };
 
-// The candidate does not yet have an authoritative provider adapter for
-// protected-target evidence. Never interpret a historical signature as an
-// ordinary waiver when that independent evidence is unavailable.
+// Never interpret a historical signature as an ordinary waiver when fresh
+// independent provider evidence is unavailable.
 const strictReviewCoverage = (
-  input: { repositoryRoot?: string },
+  input: {
+    currentHead: string;
+    ledger: ReviewLedger;
+    proposalId: string;
+    repositoryRoot?: string;
+  },
   head: ProposalHead,
   decision: CoverageDecision
 ): ReturnType<typeof evaluateIndependentCoverage> | null => {
@@ -2617,7 +2622,26 @@ const strictReviewCoverage = (
   if (!policy) {
     return { ok: false, reason: "historical-imports-not-opted-in" };
   }
-  return { ok: false, reason: "historical-target-proof-unavailable" };
+  const evidence = evaluateIndependentCoverage({
+    head: input.currentHead,
+    ledger: input.ledger,
+    proposal: input.proposalId,
+    repository: repositoryRoot,
+    target: head.base,
+    waiverId: decision.waiver?.waiverId ?? null,
+  });
+  if (
+    evidence.ok &&
+    observeHistoricalProtectedTarget(
+      repositoryRoot,
+      input.proposalId,
+      input.currentHead,
+      head.base
+    ) !== head.base
+  ) {
+    return { ok: false, reason: "historical-target-proof-unavailable" };
+  }
+  return evidence;
 };
 
 /**
@@ -3167,7 +3191,11 @@ const verifiedEvidence = (
   }
   const coverage = headCoverage(state.ledger, record.commits);
   const decision = coverageDecision(record, coverage);
-  const historical = strictReviewCoverage({ repositoryRoot }, record, decision);
+  const historical = strictReviewCoverage(
+    { currentHead: head, ledger: state.ledger, proposalId, repositoryRoot },
+    record,
+    decision
+  );
   if (historical?.ok && historical.audit) {
     evidence.historicalCoverage = historical.audit;
   }
@@ -6176,6 +6204,12 @@ const assertHistoricalOwnerApproval = (
       (sha) => named.unattributed.includes(sha) && policy.imports.includes(sha)
     )
   ) {
+    if (
+      observeHistoricalProtectedTarget(cwd, proposal, head, record.base) ===
+      record.base
+    ) {
+      return;
+    }
     throw new SimpleChangesError(
       "Historical owner signature is valid, but independent protected-target proof is unavailable. Ordinary waivers cannot replace it.",
       EXIT_CODES.unsafe,

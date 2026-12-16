@@ -4,7 +4,8 @@
 
 ### Improvements
 
-- Hold signed historical waivers until protected-target evidence is available.
+- Require fresh protected-target evidence for signed historical waivers on
+  GitLab.com. Hold them when the evidence is missing or the target moves.
 - Keep pending checks within the configured concurrency limit and report when
   a commit may need manual recovery.
 

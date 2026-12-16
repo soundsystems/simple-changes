@@ -354,7 +354,10 @@
           "additionalProperties": false,
           "required": ["reference", "signature"],
           "properties": {
-            "reference": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@/+#-]{0,199}$" },
+            "reference": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@/+#-]{0,199}$"
+            },
             "signature": { "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" }
           }
         },

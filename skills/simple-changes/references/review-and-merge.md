@@ -7,6 +7,7 @@ Contents:
 - Disputed historical review evidence
 - Review rounds
 - Signing reviews and merges
+- Ordered parallel check preparation
 
 Review eligibility comes from fresh provider and repository evidence:
 

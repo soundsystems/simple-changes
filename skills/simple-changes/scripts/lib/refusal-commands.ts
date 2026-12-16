@@ -18,6 +18,7 @@ export const REFUSAL_COMMANDS = {
   "-v": "read-only",
   "acknowledge-update": "writes",
   "author attest": "writes",
+  "author commit": "writes",
   "author coverage": "guard-check",
   "branch audit": "read-only",
   "fork create": "writes",

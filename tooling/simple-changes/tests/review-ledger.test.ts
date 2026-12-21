@@ -3978,7 +3978,7 @@ describe("schema parity and the command line", () => {
     });
     const usage = cli(["proposal"]);
     expect(usage.stderr).toContain(
-      "proposal requires audit, record-authors, record-decision, record-review, or waive-coverage"
+      "proposal requires audit, preflight-publish, record-authors, record-decision, record-review, or waive-coverage"
     );
   });
 });

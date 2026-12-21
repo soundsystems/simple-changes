@@ -418,8 +418,8 @@ says nothing was written means no state changed.
   subcommand, an option that takes a value, an empty argument, `--`, or an
   argument the parser refuses never change which command it is.
 - **Guard checks:** these read-only checks still log, since a guard firing
-  is what the log counts: `loop guard`, `loop verify`, `hold check`, and
-  `author coverage`.
+  is what the log counts: `loop guard`, `loop verify`, `hold check`,
+  `author coverage`, and `proposal preflight-publish`.
 - **Only beside existing state:** the log is written only when
   `.git/simple-changes` already exists as a plain directory, so a repository
   that holds no Simple Changes state, such as one where no loop, review

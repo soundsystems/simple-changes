@@ -157,11 +157,11 @@ const readApiOption = (
     }
   }
   const method = SHORT_METHOD.exec(arg);
-  if (method) {
+  if (method?.[1]) {
     return { flag: "-X", value: method[1] };
   }
   const inline = INLINE_SHORT_VALUE.exec(arg);
-  if (inline?.[1]) {
+  if (inline?.[1] && inline[2]) {
     return { flag: inline[1], value: inline[2] };
   }
   return API_VALUES.has(arg) && next !== undefined

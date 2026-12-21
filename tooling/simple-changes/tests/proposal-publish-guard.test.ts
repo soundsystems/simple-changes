@@ -110,6 +110,46 @@ test.skipIf(process.platform === "win32")(
         run(["api", "projects/11/merge_requests/42/unknown", "-X", "POST"])
       ).toThrow("controlled proposal");
       expect(() =>
+        run([
+          "api",
+          "projects/11/merge_requests/42/notes",
+          "--raw-field",
+          "body=https://gitlab.com/fixture/site/-/merge_requests/41",
+        ])
+      ).not.toThrow();
+      expect(() =>
+        run([
+          "api",
+          "-X",
+          "GET",
+          "-f",
+          "page=2",
+          "projects/11/merge_requests/42",
+        ])
+      ).not.toThrow();
+      expect(() =>
+        run(["api", "projects/11/merge_requests/42", "-XGET", "-fpage=2"])
+      ).not.toThrow();
+      expect(() =>
+        run([
+          "api",
+          "projects/11/merge_requests/42/discussions/001abc/notes",
+          "-f",
+          "body=Reviewed 42",
+        ])
+      ).not.toThrow();
+      expect(() =>
+        run([
+          "api",
+          "--hostname",
+          "gitlab.com",
+          "-XPATCH",
+          "projects/11/merge_requests/42",
+          "-ftitle=Draft: update",
+        ])
+      ).toThrow("controlled proposal");
+
+      expect(() =>
         run([...create, "--repo=https://gitlab.com/elsewhere/site"])
       ).toThrow("explicit proposal");
       expect(() =>

@@ -19,13 +19,48 @@ const FETCH = 6000;
 const EXE = /\.exe$/iu;
 const LINES = /\r?\n/u;
 const PROPOSAL_ENDPOINT = /(?:^|\/)(?:merge_requests|pulls)(?:\/|$)/u;
-// Discussion writes do not create a proposal or change its review state.
+// Known discussion writes do not create a proposal or change its review state.
 const DISCUSSION_ENDPOINT =
-  /(?:^|\/)(?:merge_requests\/\d+\/notes|pulls\/\d+\/comments)(?:\/\d+)?\/?$/u;
+  /(?:^|\/)(?:merge_requests\/\d+\/(?:notes(?:\/\d+)?|discussions(?:\/[A-Za-z0-9_-]+(?:\/notes(?:\/\d+)?)?)?)|pulls\/\d+\/comments(?:\/\d+)?)\/?$/u;
 const URL_SUFFIX = /[?#]/u;
-const METHOD = /^(?:-X|--method)(?:=)?(GET|POST|PATCH|PUT|DELETE)?$/iu;
-const SHORT_METHOD = /^-X(?:GET|POST|PATCH|PUT|DELETE)$/iu;
-const API_FIELDS = /^(?:-f|-F|--field|--raw-field|--form|--input)(?:=|$)/u;
+const SHORT_METHOD = /^-X([A-Za-z]+)$/u;
+const INLINE_SHORT_VALUE = /^(-[fFHqpt])(.+)$/u;
+
+const API_FIELDS = new Set([
+  "-f",
+  "-F",
+  "--field",
+  "--raw-field",
+  "--form",
+  "--input",
+]);
+const API_VALUES = new Set([
+  ...API_FIELDS,
+  "-X",
+  "--method",
+  "-H",
+  "--header",
+  "--hostname",
+  "--output",
+  "--cache",
+  "-q",
+  "--jq",
+  "-p",
+  "--preview",
+  "-t",
+  "--template",
+]);
+const API_SWITCHES = new Set([
+  "-i",
+  "--include",
+  "-h",
+  "--help",
+  "--paginate",
+  "--silent",
+  "--slurp",
+  "--verbose",
+  "--allow-escape-sequences",
+]);
 
 const refuse = (message: string): never => {
   throw new SimpleChangesError(message, EXIT_CODES.unsafe, {
@@ -102,28 +137,80 @@ const parseOptions = (argv: readonly string[]) => {
   return options;
 };
 
+const protectedProposalEndpoint = (endpoint: string) => {
+  const path = endpoint.split(URL_SUFFIX, 1)[0] ?? "";
+  return PROPOSAL_ENDPOINT.test(path) && !DISCUSSION_ENDPOINT.test(path);
+};
+
+const readApiOption = (
+  arg: string,
+  next: string | undefined
+): { consumed?: boolean; flag: string; value?: string } | null => {
+  if (API_SWITCHES.has(arg)) {
+    return { flag: arg };
+  }
+  const delimiter = arg.indexOf("=");
+  if (delimiter > 0) {
+    const flag = arg.slice(0, delimiter);
+    if (API_VALUES.has(flag)) {
+      return { flag, value: arg.slice(delimiter + 1) };
+    }
+  }
+  const method = SHORT_METHOD.exec(arg);
+  if (method) {
+    return { flag: "-X", value: method[1] };
+  }
+  const inline = INLINE_SHORT_VALUE.exec(arg);
+  if (inline?.[1]) {
+    return { flag: inline[1], value: inline[2] };
+  }
+  return API_VALUES.has(arg) && next !== undefined
+    ? { consumed: true, flag: arg, value: next }
+    : null;
+};
+
+const apiRequest = (args: readonly string[]) => {
+  const positionals: string[] = [];
+  const methods: string[] = [];
+  let fields = false;
+  let positionalOnly = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+    if (arg === "--" && !positionalOnly) {
+      positionalOnly = true;
+      continue;
+    }
+    if (positionalOnly || !arg.startsWith("-")) {
+      positionals.push(arg);
+      continue;
+    }
+    const option = readApiOption(arg, args[index + 1]);
+    if (!option) {
+      return null;
+    }
+    if (option.consumed) {
+      index += 1;
+    }
+    if (option.flag === "-X" || option.flag === "--method") {
+      methods.push(option.value?.toUpperCase() ?? "");
+    }
+    fields ||= API_FIELDS.has(option.flag);
+  }
+  const [endpoint] = positionals;
+  return endpoint && positionals.length === 1 && methods.length <= 1
+    ? { endpoint, mutates: methods.length ? methods[0] !== "GET" : fields }
+    : null;
+};
+
 const directApiPublication = (argv: readonly string[]) => {
-  if (
-    !(
-      argv[0] === "api" &&
-      argv.some((arg) => {
-        const path = arg.split(URL_SUFFIX, 1)[0] ?? "";
-        return PROPOSAL_ENDPOINT.test(path) && !DISCUSSION_ENDPOINT.test(path);
-      })
-    )
-  ) {
+  if (argv[0] !== "api") {
     return false;
   }
-  return argv.some((arg, index) => {
-    const method = METHOD.exec(arg);
-    if (method) {
-      return (method[1] ?? argv[index + 1] ?? "").toUpperCase() !== "GET";
-    }
-    if (SHORT_METHOD.test(arg)) {
-      return arg.toUpperCase() !== "-XGET";
-    }
-    return API_FIELDS.test(arg);
-  });
+  const args = argv.slice(1);
+  const request = apiRequest(args);
+  return request
+    ? request.mutates && protectedProposalEndpoint(request.endpoint)
+    : args.some(protectedProposalEndpoint);
 };
 
 const willMarkReady = (cli: Forge, options: Map<string, string>) => {

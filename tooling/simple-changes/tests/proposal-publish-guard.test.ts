@@ -83,6 +83,9 @@ test.skipIf(process.platform === "win32")(
       expect(() => run([...create, "--draft"])).not.toThrow();
       expect(() => run(create)).toThrow(head);
       expect(() => run(["mr", "new", ...create.slice(2)])).toThrow(head);
+      expect(() => run(["mr", "for", "59", ...repo])).toThrow(
+        "explicit merge-request create or draft"
+      );
       expect(() => run(["mr", "update", "42", ...repo, "--fill"])).toThrow(
         head
       );
@@ -99,6 +102,12 @@ test.skipIf(process.platform === "win32")(
       ).toThrow("controlled proposal");
       expect(() =>
         run(["api", "projects/11/merge_requests/42/?x=y", "--method=PATCH"])
+      ).toThrow("controlled proposal");
+      expect(() =>
+        run(["api", "projects/11/merge_requests/42/notes", "-f", "body=Hello"])
+      ).not.toThrow();
+      expect(() =>
+        run(["api", "projects/11/merge_requests/42/unknown", "-X", "POST"])
       ).toThrow("controlled proposal");
       expect(() =>
         run([...create, "--repo=https://gitlab.com/elsewhere/site"])
@@ -125,6 +134,16 @@ test.skipIf(process.platform === "win32")(
       );
       expect(() => run(create)).not.toThrow();
       expect(() => run(ready)).not.toThrow();
+      expect(() => run([...ready, "--target-branch", "other"])).toThrow(
+        "while the proposal is still a draft"
+      );
+      expect(() =>
+        run(["mr", "update", "42", ...repo, "--fill", "-b", "other"])
+      ).toThrow("while the proposal is still a draft");
+      expect(() => run([...create, "--fill"])).toThrow(
+        "can push a different head"
+      );
+
       stub({ ...api, sha: "a".repeat(40) });
       expect(() => run(ready)).toThrow("source moved");
       stub({ ...api, source_project_id: 12 });

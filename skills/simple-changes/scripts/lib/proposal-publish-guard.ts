@@ -19,6 +19,9 @@ const FETCH = 6000;
 const EXE = /\.exe$/iu;
 const LINES = /\r?\n/u;
 const PROPOSAL_ENDPOINT = /(?:^|\/)(?:merge_requests|pulls)(?:\/|$)/u;
+// Discussion writes do not create a proposal or change its review state.
+const DISCUSSION_ENDPOINT =
+  /(?:^|\/)(?:merge_requests\/\d+\/notes|pulls\/\d+\/comments)(?:\/\d+)?\/?$/u;
 const URL_SUFFIX = /[?#]/u;
 const METHOD = /^(?:-X|--method)(?:=)?(GET|POST|PATCH|PUT|DELETE)?$/iu;
 const SHORT_METHOD = /^-X(?:GET|POST|PATCH|PUT|DELETE)$/iu;
@@ -103,9 +106,10 @@ const directApiPublication = (argv: readonly string[]) => {
   if (
     !(
       argv[0] === "api" &&
-      argv.some((arg) =>
-        PROPOSAL_ENDPOINT.test(arg.split(URL_SUFFIX, 1)[0] ?? "")
-      )
+      argv.some((arg) => {
+        const path = arg.split(URL_SUFFIX, 1)[0] ?? "";
+        return PROPOSAL_ENDPOINT.test(path) && !DISCUSSION_ENDPOINT.test(path);
+      })
     )
   ) {
     return false;
@@ -140,6 +144,22 @@ const readyPublication = (cli: Forge, rest: string[]): Publication | null => {
   const [first, ...tail] = rest;
   const id = first && NUMBER.test(first) ? first : undefined;
   const options = parseOptions(id ? tail : rest);
+  if (
+    willMarkReady(cli, options) &&
+    [
+      "--target-branch",
+      "--base",
+      "-b",
+      "--source-branch",
+      "--head",
+      "-s",
+      "-H",
+    ].some((flag) => options.has(flag))
+  ) {
+    return refuse(
+      "Change the source or target while the proposal is still a draft, then verify coverage again before marking it ready."
+    );
+  }
   return willMarkReady(cli, options)
     ? { cli, ...(id ? { id } : {}), mode: "ready", options }
     : null;
@@ -150,6 +170,15 @@ const creationPublication = (
   rest: string[]
 ): Publication | null => {
   const options = parseOptions(rest);
+  if (
+    cli === "glab" &&
+    !(options.has("--draft") || options.has("--wip")) &&
+    (options.has("--fill") || options.has("-f"))
+  ) {
+    return refuse(
+      "Review-ready GitLab creation requires a previously pushed source and explicit title. --fill can push a different head."
+    );
+  }
   return options.has("--draft") || (cli === "glab" && options.has("--wip"))
     ? null
     : { cli, mode: "create", options };
@@ -170,13 +199,20 @@ const publication = (argv: readonly string[]): Publication | null => {
   if (group !== expectedGroup) {
     if (
       argv.includes(expectedGroup) &&
-      argv.some((arg) => ["create", "new", "ready", "update"].includes(arg))
+      argv.some((arg) =>
+        ["create", "new", "for", "ready", "update"].includes(arg)
+      )
     ) {
       return refuse(
         "Put the proposal subcommands before repository selector options."
       );
     }
     return null;
+  }
+  if (cli === "glab" && operation === "for") {
+    return refuse(
+      "Use explicit merge-request create or draft options so the source and target can be verified."
+    );
   }
   if (operation === "create" || (cli === "glab" && operation === "new")) {
     return creationPublication(cli, rest);

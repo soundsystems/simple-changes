@@ -23,7 +23,9 @@ Before creation:
   coverage --base <target> --head <sha>` lists every
   [coverage gap](review-and-merge.md#review-identity-and-the-review-ledger) and
   exits non-zero until none is left. While any is left, create the proposal
-  only as a draft and say which gaps remain in its description (below);
+  only as a draft and say which gaps remain in its description (below).
+  For a local preflight, run `simple-changes proposal preflight-publish
+  --base <target> --head <full SHA>`;
 - render the description to a file or structured API field using real newline
   characters.
 
@@ -40,6 +42,17 @@ When a proposal replaces an earlier source branch, preserve the full original
 commit SHAs as `Original-Commit` trailers in the replacement commits and include
 the original-to-replacement mapping in its description. Audit old source refs
 before packaging them again; follow [replacement lineage](replacement-lineage.md).
+
+The managed `loop exec` routes for public GitLab/GitHub re-read the exact
+source and target before a review-ready create or ready transition. Use
+separate flags: for creation `--repo` plus GitLab's `--source-branch` and
+`--target-branch` or GitHub's `--head` and `--base`; for a ready transition
+give the proposal number first and the exact `--repo`. A draft needs no
+author waiver. A ready transition with uncovered historical commits must
+have the current, exact proposal-bound owner waiver. Non-draft creation
+cannot use a waiver for an object that does not exist yet. This is a
+managed-command guard, not a change to provider permissions or to Git's
+ordinary push behavior.
 
 After creation or update, fetch and re-read:
 
@@ -199,6 +212,24 @@ independent-review requirement, or authorize a merge, and an unsigned proposal
 is never rejected for that reason alone.
 
 ## Review ledger steps
+
+### Claimed-worktree author capture
+
+An independently claimed linked worktree installs an author capture hook only
+when worktree-specific Git configuration is already enabled and no active user
+hook would be replaced. Set `SIMPLE_CHANGES_CLAIM_COMMIT_HOOK=0` to opt out.
+Repositories with an existing hook path or live shared hooks are left unchanged;
+this avoids losing current or future hooks and changing their script paths.
+Run-prepared author worktrees do not yet have a session-bound claim; they keep
+the explicit attestation workflow rather than inheriting the controller identity.
+If installation is unavailable, keep using `author commit` or immediately run
+`author attest` in the authentic session. The hook never makes up a model ID,
+and replay, amend, and conflict-resolution attribution still require the explicit
+author path. A literal clean two-parent merge is captured only if Git independently
+reproduces the exact committed tree and the active session matches the claim.
+Squash merges and fast-forwards are never credited as newly authored merges.
+Plain or unmatched human commits remain unmodified.
+
 
 Review independence is checked against what agents record at the time;
 nothing is reconstructed later. Record it whatever `proposalSignatures` says:

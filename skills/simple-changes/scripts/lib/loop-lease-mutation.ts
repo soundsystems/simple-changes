@@ -30,6 +30,7 @@ import {
   GuardedProcessGroupStillAliveError,
   runInProcessGroup,
 } from "./process.ts";
+import { guardProposalPublish } from "./proposal-publish-guard.ts";
 import { validateSchema } from "./schema.ts";
 import type {
   EmergencyShippingLedgerEntry,
@@ -545,6 +546,10 @@ export const withGuardedLoopCommands = <T>(
           agentIdInput,
           { ...process.env, ...input.environment }
         );
+        guardProposalPublish(argv, inventory, {
+          ...process.env,
+          ...input.environment,
+        });
         context.markChildStarting();
         const result = await runInProcessGroup(
           command,

@@ -537,7 +537,41 @@ test("exact historical waiver is custody only, bound and recomputed under both h
         expect(issueTimes).toEqual([]);
         const directory = join(common, "simple-changes", "independent-merge");
         expect(readdirSync(directory)).toEqual([]);
-        const id = issueIndependentMergeTicket(common, snapshot);
+        const carryReviewWaiver = () => ({
+          ...snapshot(),
+          coverage: { ...snapshot().coverage, waiverId: null },
+        });
+        expect(() =>
+          issueIndependentMergeTicket(common, () => ({
+            ...snapshot(),
+            coverage: {
+              ...snapshot().coverage,
+              waiverId: "4d3c144c-fe14-4ee1-b0be-e3f64022bd41",
+            },
+          }))
+        ).toThrow("historical-coverage-waiver-mismatch");
+        expect(() =>
+          issueIndependentMergeTicket(common, () => ({
+            ...carryReviewWaiver(),
+            binding: {
+              ...snapshot().binding,
+              reviewEvidence: "another-review",
+            },
+          }))
+        ).toThrow("historical-approval-missing-or-stale");
+        const id = issueIndependentMergeTicket(common, carryReviewWaiver);
+        for (const invalid of [
+          { ciCurrent: false, diagnostic: "ci-stale" },
+          { diagnostic: "hold-active", holdClear: false },
+        ]) {
+          const { diagnostic, ...changed } = invalid;
+          expect(() =>
+            consumeIndependentMergeTicket(common, id, () => ({
+              ...carryReviewWaiver(),
+              evidence: { ...snapshot().evidence, ...changed },
+            }))
+          ).toThrow(diagnostic);
+        }
         const consumeTimes = [1000, 1500];
         const shorterFreshWindow = () => {
           const observed = snapshot();
@@ -573,9 +607,9 @@ test("exact historical waiver is custody only, bound and recomputed under both h
           consumeIndependentMergeTicket(common, id, snapshot)
         ).toThrow("historical-target-proof-unavailable");
         provider.setProtection(true);
-        expect(consumeIndependentMergeTicket(common, id, snapshot)).toEqual(
-          snapshot().binding
-        );
+        expect(
+          consumeIndependentMergeTicket(common, id, carryReviewWaiver)
+        ).toEqual(snapshot().binding);
       } finally {
         provider.restore();
       }

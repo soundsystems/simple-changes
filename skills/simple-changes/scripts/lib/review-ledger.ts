@@ -2671,6 +2671,38 @@ const strictReviewCoverage = (
   return evidence;
 };
 
+/** Revalidate the owner's waiver for the exact range being made review-ready. */
+export const proposalWaiverCoversPublication = (
+  repository: string,
+  proposalId: string,
+  range: { base: string; head: string; commits: string[] }
+): boolean => {
+  const { commonGitDirectory } = locateRepository(repository).repository;
+  const state = readReviewLedger(commonGitDirectory);
+  if (state.reason) {
+    return false;
+  }
+  const { ledger } = state;
+  const proposal = ownValue(ledger.proposals, proposalId);
+  const record = proposal && ownValue(proposal.heads, range.head);
+  if (
+    !(proposal && record) ||
+    latestRecordedHead(proposal) !== range.head ||
+    record.base !== range.base ||
+    JSON.stringify(record.commits) !== JSON.stringify(range.commits)
+  ) {
+    return false;
+  }
+  const coverage = headCoverage(ledger, record.commits);
+  const decision = coverageDecision(record, coverage);
+  const historical = strictReviewCoverage(
+    { currentHead: range.head, ledger, proposalId, repositoryRoot: repository },
+    record,
+    decision
+  );
+  return decision.covered && !!decision.waiver && (historical?.ok ?? true);
+};
+
 /**
  * The post-return gate. Acceptance is decided against the current head and
  * its current attestations: (0) coverage under either adversarial setting,

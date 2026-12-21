@@ -75,6 +75,7 @@ export const REFUSAL_COMMANDS = {
   "prepare-agent": "writes",
   preview: "read-only",
   "proposal audit": "read-only",
+  "proposal preflight-publish": "guard-check",
   "proposal record-authors": "writes",
   "proposal record-decision": "writes",
   "proposal record-review": "writes",

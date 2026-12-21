@@ -164,12 +164,33 @@ const retainingRows = {
 const retentionFixture = (url: string) =>
   retainingRows[url as keyof typeof retainingRows];
 
-test("retention observation reads two exact MR records and both live refs", () => {
-  const paths: string[] = [];
-  expect(
-    observeGitLabSourceRetention(retention, transport(paths, retentionFixture))
-  ).toBe("retention-observed");
-  expect(paths).toEqual(["user", project, mr, sourcePath, branch, mr]);
+test.each([false, null])(
+  "retention observation reads two exact MR records and both live refs with %s preference",
+  (preference) => {
+    const paths: string[] = [];
+    const get = transport(paths, (url) =>
+      url === mr
+        ? { ...retainingProposal, should_remove_source_branch: preference }
+        : retentionFixture(url)
+    );
+    expect(observeGitLabSourceRetention(retention, get)).toBe(
+      "retention-observed"
+    );
+    expect(paths).toEqual(["user", project, mr, sourcePath, branch, mr]);
+  }
+);
+
+test.each([
+  { draft: true },
+  { force_remove_source_branch: null },
+  { force_remove_source_branch: undefined },
+])("null preference cannot prove source retention with %o", (changes) => {
+  const get = transport([], (url) =>
+    url === mr
+      ? { ...retainingProposal, should_remove_source_branch: null, ...changes }
+      : retentionFixture(url)
+  );
+  expect(observeGitLabSourceRetention(retention, get)).toBe("unverified");
 });
 
 test.each(["force_remove_source_branch", "should_remove_source_branch"])(
@@ -248,7 +269,11 @@ test("retention observation refuses missing authentication and stale results", (
 test("successful command is corroborated with a merged MR and the exact still-present source", () => {
   const postMerge = (url: string) =>
     url === mr
-      ? { ...retainingProposal, state: "merged" }
+      ? {
+          ...retainingProposal,
+          should_remove_source_branch: null,
+          state: "merged",
+        }
       : retentionFixture(url);
   const paths: string[] = [];
   expect(
@@ -264,6 +289,18 @@ test("successful command is corroborated with a merged MR and the exact still-pr
     observeGitLabSourceRetention(
       retention,
       transport([], (url) => (url === sourcePath ? undefined : postMerge(url))),
+      Date.now,
+      "after-merge"
+    )
+  ).toBe("unverified");
+  expect(
+    observeGitLabSourceRetention(
+      retention,
+      transport([], (url) =>
+        url === sourcePath
+          ? { ...retainingRows[sourcePath], commit: { id: target.base } }
+          : postMerge(url)
+      ),
       Date.now,
       "after-merge"
     )

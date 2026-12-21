@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.52.1 - 2026-12-21
+
+### Fixes
+
+- GitLab merge requests can pass the source retention check when the
+  deletion preference is unset and forced deletion is explicitly off.
+  After merging, Simple Changes still verifies that the source branch
+  points to the exact commit.
+- Independent merge handoffs carry the historical author waiver from the
+  exact accepted clean review. Review and CI requirements stay in force.
+- In eligible claimed worktrees, hooks record commits from the matching
+  session and clean merges that Git can reproduce exactly. Existing hooks
+  stay in place. Managed GitHub and GitLab commands check author coverage
+  before opening a proposal for review or marking a draft ready.
+<!-- simple-changelogs-signature agent="gpt-6.3-astra" at="2026-12-21T21:39:46Z" -->
+
 ## 0.52.0 - 2026-12-16
 
 ### Improvements

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.52.1 - 2026-12-21
+
+- Accept GitLab’s `should_remove_source_branch: null` only with
+  `force_remove_source_branch: false`. Keep the separate post-merge check
+  for the exact source ref and SHA.
+- Resolve the historical waiver by proposal, head and accepted clean review
+  digest. Reject conflicting waiver IDs and recheck author and reviewer
+  evidence. This preserves review and CI gates and adds no atomic merge
+  capability to any provider.
+- Install worktree-local author hooks only when the configuration permits
+  it and user hooks are preserved. Require a matching claim session and,
+  for two-parent merges, an independently reproduced tree. Managed ready
+  operations re-read the exact source and target. Only an existing proposal
+  can use its current proposal-bound historical waiver.
+<!-- simple-changelogs-signature agent="gpt-6.3-astra" at="2026-12-21T21:39:46Z" -->
+
 ## 0.52.0 - 2026-12-16
 
 - Harden historical coverage, bounded checkout admission, ticket expiry, queue

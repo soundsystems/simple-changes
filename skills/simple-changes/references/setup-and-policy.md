@@ -521,7 +521,7 @@ one rule.
 | `audit-event-not-regular` | A recovery audit event is an existing regular file, never a link or special file. |
 | `author-commit-unattested` | A new commit is preserved but attribution was not confirmed. Inspect the exact SHA and, only if it is your own commit, retry attestation in the same session; never recommit just to recover attribution. |
 | `author-commit-unsafe` | The staged commit helper requires the executing author's identity and session-bound active feature claim, not a target, detached checkout or Git operation in progress. |
-| `author-coverage-incomplete` | `author coverage` found a range whose authors are not fully recorded or waived (a returned exit code). |
+| `author-coverage-incomplete` | `author coverage` or `proposal preflight-publish` found a range whose authors are not fully recorded, or controlled proposal publication lacked current coverage or a matching owner waiver. |
 | `authoring-answer-invalid` | An authoring answer matches its schema. |
 | `authoring-lock-busy` | One authoring write at a time holds the authoring sidecar lock. |
 | `authoring-repair` | A malformed authoring sidecar sends the round-cap decision to the user until the owner repairs it. |

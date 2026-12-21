@@ -1110,8 +1110,12 @@ export const observeGitLabSourceRetention = (
       ) {
         return "deletion-configured";
       }
+      // Open GitLab proposals can leave the merge-time preference null.
+      // Explicit no-delete on the proposal is still required, and the
+      // after-merge path separately proves the exact source ref survived.
+      const preference = row.should_remove_source_branch;
       return row.force_remove_source_branch === false &&
-        row.should_remove_source_branch === false
+        (preference === false || preference === null)
         ? "retention-observed"
         : "unverified";
     };

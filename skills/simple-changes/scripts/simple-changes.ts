@@ -46,6 +46,10 @@ import {
 import { auditBranchReplacements } from "./lib/branch-audit.ts";
 import { inspectChangelogCoordination } from "./lib/changelog-coordination.ts";
 import {
+  installClaimCommitHook,
+  removeClaimCommitHook,
+} from "./lib/claimed-commit-hook.ts";
+import {
   COMMUNICATION_STYLES,
   type CommunicationStyle,
   communicationPaths,
@@ -409,7 +413,7 @@ import {
   standaloneWorktreeCleanup,
 } from "./lib/worktree-maintenance.ts";
 
-const VERSION = "0.52.0";
+const VERSION = "0.52.1";
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
 const PLAIN_SHELL_WORD_PATTERN = /^[\w./-]+$/u;
 const PACKAGE_ROOT = resolve(dirname(SCRIPT_FILE), "..");
@@ -649,6 +653,7 @@ Usage:
     [--fork-discovery FILE] [--json] [--repo PATH]
   simple-changes proposal-signatures --agent NAME --role authored|reviewed|merged
     [--base REF --head REF] [--changelog-receipt FILE] [--json] [--repo PATH]
+  simple-changes proposal preflight-publish --base REF --head SHA [--json] [--repo PATH]
   simple-changes proposal audit --file FILE [--template FILE] [--json]
   simple-changes proposal record-authors --proposal ID [--base SHA] [--target REF] --head SHA
     [--source-branch BRANCH]
@@ -4717,7 +4722,8 @@ const AUTHORING_REQUEST_ACTIONS = new Set(["record-decision", "record-review"]);
 
 // The audit is a check: its report goes to stdout either way, and a failing
 // body exits with the validation code instead of an error message.
-const runProposalCommand = (options: CliOptions): number => {
+const EXACT_PROPOSAL_HEAD = /^[0-9a-f]{40}$/;
+const runProposalCommand = (options: CliOptions): CommandResult => {
   const [action] = options.positional;
   // Checked before any subcommand runs, the audit included.
   if (
@@ -4737,9 +4743,19 @@ const runProposalCommand = (options: CliOptions): number => {
     runProposalLedgerCommand(action, options);
     return EXIT_CODES.success;
   }
+  if (options.positional.length === 1 && action === "preflight-publish") {
+    const head = requireCliOption(options.headRef, "--head");
+    if (!EXACT_PROPOSAL_HEAD.test(head)) {
+      throw new SimpleChangesError(
+        "Preflight publish requires the exact proposal head SHA.",
+        EXIT_CODES.usage
+      );
+    }
+    return runAuthorCoverage(options);
+  }
   if (options.positional.length !== 1 || action !== "audit") {
     throw new SimpleChangesError(
-      "proposal requires audit, record-authors, record-decision, record-review, or waive-coverage",
+      "proposal requires audit, preflight-publish, record-authors, record-decision, record-review, or waive-coverage",
       EXIT_CODES.usage
     );
   }
@@ -6406,8 +6422,9 @@ const runWorktreeClaim = (options: CliOptions, agentId: string): void => {
     claim.owner.adapter,
     claim.owner.ownerRef
   );
+  const commitHookInstalled = installClaimCommitHook(claim);
   writeOutput(
-    { capabilityProbe, claim },
+    { capabilityProbe, claim, commitHookInstalled },
     options.json,
     `Claimed ${claim.path} as ${claim.claimId}.\nAdapter automation: ${automationSummary(capabilityProbe)}.\n`
   );
@@ -6617,6 +6634,7 @@ const runWorktreeReadyRelease = (
     parseReadyWorkInput(readJsonFile(readyReceiptPath)),
     { leaveUncovered: options.leaveUncovered, ...lockWaitInput(options) }
   );
+  removeClaimCommitHook(result.claim);
   writeOutput(
     result,
     options.json,
@@ -6649,6 +6667,7 @@ const runWorktreeRelease = (options: CliOptions, agentId: string): void => {
     agentId,
     requireCliOption(options.claimId, "--claim-id")
   );
+  removeClaimCommitHook(claim);
   writeOutput(
     claim,
     options.json,

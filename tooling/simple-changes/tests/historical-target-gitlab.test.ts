@@ -180,6 +180,23 @@ test.each([false, null])(
   }
 );
 
+test.each([false, null])(
+  "refuses retention when the %s preference changes between exact MR reads",
+  (first) => {
+    const preferences = [first, first === false ? null : false];
+    const get = transport([], (url) =>
+      url === mr
+        ? {
+            ...retainingProposal,
+            should_remove_source_branch: preferences.shift(),
+          }
+        : retentionFixture(url)
+    );
+    expect(observeGitLabSourceRetention(retention, get)).toBe("unverified");
+    expect(preferences).toEqual([]);
+  }
+);
+
 test.each([
   { draft: true },
   { force_remove_source_branch: null },

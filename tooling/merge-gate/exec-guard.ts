@@ -28,7 +28,12 @@
 
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import {
+  completeConfigListing,
+  completeRemoteNames,
+} from "../../skills/simple-changes/scripts/lib/git-complete.ts";
 import { retainedGitLabMerge } from "../../skills/simple-changes/scripts/lib/gitlab-merge-command.ts";
+import { isLossyName } from "../../skills/simple-changes/scripts/lib/inventory.ts";
 import { git, receiptProblem, resolveCommit } from "./merge-gate.ts";
 
 export interface GuardDecision {
@@ -165,6 +170,31 @@ const requireProviderMerge = (
   return checked;
 };
 
+const REMOTE_KEY = /^remote\.(.+)\.[^.]+$/su;
+
+// A newline-terminated `git remote` prefix can omit a divergent target.
+// Require exact agreement with the independently terminated configuration,
+// including remotes configured without a URL and names containing dots.
+const verifiedRemotes = (cwd: string): string[] | null => {
+  try {
+    // The complete readers use the directory both as cwd and with Git -C.
+    const directory = realpathSync(cwd);
+    const configured = new Set<string>();
+    for (const { key } of completeConfigListing(directory)) {
+      const name = REMOTE_KEY.exec(key)?.[1];
+      if (name) {
+        configured.add(name);
+      }
+    }
+    const names = completeRemoteNames(directory, [...configured]);
+    return names.length === configured.size && !names.some(isLossyName)
+      ? names
+      : null;
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Every fetched copy of `target`, one per remote. The guard cannot tell which
  * remote is the merge's project (a project can be named by number), so a
@@ -177,13 +207,13 @@ const fetchedCopies = (
   cwd: string,
   target: string
 ): { readable: string[]; unreadable: string[] } | null => {
-  const remotes = git(cwd, ["remote"]);
-  if (remotes.exitCode !== 0) {
+  const remotes = verifiedRemotes(cwd);
+  if (!remotes) {
     return null;
   }
   const readable: string[] = [];
   const unreadable: string[] = [];
-  for (const remote of remotes.stdout.split("\n").filter(Boolean)) {
+  for (const remote of remotes) {
     const ref = `refs/remotes/${remote}/${target}`;
     // `show-ref --exists` exits 2 only for a ref that does not exist; a
     // malformed or unreadable ref is an error, never absence.

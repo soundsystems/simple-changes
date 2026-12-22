@@ -1084,6 +1084,7 @@ export const observeGitLabSourceRetention = (
     }
     const projectId = project.id;
     const endpoint = `projects/${projectId}/merge_requests/${request.iid}`;
+    let observedPreference: false | null | undefined;
     const readProposal = () => {
       const row = protectedTargetRow(get, endpoint);
       if (
@@ -1114,10 +1115,15 @@ export const observeGitLabSourceRetention = (
       // Explicit no-delete on the proposal is still required, and the
       // after-merge path separately proves the exact source ref survived.
       const preference = row.should_remove_source_branch;
-      return row.force_remove_source_branch === false &&
-        (preference === false || preference === null)
-        ? "retention-observed"
-        : "unverified";
+      if (
+        row.force_remove_source_branch !== false ||
+        (preference !== false && preference !== null) ||
+        (observedPreference !== undefined && preference !== observedPreference)
+      ) {
+        return "unverified";
+      }
+      observedPreference = preference;
+      return "retention-observed";
     };
     const first = readProposal();
     if (first !== "retention-observed") {

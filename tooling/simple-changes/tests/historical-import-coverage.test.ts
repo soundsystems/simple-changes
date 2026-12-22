@@ -38,6 +38,7 @@ import {
   waiveProposalCoverage,
   writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
+import { runWithFakeGit } from "./fake-git.ts";
 import { createTestRepository, git, writeFixture } from "./helpers.ts";
 
 const fixtureClock = () => 1000;
@@ -619,10 +620,11 @@ test("exact historical waiver is custody only, bound and recomputed under both h
   }
 }, 60_000);
 
-test("ordinary unsigned gaps outside the historical policy remain reviewable", () => {
+test("ordinary unsigned gaps require confirmed policy absence or an unrelated policy", () => {
   const fixture = createTestRepository();
   try {
     const repo = fixture.root;
+    const absent = git(repo, ["rev-parse", "HEAD"]);
     const { publicKey } = generateKeyPairSync("ed25519");
     writeFixture(
       repo,
@@ -696,29 +698,66 @@ test("ordinary unsigned gaps outside the historical policy remain reviewable", (
     });
     expect(recorded.covers).toBe(true);
     branchReceipt.waivers = [recorded.waiver];
-    expect(
-      evaluateReviewAcceptance({
-        adversarial: false,
-        attempt: {
-          headRevision: head,
-          verdict: "clean",
-          verified: {
-            agent: null,
-            harness: "codex",
-            instance: "another",
-            session: "another",
-          },
+    const reviewInput = {
+      adversarial: false,
+      attempt: {
+        headRevision: head,
+        verdict: "clean" as const,
+        verified: {
+          agent: null,
+          harness: "codex",
+          instance: "another",
+          session: "another",
         },
-        currentHead: head,
-        ledger,
-        proposalId: proposal,
-        repairRequired: false,
-        repositoryRoot: repo,
-      })
-    ).toMatchObject({
+      },
+      currentHead: head,
+      ledger,
+      proposalId: proposal,
+      repairRequired: false,
+      repositoryRoot: repo,
+    };
+    expect(evaluateReviewAcceptance(reviewInput)).toMatchObject({
       accepted: true,
       coverageWaiverId: recorded.waiver.waiverId,
     });
+    branchReceipt.base = absent;
+    expect(evaluateReviewAcceptance(reviewInput).accepted).toBe(true);
+    if (process.platform === "win32") {
+      return;
+    }
+    const modulePath = join(
+      import.meta.dir,
+      "../../../skills/simple-changes/scripts/lib/review-ledger.ts"
+    );
+    const cleanup: (() => void)[] = [];
+    try {
+      // Losing a present entry and losing confirmation of a genuine miss
+      // must both hold the unsigned waiver.
+      for (const [target, flag] of [
+        [base, "ls-tree"],
+        [absent, "cat-file --batch-check=%(objectname)"],
+      ] as const) {
+        branchReceipt.base = target;
+        const { remaining, reply } = runWithFakeGit(
+          {
+            body: `import { evaluateReviewAcceptance } from ${JSON.stringify(modulePath)};
+              console.log(JSON.stringify(evaluateReviewAcceptance(${JSON.stringify(reviewInput)})));`,
+            flag,
+            lost: 1,
+          },
+          (fn) => cleanup.push(fn)
+        );
+        expect(reply).toMatchObject({
+          acceptanceReason: "historical-imports-not-opted-in",
+          accepted: false,
+        });
+        expect(remaining).toBe(0);
+      }
+    } finally {
+      for (const fn of cleanup) {
+        fn();
+      }
+    }
   } finally {
     fixture.cleanup();
   }

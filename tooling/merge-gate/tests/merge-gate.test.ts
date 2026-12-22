@@ -18,6 +18,7 @@ import {
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import { runWithFakeGit } from "../../simple-changes/tests/fake-git.ts";
 import { evaluateCommand, parseGuardArguments } from "../exec-guard.ts";
 import { receiptPath } from "../merge-gate.ts";
 
@@ -411,6 +412,60 @@ describe("merge gate exec guard", () => {
       }
     }
   });
+
+  test.skipIf(process.platform === "win32")(
+    "refuses a complete-looking remote prefix or unverified configuration",
+    () => {
+      const { feature, published, root, writeReceipt } = repository();
+      writeReceipt(published);
+      const merge = [
+        "glab",
+        "mr",
+        "merge",
+        "86",
+        "--sha",
+        published,
+        "-R",
+        "a/b",
+      ];
+      expect(decide(root, merge).allow).toBe(true);
+      // A fetch-only remote sorts after origin. Its main is ahead of the receipt.
+      git(root, [
+        "config",
+        "remote.z.backup.fetch",
+        "+refs/heads/*:refs/remotes/z.backup/*",
+      ]);
+      git(root, ["update-ref", "refs/remotes/z.backup/main", feature]);
+      expect(decide(root, merge).reason).toContain(
+        "does not contain refs/remotes/z.backup/main"
+      );
+      const context = { cwd: root, projects: PROJECTS, targets: ["main"] };
+      const cleanup: (() => void)[] = [];
+      try {
+        for (const flag of ["remote", "config -z --list"]) {
+          const { remaining, reply } = runWithFakeGit(
+            {
+              body: `import { evaluateCommand } from ${JSON.stringify(GUARD_PATH)};
+                console.log(JSON.stringify(evaluateCommand(${JSON.stringify(merge)}, ${JSON.stringify(context)})));`,
+              flag,
+              lost: 2,
+              mode: "first-line",
+            },
+            (fn) => cleanup.push(fn)
+          );
+          expect(reply).toMatchObject({
+            allow: false,
+            reason: expect.stringContaining("remotes could not be listed"),
+          });
+          expect(remaining).toBe(0);
+        }
+      } finally {
+        for (const fn of cleanup) {
+          fn();
+        }
+      }
+    }
+  );
 
   test("refuses a provider merge whose head does not contain the published target", () => {
     const { root, writeReceipt } = repository();

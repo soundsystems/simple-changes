@@ -1,4 +1,5 @@
 import { createPublicKey, verify } from "node:crypto";
+import { confirmedAbsent } from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
 import { runGit } from "./process.ts";
 import { withReadOnlyGit } from "./read-only-git.ts";
@@ -67,6 +68,19 @@ const parseTrustedPolicy = (
   }
 };
 
+// Only a confirmed miss (undefined) permits ordinary waivers. A successful
+// but empty listing can also be the lost answer for an existing policy.
+const checkPolicyAbsence = (
+  repository: string,
+  target: string
+): null | undefined => {
+  try {
+    return confirmedAbsent(repository, target, POLICY_PATH) ? undefined : null;
+  } catch {
+    return null;
+  }
+};
+
 /** Reads an opt-in only from the exact independently verified target, never source or working files. */
 export const readHistoricalImportPolicy = (
   repository: string,
@@ -96,11 +110,11 @@ export const readHistoricalImportPolicy = (
       ],
       true
     );
-    if (entry.exitCode) {
+    if (entry.exitCode || entry.stderr) {
       return null;
     }
     if (!entry.stdout) {
-      return; // Known target, intentionally no opt-in.
+      return checkPolicyAbsence(repository, target);
     }
     if (!POLICY_BLOB.test(entry.stdout)) {
       return null;
@@ -127,7 +141,7 @@ export const readHistoricalImportPolicy = (
       return null;
     }
     return parseTrustedPolicy(result.stdout, target);
-  });
+  }, true);
 
 export interface HistoricalOwnerApproval {
   reference: string;

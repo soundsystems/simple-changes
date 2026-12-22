@@ -353,6 +353,16 @@ export const publicationCoverage = (
   baseInput: string,
   headInput: string
 ): AuthorCoverage => {
+  // Matching revision counts cannot detect a shallow boundary on another
+  // parent of a merge, even when the target is a proven ancestor.
+  const shallow = runGit(cwd, ["rev-parse", "--is-shallow-repository"], true);
+  if (shallow.exitCode !== 0 || shallow.stdout !== "false\n") {
+    throw new SimpleChangesError(
+      "Publication requires a verified non-shallow repository. Check the full history before publishing.",
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
+    );
+  }
   const head = exactObject(cwd, headInput, "--head");
   const base = exactObject(cwd, baseInput, "--base");
   if (base === head || forkPoint(cwd, base, head) !== base) {

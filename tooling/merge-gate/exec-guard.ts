@@ -50,6 +50,7 @@ const allow = (reason = "not a gated command"): GuardDecision => ({
 const refuse = (reason: string): GuardDecision => ({ allow: false, reason });
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+const PROVIDER_EXECUTABLE = /^(?:glab|gh)(?:\.exe)?$/iu;
 const SHELL_RISK_PATTERN = /\b(?:git|glab|gh)\b|\$(?:[@*0-9]|\{)/u;
 const SHELL_COMMAND_FLAG_PATTERN = /^-[A-Za-z]*c[A-Za-z]*$/u;
 const SHORT_CLUSTER_PATTERN = /^-[A-Za-z]{2,}$/u;
@@ -1196,7 +1197,14 @@ const analyzeProvider = (
       "gh repo sync can move a branch from another repository; the merge gate does not support it"
     );
   }
-  return group === "api" ? apiMerge(argv.slice(after), context, tool) : allow();
+  if (group === "api") {
+    return apiMerge(argv.slice(after), context, tool);
+  }
+  // Other groups (including stack synchronization) can publish proposals
+  // implicitly. The runtime checks individual proposal actions separately.
+  return group === (tool === "gh" ? "pr" : "mr")
+    ? allow()
+    : refuse("The merge gate cannot verify this provider command group.");
 };
 
 // ---------------------------------------------------------------- entry
@@ -1239,6 +1247,9 @@ export const evaluateCommand = (
   }
   if (executable === "glab" || executable === "gh") {
     return analyzeProvider(argv, context);
+  }
+  if (PROVIDER_EXECUTABLE.test(executable)) {
+    return refuse("Use the canonical provider executable name.");
   }
   if (SHELLS.has(executable)) {
     const script = shellScript(argv);

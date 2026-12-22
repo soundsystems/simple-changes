@@ -1,13 +1,27 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
-import { installClaimCommitHook } from "../../../skills/simple-changes/scripts/lib/claimed-commit-hook.ts";
+import {
+  installClaimCommitHook,
+  removeClaimCommitHook,
+} from "../../../skills/simple-changes/scripts/lib/claimed-commit-hook.ts";
 import {
   applyReplayRecord,
   readReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
+import type { WorktreeClaim } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import {
   claimWorktree,
   releaseHandoffWorktreeClaim,
@@ -20,6 +34,84 @@ const cli = fileURLToPath(
     "../../../skills/simple-changes/scripts/simple-changes.ts",
     import.meta.url
   )
+);
+
+test.skipIf(process.platform === "win32")(
+  "cross-installation cleanup verifies the original script and owner without running it",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "hook-installation-"));
+    const path = join(root, "linked");
+    try {
+      fixtureGit(root, ["init", "-b", "main"]);
+      fixtureGit(root, ["config", "extensions.worktreeConfig", "true"]);
+      fixtureGit(root, ["worktree", "add", "--orphan", "-b", "linked", path]);
+      const claim: WorktreeClaim = {
+        branch: "linked",
+        changeDigest: "fixture",
+        claimId: "claim-abc",
+        commonGitDirectory: join(root, ".git"),
+        createdAt: "",
+        headSha: null,
+        owner: { adapter: "fixture", agentId: "owner", ownerRef: null },
+        path,
+        repositoryId: "fixture",
+        schemaVersion: 1,
+        state: "active",
+        updatedAt: "",
+      };
+      const copy = join(root, "claimed-commit-hook.ts");
+      copyFileSync(join(dirname(cli), "lib", "claimed-commit-hook.ts"), copy);
+      const other = await import(copy);
+      expect(other.installClaimCommitHook(claim)).toBe(true);
+      const configured = () =>
+        fixtureGit(path, ["config", "--worktree", "--get", "core.hooksPath"]);
+      const hooks = configured();
+      const file = join(hooks, "post-merge");
+      const original = readFileSync(file, "utf8");
+      expect(original).toContain(join(root, "claim-post-commit.ts"));
+      removeClaimCommitHook({
+        ...claim,
+        owner: { ...claim.owner, agentId: "different" },
+      });
+      expect(configured()).toBe(hooks);
+      writeFileSync(
+        file,
+        original.replace("claim-post-commit.ts", "edited.ts")
+      );
+      removeClaimCommitHook(claim);
+      expect(configured()).toBe(hooks);
+      writeFileSync(file, original);
+      const metadata = join(hooks, "installation.json");
+      const record = readFileSync(metadata);
+      writeFileSync(metadata, "[]");
+      removeClaimCommitHook(claim);
+      expect(configured()).toBe(hooks);
+      writeFileSync(metadata, record);
+      removeClaimCommitHook(claim);
+      expect(existsSync(hooks)).toBe(false);
+      expect(
+        spawnSync([
+          "git",
+          "-C",
+          path,
+          "config",
+          "--worktree",
+          "--get",
+          "core.hooksPath",
+        ]).exitCode
+      ).toBe(1);
+      expect(installClaimCommitHook(claim)).toBe(true);
+      const saved = join(root, "saved-installation.json");
+      renameSync(metadata, saved);
+      removeClaimCommitHook(claim);
+      expect(configured()).toBe(hooks);
+      renameSync(saved, metadata);
+      removeClaimCommitHook(claim);
+      expect(existsSync(hooks)).toBe(false);
+    } finally {
+      rmSync(root, { force: true, recursive: true });
+    }
+  }
 );
 
 test.skipIf(process.platform === "win32")(

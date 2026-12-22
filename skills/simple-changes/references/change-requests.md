@@ -47,13 +47,22 @@ The managed `loop exec` routes for public GitLab/GitHub re-read the exact
 source and target before a review-ready create or ready transition. Use
 separate flags: for creation `--repo` plus GitLab's `--source-branch` and
 `--target-branch` or GitHub's `--head` and `--base`; for a ready transition
-give the proposal number first and the exact `--repo`. The pushed head must
-extend the current fetched target. Supply its full commit object ID to
-preflight. Recorded authors need their native harness session and agent ID.
-GitHub `-B` selects the base and `-b` supplies body text. GitLab cross-project
-heads and opaque discussion bodies are unsupported. Use literal messages
-without slash commands for ordinary GitLab notes. A draft needs no
-author waiver. A ready transition with uncovered historical commits must
+give the proposal number first and the exact `--repo`. The primary and
+executing checkouts must agree on one canonical fetch and push URL. The
+pushed head must extend the current fetched target in a non-shallow
+repository. Supply its full commit object ID to preflight. Recorded authors
+need their native harness session and agent ID.
+
+Use the explicit proposal commands. Other provider groups, including stack
+synchronization, cannot establish coverage for each affected proposal.
+Supply a literal title and description or body at creation, including for
+drafts. Automatic filling, body files, GitLab cross-project heads and opaque
+GitLab discussion bodies are unsupported. Guarded API calls also refuse
+custom headers, typed fields and file or stdin input. GitHub `-B` selects the
+base and `-b` supplies body text. Keep slash commands out of proposal text
+and GitLab notes, including updates.
+
+A draft needs no author waiver. A ready transition with uncovered historical commits must
 have the current, exact proposal-bound owner waiver. Non-draft creation
 cannot use a waiver for an object that does not exist yet. This is a
 managed-command guard, not a change to provider permissions or to Git's
@@ -223,8 +232,12 @@ is never rejected for that reason alone.
 An independently claimed linked worktree installs an author capture hook only
 when worktree-specific Git configuration is already enabled and no active user
 hook would be replaced. Set `SIMPLE_CHANGES_CLAIM_COMMIT_HOOK=0` to opt out.
-Repositories with an existing hook path or live shared hooks are left unchanged;
-this avoids losing current or future hooks and changing their script paths.
+Repositories with an existing hook path or live shared hooks are left unchanged.
+New hooks record their installation paths beside the script so another
+installation can verify its exact bytes on release or takeover. Edited or
+unverifiable hooks, including legacy scripts from an unknown installation,
+stay in place and may mask shared hooks added later. Inspect the linked
+worktree's `core.hooksPath` before relying on those shared hooks.
 Run-prepared author worktrees do not yet have a session-bound claim; they keep
 the explicit attestation workflow rather than inheriting the controller identity.
 For ordinary commits use `author commit` or immediately run `author attest`

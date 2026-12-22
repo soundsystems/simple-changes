@@ -204,7 +204,10 @@ const directApiPublication = (cli: Forge, args: readonly string[]) => {
   } catch {
     return true;
   }
-  if (method === "GET" && !opaque && !path.endsWith("graphql")) {
+  if (opaque) {
+    return true;
+  }
+  if (method === "GET" && !path.endsWith("graphql")) {
     return false;
   }
   if (path.includes("%") || path.includes("..") || path.includes("\\")) {
@@ -220,7 +223,6 @@ const directApiPublication = (cli: Forge, args: readonly string[]) => {
   return !(
     cli === "glab" &&
     GITLAB_NOTE.test(endpoint) &&
-    !opaque &&
     (method === "POST" || method === "PUT") &&
     fields.length === 1 &&
     body?.startsWith("body=") &&
@@ -243,27 +245,28 @@ const creationPublication = (
             ["--head", "-H"],
             ["--base", "-B"],
             ["--body", "-b"],
-            ["--body-file", "-F"],
           ],
-          [["--draft"], ["--fill", "-f"], ["--fill-first"], ["--fill-verbose"]]
+          [["--draft"]]
         )
       : parseOptions(
           rest,
           [REPO, TITLE, ...LABELS, DESCRIPTION, ...GITLAB_BRANCHES],
           [DRAFT, ["--yes", "-y"], ["--no-editor"], ["--fill", "-f"]]
         );
-  if (cli === "glab") {
-    if (options.has("--fill")) {
-      return refuse(
-        "GitLab --fill can push a different head. Use explicit source and target branches."
-      );
-    }
-    if (
-      options.has("--description") &&
-      !ordinaryText(options.get("--description"))
-    ) {
-      return unsupported();
-    }
+  if (options.has("--fill")) {
+    return refuse(
+      "GitLab --fill can push a different head. Use explicit source and target branches."
+    );
+  }
+  // Missing text may invoke a template or editor. Drafts also submit text
+  // to the provider and must not carry implicit instructions.
+  if (
+    !(
+      ordinaryText(options.get("--title")) &&
+      ordinaryText(options.get(cli === "gh" ? "--body" : "--description"))
+    )
+  ) {
+    return unsupported();
   }
   return options.has("--draft") ? null : { cli, mode: "create", options };
 };
@@ -287,7 +290,7 @@ const readyPublication = (cli: Forge, rest: string[]): Publication | null => {
       ["--remove-label"],
       ...GITLAB_BRANCHES,
     ],
-    [DRAFT, ["--ready", "-r"], ["--fill", "-f"], ["--yes", "-y"]]
+    [DRAFT, ["--ready", "-r"], ["--yes", "-y"]]
   );
   if (options.has("--source-branch") || options.has("--target-branch")) {
     return refuse(
@@ -296,18 +299,15 @@ const readyPublication = (cli: Forge, rest: string[]): Publication | null => {
   }
   if (
     [...options.keys()].every((key) => key === "--repo" || key === "--yes") ||
+    (options.has("--title") && !ordinaryText(options.get("--title"))) ||
     (options.has("--description") &&
       !ordinaryText(options.get("--description"))) ||
     (options.has("--draft") &&
-      (options.has("--ready") ||
-        options.has("--title") ||
-        options.has("--fill")))
+      (options.has("--ready") || options.has("--title")))
   ) {
     return unsupported();
   }
-  return options.has("--ready") ||
-    options.has("--title") ||
-    options.has("--fill")
+  return options.has("--ready") || options.has("--title")
     ? { cli, id, mode: "ready", options }
     : null;
 };
@@ -343,18 +343,11 @@ const publication = (argv: readonly string[]): Publication | null => {
   ) {
     return null;
   }
-  // Persistent selectors before the group or action, aliases and unknown
-  // actions cannot fall through as unrelated commands.
-  if (
-    group.startsWith("-") ||
-    ["merge-request", "merge-requests", "pull-request"].includes(group)
-  ) {
-    return unsupported();
-  }
-  if (group !== expectedGroup) {
-    return null;
-  }
-  return proposalAction(cli, operation, rest);
+  // Other groups such as stack sync can publish multiple proposals. Never
+  // assume an unrecognized group or alias is unrelated to publication.
+  return group === expectedGroup
+    ? proposalAction(cli, operation, rest)
+    : unsupported();
 };
 
 const gitLabDiscussion = (operation: string, [id, ...tail]: string[]): null => {
@@ -427,7 +420,39 @@ interface Target {
   host: string;
   path: string;
   remote: string;
+  url: string;
 }
+
+// Inventory is captured at the primary checkout and strips credentials.
+// Require the exact, single effective URL in both checkouts, including any
+// worktree-specific rewrites. Never echo raw configuration in a refusal.
+const verifyDestination = (target: Target, primary: string) => {
+  const { checkout, remote, url } = target;
+  for (const cwd of new Set([primary, checkout])) {
+    for (const direction of [[], ["--push"]]) {
+      const result = runGit(
+        cwd,
+        ["remote", "get-url", ...direction, "--all", "--", remote],
+        true
+      );
+      if (result.exitCode !== 0 || result.stdout !== `${url}\n`) {
+        refuse(
+          "Cannot verify the same publication destination in both checkouts."
+        );
+      }
+    }
+  }
+  // Passing the URL directly avoids resolving the remote name again. Even
+  // a literal URL can itself be subject to an insteadOf rewrite.
+  const resolved = runGit(
+    checkout,
+    ["ls-remote", "--get-url", "--", url],
+    true
+  );
+  if (resolved.exitCode !== 0 || resolved.stdout !== `${url}\n`) {
+    refuse("Cannot verify the exact publication destination.");
+  }
+};
 
 const runTarget = (
   request: Publication,
@@ -436,15 +461,18 @@ const runTarget = (
 ): Target => {
   const { currentCheckout: checkout, targetRemote: remote } =
     inventory.repository;
-  const selected = inventory.repository.remoteBindings.find(
+  const bindings = inventory.repository.remoteBindings.filter(
     (r) => r.name === remote
   );
-  const matched =
+  const [selected] = bindings;
+  const url =
+    bindings.length === 1 &&
     selected?.fetchUrls.length === 1 &&
     selected.pushUrls.length === 1 &&
     selected.fetchUrls[0] === selected.pushUrls[0]
-      ? PROVIDER.exec(selected.fetchUrls[0] ?? "")
+      ? selected.fetchUrls[0]
       : null;
+  const matched = url ? PROVIDER.exec(url) : null;
   const host = matched?.[1] ?? matched?.[2];
   const fetchedPath = matched?.[3];
   const path = fetchedPath?.endsWith(".git")
@@ -457,7 +485,7 @@ const runTarget = (
   );
   const branch = prefix ? inventory.targetRef.slice(prefix.length) : null;
   if (
-    !(host && path && remote && branch && BRANCH.test(branch)) ||
+    !(url && host && path && remote && branch && BRANCH.test(branch)) ||
     path.endsWith(".git") ||
     path.split("/").some((part) => part === "." || part === ".." || !part) ||
     selected?.provider !== (request.cli === "gh" ? "github" : "gitlab") ||
@@ -477,7 +505,7 @@ const runTarget = (
       "Proposal publication requires the run's exact repository with --repo. No proposal was changed."
     );
   }
-  return { branch, checkout, host, path, remote };
+  return { branch, checkout, host, path, remote, url };
 };
 
 const proposalSource = (
@@ -589,7 +617,7 @@ const readLiveRange = (target: Target, source: string) => {
   const headRef = `refs/heads/${source}`;
   const remote = runGitRemote(
     target.checkout,
-    ["ls-remote", "--refs", "--heads", "--", target.remote, baseRef, headRef],
+    ["ls-remote", "--refs", "--heads", "--", target.url, baseRef, headRef],
     FETCH
   );
   const lines = remote.stdout.split("\n");
@@ -646,6 +674,9 @@ export const guardProposalPublish = (
   ) {
     refuse("The publication command or run target is ambiguous.");
   }
+  withReadOnlyGit(() =>
+    verifyDestination(target, inventory.repository.primaryCheckout)
+  );
   const proposal =
     request.mode === "ready"
       ? proposalSource(request, target, env)

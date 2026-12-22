@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WorktreeClaim } from "./types.ts";
 
@@ -36,15 +36,20 @@ const hookPath = (claim: WorktreeClaim) => {
   return join(metadata, `simple-changes-hook-${claim.claimId}`);
 };
 const HOOKS = ["post-commit", "post-merge"] as const;
-const script = (claim: WorktreeClaim, hook: (typeof HOOKS)[number]) =>
+const INSTALLATION = "installation.json";
+const installation = [
+  process.execPath,
+  fileURLToPath(new URL("./claim-post-commit.ts", import.meta.url)),
+] as const;
+const script = (
+  claim: WorktreeClaim,
+  hook: (typeof HOOKS)[number],
+  paths?: readonly string[]
+) =>
   "#!/bin/sh\n" +
-  [
-    process.execPath,
-    fileURLToPath(new URL("./claim-post-commit.ts", import.meta.url)),
-    claim.path,
-    claim.claimId,
-    claim.owner.agentId,
-  ]
+  // A missing record must never turn a partial install into a legacy hook.
+  (paths ? `# Simple Changes: ${INSTALLATION}\n` : "") +
+  [...(paths ?? installation), claim.path, claim.claimId, claim.owner.agentId]
     .map(quote)
     .join(" ") +
   (hook === "post-merge" ? ' merge "$1"' : " commit") +
@@ -86,7 +91,11 @@ export function installClaimCommitHook(claim: WorktreeClaim) {
     mkdirSync(path, { mode: 0o700 });
     const file = join(path, "post-merge");
     try {
-      writeFileSync(file, script(claim, "post-merge"), {
+      writeFileSync(join(path, INSTALLATION), JSON.stringify(installation), {
+        flag: "wx",
+        mode: 0o600,
+      });
+      writeFileSync(file, script(claim, "post-merge", installation), {
         flag: "wx",
         mode: 0o700,
       });
@@ -113,24 +122,45 @@ export function installClaimCommitHook(claim: WorktreeClaim) {
   }
 }
 
-// Accept the old two-script layout for cleanup only. Leave edits, extra
-// files, links and partial installs for their owner to inspect.
+// These paths are data for byte comparison only. Never resolve or execute
+// them during cleanup. A legacy install has no separate record of its paths,
+// so only an exact match to the current installation is safe to remove.
+const installedPaths = (file: string): string[] | null => {
+  if (!lstatSync(file).isFile()) {
+    return null;
+  }
+  const bytes = readFileSync(file);
+  const paths: unknown = JSON.parse(bytes.toString());
+  return Array.isArray(paths) &&
+    paths.length === 2 &&
+    paths.every((value) => typeof value === "string" && isAbsolute(value)) &&
+    paths[1].endsWith("/claim-post-commit.ts") &&
+    bytes.equals(Buffer.from(JSON.stringify(paths)))
+    ? paths
+    : null;
+};
+
+// Leave edits, extra files, links and partial installs for the owner.
 const managedScripts = (claim: WorktreeClaim, path: string) => {
   if (!lstatSync(path).isDirectory()) {
     return null;
   }
   const names = readdirSync(path);
   const hooks = HOOKS.filter((hook) => names.includes(hook));
-  return hooks.includes("post-merge") &&
-    hooks.length === names.length &&
+  const recorded = names.includes(INSTALLATION);
+  const paths = recorded ? installedPaths(join(path, INSTALLATION)) : undefined;
+  return paths !== null &&
+    hooks.includes("post-merge") &&
+    (!recorded || hooks.length === 1) &&
+    hooks.length + Number(recorded) === names.length &&
     hooks.every((hook) => {
       const file = join(path, hook);
       return (
         lstatSync(file).isFile() &&
-        readFileSync(file, "utf8") === script(claim, hook)
+        readFileSync(file).equals(Buffer.from(script(claim, hook, paths)))
       );
     })
-    ? hooks
+    ? names
     : null;
 };
 

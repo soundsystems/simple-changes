@@ -540,16 +540,15 @@ export const withGuardedLoopCommands = <T>(
         }
         // Only after the controller, pins, and project guard have allowed the
         // exact argv, verify GitLab's effective source-retention policy.
+        const lease = requireLease(inventory);
+        const environment = { ...process.env, ...input.environment };
         const verifyRetention = guardedGitLabRetention(
           argv,
-          requireLease(inventory),
+          lease,
           agentIdInput,
-          { ...process.env, ...input.environment }
+          environment
         );
-        guardProposalPublish(argv, inventory, {
-          ...process.env,
-          ...input.environment,
-        });
+        guardProposalPublish(argv, inventory, environment, lease);
         context.markChildStarting();
         const result = await runInProcessGroup(
           command,

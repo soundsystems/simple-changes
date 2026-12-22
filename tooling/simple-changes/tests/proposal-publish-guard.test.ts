@@ -1,14 +1,19 @@
 import { expect, test } from "bun:test";
-import { chmodSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { chmodSync, existsSync, readFileSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
+import { spawnSync } from "bun";
 import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import { withLoopStateLock } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
+import { withGuardedLoopCommands } from "../../../skills/simple-changes/scripts/lib/loop-lease-mutation.ts";
+import { startLoop } from "../../../skills/simple-changes/scripts/lib/loop-lease-start.ts";
 import { guardProposalPublish } from "../../../skills/simple-changes/scripts/lib/proposal-publish-guard.ts";
 import {
   emptyReviewLedger,
+  headCoverage,
   heldLoopLock,
   writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
+import { runWithFakeGit } from "./fake-git.ts";
 import { createTestRepository, git, writeFixture } from "./helpers.ts";
 
 test.skipIf(process.platform === "win32")(
@@ -25,6 +30,7 @@ test.skipIf(process.platform === "win32")(
       git(root, ["commit", "--allow-empty", "-m", "Exact new change"]);
       git(root, ["push", "origin", "feature"]);
       const head = git(root, ["rev-parse", "HEAD"]);
+      const target = git(root, ["rev-parse", "main"]);
       const raw = captureInventory(root);
       const inventory = {
         ...raw,
@@ -45,6 +51,7 @@ test.skipIf(process.platform === "win32")(
         targetRef: "origin/main",
       };
       const api = {
+        diff_refs: { base_sha: target, head_sha: head, start_sha: target },
         iid: 42,
         sha: head,
         source_branch: "feature",
@@ -53,18 +60,93 @@ test.skipIf(process.platform === "win32")(
         target_branch: "main",
         target_project_id: 11,
       };
-      const stub = (row: typeof api) => {
-        writeFixture(
-          base,
-          "bin/glab",
-          `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(row)}\nJSON\n`
-        );
-        chmodSync(join(base, "bin/glab"), 0o755);
+      const gh = {
+        base: { ref: "main", repo: { full_name: "fixture/site" }, sha: target },
+        head: {
+          ref: "feature",
+          repo: { full_name: "fixture/site" },
+          sha: head,
+        },
+        number: 42,
+        state: "open",
+      };
+      const bin = join(base, "bin");
+      const env = { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` };
+      const forbidden = join(bin, "forbidden");
+      const log = join(bin, "calls");
+      const stub = (row: typeof api, pull = gh) => {
+        for (const cli of ["glab", "gh"]) {
+          const host = cli === "glab" ? "gitlab.com" : "github.com";
+          const routes =
+            cli === "glab"
+              ? ([
+                  [
+                    "projects/fixture%2Fsite",
+                    { id: 11, path_with_namespace: "fixture/site" },
+                  ],
+                  ["projects/11/merge_requests/42", row],
+                ] as const)
+              : ([["repos/fixture/site/pulls/42", pull]] as const);
+          const cases = routes.map(([endpoint, response]) => {
+            const args = [
+              "api",
+              endpoint,
+              "--hostname",
+              host,
+              "--method",
+              "GET",
+            ];
+            const exact = args
+              .map((arg, i) => `[ "$${i + 1}" = '${arg}' ]`)
+              .join(" && ");
+            return `if [ "$#" = 6 ] && ${exact}; then
+  echo '${cli} ${endpoint}' >> '${log}'
+  echo '${JSON.stringify(response)}'
+  exit 0
+fi`;
+          });
+          writeFixture(
+            base,
+            `bin/${cli}`,
+            `#!/bin/sh
+${cases.join("\n")}
+echo denied >> '${forbidden}'
+exit 98
+`
+          );
+          chmodSync(join(bin, cli), 0o755);
+        }
       };
       stub(api);
-      const env = {
-        PATH: `${join(base, "bin")}${delimiter}${process.env.PATH ?? ""}`,
+      const github = {
+        ...inventory,
+        repository: {
+          ...inventory.repository,
+          remoteBindings: [
+            {
+              fetchUrls: ["https://github.com/fixture/site.git"],
+              name: "origin",
+              provider: "github",
+              pushUrls: ["https://github.com/fixture/site.git"],
+            },
+          ],
+        },
       };
+      const ghRun = (args: string[]) =>
+        guardProposalPublish(["gh", ...args], github, env);
+      const ghCreate = [
+        "pr",
+        "new",
+        "-R",
+        "fixture/site",
+        "-H",
+        "feature",
+        "-B",
+        "main",
+        "-b",
+        "body",
+      ];
+      const ghReady = ["pr", "ready", "42", "-R", "fixture/site"];
       const run = (args: string[]) =>
         guardProposalPublish(["glab", ...args], inventory, env);
       const repo = ["--repo", "https://gitlab.com/fixture/site"];
@@ -80,6 +162,79 @@ test.skipIf(process.platform === "win32")(
         "Change",
       ];
       const ready = ["mr", "update", "42", ...repo, "--ready"];
+      for (const argv of [
+        ["gh", "pr", "-R", "fixture/site", "ready", "42"],
+        ["gh", "--repo=fixture/site", "pr", "new"],
+        ["glab", "mr", "--repo", "fixture/site", "update", "42", "--ready"],
+        ["glab", "-R", "fixture/site", "mr", "create"],
+        [
+          "glab",
+          "--repo",
+          "fixture/site",
+          "api",
+          "projects/11/merge_requests/42",
+          "-X",
+          "PUT",
+        ],
+        ["glab", "mr", "note", "42", "-m", "hello\n /ready"],
+        ["glab", "mr", "comment", "42", "--message", "/ready"],
+        ["glab", "mr", "note", "42", "-m", "-"],
+        ["glab", "mr", "update", "42", "--description", "/ready"],
+        [
+          "glab",
+          "api",
+          "projects/11/merge_requests/42/merge",
+          "-X",
+          "PUT",
+          "-f",
+          `sha=${head}`,
+        ],
+        [
+          "gh",
+          "api",
+          "repos/fixture/site/pulls/42",
+          "-X",
+          "PATCH",
+          "-f",
+          "draft=false",
+        ],
+        ["gh", "api", "graphql", "-f", "query=mutation"],
+        ...[
+          ["-f", "body=/ready"],
+          ["--raw-field", "body=note\r\n/ready"],
+          ["--input", "-"],
+          ["-F", "body=@text"],
+          ["-f", "body=ok", "-f", "body=/ready"],
+        ].map((fields) => [
+          "glab",
+          "api",
+          "projects/11/merge_requests/42/notes",
+          ...fields,
+        ]),
+      ]) {
+        expect(() => guardProposalPublish(argv, inventory, env)).toThrow();
+      }
+      expect(() =>
+        run(["mr", "--repo", "fixture/site", "view", "42"])
+      ).not.toThrow();
+      expect(() =>
+        ghRun(["-R", "fixture/site", "pr", "view", "42"])
+      ).not.toThrow();
+      expect(() => run(["mr", "update", "42", ...repo])).toThrow();
+      expect(() => run(["mr", "note", "42", "-m", "Reviewed."])).not.toThrow();
+      expect(() =>
+        ghRun(["pr", "comment", "42", "-b", "Reviewed."])
+      ).not.toThrow();
+      expect(() => ghRun(ghCreate)).toThrow(head);
+      expect(() => ghRun([...ghCreate, "--draft"])).not.toThrow();
+      expect(existsSync(log)).toBe(false);
+      expect(() => ghRun(ghReady)).toThrow(head);
+      expect(() => run(ready)).toThrow(head);
+      expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+        "gh repos/fixture/site/pulls/42",
+        "glab projects/fixture%2Fsite",
+        "glab projects/11/merge_requests/42",
+      ]);
       expect(() => run([...create, "--draft"])).not.toThrow();
       expect(() => run(create)).toThrow(head);
       expect(() => run(["mr", "new", ...create.slice(2)])).toThrow(head);
@@ -158,6 +313,61 @@ test.skipIf(process.platform === "win32")(
       // Existing authorship comes from the test fixture ledger, not a
       // fabricated live harness environment.
       const ledger = emptyReviewLedger();
+      const common = raw.repository.commonGitDirectory;
+      const save = () =>
+        withLoopStateLock(common, "fixture author", () =>
+          writeReviewLedger(heldLoopLock(common, "fixture author"), ledger)
+        );
+      const { authorsDigest, gaps, unattributed } = headCoverage(ledger, [
+        head,
+      ]);
+      const waiver = {
+        approvedBy: "fixture-owner",
+        authorsDigest,
+        gaps,
+        reason: "Fixture gap",
+        recordedAt: "2026-01-01T00:00:00.000Z",
+        unattributed,
+        waiverId: crypto.randomUUID(),
+      };
+      const record = {
+        authorsDigest,
+        base: target,
+        commits: [head],
+        copyAuthors: [],
+        gaps,
+        unattributed,
+        waivers: [waiver],
+      };
+      for (const proposal of [
+        "gitlab:fixture/site!42",
+        "github:fixture/site#42",
+      ]) {
+        ledger.proposals[proposal] = {
+          attempts: [],
+          heads: { [head]: record },
+        };
+      }
+      save();
+      expect(() => run(ready)).not.toThrow();
+      expect(() => ghRun(ghReady)).not.toThrow();
+      expect(() => run(create)).toThrow(head);
+      expect(() => ghRun(ghCreate)).toThrow(head);
+      record.base = "a".repeat(40);
+      save();
+      expect(() => run(ready)).toThrow(head);
+      expect(() => ghRun(ghReady)).toThrow(head);
+      record.base = target;
+      record.authorsDigest = "f".repeat(64);
+      save();
+      expect(() => run(ready)).toThrow(head);
+      expect(() => ghRun(ghReady)).toThrow(head);
+      record.authorsDigest = authorsDigest;
+      waiver.authorsDigest = "f".repeat(64);
+      save();
+      expect(() => run(ready)).toThrow(head);
+      expect(() => ghRun(ghReady)).toThrow(head);
+      ledger.proposals = {};
       ledger.attestations[head] = [
         {
           agent: "fixture-model",
@@ -168,10 +378,62 @@ test.skipIf(process.platform === "win32")(
           session: "fixture-author-session",
         },
       ];
-      const common = raw.repository.commonGitDirectory;
-      withLoopStateLock(common, "fixture author", () =>
-        writeReviewLedger(heldLoopLock(common, "fixture author"), ledger)
-      );
+      save();
+      expect(() => ghRun(ghCreate)).not.toThrow();
+      expect(() => ghRun(ghReady)).not.toThrow();
+      expect(() =>
+        ghRun(["pr", "create", ...ghCreate.slice(2, 6), "-b", "main"])
+      ).toThrow();
+      for (const flag of ["--head", "-H", "--repo", "-R", "-s", "-b"]) {
+        expect(() => run([...create, flag, "other"])).toThrow();
+      }
+      expect(() =>
+        guardProposalPublish(["glab", ...create], inventory, env, {
+          targetRef: "origin/main",
+          targetRevision: "1".repeat(40),
+        })
+      ).toThrow("target moved");
+      expect(() =>
+        guardProposalPublish(["gh", ...ghReady], github, {
+          ...env,
+          GH_HOST: "foreign",
+        })
+      ).toThrow("canonical target");
+      stub(api, {
+        ...gh,
+        head: { ...gh.head, repo: { full_name: "fork/site" } },
+      });
+      expect(() => ghRun(ghReady)).toThrow("head and target");
+      stub(api, { ...gh, base: { ...gh.base, sha: "1".repeat(40) } });
+      expect(() => ghRun(ghReady)).toThrow("target moved");
+      for (const mode of ["empty", "bytes:12"] as const) {
+        const cleanup: (() => void)[] = [];
+        try {
+          const guard = resolve(
+            import.meta.dir,
+            "../../../skills/simple-changes/scripts/lib/proposal-publish-guard.ts"
+          );
+          const result = runWithFakeGit(
+            {
+              body: `import { guardProposalPublish } from ${JSON.stringify(guard)};
+              try {
+                guardProposalPublish(${JSON.stringify(["glab", ...create])},${JSON.stringify(inventory)}, {});
+                console.log(false);
+              } catch(error) { console.log(JSON.stringify(error.message)); }`,
+              flag: "rev-list --reverse --topo-order",
+              lost: 2,
+              mode,
+            },
+            (fn) => cleanup.push(fn)
+          );
+          expect(result.remaining).toBe(0);
+          expect(result.reply).toContain("listing that did not match");
+        } finally {
+          for (const fn of cleanup) {
+            fn();
+          }
+        }
+      }
       expect(() => run(create)).not.toThrow();
       expect(() => run(ready)).not.toThrow();
       expect(() => run([...ready, "--target-branch", "other"])).toThrow(
@@ -184,10 +446,186 @@ test.skipIf(process.platform === "win32")(
         "can push a different head"
       );
 
-      stub({ ...api, sha: "a".repeat(40) });
+      stub({
+        ...api,
+        diff_refs: { ...api.diff_refs, head_sha: "a".repeat(40) },
+        sha: "a".repeat(40),
+      });
       expect(() => run(ready)).toThrow("source moved");
       stub({ ...api, source_project_id: 12 });
       expect(() => run(ready)).toThrow("head and target");
+      stub({ ...api, source_project_id: 12, target_project_id: 12 });
+      expect(() => run(ready)).toThrow("head and target");
+      const author = ledger.attestations[head]?.[0];
+      if (!author) {
+        throw new Error("missing fixture author");
+      }
+      author.session = null;
+      save();
+      expect(() => run(create)).toThrow("exact harness session");
+      expect(() => ghRun(ghCreate)).toThrow("exact harness session");
+      expect(existsSync(forbidden)).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+);
+
+test.each(["sha1", "sha256"])(
+  "preflight checks the exact %s object without peeling",
+  (format) => {
+    const fixture = createTestRepository([`--object-format=${format}`]);
+    const { root } = fixture;
+    try {
+      const target = git(root, ["rev-parse", "HEAD"]);
+      git(root, ["commit", "--allow-empty", "-m", "proposal"]);
+      const head = git(root, ["rev-parse", "HEAD"]);
+      const cli = resolve(
+        import.meta.dir,
+        "../../../skills/simple-changes/scripts/simple-changes.ts"
+      );
+      const preflight = (sha: string) =>
+        spawnSync(
+          [
+            process.execPath,
+            cli,
+            "proposal",
+            "preflight-publish",
+            "--dry-run",
+            "--json",
+            "--repo",
+            root,
+            "--base",
+            target,
+            "--head",
+            sha,
+          ],
+          { env: process.env }
+        );
+      const report = preflight(head);
+      expect(report.exitCode).toBe(3);
+      expect(JSON.parse(report.stdout.toString())).toMatchObject({
+        commits: [head],
+        head,
+        status: "incomplete",
+      });
+      const tag = spawnSync(
+        ["git", "-C", root, "hash-object", "-w", "-t", "tag", "--stdin"],
+        {
+          stdin: Buffer.from(
+            `object ${head}\ntype commit\ntag fixture\ntagger Test <test@example.invalid> 1700000000 +0000\n\nfixture\n`
+          ),
+        }
+      );
+      expect(tag.exitCode).toBe(0);
+      for (const invalid of [
+        tag.stdout.toString().trim(),
+        git(root, ["rev-parse", "HEAD^{tree}"]),
+        git(root, ["rev-parse", "HEAD:README.md"]),
+        head.slice(0, format === "sha1" ? 12 : 40),
+        "HEAD",
+      ]) {
+        const rejected = preflight(invalid);
+        expect(rejected.exitCode).toBe(2);
+        expect(rejected.stdout.toString()).not.toContain('"commits"');
+      }
+      const cleanup: (() => void)[] = [];
+      try {
+        const result = runWithFakeGit(
+          {
+            body: `import {spawnSync} from "bun";
+        const result=spawnSync([process.execPath,${JSON.stringify(cli)},"proposal","preflight-publish","--dry-run","--json","--repo",${JSON.stringify(root)},"--base","${target}","--head","${head}"],{env:process.env});
+        console.log(JSON.stringify({code:result.exitCode,stderr:result.stderr.toString()}));`,
+            flag: "rev-list --reverse --topo-order",
+            lost: 2,
+          },
+          (fn) => cleanup.push(fn)
+        );
+        expect(result.remaining).toBe(0);
+        expect(result.reply).toMatchObject({
+          code: 4,
+          stderr: expect.stringContaining("listing that did not match"),
+        });
+      } finally {
+        for (const fn of cleanup) {
+          fn();
+        }
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  }
+);
+
+test.skipIf(process.platform === "win32")(
+  "loop execution refuses unsafe arguments before starting either provider",
+  async () => {
+    const fixture = createTestRepository();
+    const { root, base } = fixture;
+    try {
+      const marker = join(base, "started");
+      const environment = {
+        PATH: `${join(base, "bin")}${delimiter}${process.env.PATH ?? ""}`,
+      };
+      for (const name of ["gh", "glab"]) {
+        writeFixture(
+          base,
+          `bin/${name}`,
+          `#!/bin/sh
+echo started >> '${marker}'
+exit 99
+`
+        );
+        chmodSync(join(base, "bin", name), 0o755);
+      }
+      const lease = startLoop(root, "fixture", "integrate");
+      await withGuardedLoopCommands(
+        root,
+        lease.runId,
+        "fixture",
+        "loop exec",
+        async (run) => {
+          const commands = [
+            [
+              "gh",
+              "pr",
+              "new",
+              "--base",
+              "main",
+              "--head",
+              "source",
+              "--repo",
+              "fixture/site",
+            ],
+            ["gh", "pr", "-R", "fixture/site", "ready", "42"],
+            ["glab", "mr", "--repo", "fixture/site", "update", "42", "--ready"],
+            ["glab", "mr", "approve", "42", "--message", "/ready"],
+            ["glab", "mr", "note", "42", "-m", "/ready"],
+            [
+              "glab",
+              "api",
+              "projects/11/merge_requests/42/notes",
+              "-f",
+              "body=/ready",
+            ],
+            [
+              "glab",
+              "api",
+              "projects/11/merge_requests/42/merge",
+              "-X",
+              "PUT",
+              "-f",
+              `sha=${"1".repeat(40)}`,
+            ],
+          ];
+          await Promise.all(
+            commands.map((command) =>
+              expect(run(command, { environment })).rejects.toThrow()
+            )
+          );
+        }
+      );
+      expect(existsSync(marker)).toBe(false);
     } finally {
       fixture.cleanup();
     }

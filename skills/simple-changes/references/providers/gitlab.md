@@ -42,11 +42,12 @@ reconciliation receipt. The receipt's `project`, `targetBranch`, and
 The GitLab merge flag is a request, not evidence that GitLab will keep a
 source branch. When a source ref must be kept, check the exact open MR before
 any merge. Bind the result to GitLab's authenticated project identity, MR IID,
-source and target branches, and exact live source and target revisions. Both
-`force_remove_source_branch` and `should_remove_source_branch` must be
-explicitly false. Treat true as a refusal, not as a reason to silently edit
-the MR or project. Treat missing fields, unsupported forks, stale reads, and
-inconsistent refs as unverified.
+source and target branches, and exact live source and target revisions.
+Require explicit `force_remove_source_branch: false`. The merge preference
+`should_remove_source_branch` must be present and either false or null.
+An older controller may require both values to be false. Respect its refusal
+and leave the MR and project settings unchanged. Missing fields, unsupported
+forks, stale reads and inconsistent refs leave retention unverified.
 
 The guarded immediate GitLab merge accepts only the exact integration or
 shipping controller and requires the verified opening inventory to bind that

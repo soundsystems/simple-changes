@@ -28,6 +28,7 @@
 
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { retainedGitLabMerge } from "../../skills/simple-changes/scripts/lib/gitlab-merge-command.ts";
 import { git, receiptProblem, resolveCommit } from "./merge-gate.ts";
 
 export interface GuardDecision {
@@ -117,8 +118,19 @@ const requireProviderMerge = (
   }
   const checked = requireReceipt(context, sha, what);
   const commit = resolveCommit(context.cwd, sha);
-  if (!(checked.allow && commit)) {
+  if (!checked.allow) {
     return checked;
+  }
+  const type = git(context.cwd, ["cat-file", "-t", sha]);
+  if (
+    !commit ||
+    commit !== sha ||
+    type.exitCode !== 0 ||
+    type.stdout !== "commit"
+  ) {
+    return refuse(
+      `${what}: the supplied SHA must be the exact checked commit object`
+    );
   }
   for (const target of context.targets) {
     const copies = fetchedCopies(context.cwd, target);
@@ -1158,6 +1170,22 @@ const analyzeProvider = (
     group === "mr" &&
     (action === "merge" || action === "accept")
   ) {
+    for (const project of context.projects) {
+      const candidate = retainedGitLabMerge(argv, project);
+      if (candidate) {
+        return requireProviderMerge(
+          context,
+          candidate.head,
+          GLAB_MERGE.what,
+          project
+        );
+      }
+    }
+    if (argv.some((arg) => arg.includes("://"))) {
+      return refuse(
+        "A GitLab project URL requires the exact immediate source-preserving merge command."
+      );
+    }
     return cliMerge(argv, context, GLAB_MERGE);
   }
   if (tool === "gh" && group === "pr" && action === "merge") {

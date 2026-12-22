@@ -23,6 +23,7 @@ import {
   authorCoverage,
   COVERAGE_NEXT_STEP,
   describeOutstanding,
+  publicationCoverage,
 } from "./lib/author-coverage.ts";
 import {
   type AuthoringSidecar,
@@ -45,10 +46,7 @@ import {
 } from "./lib/authoring-onboarding.ts";
 import { auditBranchReplacements } from "./lib/branch-audit.ts";
 import { inspectChangelogCoordination } from "./lib/changelog-coordination.ts";
-import {
-  installClaimCommitHook,
-  removeClaimCommitHook,
-} from "./lib/claimed-commit-hook.ts";
+import { installClaimCommitHook } from "./lib/claimed-commit-hook.ts";
 import {
   COMMUNICATION_STYLES,
   type CommunicationStyle,
@@ -4560,13 +4558,18 @@ const renderCoverageReport = (report: AuthorCoverage): string => {
 
 // A check, like `proposal audit`: the report goes to stdout either way, and
 // incomplete or unreadable coverage exits with the validation code.
-const runAuthorCoverage = (options: CliOptions): CommandResult => {
-  const report = withReadOnlyGit(() =>
-    authorCoverage(
-      options.repo,
-      requireCliOption(options.baseRef, "--base"),
-      requireCliOption(options.headRef, "--head")
-    )
+const runAuthorCoverage = (
+  options: CliOptions,
+  publish = false
+): CommandResult => {
+  const report = withReadOnlyGit(
+    () =>
+      (publish ? publicationCoverage : authorCoverage)(
+        options.repo,
+        requireCliOption(options.baseRef, "--base"),
+        requireCliOption(options.headRef, "--head")
+      ),
+    publish
   );
   writeOutput(report, options.json, renderCoverageReport(report));
   return report.status === "covered"
@@ -4722,7 +4725,6 @@ const AUTHORING_REQUEST_ACTIONS = new Set(["record-decision", "record-review"]);
 
 // The audit is a check: its report goes to stdout either way, and a failing
 // body exits with the validation code instead of an error message.
-const EXACT_PROPOSAL_HEAD = /^[0-9a-f]{40}$/;
 const runProposalCommand = (options: CliOptions): CommandResult => {
   const [action] = options.positional;
   // Checked before any subcommand runs, the audit included.
@@ -4744,14 +4746,7 @@ const runProposalCommand = (options: CliOptions): CommandResult => {
     return EXIT_CODES.success;
   }
   if (options.positional.length === 1 && action === "preflight-publish") {
-    const head = requireCliOption(options.headRef, "--head");
-    if (!EXACT_PROPOSAL_HEAD.test(head)) {
-      throw new SimpleChangesError(
-        "Preflight publish requires the exact proposal head SHA.",
-        EXIT_CODES.usage
-      );
-    }
-    return runAuthorCoverage(options);
+    return runAuthorCoverage(options, true);
   }
   if (options.positional.length !== 1 || action !== "audit") {
     throw new SimpleChangesError(
@@ -6411,18 +6406,22 @@ const runWorktreeRequest = (options: CliOptions): void => {
 
 const runWorktreeClaim = (options: CliOptions, agentId: string): void => {
   const adapter = requireCliOption(options.adapter, "--adapter");
+  // Install under the same coordination lock as release and takeover.
+  let commitHookInstalled = false;
   const claim = claimWorktree(
     options.repo,
     agentId,
     requireCliOption(options.worktreePath, "--worktree"),
     adapter,
-    options.ownerRef
+    options.ownerRef,
+    (current) => {
+      commitHookInstalled = installClaimCommitHook(current);
+    }
   );
   const capabilityProbe = probeCoordinationAdapter(
     claim.owner.adapter,
     claim.owner.ownerRef
   );
-  const commitHookInstalled = installClaimCommitHook(claim);
   writeOutput(
     { capabilityProbe, claim, commitHookInstalled },
     options.json,
@@ -6634,7 +6633,6 @@ const runWorktreeReadyRelease = (
     parseReadyWorkInput(readJsonFile(readyReceiptPath)),
     { leaveUncovered: options.leaveUncovered, ...lockWaitInput(options) }
   );
-  removeClaimCommitHook(result.claim);
   writeOutput(
     result,
     options.json,
@@ -6667,7 +6665,6 @@ const runWorktreeRelease = (options: CliOptions, agentId: string): void => {
     agentId,
     requireCliOption(options.claimId, "--claim-id")
   );
-  removeClaimCommitHook(claim);
   writeOutput(
     claim,
     options.json,

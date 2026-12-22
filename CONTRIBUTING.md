@@ -55,25 +55,30 @@ for merges the Simple Changes controller runs.
    change. It runs
    `bun run check` and, only when it exits 0 and leaves the checkout clean at
    the same commit, writes a receipt for that HEAD.
-2. Fetch, then run every merge through `simple-changes loop exec`, for
-   example `loop exec --run-id <run> --agent-id <controller> -- glab api
-   projects/84768068/merge_requests/<iid>/merge -X PUT -f sha=<head>`. The
-   `execGuard` in `.simple-changes.json` runs
-   `tooling/merge-gate/exec-guard.ts` first and refuses a merge-like command
-   unless a receipt exists for the exact commit it would ship.
+2. Fetch immediately before merging. The active integration or shipping
+   controller runs the following command only for an MR, source and target
+   already bound by the verified opening inventory.
+
+   ```sh
+   simple-changes loop exec --run-id <run> --agent-id <controller> -- \
+     glab mr merge <iid> --repo https://gitlab.com/soundsystems/simple-changes \
+     --sha <head> --auto-merge=false --remove-source-branch=false --yes
+   ```
+
+   The configured receipt guard runs first. The runtime then checks the
+   [GitLab retention evidence](skills/simple-changes/references/providers/gitlab.md#source-branch-preservation-before-merge)
+   before dispatch and verifies the merged MR and surviving source afterward.
+   A raw API merge cannot substitute for these checks. The SHA pins the
+   source only. If atomic target protection is required, hold the merge.
+   This route grants no standalone independent merge authority.
 
 The guard reads `git`, `glab`, and `gh` argv with a closed grammar and refuses
 any form it does not support rather than guessing what it does. It gates:
 
 - a provider merge in one of the configured projects (`--project` in the
-  policy: `84768068` and `soundsystems/simple-changes`): `glab api
-  projects/<project>/merge_requests/<iid>/merge -X PUT -f sha=<head>` (or the
-  GitHub `repos/<owner>/<repo>/pulls/<n>/merge` equivalent) with exactly one
-  `sha` and no `--input` body, `glab mr merge <iid> -R <project> --sha
-  <head>`, or `gh pr merge <n> -R <owner/repo> --match-head-commit <head>`
-  (`-R` is required, because otherwise `GITLAB_REPO`, `GH_REPO`, or the
-  checkout's remotes choose the project; the proposal is named by number
-  only, never by URL or branch). The merged head must also contain every fetched copy
+  policy). Only the exact command above maps a GitLab.com URL to an
+  allowlisted path. Passing the receipt check alone never authorizes
+  dispatch. The merged head must also contain every fetched copy
   of `main` (`refs/remotes/<remote>/main` for each remote, since the guard
   cannot tell which remote a project number means; a copy that exists but
   cannot be read, including a malformed ref, refuses, which needs Git 2.43 or
@@ -93,7 +98,7 @@ Everything else that could move `main` is refused: a merge that names no
 exact SHA or names another project; any other `gh api` or `glab api` mutation
 except creating, updating, or commenting on a proposal and deleting a
 non-target branch (so no GraphQL mutation, no `merge-async`, no repository
-commit API); a provider mutation that names its own host with `--hostname` or a
+commit API); a provider API mutation that names its own host with `--hostname` or a
 full URL; a provider option outside the supported set, or with an
 attached value such as `-XPUT` or `-Rother/project`, or a short cluster such
 as `-sd`; any `git push` with a push option (`-o`, `--push-option`) or with

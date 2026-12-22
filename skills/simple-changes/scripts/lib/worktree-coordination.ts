@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, resolve } from "node:path";
+import { removeClaimCommitHook } from "./claimed-commit-hook.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { ensureStateDirectory, gitReportedPath } from "./git-location.ts";
 import {
@@ -1008,7 +1009,8 @@ export const claimWorktree = (
   agentIdInput: string,
   pathInput: string,
   adapterInput: string,
-  ownerRefInput?: string
+  ownerRefInput?: string,
+  onClaim?: (claim: WorktreeClaim) => void
 ): WorktreeClaim => {
   const agentId = requiredText(agentIdInput, "agent ID", 128);
   const adapter = requiredText(adapterInput, "adapter", 64);
@@ -1092,6 +1094,7 @@ export const claimWorktree = (
       assertExactBranch(worktree.branch, `a claim on ${worktree.path}`);
       if (existing) {
         if (!claimNeedsRefresh(document, existing, worktree, session)) {
+          onClaim?.(existing);
           return existing;
         }
         const refreshed: WorktreeClaim = {
@@ -1114,6 +1117,7 @@ export const claimWorktree = (
           inventory.repository.commonGitDirectory,
           document
         );
+        onClaim?.(refreshed);
         return refreshed;
       }
       const claim: WorktreeClaim = {
@@ -1142,6 +1146,7 @@ export const claimWorktree = (
         inventory.repository.commonGitDirectory,
         document
       );
+      onClaim?.(claim);
       return claim;
     }
   );
@@ -1955,6 +1960,7 @@ export const releaseClaimUnderLock = (
       : `event-${randomUUID()}`
   );
   writeCoordinationDocument(commonGitDirectory, document);
+  removeClaimCommitHook(claim);
   return updated;
 };
 
@@ -2561,6 +2567,10 @@ export const takeoverWorktreeClaim = (
         session
       );
       if (recovered) {
+        removeClaimCommitHook({
+          ...claim,
+          owner: recovered.receipt.previousOwner,
+        });
         return recovered;
       }
       if (!TAKEOVER_STATES.has(claim.state)) {
@@ -2640,6 +2650,7 @@ export const takeoverWorktreeClaim = (
         Boolean(pendingIntent)
       );
       writeCoordinationDocument(commonGitDirectory, document);
+      removeClaimCommitHook(claim);
       const completed = { ...receipt, phase: "completed" as const };
       writeWorktreeTakeovers(
         commonGitDirectory,

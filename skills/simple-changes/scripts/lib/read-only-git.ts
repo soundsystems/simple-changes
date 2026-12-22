@@ -2,7 +2,7 @@
  * Read-only Git for commands that promise never to write, fetch, or lock.
  */
 
-import { withDirectGitOnly } from "./process.ts";
+import { REAL_HISTORY_ENVIRONMENT, withDirectGitOnly } from "./process.ts";
 
 /**
  * Git's trace sinks. Each writes or appends to a file, directory, or socket
@@ -62,8 +62,11 @@ const readOnlyGitEnvironment = (
  * Git runs directly, never through xcrun or the macOS shim (see
  * `withDirectGitOnly`).
  */
-export const withReadOnlyGit = <T>(read: () => T): T => {
-  const overrides = readOnlyGitEnvironment(process.env);
+export const withReadOnlyGit = <T>(read: () => T, realHistory = false): T => {
+  const overrides: Record<string, string | undefined> = {
+    ...readOnlyGitEnvironment(process.env),
+    ...(realHistory ? REAL_HISTORY_ENVIRONMENT : {}),
+  };
   const previous = Object.keys(overrides).map(
     (name) => [name, process.env[name]] as const
   );

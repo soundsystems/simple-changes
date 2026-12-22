@@ -58,14 +58,13 @@ const isolatedWorkingDirectory = realpathSync(
 process.env.GIT_CEILING_DIRECTORIES = dirname(isolatedWorkingDirectory);
 process.chdir(isolatedWorkingDirectory);
 
-// No test may reach a provider. `loop finalize` and `reconcile-remote-branches
-// --fetch` run `glab api` from PATH, and a developer's machine may have a
-// signed-in glab, so a glab that always refuses comes first. Tests that
-// cover the fetcher put their own fake glab before it, or pass its path.
+// Only fixtures with an explicit provider stub may answer a request.
 const noProvider = mkdtempSync(join(tmpdir(), "simple-changes-no-provider-"));
-writeFileSync(
-  join(noProvider, "glab"),
-  "#!/bin/sh\necho 'glab: tests never contact a provider' >&2\nexit 7\n",
-  { mode: 0o755 }
-);
+for (const cli of ["glab", "gh"]) {
+  writeFileSync(
+    join(noProvider, cli),
+    `#!/bin/sh\necho '${cli}: tests never contact a provider' >&2\nexit 7\n`,
+    { mode: 0o755 }
+  );
+}
 process.env.PATH = `${noProvider}${delimiter}${process.env.PATH ?? ""}`;

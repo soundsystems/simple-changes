@@ -5,12 +5,12 @@ import {
   observeGitLabSourceRetention,
 } from "../adapters/gitlab-remote-inventory.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { retainedGitLabMerge } from "./gitlab-merge-command.ts";
 import { gitLabRemoteForTargetRef } from "./loop-lease-core.ts";
 import type { LoopLease } from "./types.ts";
 
-const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const GLAB = /^glab(?:\.exe)?$/iu;
-const IID = /^[1-9][0-9]*$/u;
+const REMOTE_REF = /^(?:refs\/remotes\/)?[^/]+\/(.+)$/u;
 
 const unsafe = (message: string, after = false): never => {
   throw new SimpleChangesError(message, EXIT_CODES.unsafe, {
@@ -18,33 +18,6 @@ const unsafe = (message: string, after = false): never => {
       ? "merge-retention-unverified-after"
       : "merge-retention-unverified",
   });
-};
-
-const parse = (options: readonly string[], repo: string) => {
-  const [id, ...args] = options;
-  if (!(id && IID.test(id) && Number.isSafeInteger(Number(id)))) {
-    return null;
-  }
-  let head = "";
-  const required = new Set([
-    "--auto-merge=false",
-    "--remove-source-branch=false",
-    "--yes",
-  ]);
-  let project = false;
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i] ?? "";
-    if (token === "--repo" && !project && args[i + 1] === repo) {
-      project = true;
-      i += 1;
-    } else if (token === "--sha" && !head && SHA.test(args[i + 1] ?? "")) {
-      head = args[i + 1] ?? "";
-      i += 1;
-    } else if (!required.delete(token)) {
-      return null;
-    }
-  }
-  return project && head && required.size === 0 ? { head, id } : null;
 };
 
 // The repository selector is persistent in glab and can precede either
@@ -78,6 +51,7 @@ type RetentionLease = Pick<
   | "openingRemoteInventory"
   | "ownerAgentId"
   | "targetRef"
+  | "targetRevision"
   | "primaryCheckout"
 >;
 
@@ -122,6 +96,10 @@ export const guardedGitLabRetention = (
     !opening ||
     opening.provider !== "gitlab" ||
     opening.project !== origin.project ||
+    opening.targetRevision !== lease.targetRevision ||
+    REMOTE_REF.exec(lease.targetRef)?.[1] !== opening.targetBranch ||
+    !opening.initialInventoryComplete ||
+    !opening.finalInventoryComplete ||
     GLAB_SELECTION_VARIABLES.some((key) => env[key] !== undefined)
   ) {
     return unsafe(
@@ -129,7 +107,7 @@ export const guardedGitLabRetention = (
     );
   }
   const repo = `https://${origin.hostname}/${origin.project}`;
-  const candidate = parse(args.slice(2), repo);
+  const candidate = retainedGitLabMerge(argv, origin.project);
   if (!candidate) {
     return unsafe(
       `Use one exact immediate GitLab merge: glab mr merge <iid> --repo ${repo} --sha <full-head> --auto-merge=false --remove-source-branch=false --yes. No merge was started.`

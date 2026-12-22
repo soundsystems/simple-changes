@@ -47,7 +47,12 @@ The managed `loop exec` routes for public GitLab/GitHub re-read the exact
 source and target before a review-ready create or ready transition. Use
 separate flags: for creation `--repo` plus GitLab's `--source-branch` and
 `--target-branch` or GitHub's `--head` and `--base`; for a ready transition
-give the proposal number first and the exact `--repo`. A draft needs no
+give the proposal number first and the exact `--repo`. The pushed head must
+extend the current fetched target. Supply its full commit object ID to
+preflight. Recorded authors need their native harness session and agent ID.
+GitHub `-B` selects the base and `-b` supplies body text. GitLab cross-project
+heads and opaque discussion bodies are unsupported. Use literal messages
+without slash commands for ordinary GitLab notes. A draft needs no
 author waiver. A ready transition with uncovered historical commits must
 have the current, exact proposal-bound owner waiver. Non-draft creation
 cannot use a waiver for an object that does not exist yet. This is a
@@ -222,8 +227,10 @@ Repositories with an existing hook path or live shared hooks are left unchanged;
 this avoids losing current or future hooks and changing their script paths.
 Run-prepared author worktrees do not yet have a session-bound claim; they keep
 the explicit attestation workflow rather than inheriting the controller identity.
-If installation is unavailable, keep using `author commit` or immediately run
-`author attest` in the authentic session. The hook never makes up a model ID,
+For ordinary commits use `author commit` or immediately run `author attest`
+in the authentic session. A post-commit hook cannot distinguish plain commits
+from completed no-commit replays. Give replay sources explicitly with
+`author attest --replays`. The hook never makes up a model ID,
 and replay, amend, and conflict-resolution attribution still require the explicit
 author path. A literal clean two-parent merge is captured only if Git independently
 reproduces the exact committed tree and the active session matches the claim.

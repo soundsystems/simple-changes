@@ -2675,7 +2675,12 @@ const strictReviewCoverage = (
 export const proposalWaiverCoversPublication = (
   repository: string,
   proposalId: string,
-  range: { base: string; head: string; commits: string[] }
+  range: {
+    authorsDigest: string | null;
+    base: string;
+    head: string;
+    commits: string[];
+  }
 ): boolean => {
   const { commonGitDirectory } = locateRepository(repository).repository;
   const state = readReviewLedger(commonGitDirectory);
@@ -2694,6 +2699,14 @@ export const proposalWaiverCoversPublication = (
     return false;
   }
   const coverage = headCoverage(ledger, record.commits);
+  // The publication preflight checked native identities on the first read.
+  // Do not apply a waiver to a different set of authors on this second read.
+  if (
+    coverage.authorsDigest !== range.authorsDigest ||
+    record.authorsDigest !== coverage.authorsDigest
+  ) {
+    return false;
+  }
   const decision = coverageDecision(record, coverage);
   const historical = strictReviewCoverage(
     { currentHead: range.head, ledger, proposalId, repositoryRoot: repository },

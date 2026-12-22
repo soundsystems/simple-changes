@@ -1,9 +1,19 @@
 import { expect, test } from "bun:test";
-import { chmodSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
-import { createTestRepository } from "./helpers.ts";
+import { installClaimCommitHook } from "../../../skills/simple-changes/scripts/lib/claimed-commit-hook.ts";
+import {
+  applyReplayRecord,
+  readReviewLedger,
+} from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
+import {
+  claimWorktree,
+  releaseHandoffWorktreeClaim,
+  takeoverWorktreeClaim,
+} from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import { createTestRepository, git as fixtureGit } from "./helpers.ts";
 
 const cli = fileURLToPath(
   new URL(
@@ -13,7 +23,7 @@ const cli = fileURLToPath(
 );
 
 test.skipIf(process.platform === "win32")(
-  "plain commits only attach the matching claim session and keep other Git hooks",
+  "only proven merges attach the matching claim session and preserve other hooks",
   () => {
     const fixture = createTestRepository();
     const cwd = fixture.root;
@@ -63,6 +73,14 @@ test.skipIf(process.platform === "win32")(
       expect(claimed.code).toBe(0);
       const data = JSON.parse(claimed.out);
       expect(data.commitHookInstalled).toBe(true);
+      const hooks = git(
+        worktree,
+        "config",
+        "--worktree",
+        "--get",
+        "core.hooksPath"
+      );
+      expect(existsSync(join(hooks, "post-commit"))).toBe(false);
       expect(run(["git", "config", "--get", "core.hooksPath"]).code).toBe(1);
       expect(
         run(
@@ -82,7 +100,9 @@ test.skipIf(process.platform === "win32")(
           "--head",
           git(worktree, "rev-parse", "HEAD")
         );
-      expect(preflight().code).toBe(0);
+      const plain = git(worktree, "rev-parse", "HEAD");
+      expect(preflight().code).toBe(3);
+      expect(JSON.parse(preflight().out).unattributed).toEqual([plain]);
       writeFileSync(join(cwd, "from-main.txt"), "separate upstream file");
       git(cwd, "add", "from-main.txt");
       git(cwd, "commit", "-m", "upstream");
@@ -93,7 +113,7 @@ test.skipIf(process.platform === "win32")(
       expect(
         git(worktree, "rev-list", "--parents", "-n", "1", "HEAD").split(" ")
       ).toHaveLength(3);
-      expect(preflight().code).toBe(0);
+      expect(JSON.parse(preflight().out).unattributed).toEqual([plain]);
       expect(
         run(["git", "commit", "--allow-empty", "-m", "human"], worktree).code
       ).toBe(0);
@@ -113,7 +133,66 @@ test.skipIf(process.platform === "win32")(
       ).toBe(0);
       const refused = preflight();
       expect(refused.code).toBe(3);
-      expect(JSON.parse(refused.out).unattributed).toHaveLength(2);
+      expect(JSON.parse(refused.out).unattributed).toHaveLength(3);
+      for (const mode of ["squash", "no-commit"]) {
+        writeFileSync(join(cwd, mode), mode);
+        git(cwd, "add", mode);
+        git(cwd, "commit", "-m", mode);
+        const replay =
+          mode === "squash"
+            ? ["merge", "--squash"]
+            : ["cherry-pick", "--no-commit"];
+        expect(run(["git", ...replay, "main"], worktree, session).code).toBe(0);
+        expect(
+          run(["git", "commit", "-m", "ordinary message"], worktree, session)
+            .code
+        ).toBe(0);
+        const destination = git(worktree, "rev-parse", "HEAD");
+        const legacy = join(dirname(cli), "lib", "claim-post-commit.ts");
+        expect(
+          run(
+            [
+              process.execPath,
+              legacy,
+              worktree,
+              data.claim.claimId,
+              "fixture",
+              "commit",
+            ],
+            worktree,
+            session
+          ).code
+        ).toBe(0);
+        const report = call(
+          worktree,
+          "",
+          "author",
+          "coverage",
+          "--base",
+          "HEAD^",
+          "--head",
+          destination
+        );
+        expect(JSON.parse(report.out).unattributed).toEqual([destination]);
+        // Even if replay lineage is added later, the hook must not have
+        // supplied an implementation credit that would hide an edit gap.
+        const { ledger } = readReviewLedger(data.claim.commonGitDirectory);
+        const source = git(cwd, "rev-parse", "main");
+        const replayed = applyReplayRecord(
+          ledger,
+          destination,
+          {
+            detail: "fixture replay",
+            orderedSources: [source],
+            verification: "inconclusive",
+          },
+          "2026-01-01T00:00:00.000Z"
+        );
+        expect(replayed.ownGaps).toEqual({
+          uncoveredEdit: true,
+          unresolvedSources: [source],
+        });
+      }
       writeFileSync(join(worktree, "README.md"), "feature version");
       git(worktree, "add", "README.md");
       expect(
@@ -130,7 +209,16 @@ test.skipIf(process.platform === "win32")(
       expect(run(["git", "commit", "--no-edit"], worktree, session).code).toBe(
         0
       );
-      const conflict = preflight();
+      const conflict = call(
+        worktree,
+        "",
+        "author",
+        "coverage",
+        "--base",
+        base,
+        "--head",
+        "HEAD"
+      );
       expect(conflict.code).toBe(3);
       expect(JSON.parse(conflict.out).unattributed).toContain(
         git(worktree, "rev-parse", "HEAD")
@@ -150,6 +238,7 @@ test.skipIf(process.platform === "win32")(
       expect(
         run(["git", "config", "--get", "core.hooksPath"], worktree).code
       ).toBe(1);
+      expect(existsSync(hooks)).toBe(false);
       const existing = join(cwd, ".git", "hooks", "post-commit");
       writeFileSync(existing, "#!/bin/sh\nexit 0\n");
       chmodSync(existing, 0o700);
@@ -171,9 +260,60 @@ test.skipIf(process.platform === "win32")(
         run(["git", "config", "--get", "core.hooksPath"], worktree).code
       ).toBe(1);
     } finally {
-      run(["git", "worktree", "remove", worktree]);
       fixture.cleanup();
     }
   },
   30_000
+);
+
+test.skipIf(process.platform === "win32")(
+  "handoff and either takeover remove only the previous owner's exact hook",
+  () => {
+    const fixture = createTestRepository();
+    const { root, base } = fixture;
+    try {
+      const path = join(base, "linked");
+      fixtureGit(root, ["config", "extensions.worktreeConfig", "true"]);
+      fixtureGit(root, ["worktree", "add", "-b", "linked", path]);
+      const install = (owner: string) => {
+        const claim = claimWorktree(root, owner, path, "fixture");
+        expect(installClaimCommitHook(claim)).toBe(true);
+        return {
+          claim,
+          hooks: fixtureGit(path, ["config", "--get", "core.hooksPath"]),
+        };
+      };
+      const first = install("first");
+      releaseHandoffWorktreeClaim(path, "first");
+      expect(existsSync(first.hooks)).toBe(false);
+      const { claim, hooks } = install("second");
+      for (const action of ["reassign", "release"] as const) {
+        const result = takeoverWorktreeClaim({
+          action,
+          approvedBy: "fixture",
+          claimId: claim.claimId,
+          expectedBranch: claim.branch,
+          expectedHeadSha: claim.headSha,
+          expectedStatusDigest: claim.changeDigest,
+          newAgentId: action,
+          reason: "Fixture takeover",
+          repositoryPath: root,
+        });
+        expect(existsSync(hooks)).toBe(false);
+        if (action === "reassign") {
+          expect(installClaimCommitHook(result.claim)).toBe(true);
+        }
+      }
+      const last = install("last");
+      const file = join(last.hooks, "post-merge");
+      writeFileSync(file, "# user modification");
+      releaseHandoffWorktreeClaim(path, "last");
+      expect(fixtureGit(path, ["config", "--get", "core.hooksPath"])).toBe(
+        last.hooks
+      );
+      expect(readFileSync(file, "utf8")).toBe("# user modification");
+    } finally {
+      fixture.cleanup();
+    }
+  }
 );

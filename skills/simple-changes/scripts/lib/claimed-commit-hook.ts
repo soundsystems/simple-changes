@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
 import {
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -76,31 +78,73 @@ export function installClaimCommitHook(claim: WorktreeClaim) {
     }
     if (
       readdirSync(join(claim.commonGitDirectory, "hooks")).some(
-        (file) => !file.endsWith(".sample")
+        (name) => !name.endsWith(".sample")
       )
     ) {
       return false;
     }
     mkdirSync(path, { mode: 0o700 });
-    for (const hook of HOOKS) {
-      writeFileSync(join(path, hook), script(claim, hook), {
+    const file = join(path, "post-merge");
+    try {
+      writeFileSync(file, script(claim, "post-merge"), {
         flag: "wx",
         mode: 0o700,
       });
+    } catch {
+      rmdirSync(path);
+      return false;
     }
-    return (
+    if (
       git(claim.path, "config", "--worktree", "core.hooksPath", path).status ===
       0
-    );
+    ) {
+      return true;
+    }
+    // A failed config command can still have changed the setting.
+    if (
+      git(claim.path, "config", "--worktree", "--get-all", "core.hooksPath")
+        .status === 1
+    ) {
+      removeScripts(claim, path);
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
+// Accept the old two-script layout for cleanup only. Leave edits, extra
+// files, links and partial installs for their owner to inspect.
+const managedScripts = (claim: WorktreeClaim, path: string) => {
+  if (!lstatSync(path).isDirectory()) {
+    return null;
+  }
+  const names = readdirSync(path);
+  const hooks = HOOKS.filter((hook) => names.includes(hook));
+  return hooks.includes("post-merge") &&
+    hooks.length === names.length &&
+    hooks.every((hook) => {
+      const file = join(path, hook);
+      return (
+        lstatSync(file).isFile() &&
+        readFileSync(file, "utf8") === script(claim, hook)
+      );
+    })
+    ? hooks
+    : null;
+};
+
+function removeScripts(claim: WorktreeClaim, path: string) {
+  for (const hook of managedScripts(claim, path) ?? []) {
+    unlinkSync(join(path, hook));
+  }
+  rmdirSync(path);
+}
+
 export function removeClaimCommitHook(claim: WorktreeClaim) {
   try {
     const path = hookPath(claim);
-    if (!path) {
+    if (!(path && managedScripts(claim, path))) {
       return;
     }
     const config = git(
@@ -112,16 +156,18 @@ export function removeClaimCommitHook(claim: WorktreeClaim) {
     );
     if (
       config.status === 0 &&
-      config.stdout.trim() === path &&
-      HOOKS.every(
-        (hook) => readFileSync(join(path, hook), "utf8") === script(claim, hook)
-      ) &&
-      git(claim.path, "config", "--worktree", "--unset", "core.hooksPath")
-        .status === 0
+      config.stdout === `${path}\n` &&
+      git(
+        claim.path,
+        "config",
+        "--worktree",
+        "--fixed-value",
+        "--unset",
+        "core.hooksPath",
+        path
+      ).status === 0
     ) {
-      for (const hook of HOOKS) {
-        unlinkSync(join(path, hook));
-      }
+      removeScripts(claim, path);
     }
   } catch {
     // A human edit or missing checkout is never a reason to replace a hook.

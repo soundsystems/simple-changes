@@ -2,12 +2,21 @@ import { spawnSync } from "node:child_process";
 import { basename } from "node:path";
 import { GLAB_SELECTION_VARIABLES } from "../adapters/gitlab-remote-inventory.ts";
 import { publicationCoverage } from "./author-coverage.ts";
+import type { AuthoringSidecar } from "./authoring.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  type ConfigEntry,
+  completeConfigListing,
+  completeMergeBase,
+  completeObjectId,
+} from "./git-complete.ts";
 import { runGit, runGitRemote } from "./process.ts";
 import { withReadOnlyGit } from "./read-only-git.ts";
 import {
+  heldLoopLock,
   isCommitSha,
   proposalWaiverCoversPublication,
+  reviewedProposalHeads,
 } from "./review-ledger.ts";
 import type { RepositoryInventory } from "./types.ts";
 
@@ -22,7 +31,11 @@ const PROPOSAL_ENDPOINT =
 const GITLAB_NOTE =
   /^\/?projects\/[A-Za-z0-9_.%-]+\/merge_requests\/[1-9]\d*\/(?:notes(?:\/\d+)?|discussions(?:\/[A-Za-z0-9_-]+\/notes(?:\/\d+)?)?)$/u;
 const GITHUB_COMMENT =
-  /^\/?repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pulls\/[1-9]\d*\/comments(?:\/\d+)?$/u;
+  /^\/?repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pulls)\/(?:[1-9]\d*\/comments(?:\/\d+)?|comments\/[1-9]\d*)$/u;
+const GITHUB_ISSUE =
+  /^\/?repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues(?:\/([1-9]\d*))?$/u;
+const GITHUB_BRANCH =
+  /^\/?repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/git\/refs\/heads\/[A-Za-z0-9_][A-Za-z0-9_./-]*$/u;
 const QUICK_ACTION = /^\s*\//mu;
 const URL_SUFFIX = /[?#]/u;
 const SHORT_METHOD = /^-X([A-Za-z]+)$/u;
@@ -70,7 +83,7 @@ const refuse = (message: string): never => {
   });
 };
 
-type Mode = "create" | "ready";
+type Mode = "create" | "ready" | "issue";
 type Forge = "gh" | "glab";
 interface Publication {
   cli: Forge;
@@ -82,6 +95,7 @@ interface Publication {
 // Only unambiguous, separate options for each command. Normalize aliases
 // before detecting duplicates. In particular -b means body on GitHub.
 const REPO = ["--repo", "-R"];
+const HEAD = ["--head", "-H"];
 const TITLE = ["--title", "-t"];
 const LABELS = [
   ["--label", "-l"],
@@ -161,6 +175,7 @@ const readApiOption = (
 const apiRequest = (args: readonly string[]) => {
   const positionals: string[] = [];
   const methods: string[] = [];
+  const hosts: string[] = [];
   const fields: string[] = [];
   let opaque = false;
   for (let index = 0; index < args.length; index += 1) {
@@ -176,20 +191,78 @@ const apiRequest = (args: readonly string[]) => {
     if (option.consumed) {
       index += 1;
     }
-    if (option.flag === "-X" || option.flag === "--method") {
-      methods.push(option.value?.toUpperCase() ?? "");
+    const value = option.value ?? "";
+    if (["-X", "--method"].includes(option.flag)) {
+      methods.push(value.toUpperCase());
+    }
+    if (option.flag === "--hostname") {
+      hosts.push(value);
     }
     if (API_FIELDS.has(option.flag)) {
-      fields.push(option.value ?? "");
-      opaque ||= option.flag !== "-f" && option.flag !== "--raw-field";
+      fields.push(value);
+      opaque ||= !["-f", "--raw-field"].includes(option.flag);
     }
     opaque ||= ["--header", "-H"].includes(option.flag);
   }
   const [endpoint] = positionals;
   const method = methods[0] ?? (fields.length ? "POST" : "GET");
   return endpoint && positionals.length === 1 && methods.length <= 1
-    ? { endpoint, fields, method, opaque }
+    ? { endpoint, fields, hosts, method, opaque }
     : null;
+};
+
+// GitHub's issue resource also represents pull requests. Only an exact
+// issue update can proceed to the authenticated identity check.
+const githubMutation = ({
+  endpoint,
+  fields,
+  hosts,
+  method,
+}: NonNullable<ReturnType<typeof apiRequest>>): boolean | Publication => {
+  if (GITHUB_COMMENT.test(endpoint)) {
+    return !["POST", "PATCH", "DELETE"].includes(method);
+  }
+  if (method === "DELETE" && GITHUB_BRANCH.test(endpoint) && !fields.length) {
+    return false;
+  }
+  const issue = GITHUB_ISSUE.exec(endpoint);
+  if (!issue?.[1]) {
+    return true;
+  }
+  const [, repo, id] = issue;
+  if (!id) {
+    return method !== "POST";
+  }
+  if (
+    method !== "PATCH" ||
+    !Number.isSafeInteger(Number(id)) ||
+    hosts.length > 1 ||
+    (hosts.length && hosts[0] !== "github.com") ||
+    !fields.length
+  ) {
+    return true;
+  }
+  const options = new Map([["--repo", repo]]);
+  if (hosts.length) {
+    options.set("--hostname", "github.com");
+  }
+  for (const field of fields) {
+    const split = field.indexOf("=");
+    const key = field.slice(0, split);
+    const value = field.slice(split + 1);
+    if (
+      split < 1 ||
+      options.has(key) ||
+      !["title", "body", "state", "state_reason"].includes(key) ||
+      (key === "state" && value !== "open" && value !== "closed") ||
+      (key === "state_reason" &&
+        !["completed", "not_planned", "reopened"].includes(value))
+    ) {
+      return true;
+    }
+    options.set(key, value);
+  }
+  return { cli: "gh", id, mode: "issue", options };
 };
 
 const directApiPublication = (cli: Forge, args: readonly string[]) => {
@@ -213,15 +286,14 @@ const directApiPublication = (cli: Forge, args: readonly string[]) => {
   if (path.includes("%") || path.includes("..") || path.includes("\\")) {
     return true;
   }
-  if (!PROPOSAL_ENDPOINT.test(path)) {
-    return false;
+  if (cli === "gh") {
+    return githubMutation(request);
   }
-  if (cli === "gh" && GITHUB_COMMENT.test(endpoint)) {
+  if (!PROPOSAL_ENDPOINT.test(path)) {
     return false;
   }
   const [body] = fields;
   return !(
-    cli === "glab" &&
     GITLAB_NOTE.test(endpoint) &&
     (method === "POST" || method === "PUT") &&
     fields.length === 1 &&
@@ -238,19 +310,12 @@ const creationPublication = (
     cli === "gh"
       ? parseOptions(
           rest,
-          [
-            REPO,
-            TITLE,
-            ...LABELS,
-            ["--head", "-H"],
-            ["--base", "-B"],
-            ["--body", "-b"],
-          ],
+          [REPO, TITLE, ...LABELS, HEAD, ["--base", "-B"], ["--body", "-b"]],
           [["--draft"]]
         )
       : parseOptions(
           rest,
-          [REPO, TITLE, ...LABELS, DESCRIPTION, ...GITLAB_BRANCHES],
+          [REPO, TITLE, ...LABELS, DESCRIPTION, ...GITLAB_BRANCHES, HEAD],
           [DRAFT, ["--yes", "-y"], ["--no-editor"], ["--fill", "-f"]]
         );
   if (options.has("--fill")) {
@@ -268,7 +333,10 @@ const creationPublication = (
   ) {
     return unsupported();
   }
-  return options.has("--draft") ? null : { cli, mode: "create", options };
+  if (options.has("--draft")) {
+    return cli === "glab" && options.has("--head") ? unsupported() : null;
+  }
+  return { cli, mode: "create", options };
 };
 
 const readyPublication = (cli: Forge, rest: string[]): Publication | null => {
@@ -324,12 +392,13 @@ const publication = (argv: readonly string[]): Publication | null => {
     return null;
   }
   if (group === "api") {
-    if (directApiPublication(cli, argv.slice(2))) {
+    const mutation = directApiPublication(cli, argv.slice(2));
+    if (mutation === true) {
       return refuse(
         "Use the controlled proposal create or mark-ready command so author coverage can be verified."
       );
     }
-    return null;
+    return mutation || null;
   }
   const expectedGroup = cli === "gh" ? "pr" : "mr";
   // A persistent selector may precede a read-only command. For writes
@@ -387,9 +456,7 @@ const proposalAction = (
   }
   if (
     cli === "glab" &&
-    ["note", "comment", "approve", "revoke", "close", "reopen"].includes(
-      operation
-    )
+    ["note", "comment", "approve", "revoke", "close"].includes(operation)
   ) {
     return gitLabDiscussion(operation, rest);
   }
@@ -402,7 +469,7 @@ const proposalAction = (
   // dispatch. No raw proposal API merge is exempted here.
   const allowed =
     cli === "gh"
-      ? ["checks", "checkout", "comment", "review", "close", "reopen", "merge"]
+      ? ["checks", "checkout", "comment", "review", "close", "merge"]
       : ["checkout", "merge"];
   return READ_ACTIONS.has(operation) || allowed.includes(operation)
     ? null
@@ -423,12 +490,61 @@ interface Target {
   url: string;
 }
 
+const REWRITE = /^url\.(.*)\.(?:push)?insteadof$/su;
+const CONTROL = /[\r\n]/u;
+
+// A line-oriented get-url answer can end after the first URL. Count raw
+// entries independently, and reject conflicting applicable rewrite rules.
+const singleDestination = (cwd: string, { remote, url }: Target) => {
+  let config: ConfigEntry[];
+  try {
+    config = completeConfigListing(cwd);
+  } catch {
+    return false;
+  }
+  const values = (name: string) =>
+    config
+      .filter(({ key }) => key === `remote.${remote}.${name}`)
+      .map(({ value }) => value);
+  const fetch = values("url");
+  const push = values("pushurl");
+  return (
+    fetch.length === 1 &&
+    push.length <= 1 &&
+    [url, ...fetch, ...push].every((raw) => {
+      if (!raw || CONTROL.test(raw)) {
+        return false;
+      }
+      let resolved = raw === url;
+      for (const { key, value } of config) {
+        const rewrite = REWRITE.exec(key);
+        if (!rewrite) {
+          continue;
+        }
+        if (!value) {
+          return false;
+        }
+        if (raw.startsWith(value)) {
+          if (rewrite[1] + raw.slice(value.length) !== url) {
+            return false;
+          }
+          resolved = true;
+        }
+      }
+      return resolved;
+    })
+  );
+};
+
 // Inventory is captured at the primary checkout and strips credentials.
 // Require the exact, single effective URL in both checkouts, including any
 // worktree-specific rewrites. Never echo raw configuration in a refusal.
 const verifyDestination = (target: Target, primary: string) => {
   const { checkout, remote, url } = target;
   for (const cwd of new Set([primary, checkout])) {
+    if (!singleDestination(cwd, target)) {
+      return refuse("Cannot verify one configured publication destination.");
+    }
     for (const direction of [[], ["--push"]]) {
       const result = runGit(
         cwd,
@@ -441,18 +557,35 @@ const verifyDestination = (target: Target, primary: string) => {
         );
       }
     }
-  }
-  // Passing the URL directly avoids resolving the remote name again. Even
-  // a literal URL can itself be subject to an insteadOf rewrite.
-  const resolved = runGit(
-    checkout,
-    ["ls-remote", "--get-url", "--", url],
-    true
-  );
-  if (resolved.exitCode !== 0 || resolved.stdout !== `${url}\n`) {
-    refuse("Cannot verify the exact publication destination.");
+    // Passing the URL directly avoids resolving the remote name again. Even
+    // a literal URL can itself be subject to an insteadOf rewrite.
+    const resolved = runGit(cwd, ["ls-remote", "--get-url", "--", url], true);
+    if (resolved.exitCode !== 0 || resolved.stdout !== `${url}\n`) {
+      refuse("Cannot verify the exact publication destination.");
+    }
   }
 };
+
+const SELECTORS = new Set([
+  ...GLAB_SELECTION_VARIABLES,
+  "GH_HOST",
+  "GH_REPO",
+  "GH_ENTERPRISE_HOST",
+  "GLAB_HOST",
+  "GLAB_REPO",
+  "GLAB_API_HOST",
+  "GLAB_API_PROTOCOL",
+  "GITLAB_API_PROTOCOL",
+  "GITLAB_SUBFOLDER",
+  "GLAB_SUBFOLDER",
+  "GITLAB_URL",
+  "GLAB_ENABLE_CI_AUTOLOGIN",
+  "CI_SERVER_HOST",
+  "CI_SERVER_URL",
+  "CI_API_V4_URL",
+  "CI_PROJECT_PATH",
+  "CI_PROJECT_ID",
+]);
 
 const runTarget = (
   request: Publication,
@@ -491,16 +624,27 @@ const runTarget = (
     selected?.provider !== (request.cli === "gh" ? "github" : "gitlab") ||
     (request.cli === "gh" && path.split("/").length !== 2) ||
     (request.cli === "gh" ? host !== "github.com" : host !== "gitlab.com") ||
-    [...GLAB_SELECTION_VARIABLES, "GH_HOST", "GH_REPO"].some(
-      (key) => env[key] !== undefined
+    Object.keys(env).some(
+      (key) =>
+        env[key] !== undefined &&
+        (SELECTORS.has(key.toUpperCase()) ||
+          key.toUpperCase().startsWith("GIT_CONFIG"))
     )
   ) {
     return refuse(
       "Cannot bind proposal publication to this run's exact canonical target. Keep it a draft."
     );
   }
-  const repo = request.options.get("--repo");
-  if (repo !== path && repo !== `https://${host}/${path}`) {
+  const matches = (value: string | undefined) =>
+    value === path ||
+    value === `https://${host}/${path}` ||
+    (request.cli === "gh" && value === `${host}/${path}`);
+  if (
+    !matches(request.options.get("--repo")) ||
+    (request.cli === "glab" &&
+      request.options.has("--head") &&
+      !matches(request.options.get("--head")))
+  ) {
     return refuse(
       "Proposal publication requires the run's exact repository with --repo. No proposal was changed."
     );
@@ -508,92 +652,131 @@ const runTarget = (
   return { branch, checkout, host, path, remote, url };
 };
 
-const proposalSource = (
-  request: Publication,
+// Use the same checkout, executable and environment for selector checks,
+// provider evidence and dispatch. Never include provider output in errors.
+const publicationProvider = (
+  cli: Forge,
   target: Target,
   env: NodeJS.ProcessEnv
 ) => {
-  const { id } = request;
-  if (!(id && NUMBER.test(id))) {
-    return refuse(
-      "Marking a proposal ready requires its exact number, not a branch or URL."
-    );
-  }
+  const read = (...args: string[]) => {
+    const result = spawnSync(cli, args, {
+      cwd: target.checkout,
+      encoding: "utf8",
+      env,
+      maxBuffer: 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: FETCH,
+    });
+    if (result.status !== 0 || result.error) {
+      return refuse("Cannot verify the publication provider.");
+    }
+    return result.stdout;
+  };
   const get = (endpoint: string) => {
-    const read = spawnSync(
-      request.cli,
-      ["api", endpoint, "--hostname", target.host, "--method", "GET"],
-      {
-        cwd: target.checkout,
-        encoding: "utf8",
-        env,
-        maxBuffer: 1024 * 1024,
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: FETCH,
-      }
+    const answer = read(
+      "api",
+      endpoint,
+      "--hostname",
+      target.host,
+      "--method",
+      "GET"
     );
-    if (read.status !== 0 || read.error) {
-      return refuse(
-        "Cannot verify the exact hosted proposal before marking it ready."
+    try {
+      return readObject(JSON.parse(answer));
+    } catch {
+      return refuse("Incomplete publication provider evidence.");
+    }
+  };
+  if (cli === "gh") {
+    return { get, prefix: `github:${target.path}#`, projectId: null };
+  }
+  // Even a fully qualified GitLab project can have a different API host.
+  // Inspect glab's effective (local/global) and per-host configuration.
+  const check = (key: string, allowed: string[], ...flags: string[]) => {
+    const answer = read("config", "get", key, ...flags);
+    if (answer !== "" && !allowed.some((value) => answer === `${value}\n`)) {
+      refuse(
+        "Cannot verify the GitLab publication destination in CLI configuration."
       );
     }
-    return readObject(JSON.parse(read.stdout));
   };
-  try {
-    if (request.cli === "glab") {
-      const project = get(`projects/${encodeURIComponent(target.path)}`);
-      if (
-        !(
-          project.path_with_namespace === target.path &&
-          typeof project.id === "number" &&
-          Number.isSafeInteger(project.id) &&
-          project.id > 0
-        )
-      ) {
-        return refuse("Cannot verify project identity.");
-      }
-      const row = get(`projects/${project.id}/merge_requests/${id}`);
-      const refs = readObject(row.diff_refs);
-      if (
-        row.iid === Number(id) &&
-        row.state === "opened" &&
-        row.target_branch === target.branch &&
-        row.target_project_id === project.id &&
-        refs.head_sha === row.sha &&
-        refs.base_sha === refs.start_sha &&
-        row.target_project_id === row.source_project_id
-      ) {
-        return {
-          base: refs.start_sha,
-          head: row.sha,
-          proposalId: `gitlab:${target.path}!${id}`,
-          source: row.source_branch,
-        };
-      }
-    } else {
-      const row = get(`repos/${target.path}/pulls/${id}`);
-      const base = readObject(row.base);
-      const head = readObject(row.head);
-      if (
-        row.number === Number(id) &&
-        row.state === "open" &&
-        base.ref === target.branch &&
-        readObject(base.repo).full_name === target.path &&
-        readObject(head.repo).full_name === target.path
-      ) {
-        return {
-          base: base.sha,
-          head: head.sha,
-          proposalId: `github:${target.path}#${id}`,
-          source: head.ref,
-        };
-      }
+  check("host", [target.host, `https://${target.host}`]);
+  check("remote_alias", []);
+  check("git_remote_url_var", []);
+  for (const flags of [[], ["--host", target.host]]) {
+    check("api_host", [target.host], ...flags);
+    check("api_protocol", ["https"], ...flags);
+    check("subfolder", ["/"], ...flags);
+    check("gitlab_subfolder", ["/"], ...flags);
+  }
+  const project = get(`projects/${encodeURIComponent(target.path)}`);
+  if (
+    project.path_with_namespace !== target.path ||
+    typeof project.id !== "number" ||
+    !Number.isSafeInteger(project.id) ||
+    project.id <= 0
+  ) {
+    return refuse("Cannot verify project identity.");
+  }
+  return { get, prefix: `gitlab:${target.path}!`, projectId: project.id };
+};
+
+type PublicationProvider = ReturnType<typeof publicationProvider>;
+
+const proposalSource = (
+  id: string,
+  target: Target,
+  { get, projectId, prefix }: PublicationProvider,
+  merged = false
+) => {
+  if (!(NUMBER.test(id) && Number.isSafeInteger(Number(id)))) {
+    return unsupported();
+  }
+  if (projectId === null) {
+    const row = get(`repos/${target.path}/pulls/${id}`);
+    const base = readObject(row.base);
+    const head = readObject(row.head);
+    if (
+      row.number === Number(id) &&
+      (merged
+        ? row.state === "closed" && row.merged === true
+        : row.state === "open") &&
+      base.ref === target.branch &&
+      readObject(base.repo).full_name === target.path &&
+      readObject(head.repo).full_name === target.path
+    ) {
+      return {
+        base: base.sha,
+        head: head.sha,
+        merge: row.merge_commit_sha,
+        proposalId: prefix + id,
+        source: head.ref,
+      };
     }
-  } catch {
-    // Malformed or incomplete provider evidence leaves the draft unchanged.
+  } else {
+    const row = get(`projects/${projectId}/merge_requests/${id}`);
+    const refs = readObject(row.diff_refs);
+    if (
+      row.iid === Number(id) &&
+      row.state === (merged ? "merged" : "opened") &&
+      row.target_branch === target.branch &&
+      row.target_project_id === projectId &&
+      refs.head_sha === row.sha &&
+      refs.base_sha === refs.start_sha &&
+      row.target_project_id === row.source_project_id
+    ) {
+      return {
+        base: refs.start_sha,
+        head: row.sha,
+        merge: row.merge_commit_sha,
+        proposalId: prefix + id,
+        source: row.source_branch,
+      };
+    }
   }
   return refuse(
-    "Proposal head and target could not be verified in this project's current open proposals."
+    "Proposal head and target could not be verified in this project."
   );
 };
 
@@ -657,29 +840,131 @@ const readLiveRange = (target: Target, source: string) => {
   return { base, head };
 };
 
-export const guardProposalPublish = (
-  argv: readonly string[],
+// Walk back to the immutable opening target. Each step needs a durable,
+// still-valid review and the provider's exact merged proposal. Accept only
+// a fast-forward or a two-parent merge that kept the reviewed tree.
+const verifiedAdvance = (
   inventory: RepositoryInventory,
-  env: NodeJS.ProcessEnv = process.env,
-  lease?: { targetRef: string; targetRevision: string }
-): void => {
-  const request = publication(argv);
-  if (!request) {
-    return;
+  target: Target,
+  provider: PublicationProvider,
+  opening: string,
+  current: string,
+  authoringRequest: AuthoringSidecar = {
+    harnesses: {},
+    roles: {},
+    schemaVersion: 1,
   }
-  const target = runTarget(request, inventory, env);
+) => {
+  const { commonGitDirectory, primaryCheckout } = inventory.repository;
   if (
-    argv[0] !== request.cli ||
-    (lease && lease.targetRef !== inventory.targetRef)
+    !isCommitSha(opening) ||
+    completeObjectId(primaryCheckout, `${opening}^{commit}`) !== opening
   ) {
-    refuse("The publication command or run target is ambiguous.");
+    return false;
   }
+  const { heads } = reviewedProposalHeads(
+    heldLoopLock(commonGitDirectory, "proposal publication"),
+    primaryCheckout,
+    {
+      historicalProviderReads: "disabled",
+      // Exec knows this invocation's request. An empty layer selects the
+      // saved gate. Leaving it unknown would defer default-only reviews.
+      request: authoringRequest,
+    }
+  );
+  let tip = current;
+  while (tip !== opening) {
+    const parents = runGit(
+      primaryCheckout,
+      ["rev-list", "--parents", "-1", tip],
+      true
+    );
+    if (parents.exitCode !== 0) {
+      return false;
+    }
+    const matches = heads.filter(
+      ({ base, head, proposalId }) =>
+        proposalId.startsWith(provider.prefix) &&
+        (head === tip || parents.stdout === `${tip} ${base} ${head}\n`)
+    );
+    const [review] = matches;
+    if (!review || matches.length !== 1 || review.base === review.head) {
+      return false;
+    }
+    const ancestor = completeMergeBase(
+      primaryCheckout,
+      review.base,
+      review.head
+    );
+    if (!("mergeBase" in ancestor) || ancestor.mergeBase !== review.base) {
+      return false;
+    }
+    if (review.head !== tip) {
+      const tree = completeObjectId(primaryCheckout, `${tip}^{tree}`);
+      if (
+        !tree ||
+        tree !== completeObjectId(primaryCheckout, `${review.head}^{tree}`)
+      ) {
+        return false;
+      }
+    }
+    const merged = proposalSource(
+      review.proposalId.slice(provider.prefix.length),
+      target,
+      provider,
+      true
+    );
+    if (
+      typeof merged.source !== "string" ||
+      !BRANCH.test(merged.source) ||
+      merged.source === target.branch ||
+      merged.head !== review.head ||
+      merged.base !== review.base ||
+      merged.merge !== tip
+    ) {
+      return false;
+    }
+    tip = review.base;
+  }
+  return true;
+};
+
+interface PublicationLease {
+  targetRef: string;
+  targetRevision: string;
+}
+
+const verifyPublication = (
+  request: Publication,
+  target: Target,
+  inventory: RepositoryInventory,
+  env: NodeJS.ProcessEnv,
+  lease?: PublicationLease,
+  authoringRequest?: AuthoringSidecar
+) => {
   withReadOnlyGit(() =>
     verifyDestination(target, inventory.repository.primaryCheckout)
   );
+  const provider = publicationProvider(request.cli, target, env);
+  if (request.mode === "issue") {
+    const issue = provider.get(`repos/${target.path}/issues/${request.id}`);
+    if (
+      Object.hasOwn(issue, "pull_request") ||
+      issue.number !== Number(request.id) ||
+      issue.repository_url !== `https://api.github.com/repos/${target.path}` ||
+      issue.html_url !==
+        `https://github.com/${target.path}/issues/${request.id}` ||
+      (issue.state !== "open" && issue.state !== "closed")
+    ) {
+      refuse(
+        "Cannot verify a GitHub issue distinct from a pull request. No state was changed."
+      );
+    }
+    return;
+  }
   const proposal =
     request.mode === "ready"
-      ? proposalSource(request, target, env)
+      ? proposalSource(request.id ?? "", target, provider)
       : creationSource(request, target);
   if (typeof proposal.source !== "string" || !BRANCH.test(proposal.source)) {
     refuse("The guarded publication needs one verified source branch.");
@@ -693,8 +978,17 @@ export const guardProposalPublish = (
       );
     }
     if (
-      (lease && lease.targetRevision !== range.base) ||
-      (request.mode === "ready" && proposal.base !== range.base)
+      (request.mode === "ready" && proposal.base !== range.base) ||
+      (lease &&
+        lease.targetRevision !== range.base &&
+        !verifiedAdvance(
+          inventory,
+          target,
+          provider,
+          lease.targetRevision,
+          range.base,
+          authoringRequest
+        ))
     ) {
       return refuse(
         "The proposal target moved. Verify the exact target before publication."
@@ -720,4 +1014,74 @@ export const guardProposalPublish = (
       `Keep this proposal as a draft. Missing author coverage: ${gaps || report.status}. Run author attest on each named commit from its original session, or have the owner record an exact proposal waive-coverage for a historical gap.`
     );
   }, true);
+};
+
+// Bind before the repository guard sees argv. Delay all provider reads
+// until that guard allows the very same command that will be dispatched.
+export const prepareProposalPublish = (
+  argv: readonly string[],
+  inventory: RepositoryInventory,
+  env: NodeJS.ProcessEnv,
+  lease?: PublicationLease,
+  authoringRequest?: AuthoringSidecar
+) => {
+  const request = publication(argv);
+  if (!request) {
+    return { argv, verify: undefined };
+  }
+  const target = runTarget(request, inventory, env);
+  if (
+    argv[0] !== request.cli ||
+    (lease && lease.targetRef !== inventory.targetRef)
+  ) {
+    refuse("The publication command or run target is ambiguous.");
+  }
+  const qualified = `${target.host}/${target.path}`;
+  const repo = request.cli === "gh" ? qualified : `https://${qualified}`;
+  const bound = [...argv];
+  if (request.mode === "issue") {
+    if (!request.options.has("--hostname")) {
+      bound.push("--hostname", target.host);
+    }
+  } else {
+    bound[bound.findIndex((arg) => REPO.includes(arg)) + 1] = repo;
+  }
+  if (request.cli === "glab" && request.mode === "create") {
+    const index = bound.findIndex((arg) => HEAD.includes(arg));
+    if (index === -1) {
+      bound.push("--head", repo);
+    } else {
+      bound[index + 1] = repo;
+    }
+  }
+  return {
+    argv: bound,
+    verify: () =>
+      verifyPublication(
+        request,
+        target,
+        inventory,
+        env,
+        lease,
+        authoringRequest
+      ),
+  };
+};
+
+export const guardProposalPublish = (
+  argv: readonly string[],
+  inventory: RepositoryInventory,
+  env: NodeJS.ProcessEnv = process.env,
+  lease?: PublicationLease,
+  authoringRequest?: AuthoringSidecar
+) => {
+  const prepared = prepareProposalPublish(
+    argv,
+    inventory,
+    env,
+    lease,
+    authoringRequest
+  );
+  prepared.verify?.();
+  return prepared.argv;
 };

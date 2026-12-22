@@ -1,11 +1,14 @@
 import { spawnSync } from "node:child_process";
 import {
+  accessSync,
+  constants,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmdirSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -78,7 +81,22 @@ export function installClaimCommitHook(claim: WorktreeClaim) {
     if (extension.status !== 0 || extension.stdout.trim() !== "true") {
       return false;
     }
-    if (git(claim.path, "config", "--get-all", "core.hooksPath").status !== 1) {
+    const hooksPath = (...scope: string[]) =>
+      git(claim.path, "config", ...scope, "-z", "--get-all", "core.hooksPath");
+    const configured = hooksPath();
+    if (configured.status === 0 && configured.stdout === `${path}\0`) {
+      const local = hooksPath("--worktree");
+      if (
+        local.status !== 0 ||
+        local.stdout !== configured.stdout ||
+        !managedScripts(claim, path, true)
+      ) {
+        return false;
+      }
+      accessSync(join(path, "post-merge"), constants.X_OK);
+      return true;
+    }
+    if (configured.status !== 1 || !currentHelper(installation)) {
       return false;
     }
     if (
@@ -122,8 +140,8 @@ export function installClaimCommitHook(claim: WorktreeClaim) {
   }
 }
 
-// These paths are data for byte comparison only. Never resolve or execute
-// them during cleanup. A legacy install has no separate record of its paths,
+// Never resolve or execute recorded paths during cleanup. A legacy
+// install has no separate record of its paths,
 // so only an exact match to the current installation is safe to remove.
 const installedPaths = (file: string): string[] | null => {
   if (!lstatSync(file).isFile()) {
@@ -140,8 +158,29 @@ const installedPaths = (file: string): string[] | null => {
     : null;
 };
 
+// A matching wrapper alone does not establish that an older helper will
+// honor the opt-out. Check the installed files without running either.
+const currentHelper = ([runtime, helper]: readonly string[]) => {
+  if (
+    !(
+      runtime &&
+      helper &&
+      statSync(runtime).isFile() &&
+      lstatSync(helper).isFile()
+    )
+  ) {
+    return false;
+  }
+  accessSync(runtime, constants.X_OK);
+  return readFileSync(helper).equals(readFileSync(installation[1]));
+};
+
 // Leave edits, extra files, links and partial installs for the owner.
-const managedScripts = (claim: WorktreeClaim, path: string) => {
+const managedScripts = (
+  claim: WorktreeClaim,
+  path: string,
+  checkRuntime = false
+) => {
   if (!lstatSync(path).isDirectory()) {
     return null;
   }
@@ -159,7 +198,8 @@ const managedScripts = (claim: WorktreeClaim, path: string) => {
         lstatSync(file).isFile() &&
         readFileSync(file).equals(Buffer.from(script(claim, hook, paths)))
       );
-    })
+    }) &&
+    (!checkRuntime || currentHelper(paths ?? installation))
     ? names
     : null;
 };

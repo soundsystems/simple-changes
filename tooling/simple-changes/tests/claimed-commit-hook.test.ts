@@ -61,6 +61,9 @@ test.skipIf(process.platform === "win32")(
       };
       const copy = join(root, "claimed-commit-hook.ts");
       copyFileSync(join(dirname(cli), "lib", "claimed-commit-hook.ts"), copy);
+      const helper = join(root, "claim-post-commit.ts");
+      const current = join(dirname(cli), "lib", "claim-post-commit.ts");
+      copyFileSync(current, helper);
       const other = await import(copy);
       expect(other.installClaimCommitHook(claim)).toBe(true);
       const configured = () =>
@@ -68,7 +71,13 @@ test.skipIf(process.platform === "win32")(
       const hooks = configured();
       const file = join(hooks, "post-merge");
       const original = readFileSync(file, "utf8");
-      expect(original).toContain(join(root, "claim-post-commit.ts"));
+      expect(original).toContain(helper);
+      expect(installClaimCommitHook(claim)).toBe(true);
+      renameSync(helper, join(root, "saved-helper.ts"));
+      expect(installClaimCommitHook(claim)).toBe(false);
+      writeFileSync(helper, "// Older helper without the opt-out contract");
+      expect(installClaimCommitHook(claim)).toBe(false);
+      copyFileSync(current, helper);
       removeClaimCommitHook({
         ...claim,
         owner: { ...claim.owner, agentId: "different" },
@@ -78,15 +87,18 @@ test.skipIf(process.platform === "win32")(
         file,
         original.replace("claim-post-commit.ts", "edited.ts")
       );
+      expect(installClaimCommitHook(claim)).toBe(false);
       removeClaimCommitHook(claim);
       expect(configured()).toBe(hooks);
       writeFileSync(file, original);
       const metadata = join(hooks, "installation.json");
       const record = readFileSync(metadata);
       writeFileSync(metadata, "[]");
+      expect(installClaimCommitHook(claim)).toBe(false);
       removeClaimCommitHook(claim);
       expect(configured()).toBe(hooks);
       writeFileSync(metadata, record);
+      writeFileSync(helper, "// Stale helper does not prevent exact cleanup");
       removeClaimCommitHook(claim);
       expect(existsSync(hooks)).toBe(false);
       expect(
@@ -100,6 +112,10 @@ test.skipIf(process.platform === "win32")(
           "core.hooksPath",
         ]).exitCode
       ).toBe(1);
+      expect(installClaimCommitHook(claim)).toBe(true);
+      chmodSync(file, 0o600);
+      expect(installClaimCommitHook(claim)).toBe(false);
+      chmodSync(file, 0o700);
       expect(installClaimCommitHook(claim)).toBe(true);
       const saved = join(root, "saved-installation.json");
       renameSync(metadata, saved);
@@ -121,14 +137,14 @@ test.skipIf(process.platform === "win32")(
     const cwd = fixture.root;
     const worktree = join(cwd, "..", "hook-author");
     const session = "fixture-hook-author";
-    function run(cmd: string[], path = cwd, thread = "") {
+    function run(cmd: string[], path = cwd, thread = "", hook = "") {
       const result = spawnSync(cmd, {
         cwd: path,
         env: {
           ...process.env,
           CLAUDE_CODE_SESSION_ID: "",
           CODEX_THREAD_ID: thread,
-          SIMPLE_CHANGES_CLAIM_COMMIT_HOOK: "",
+          SIMPLE_CHANGES_CLAIM_COMMIT_HOOK: hook,
         },
       });
       return {
@@ -150,21 +166,24 @@ test.skipIf(process.platform === "win32")(
       const base = "refs/heads/main";
       git(cwd, "config", "extensions.worktreeConfig", "true");
       git(cwd, "worktree", "add", "-b", "hook-author", worktree);
-      const claimed = call(
-        cwd,
-        session,
-        "worktree",
-        "claim",
-        "--agent-id",
-        "fixture",
-        "--adapter",
-        "codex",
-        "--worktree",
-        worktree
-      );
+      const claim = () =>
+        call(
+          cwd,
+          session,
+          "worktree",
+          "claim",
+          "--agent-id",
+          "fixture",
+          "--adapter",
+          "codex",
+          "--worktree",
+          worktree
+        );
+      const claimed = claim();
       expect(claimed.code).toBe(0);
       const data = JSON.parse(claimed.out);
       expect(data.commitHookInstalled).toBe(true);
+      expect(JSON.parse(claim().out).commitHookInstalled).toBe(true);
       const hooks = git(
         worktree,
         "config",
@@ -206,6 +225,17 @@ test.skipIf(process.platform === "win32")(
         git(worktree, "rev-list", "--parents", "-n", "1", "HEAD").split(" ")
       ).toHaveLength(3);
       expect(JSON.parse(preflight().out).unattributed).toEqual([plain]);
+      git(cwd, "commit", "--allow-empty", "-m", "second upstream");
+      expect(
+        run(
+          ["git", "merge", "--no-ff", "--no-edit", "main"],
+          worktree,
+          session,
+          "0"
+        ).code
+      ).toBe(0);
+      const optedOut = git(worktree, "rev-parse", "HEAD");
+      expect(JSON.parse(preflight().out).unattributed).toContain(optedOut);
       expect(
         run(["git", "commit", "--allow-empty", "-m", "human"], worktree).code
       ).toBe(0);
@@ -225,7 +255,7 @@ test.skipIf(process.platform === "win32")(
       ).toBe(0);
       const refused = preflight();
       expect(refused.code).toBe(3);
-      expect(JSON.parse(refused.out).unattributed).toHaveLength(3);
+      expect(JSON.parse(refused.out).unattributed).toHaveLength(4);
       for (const mode of ["squash", "no-commit"]) {
         writeFileSync(join(cwd, mode), mode);
         git(cwd, "add", mode);

@@ -15,6 +15,9 @@ const NONLOCAL_CONFIG =
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 try {
+  if (process.env.SIMPLE_CHANGES_CLAIM_COMMIT_HOOK === "0") {
+    process.exit(0);
+  }
   const [repo, claimId, logicalId, kind, squash] = process.argv.slice(2);
   const session = currentHarnessSession();
   if (

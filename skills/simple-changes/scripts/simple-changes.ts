@@ -529,7 +529,7 @@ Usage:
     --reason TEXT --readiness-evidence "UNIT_ID: TEXT" [...]
     [--approved-by USER --approval-reference REFERENCE
      --observation-digest SHA256] [--json] [--repo PATH]
-  simple-changes loop exec --run-id ID --agent-id ID [--json] [--repo PATH]
+  simple-changes loop exec --run-id ID --agent-id ID [--authoring-request JSON|@FILE] [--json] [--repo PATH]
     -- COMMAND [ARG ...]
   simple-changes loop recover --agent-id ID [--json] [--repo PATH]
   simple-changes loop recover --stale-lease --run-id ID --agent-id ID
@@ -2784,7 +2784,7 @@ const shellQuoted = (value: string): string =>
 
 const renderRunOnlyRequest = (request: RunOnlyRequest | null): string =>
   request
-    ? `\nNothing was saved. Pass this to every later initialize and loop start in this run:\n--policy-request ${shellQuoted(request.policyRequest)}\n${request.authoringRequest ? `Pass this to every later initialize, proposal record-review, loop start --mode resume, and loop finalize in this run:\n--authoring-request ${shellQuoted(request.authoringRequest)}\n` : ""}`
+    ? `\nNothing was saved. Pass this to every later initialize and loop start in this run:\n--policy-request ${shellQuoted(request.policyRequest)}\n${request.authoringRequest ? `Pass this to every later initialize, proposal record-review, loop start --mode resume, loop exec, and loop finalize in this run:\n--authoring-request ${shellQuoted(request.authoringRequest)}\n` : ""}`
     : "";
 
 interface SetupRun {
@@ -4867,7 +4867,8 @@ const runLoopExec = async (
     options.repo,
     runId,
     agentId,
-    options.positional.slice(1)
+    options.positional.slice(1),
+    loopAuthoringRequest(options)
   );
   if (options.json) {
     writeOutput({ ...result, turnEnd }, true, "");
@@ -5324,9 +5325,8 @@ export const renderRemoteReconciliation = (
   return lines.map((line) => `${line}\n`).join("");
 };
 
-// `loop finalize --authoring-request`: the run's request layer, which
-// finalization applies to review revalidation as a resume does.
-const finalizationRequest = (
+// Exec and finalize revalidate reviews with the same request as resume.
+const loopAuthoringRequest = (
   options: CliOptions
 ): { authoringRequest?: AuthoringSidecar } =>
   options.authoringRequest === undefined
@@ -5430,7 +5430,7 @@ const runLoopFinalize = (
 ): boolean => {
   // The run's request layer, validated before anything else is read: an
   // invalid request is a usage error that changes nothing.
-  const request = finalizationRequest(options);
+  const request = loopAuthoringRequest(options);
   const reason = requireCliOption(options.reason, "--reason");
   const workRepository = locateWorkDirectoryRepository(options.repo);
   let removedWorkDirectories: string[] = [];

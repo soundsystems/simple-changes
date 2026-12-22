@@ -21,11 +21,27 @@ import {
   emptyReviewLedger,
   headCoverage,
   heldLoopLock,
+  readReviewLedger,
+  recordProposalAuthors,
+  recordReviewAttempt,
   writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { evaluateCommand } from "../../merge-gate/exec-guard.ts";
 import { runWithFakeGit } from "./fake-git.ts";
 import { createTestRepository, git, writeFixture } from "./helpers.ts";
+
+const configDefaults = `if [ "$1 $2" = "config get" ]; then
+  case "$3" in
+    host) echo https://gitlab.com ;;
+    api_protocol) echo https ;;
+    api_host) if [ "$4" = "--host" ]; then echo "\${FIXTURE_HOST:-gitlab.com}"; fi ;;
+    subfolder) if [ "$4" = "--host" ]; then printf '%s' "$FIXTURE_HOST_PATH"; else printf '%s' "$FIXTURE_API_PATH"; fi ;;
+    gitlab_subfolder) printf '%s' "$FIXTURE_SUBFOLDER" ;;
+    remote_alias|git_remote_url_var) ;;
+    *) exit 99 ;;
+  esac
+  exit 0
+fi`;
 
 test("implicit publication and uninspected text refuse before any lookup", () => {
   const root = mkdtempSync(join(tmpdir(), "publication-grammar-"));
@@ -47,6 +63,8 @@ test("implicit publication and uninspected text refuse before any lookup", () =>
       );
     }
     for (const argv of [
+      ["glab", "mr", "reopen", "42", "--repo", "fixture/site"],
+      ["gh", "pr", "reopen", "42", "--repo", "fixture/site"],
       ["glab", "mr", "update", "42", "--fill"],
       ["glab", "mr", "update", "42", "--ready", "-f"],
       ["glab", "mr", "update", "42", "--draft", "--fill"],
@@ -124,6 +142,34 @@ test("publication checks worktree fetch and push bindings before reading a propo
       git(checkout, ["config", "--worktree", "--unset", key]);
     }
     expect(transport).not.toHaveBeenCalled();
+    writeFixture(
+      root,
+      "glab",
+      `#!/bin/sh
+${configDefaults}
+[ "$1 $2" = "api projects/fixture%2Fsite" ] || exit 99
+echo '{"id":11,"path_with_namespace":"fixture/site"}'
+`
+    );
+    chmodSync(join(root, "glab"), 0o755);
+    const realGit = gitProcess.runGit;
+    for (const cwd of [
+      inventory.repository.primaryCheckout,
+      inventory.repository.currentCheckout,
+    ]) {
+      const short = spyOn(gitProcess, "runGit").mockImplementation(
+        (dir, args, ...rest) =>
+          dir === cwd && args.includes("--list") && args.includes("-z")
+            ? { exitCode: 0, stderr: "", stdout: `remote.origin.url\n${url}\0` }
+            : realGit(dir, args, ...rest)
+      );
+      try {
+        expect(() => run(create)).toThrow("publication destination");
+      } finally {
+        short.mockRestore();
+      }
+    }
+    expect(transport).not.toHaveBeenCalled();
     expect(() => run(create)).toThrow("Incomplete live branch evidence");
     expect(transport).toHaveBeenCalledWith(
       inventory.repository.currentCheckout,
@@ -174,7 +220,7 @@ test("publication requires affirmative non-shallow history before reading the ra
 
 test.skipIf(process.platform === "win32")(
   "guarded proposal publication requires exact coverage; drafts stay available",
-  () => {
+  async () => {
     const fixture = createTestRepository();
     const { root, base } = fixture;
     const transport = spyOn(gitProcess, "runGitRemote");
@@ -245,10 +291,20 @@ test.skipIf(process.platform === "win32")(
         state: "open",
       };
       const bin = join(base, "bin");
+      const issue = (number: number) => ({
+        html_url: `https://github.com/fixture/site/issues/${number}`,
+        number,
+        repository_url: "https://api.github.com/repos/fixture/site",
+        state: "closed",
+      });
       const env = { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` };
       const forbidden = join(bin, "forbidden");
       const log = join(bin, "calls");
-      const stub = (row: typeof api, pull = gh) => {
+      const stub = (
+        row: typeof api & { merge_commit_sha?: string },
+        pull = gh,
+        project = "fixture/site"
+      ) => {
         for (const cli of ["glab", "gh"]) {
           const host = cli === "glab" ? "gitlab.com" : "github.com";
           const routes =
@@ -256,11 +312,20 @@ test.skipIf(process.platform === "win32")(
               ? ([
                   [
                     "projects/fixture%2Fsite",
-                    { id: 11, path_with_namespace: "fixture/site" },
+                    { id: 11, path_with_namespace: project },
                   ],
                   ["projects/11/merge_requests/42", row],
                 ] as const)
-              : ([["repos/fixture/site/pulls/42", pull]] as const);
+              : ([
+                  ["repos/fixture/site/pulls/42", pull],
+                  ["repos/fixture/site/issues/7", issue(7)],
+                  [
+                    "repos/fixture/site/issues/8",
+                    { ...issue(8), pull_request: {} },
+                  ],
+                  ["repos/fixture/site/issues/9", issue(7)],
+                  ["repos/fixture/site/issues/10", { number: 10 }],
+                ] as const);
           const cases = routes.map(([endpoint, response]) => {
             const args = [
               "api",
@@ -283,6 +348,7 @@ fi`;
             base,
             `bin/${cli}`,
             `#!/bin/sh
+${cli === "glab" ? configDefaults : ""}
 ${cases.join("\n")}
 echo denied >> '${forbidden}'
 exit 98
@@ -310,7 +376,7 @@ exit 98
         git(root, ["remote", "set-url", "origin", githubUrl]);
         destination = githubUrl;
         try {
-          guardProposalPublish(["gh", ...args], github, env);
+          return guardProposalPublish(["gh", ...args], github, env);
         } finally {
           destination = gitlabUrl;
           git(root, ["remote", "set-url", "origin", gitlabUrl]);
@@ -333,7 +399,7 @@ exit 98
       const ghReady = ["pr", "ready", "42", "-R", "fixture/site"];
       const run = (args: string[]) =>
         guardProposalPublish(["glab", ...args], inventory, env);
-      const repo = ["--repo", "https://gitlab.com/fixture/site"];
+      const repo = ["--repo", "https://gitlab.com/fixture/site"] as const;
       const create = [
         "mr",
         "create",
@@ -422,6 +488,43 @@ exit 98
         "glab projects/11/merge_requests/42",
       ]);
       expect(() => run([...create, "--draft"])).not.toThrow();
+      const issueUpdate = (id: number) => [
+        "api",
+        `repos/fixture/site/issues/${id}`,
+        "-X",
+        "PATCH",
+        "-f",
+        "state=open",
+      ];
+      expect(ghRun(issueUpdate(7))).toEqual([
+        "gh",
+        ...issueUpdate(7),
+        "--hostname",
+        "github.com",
+      ]);
+      for (const id of [8, 9, 10]) {
+        expect(() => ghRun(issueUpdate(id))).toThrow(
+          "distinct from a pull request"
+        );
+      }
+      for (const extra of [
+        ["-f", "state=closed"],
+        ["-f", "unknown=value"],
+        ["--hostname", "other.invalid"],
+      ]) {
+        expect(() => ghRun([...issueUpdate(7), ...extra])).toThrow(
+          "controlled proposal"
+        );
+      }
+      expect(() => ghRun(["api", "repos/fixture/site/issues/7"])).not.toThrow();
+      expect(() =>
+        ghRun([
+          "api",
+          "repos/fixture/site/issues/7/comments",
+          "-f",
+          "body=Thanks",
+        ])
+      ).not.toThrow();
       expect(() => run(create)).toThrow(head);
       expect(() => run(["mr", "new", ...create.slice(2)])).toThrow(head);
       expect(() => run(["mr", "for", "59", ...repo])).toThrow(
@@ -614,7 +717,7 @@ exit 98
               import * as commands from ${JSON.stringify(resolve(import.meta.dir, "../../../skills/simple-changes/scripts/lib/process.ts"))};
               spyOn(commands, "runGitRemote").mockReturnValue(${JSON.stringify(answer)});
               try {
-                guardProposalPublish(${JSON.stringify(["glab", ...create])},${JSON.stringify(inventory)}, {});
+                guardProposalPublish(${JSON.stringify(["glab", ...create])},${JSON.stringify(inventory)}, {PATH:${JSON.stringify(bin)}});
                 console.log(false);
               } catch(error) { console.log(JSON.stringify(error.message)); }`,
               flag: "rev-list --reverse --topo-order",
@@ -631,7 +734,32 @@ exit 98
           }
         }
       }
-      expect(() => run(create)).not.toThrow();
+      expect(run(create)).toEqual(["glab", ...create, "--head", repo[1]]);
+      expect(run([...create, "-H", "fixture/site"])).toEqual([
+        "glab",
+        ...create,
+        "-H",
+        repo[1],
+      ]);
+      for (const extra of [
+        { GLAB_HOST: "other.invalid" },
+        { GIT_CONFIG_COUNT: "1" },
+        { FIXTURE_HOST: "other.invalid" },
+        { GITLAB_SUBFOLDER: "other" },
+        { FIXTURE_HOST_PATH: "/other\n" },
+        { FIXTURE_API_PATH: "/other\n" },
+        { FIXTURE_SUBFOLDER: "other\n" },
+      ]) {
+        expect(() =>
+          guardProposalPublish(["glab", ...create], inventory, {
+            ...env,
+            ...extra,
+          })
+        ).toThrow();
+      }
+      stub(api, gh, "other/site");
+      expect(() => run(create)).toThrow("project identity");
+      stub(api);
       expect(() => run(ready)).not.toThrow();
       expect(() => run([...ready, "--target-branch", "other"])).toThrow(
         "while the proposal is still a draft"
@@ -660,6 +788,130 @@ exit 98
       if (!author) {
         throw new Error("missing fixture author");
       }
+      const opening = Object.freeze({
+        targetRef: inventory.targetRef,
+        targetRevision: target,
+      });
+      const strict = {
+        harnesses: {},
+        roles: { review: { adversarial: true, harness: "running" } },
+        schemaVersion: 1 as const,
+      };
+      const publishNext = (request?: typeof strict) =>
+        withLoopStateLock(common, "publication", () =>
+          guardProposalPublish(
+            ["glab", ...create],
+            inventory,
+            env,
+            opening,
+            request
+          )
+        );
+      const prior = {
+        base: target,
+        head,
+        proposalId: "gitlab:fixture/site!42",
+        repositoryPath: root,
+      };
+      recordProposalAuthors(prior);
+      const review = (model: string) => {
+        const result = recordReviewAttempt({
+          ...prior,
+          attemptId: crypto.randomUUID(),
+          receipt: {
+            effort: "xhigh",
+            effortSource: "configured",
+            findingsCount: 0,
+            requested: { effort: "xhigh", harness: "codex", model },
+            verdict: "clean",
+            verified: {
+              agent: model,
+              harness: "codex",
+              instance: "fixture-reviewer",
+              session: "fixture-review-session",
+            },
+          },
+        });
+        expect(result.attempt.accepted).toBe(true);
+        ledger.proposals = readReviewLedger(common).ledger.proposals;
+      };
+      const commit = (...parents: string[]) =>
+        git(root, [
+          "commit-tree",
+          "HEAD^{tree}",
+          ...parents.flatMap((parent) => ["-p", parent]),
+          "-m",
+          "fixture",
+        ]);
+      const observed = answer.stdout;
+      try {
+        for (const tip of [head, commit(target, head)]) {
+          const next = commit(tip);
+          answer.stdout = `${tip}\trefs/heads/main\n${next}\trefs/heads/feature\n`;
+          git(root, ["update-ref", "refs/remotes/origin/main", tip]);
+          const merged = { ...api, merge_commit_sha: tip, state: "merged" };
+          stub(merged);
+          if (tip === head) {
+            expect(publishNext).toThrow("target moved");
+            review("fixture-model");
+          }
+          expect(publishNext).toThrow(next);
+          ledger.attestations[next] = [author];
+          save();
+          expect(publishNext).not.toThrow();
+          if (tip === head) {
+            expect(() => publishNext(strict)).toThrow("target moved");
+            review("independent-model");
+          }
+          expect(() => publishNext(strict)).not.toThrow();
+          stub({ ...merged, state: "opened" });
+          expect(publishNext).toThrow("head and target");
+          stub({ ...merged, merge_commit_sha: target });
+          expect(publishNext).toThrow("target moved");
+        }
+      } finally {
+        git(root, ["update-ref", "refs/remotes/origin/main", target]);
+        answer.stdout = observed;
+      }
+      // Observe the real dispatch boundary without running a provider.
+      destination = githubUrl;
+      git(root, ["remote", "set-url", "origin", githubUrl]);
+      git(root, [
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+      ]);
+      const lease = startLoop(root, "fixture", "integrate");
+      const dispatch = spyOn(gitProcess, "runInProcessGroup").mockResolvedValue(
+        { exitCode: 0, stderr: "", stdout: "" }
+      );
+      try {
+        await withGuardedLoopCommands(
+          root,
+          lease.runId,
+          "fixture",
+          "loop exec",
+          async (execute) => {
+            await expect(
+              execute(["gh", ...issueUpdate(8)], { environment: env })
+            ).rejects.toThrow("distinct from a pull request");
+            expect(dispatch).not.toHaveBeenCalled();
+            await execute(["gh", ...ghCreate], { environment: env });
+            await execute(["gh", ...ghReady], { environment: env });
+          }
+        );
+        expect(dispatch.mock.calls.map(([, args]) => args)).toEqual(
+          [ghCreate, ghReady].map((args) =>
+            args.map((word) =>
+              word === "fixture/site" ? "github.com/fixture/site" : word
+            )
+          )
+        );
+      } finally {
+        dispatch.mockRestore();
+        destination = gitlabUrl;
+        git(root, ["remote", "set-url", "origin", gitlabUrl]);
+      }
       author.session = null;
       save();
       expect(() => run(create)).toThrow("exact harness session");
@@ -669,7 +921,8 @@ exit 98
       transport.mockRestore();
       fixture.cleanup();
     }
-  }
+  },
+  20_000
 );
 
 test.each(["sha1", "sha256"])(

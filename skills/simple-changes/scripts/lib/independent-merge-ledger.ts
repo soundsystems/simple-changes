@@ -160,6 +160,12 @@ const validateCoverage = (
   ) {
     throw new Error("historical-coverage-binding-changed");
   }
+  if (
+    locateRepository(coverage.repository).repository.commonGitDirectory !==
+    commonGitDirectory
+  ) {
+    throw new Error("historical-coverage-repository-mismatch");
+  }
   const { review, waiverId } = boundHistoricalReview(binding, coverage);
   const decision = evaluateIndependentCoverage({
     ...coverage,
@@ -175,18 +181,12 @@ const validateCoverage = (
     ["reviewer", reviewer],
     ["executor", executor],
   ] as const) {
-    const blocker = knownContributorBlocker(coverage, actor);
+    const blocker = knownContributorBlocker(decision, actor);
     if (blocker) {
       throw new Error(`${role}-${blocker}`);
     }
   }
   if (decision.audit) {
-    if (
-      locateRepository(coverage.repository).repository.commonGitDirectory !==
-      commonGitDirectory
-    ) {
-      throw new Error("historical-coverage-repository-mismatch");
-    }
     if (
       !review ||
       review.authorsDigest !== decision.authorsDigest ||

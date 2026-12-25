@@ -879,7 +879,7 @@ const REPOSITORY_DIRECTORY_FLAGS = [
 // Git directory path containing a newline cannot be split that way, so it
 // falls back to asking one flag at a time. The answers are verified to name
 // one repository this checkout belongs to before anything uses them.
-const repositoryDirectories = (
+export const repositoryDirectories = (
   root: string,
   repository: string
 ): { bare: boolean; commonGitDirectory: string; gitDirectory: string } => {

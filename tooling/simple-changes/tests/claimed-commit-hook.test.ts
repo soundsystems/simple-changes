@@ -3,6 +3,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -27,6 +28,7 @@ import {
   releaseHandoffWorktreeClaim,
   takeoverWorktreeClaim,
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import { runWithFakeGit } from "./fake-git.ts";
 import { createTestRepository, git as fixtureGit } from "./helpers.ts";
 
 const cli = fileURLToPath(
@@ -35,6 +37,33 @@ const cli = fileURLToPath(
     import.meta.url
   )
 );
+
+function hookWithConfigFailure(
+  copy: string,
+  claim: WorktreeClaim,
+  operation: "installClaimCommitHook" | "removeClaimCommitHook",
+  failFlag: string
+) {
+  const cleanup: (() => void)[] = [];
+  try {
+    return runWithFakeGit(
+      {
+        body: `import { ${operation} } from ${JSON.stringify(copy)};
+        let warning = "";
+        process.stderr.write = text => { warning += text; return true; };
+        console.log(JSON.stringify({ outcome: ${operation}(${JSON.stringify(claim)}), warning }));`,
+        failFlag,
+        flag: "",
+        lost: 0,
+      },
+      (dispose) => cleanup.push(dispose)
+    ).reply;
+  } finally {
+    for (const dispose of cleanup) {
+      dispose();
+    }
+  }
+}
 
 test.skipIf(process.platform === "win32")(
   "cross-installation cleanup verifies the original script and owner without running it",
@@ -78,29 +107,50 @@ test.skipIf(process.platform === "win32")(
       writeFileSync(helper, "// Older helper without the opt-out contract");
       expect(installClaimCommitHook(claim)).toBe(false);
       copyFileSync(current, helper);
-      removeClaimCommitHook({
-        ...claim,
-        owner: { ...claim.owner, agentId: "different" },
-      });
+      expect(
+        removeClaimCommitHook({
+          ...claim,
+          owner: { ...claim.owner, agentId: "different" },
+        })
+      ).toBe("retained");
       expect(configured()).toBe(hooks);
       writeFileSync(
         file,
         original.replace("claim-post-commit.ts", "edited.ts")
       );
       expect(installClaimCommitHook(claim)).toBe(false);
-      removeClaimCommitHook(claim);
+      expect(removeClaimCommitHook(claim)).toBe("retained");
       expect(configured()).toBe(hooks);
       writeFileSync(file, original);
       const metadata = join(hooks, "installation.json");
       const record = readFileSync(metadata);
       writeFileSync(metadata, "[]");
       expect(installClaimCommitHook(claim)).toBe(false);
-      removeClaimCommitHook(claim);
+      expect(removeClaimCommitHook(claim)).toBe("retained");
       expect(configured()).toBe(hooks);
       writeFileSync(metadata, record);
       writeFileSync(helper, "// Stale helper does not prevent exact cleanup");
-      removeClaimCommitHook(claim);
+      expect(
+        hookWithConfigFailure(
+          copy,
+          claim,
+          "removeClaimCommitHook",
+          "config --worktree --fixed-value --unset"
+        )
+      ).toEqual({
+        outcome: "retained",
+        warning: expect.stringContaining(hooks),
+      });
+      expect(configured()).toBe(hooks);
+      expect(readFileSync(file, "utf8")).toBe(original);
+      const moved = join(root, "saved-hooks");
+      renameSync(hooks, moved);
+      expect(removeClaimCommitHook(claim)).toBe("retained");
+      expect(configured()).toBe(hooks);
+      renameSync(moved, hooks);
+      expect(removeClaimCommitHook(claim)).toBe("removed");
       expect(existsSync(hooks)).toBe(false);
+      expect(removeClaimCommitHook(claim)).toBe("absent");
       expect(
         spawnSync([
           "git",
@@ -112,6 +162,13 @@ test.skipIf(process.platform === "win32")(
           "core.hooksPath",
         ]).exitCode
       ).toBe(1);
+      // An interrupted install left only the exact installation record.
+      mkdirSync(hooks, { mode: 0o700 });
+      writeFileSync(metadata, JSON.stringify([process.execPath, current]));
+      writeFileSync(file, "user hook");
+      expect(installClaimCommitHook(claim)).toBe(false);
+      expect(readFileSync(file, "utf8")).toBe("user hook");
+      renameSync(file, join(root, "saved-user-hook"));
       expect(installClaimCommitHook(claim)).toBe(true);
       chmodSync(file, 0o600);
       expect(installClaimCommitHook(claim)).toBe(false);
@@ -119,11 +176,23 @@ test.skipIf(process.platform === "win32")(
       expect(installClaimCommitHook(claim)).toBe(true);
       const saved = join(root, "saved-installation.json");
       renameSync(metadata, saved);
-      removeClaimCommitHook(claim);
+      expect(removeClaimCommitHook(claim)).toBe("retained");
       expect(configured()).toBe(hooks);
       renameSync(saved, metadata);
-      removeClaimCommitHook(claim);
+      expect(removeClaimCommitHook(claim)).toBe("removed");
       expect(existsSync(hooks)).toBe(false);
+      expect(
+        hookWithConfigFailure(
+          copy,
+          claim,
+          "installClaimCommitHook",
+          "config --worktree"
+        )
+      ).toEqual({
+        outcome: false,
+        warning: expect.stringContaining(hooks),
+      });
+      expect(readFileSync(file, "utf8")).toBe(original);
     } finally {
       rmSync(root, { force: true, recursive: true });
     }

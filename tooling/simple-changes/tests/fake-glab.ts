@@ -49,6 +49,24 @@ export interface FakeGitLabState {
   truncate?: string[];
 }
 
+export const configDefaults = `if [ "$1 $2" = "config get" ]; then
+  if [ "$FIXTURE_LOST" = "$3" ]; then exit 0; fi
+  if [ -n "$FIXTURE_DRIFT" ] && [ "$3" = remote_alias ]; then
+    if [ -e "$FIXTURE_DRIFT" ]; then echo different; else : > "$FIXTURE_DRIFT"; fi
+    exit 0
+  fi
+  case "$3" in
+    host) echo https://gitlab.com ;;
+    api_protocol) echo https ;;
+    api_host) if [ "$4" = "--host" ]; then echo "\${FIXTURE_HOST:-gitlab.com}"; fi ;;
+    subfolder) if [ "$4" = "--host" ]; then printf '%s' "$FIXTURE_HOST_PATH"; else printf '%s' "$FIXTURE_API_PATH"; fi ;;
+    gitlab_subfolder) printf '%s' "$FIXTURE_SUBFOLDER" ;;
+    remote_alias|git_remote_url_var) ;;
+    *) exit 99 ;;
+  esac
+  exit 0
+fi`;
+
 export const PROJECT_ID = 7;
 
 const encoder = new TextEncoder();

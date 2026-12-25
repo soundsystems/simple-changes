@@ -141,23 +141,28 @@ test("policy and observation failure both refuse before a child may start", () =
 
 test("the post-check is independent and never requests rerunning an uncertain merge", () => {
   const phases: Array<string | undefined> = [];
+  const environment = { PATH: "/fixture/bin" };
+  const checkout = "/fixture/linked";
   const post = guardedGitLabRetention(
     approved,
     lease,
     "controller",
-    {},
+    environment,
     origin,
     (request, _transport, _clock, phase) => {
+      expect(request.environment).toBe(environment);
       expect(request).toMatchObject({
         base,
         branch: "main",
         head,
         iid: 10,
         sourceBranch: "feature/x",
+        workingDirectory: checkout,
       });
       phases.push(phase);
       return phase === "after-merge" ? "unverified" : "retention-observed";
-    }
+    },
+    checkout
   );
   expect(post).not.toBeNull();
   expect(() => post?.()).toThrow("before any retry");
@@ -260,6 +265,18 @@ test("one exact URL, receipt, pinned head and both retention checks compose with
       })
     );
     expect(gate(command).allow).toBe(true);
+    // The 0.52.0 controller still needs its own explicit retention proof
+    // after the tracked gate has validated the route and receipt.
+    expect(() =>
+      guardedGitLabRetention(
+        command,
+        active,
+        "controller",
+        {},
+        undefined,
+        () => "unverified"
+      )
+    ).toThrow("did not prove retention");
     const phases: string[] = [];
     const post = guardedGitLabRetention(
       command,
@@ -320,7 +337,7 @@ test("one exact URL, receipt, pinned head and both retention checks compose with
       "-f",
       `sha=${revision}`,
     ];
-    expect(gate(raw).allow).toBe(true);
+    expect(gate(raw).allow).toBe(false);
     expect(() => guardProposalPublish(raw, inventory, {}, active)).toThrow(
       "controlled proposal"
     );

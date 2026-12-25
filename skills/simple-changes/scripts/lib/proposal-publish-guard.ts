@@ -1,14 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { basename } from "node:path";
-import { GLAB_SELECTION_VARIABLES } from "../adapters/gitlab-remote-inventory.ts";
+import {
+  hasProviderSelector,
+  verifiedGitLabExecutable,
+} from "../adapters/gitlab-remote-inventory.ts";
 import { publicationCoverage } from "./author-coverage.ts";
 import type { AuthoringSidecar } from "./authoring.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import {
   type ConfigEntry,
   completeConfigListing,
-  completeMergeBase,
   completeObjectId,
+  completeRevisionList,
 } from "./git-complete.ts";
 import { runGit, runGitRemote } from "./process.ts";
 import { withReadOnlyGit } from "./read-only-git.ts";
@@ -21,7 +24,7 @@ import {
 import type { RepositoryInventory } from "./types.ts";
 
 const PROVIDER =
-  /^(?:https:\/\/(github\.com|gitlab\.com)\/|git@(github\.com|gitlab\.com):)([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+?)\/?$/u;
+  /^(?:(?:https|ssh):\/\/(github\.com|gitlab\.com)\/|git@(github\.com|gitlab\.com):)([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+?)\/?$/u;
 const BRANCH = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/u;
 const NUMBER = /^[1-9][0-9]*$/u;
 const FETCH = 6000;
@@ -32,6 +35,8 @@ const GITLAB_NOTE =
   /^\/?projects\/[A-Za-z0-9_.%-]+\/merge_requests\/[1-9]\d*\/(?:notes(?:\/\d+)?|discussions(?:\/[A-Za-z0-9_-]+\/notes(?:\/\d+)?)?)$/u;
 const GITHUB_COMMENT =
   /^\/?repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pulls)\/(?:[1-9]\d*\/comments(?:\/\d+)?|comments\/[1-9]\d*)$/u;
+const GITHUB_PULL =
+  /^\/?repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pulls\/([1-9]\d*)$/u;
 const GITHUB_ISSUE =
   /^\/?repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues(?:\/([1-9]\d*))?$/u;
 const GITHUB_BRANCH =
@@ -83,7 +88,7 @@ const refuse = (message: string): never => {
   });
 };
 
-type Mode = "create" | "ready" | "issue";
+type Mode = "create" | "ready" | "issue" | "body";
 type Forge = "gh" | "glab";
 interface Publication {
   cli: Forge;
@@ -108,7 +113,15 @@ const GITLAB_BRANCHES = [
   ["--source-branch", "-s"],
   ["--target-branch", "-b"],
 ];
-const DRAFT = ["--draft", "--wip"];
+// GitLab's legacy --wip title style does not establish draft status.
+const DRAFT = ["--draft"];
+const LITERAL_TEXT = new Set([
+  "--body",
+  "--description",
+  "--message",
+  "--title",
+]);
+const MARKDOWN_START = /^(?:-[ \t]|-{3,}(?:[ \t]*\r?\n|$))/u;
 const unsupported = (): never =>
   refuse(
     "Use the explicit proposal publication options, with each flag and value separate. No proposal was changed."
@@ -132,7 +145,11 @@ const parseOptions = (
       continue;
     }
     const { value } = args.next();
-    if (!value || value.startsWith("-")) {
+    if (
+      !value ||
+      (value.startsWith("-") &&
+        !(LITERAL_TEXT.has(key) && MARKDOWN_START.test(value)))
+    ) {
       return unsupported();
     }
     options.set(key, value);
@@ -178,6 +195,7 @@ const apiRequest = (args: readonly string[]) => {
   const hosts: string[] = [];
   const fields: string[] = [];
   let opaque = false;
+  let bodyOptionsOnly = true;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
     if (!arg.startsWith("-")) {
@@ -188,6 +206,13 @@ const apiRequest = (args: readonly string[]) => {
     if (!option) {
       return null;
     }
+    bodyOptionsOnly &&= [
+      "-X",
+      "--method",
+      "--hostname",
+      "-f",
+      "--raw-field",
+    ].includes(option.flag);
     if (option.consumed) {
       index += 1;
     }
@@ -207,13 +232,14 @@ const apiRequest = (args: readonly string[]) => {
   const [endpoint] = positionals;
   const method = methods[0] ?? (fields.length ? "POST" : "GET");
   return endpoint && positionals.length === 1 && methods.length <= 1
-    ? { endpoint, fields, hosts, method, opaque }
+    ? { bodyOptionsOnly, endpoint, fields, hosts, method, opaque }
     : null;
 };
 
 // GitHub's issue resource also represents pull requests. Only an exact
 // issue update can proceed to the authenticated identity check.
 const githubMutation = ({
+  bodyOptionsOnly,
   endpoint,
   fields,
   hosts,
@@ -225,7 +251,8 @@ const githubMutation = ({
   if (method === "DELETE" && GITHUB_BRANCH.test(endpoint) && !fields.length) {
     return false;
   }
-  const issue = GITHUB_ISSUE.exec(endpoint);
+  const pull = GITHUB_PULL.exec(endpoint);
+  const issue = pull ?? GITHUB_ISSUE.exec(endpoint);
   if (!issue?.[1]) {
     return true;
   }
@@ -245,6 +272,15 @@ const githubMutation = ({
   const options = new Map([["--repo", repo]]);
   if (hosts.length) {
     options.set("--hostname", "github.com");
+  }
+  if (pull) {
+    const [field] = fields;
+    return bodyOptionsOnly &&
+      fields.length === 1 &&
+      field?.startsWith("body=") &&
+      ordinaryText(field.slice(5))
+      ? { cli: "gh", id, mode: "body", options }
+      : true;
   }
   for (const field of fields) {
     const split = field.indexOf("=");
@@ -311,7 +347,7 @@ const creationPublication = (
       ? parseOptions(
           rest,
           [REPO, TITLE, ...LABELS, HEAD, ["--base", "-B"], ["--body", "-b"]],
-          [["--draft"]]
+          [DRAFT]
         )
       : parseOptions(
           rest,
@@ -354,8 +390,8 @@ const readyPublication = (cli: Forge, rest: string[]): Publication | null => {
       REPO,
       TITLE,
       DESCRIPTION,
-      ["--add-label"],
-      ["--remove-label"],
+      ["--label", "-l", "--add-label"],
+      ["--unlabel", "-u", "--remove-label"],
       ...GITLAB_BRANCHES,
     ],
     [DRAFT, ["--ready", "-r"], ["--yes", "-y"]]
@@ -382,7 +418,11 @@ const readyPublication = (cli: Forge, rest: string[]): Publication | null => {
 
 const READ_ACTIONS = new Set(["view", "list", "status", "diff"]);
 
-const publication = (argv: readonly string[]): Publication | null => {
+// Pure classification shared with the tracked gate. A recognized command
+// still needs the runtime's destination, coverage and retention checks.
+export const classifyProposalCommand = (
+  argv: readonly string[]
+): Publication | null => {
   const [bin = "", group = "", operation = "", ...rest] = argv;
   const cli = basename(bin).replace(EXE, "").toLowerCase();
   if (cli !== "gh" && cli !== "glab") {
@@ -447,6 +487,21 @@ const proposalAction = (
     READ_ACTIONS.has(rest[1] ?? "")
   ) {
     return null;
+  }
+  if (cli === "gh" && operation === "edit") {
+    const [id, ...tail] = rest;
+    const options = parseOptions(tail, [REPO, ["--body", "-b"]]);
+    if (
+      !(
+        id &&
+        NUMBER.test(id) &&
+        Number.isSafeInteger(Number(id)) &&
+        ordinaryText(options.get("--body"))
+      )
+    ) {
+      return unsupported();
+    }
+    return { cli, id, mode: "body", options };
   }
   if (operation === "create" || operation === "new") {
     return creationPublication(cli, rest);
@@ -566,27 +621,6 @@ const verifyDestination = (target: Target, primary: string) => {
   }
 };
 
-const SELECTORS = new Set([
-  ...GLAB_SELECTION_VARIABLES,
-  "GH_HOST",
-  "GH_REPO",
-  "GH_ENTERPRISE_HOST",
-  "GLAB_HOST",
-  "GLAB_REPO",
-  "GLAB_API_HOST",
-  "GLAB_API_PROTOCOL",
-  "GITLAB_API_PROTOCOL",
-  "GITLAB_SUBFOLDER",
-  "GLAB_SUBFOLDER",
-  "GITLAB_URL",
-  "GLAB_ENABLE_CI_AUTOLOGIN",
-  "CI_SERVER_HOST",
-  "CI_SERVER_URL",
-  "CI_API_V4_URL",
-  "CI_PROJECT_PATH",
-  "CI_PROJECT_ID",
-]);
-
 const runTarget = (
   request: Publication,
   inventory: RepositoryInventory,
@@ -598,14 +632,17 @@ const runTarget = (
     (r) => r.name === remote
   );
   const [selected] = bindings;
-  const url =
+  const inventoried =
     bindings.length === 1 &&
     selected?.fetchUrls.length === 1 &&
     selected.pushUrls.length === 1 &&
     selected.fetchUrls[0] === selected.pushUrls[0]
       ? selected.fetchUrls[0]
       : null;
-  const matched = url ? PROVIDER.exec(url) : null;
+  // Inventory removes URL user info. Only restore the canonical SSH user,
+  // then require the exact original URL from Git in both checkouts.
+  const matched = inventoried ? PROVIDER.exec(inventoried) : null;
+  const url = inventoried?.replace("ssh://", "ssh://git@");
   const host = matched?.[1] ?? matched?.[2];
   const fetchedPath = matched?.[3];
   const path = fetchedPath?.endsWith(".git")
@@ -624,12 +661,7 @@ const runTarget = (
     selected?.provider !== (request.cli === "gh" ? "github" : "gitlab") ||
     (request.cli === "gh" && path.split("/").length !== 2) ||
     (request.cli === "gh" ? host !== "github.com" : host !== "gitlab.com") ||
-    Object.keys(env).some(
-      (key) =>
-        env[key] !== undefined &&
-        (SELECTORS.has(key.toUpperCase()) ||
-          key.toUpperCase().startsWith("GIT_CONFIG"))
-    )
+    hasProviderSelector(env, request.cli)
   ) {
     return refuse(
       "Cannot bind proposal publication to this run's exact canonical target. Keep it a draft."
@@ -659,8 +691,17 @@ const publicationProvider = (
   target: Target,
   env: NodeJS.ProcessEnv
 ) => {
+  const executable =
+    cli === "gh"
+      ? cli
+      : verifiedGitLabExecutable(target.checkout, env, target.host);
+  if (!executable) {
+    return refuse(
+      "Cannot verify the GitLab publication destination in CLI configuration."
+    );
+  }
   const read = (...args: string[]) => {
-    const result = spawnSync(cli, args, {
+    const result = spawnSync(executable, args, {
       cwd: target.checkout,
       encoding: "utf8",
       env,
@@ -689,26 +730,12 @@ const publicationProvider = (
     }
   };
   if (cli === "gh") {
-    return { get, prefix: `github:${target.path}#`, projectId: null };
-  }
-  // Even a fully qualified GitLab project can have a different API host.
-  // Inspect glab's effective (local/global) and per-host configuration.
-  const check = (key: string, allowed: string[], ...flags: string[]) => {
-    const answer = read("config", "get", key, ...flags);
-    if (answer !== "" && !allowed.some((value) => answer === `${value}\n`)) {
-      refuse(
-        "Cannot verify the GitLab publication destination in CLI configuration."
-      );
-    }
-  };
-  check("host", [target.host, `https://${target.host}`]);
-  check("remote_alias", []);
-  check("git_remote_url_var", []);
-  for (const flags of [[], ["--host", target.host]]) {
-    check("api_host", [target.host], ...flags);
-    check("api_protocol", ["https"], ...flags);
-    check("subfolder", ["/"], ...flags);
-    check("gitlab_subfolder", ["/"], ...flags);
+    return {
+      executable,
+      get,
+      prefix: `github:${target.path}#`,
+      projectId: null,
+    };
   }
   const project = get(`projects/${encodeURIComponent(target.path)}`);
   if (
@@ -719,7 +746,18 @@ const publicationProvider = (
   ) {
     return refuse("Cannot verify project identity.");
   }
-  return { get, prefix: `gitlab:${target.path}!`, projectId: project.id };
+  return {
+    executable,
+    get,
+    prefix: `gitlab:${target.path}!`,
+    projectId: project.id,
+    publication: {
+      environment: env,
+      glab: executable,
+      projectId: project.id,
+      targetRef: `refs/remotes/${target.remote}/${target.branch}`,
+    },
+  };
 };
 
 type PublicationProvider = ReturnType<typeof publicationProvider>;
@@ -840,6 +878,14 @@ const readLiveRange = (target: Target, source: string) => {
   return { base, head };
 };
 
+const keepsReviewedTree = (cwd: string, tip: string, head: string) => {
+  if (tip === head) {
+    return true;
+  }
+  const tree = completeObjectId(cwd, `${tip}^{tree}`);
+  return !!tree && tree === completeObjectId(cwd, `${head}^{tree}`);
+};
+
 // Walk back to the immutable opening target. Each step needs a durable,
 // still-valid review and the provider's exact merged proposal. Accept only
 // a fast-forward or a two-parent merge that kept the reviewed tree.
@@ -849,11 +895,7 @@ const verifiedAdvance = (
   provider: PublicationProvider,
   opening: string,
   current: string,
-  authoringRequest: AuthoringSidecar = {
-    harnesses: {},
-    roles: {},
-    schemaVersion: 1,
-  }
+  authoringRequest?: AuthoringSidecar
 ) => {
   const { commonGitDirectory, primaryCheckout } = inventory.repository;
   if (
@@ -867,46 +909,47 @@ const verifiedAdvance = (
     primaryCheckout,
     {
       historicalProviderReads: "disabled",
-      // Exec knows this invocation's request. An empty layer selects the
-      // saved gate. Leaving it unknown would defer default-only reviews.
-      request: authoringRequest,
+      // Only an explicit run request can select the saved gate. With no
+      // request, use only reviews that pass even the strictest run gate.
+      ...(authoringRequest === undefined ? {} : { request: authoringRequest }),
     }
   );
   let tip = current;
   while (tip !== opening) {
-    const parents = runGit(
-      primaryCheckout,
-      ["rev-list", "--parents", "-1", tip],
-      true
-    );
-    if (parents.exitCode !== 0) {
+    const parents = completeRevisionList(primaryCheckout, [
+      "--parents",
+      "-1",
+      tip,
+    ]);
+    const [line] = parents;
+    if (parents.length !== 1 || !line?.startsWith(`${tip} `)) {
       return false;
     }
     const matches = heads.filter(
       ({ base, head, proposalId }) =>
         proposalId.startsWith(provider.prefix) &&
-        (head === tip || parents.stdout === `${tip} ${base} ${head}\n`)
+        (head === tip || line === `${tip} ${base} ${head}`)
     );
     const [review] = matches;
     if (!review || matches.length !== 1 || review.base === review.head) {
       return false;
     }
-    const ancestor = completeMergeBase(
+    // Revalidation checked the reviewer and any waiver against the recorded
+    // commits. Bind that decision to the full range Git actually reports.
+    const range = publicationCoverage(
       primaryCheckout,
       review.base,
       review.head
     );
-    if (!("mergeBase" in ancestor) || ancestor.mergeBase !== review.base) {
+    if (
+      range.ledger.state !== "valid" ||
+      range.authorsDigest !== review.authorsDigest ||
+      JSON.stringify(range.commits) !== JSON.stringify(review.commits)
+    ) {
       return false;
     }
-    if (review.head !== tip) {
-      const tree = completeObjectId(primaryCheckout, `${tip}^{tree}`);
-      if (
-        !tree ||
-        tree !== completeObjectId(primaryCheckout, `${review.head}^{tree}`)
-      ) {
-        return false;
-      }
+    if (!keepsReviewedTree(primaryCheckout, tip, review.head)) {
+      return false;
     }
     const merged = proposalSource(
       review.proposalId.slice(provider.prefix.length),
@@ -945,7 +988,11 @@ const verifyPublication = (
   withReadOnlyGit(() =>
     verifyDestination(target, inventory.repository.primaryCheckout)
   );
-  const provider = publicationProvider(request.cli, target, env);
+  const provider = publicationProvider(
+    request.cli,
+    target,
+    env === process.env ? { ...env } : env
+  );
   if (request.mode === "issue") {
     const issue = provider.get(`repos/${target.path}/issues/${request.id}`);
     if (
@@ -960,6 +1007,10 @@ const verifyPublication = (
         "Cannot verify a GitHub issue distinct from a pull request. No state was changed."
       );
     }
+    return;
+  }
+  if (request.mode === "body") {
+    proposalSource(request.id ?? "", target, provider);
     return;
   }
   const proposal =
@@ -1002,7 +1053,8 @@ const verifyPublication = (
         proposalWaiverCoversPublication(
           target.checkout,
           proposal.proposalId,
-          report
+          report,
+          provider.publication
         ))
     ) {
       return;
@@ -1014,6 +1066,7 @@ const verifyPublication = (
       `Keep this proposal as a draft. Missing author coverage: ${gaps || report.status}. Run author attest on each named commit from its original session, or have the owner record an exact proposal waive-coverage for a historical gap.`
     );
   }, true);
+  return provider.executable;
 };
 
 // Bind before the repository guard sees argv. Delay all provider reads
@@ -1025,7 +1078,7 @@ export const prepareProposalPublish = (
   lease?: PublicationLease,
   authoringRequest?: AuthoringSidecar
 ) => {
-  const request = publication(argv);
+  const request = classifyProposalCommand(argv);
   if (!request) {
     return { argv, verify: undefined };
   }
@@ -1039,7 +1092,7 @@ export const prepareProposalPublish = (
   const qualified = `${target.host}/${target.path}`;
   const repo = request.cli === "gh" ? qualified : `https://${qualified}`;
   const bound = [...argv];
-  if (request.mode === "issue") {
+  if (request.mode === "issue" || argv[1] === "api") {
     if (!request.options.has("--hostname")) {
       bound.push("--hostname", target.host);
     }

@@ -561,17 +561,23 @@ export const withGuardedLoopCommands = <T>(
           argv,
           lease,
           agentIdInput,
-          environment
+          environment,
+          undefined,
+          undefined,
+          checkout
         );
-        verify?.();
+        // Keep the canonical argv for the project guard, then run the
+        // exact executable that supplied the GitLab evidence.
+        const executable = verify?.() ?? verifyRetention?.executable ?? command;
         context.markChildStarting();
         const result = await runInProcessGroup(
-          command,
+          executable,
           args,
           checkout,
           context.registerProcess,
           {
             environment,
+            exactEnvironment: true,
             ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
             streamOutputToStderr: false,
           }

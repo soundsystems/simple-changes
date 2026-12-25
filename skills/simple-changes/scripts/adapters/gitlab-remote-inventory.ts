@@ -19,11 +19,13 @@
  * fetch has a deadline, and nothing can wait for a person.
  */
 
+import { spawnSync as spawnBounded } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { spawnSync, which } from "bun";
 import { EXIT_CODES, SimpleChangesError } from "../lib/errors.ts";
+import { repositoryDirectories } from "../lib/inventory.ts";
 import { redactSecrets } from "../lib/redact.ts";
 import {
   // Owner question A: one switch, in remote-inventory.ts.
@@ -250,6 +252,318 @@ export const GLAB_SELECTION_VARIABLES: readonly string[] = [
   ...GIT_ENVIRONMENT_REDIRECTS,
 ];
 
+const SELECTORS = new Set([
+  ...GLAB_SELECTION_VARIABLES,
+  "GIT_REMOTE_ALIAS",
+  "API_HOST",
+  "API_PROTOCOL",
+  "SUBFOLDER",
+  "GLAB_REMOTE_ALIAS",
+  "GLAB_GIT_REMOTE_URL_VAR",
+  "GITLAB_REMOTE_ALIAS",
+  "GITLAB_GIT_REMOTE_URL_VAR",
+  "GITLAB_API_URL",
+  "GLAB_HOST",
+  "GLAB_REPO",
+  "GLAB_API_HOST",
+  "GLAB_API_PROTOCOL",
+  "GITLAB_API_PROTOCOL",
+  "GITLAB_SUBFOLDER",
+  "GLAB_SUBFOLDER",
+  "GITLAB_URL",
+  "GLAB_ENABLE_CI_AUTOLOGIN",
+  "CI_SERVER_HOST",
+  "CI_SERVER_URL",
+  "CI_API_V4_URL",
+  "CI_PROJECT_PATH",
+  "CI_PROJECT_ID",
+]);
+
+const GITHUB_SELECTORS = new Set([
+  "GH_HOST",
+  "GH_REPO",
+  "GH_ENTERPRISE_HOST",
+  ...GIT_ENVIRONMENT_REDIRECTS,
+]);
+
+export const hasProviderSelector = (
+  env: NodeJS.ProcessEnv,
+  cli: "gh" | "glab"
+) =>
+  Object.keys(env).some(
+    (key) =>
+      env[key] !== undefined &&
+      ((cli === "gh" ? GITHUB_SELECTORS : SELECTORS).has(key.toUpperCase()) ||
+        key.toUpperCase().startsWith("GIT_CONFIG"))
+  );
+
+// Early Bun 1.2 releases have no YAML reader. Recognize glab's block mappings and
+// single-line scalars, with the same grammar on every runtime. Keep all
+// values and diagnostics inside this check, including on malformed input.
+const CONFIG_NEWLINE = /\r?\n/u;
+const CONFIG_COMMENT = /^ *(?:#|$)/u;
+const CONFIG_BREAK = /\p{Cc}|[^\S ]/u;
+const CONFIG_ENTRY = /^( *)([a-z0-9][a-z0-9_.-]*):(?: (.*))?$/u;
+const CONFIG_KEY = /^[a-z][a-z0-9_]*$/u;
+const CONFIG_STRING = /^(?:"[^"\\]*"|'[^']*')$/u;
+const CONFIG_PLAIN = /^(?:https?:\/\/)?[a-zA-Z0-9_./][a-zA-Z0-9_./@+= -]*$/u;
+
+type ConfigScope = "root" | "hosts" | "selected" | "other" | "aliases";
+
+interface ConfigEntry {
+  indent: number;
+  key: string;
+  raw: string;
+}
+
+// A mapping value names the only scope permitted at the next indentation.
+const configValue = (
+  scope: ConfigScope,
+  { key, raw }: ConfigEntry,
+  host: string
+): ConfigScope | boolean => {
+  if (scope === "hosts") {
+    if (!isGitLabHostname(key)) {
+      return false;
+    }
+    if (raw) {
+      return raw === "{}";
+    }
+    return key === host ? "selected" : "other";
+  }
+  if (scope !== "aliases" && !CONFIG_KEY.test(key)) {
+    return false;
+  }
+  if (scope === "root" && (key === "hosts" || key === "aliases")) {
+    return raw ? raw === "{}" : key;
+  }
+  return canonicalScalar(scope, key, raw, host);
+};
+
+const canonicalScalar = (
+  scope: ConfigScope,
+  key: string,
+  raw: string,
+  host: string
+) => {
+  const quoted = CONFIG_STRING.test(raw);
+  if (raw && !quoted && !CONFIG_PLAIN.test(raw)) {
+    return false;
+  }
+  if (scope === "other" || scope === "aliases") {
+    return true;
+  }
+  // A bare key has a null value, distinct from an explicit empty string.
+  const value = quoted ? raw.slice(1, -1) : raw || null;
+  switch (key) {
+    case "host":
+    case "gitlab_host":
+      return value === host || value === `https://${host}`;
+    case "api_protocol":
+    case "gitlab_api_protocol":
+      return value === "https";
+    case "remote_alias":
+    case "git_remote_alias":
+    case "git_remote_url_var":
+      return value === "";
+    case "api_host":
+    case "gitlab_api_host":
+      return value === "" || value === host;
+    case "subfolder":
+    case "gitlab_subfolder":
+      return value === "" || value === "/";
+    default:
+      // Never treat another known selector as an unrelated preference.
+      return !SELECTORS.has(key.toUpperCase());
+  }
+};
+
+const canonicalConfig = (content: string, host: string) => {
+  const rows: ConfigEntry[] = [];
+  const lines = content.split(CONFIG_NEWLINE, 8193);
+  if (lines.length > 8192) {
+    return false;
+  }
+  for (const line of lines) {
+    if (line.length > 8192 || CONFIG_BREAK.test(line)) {
+      return false;
+    }
+    if (CONFIG_COMMENT.test(line)) {
+      continue;
+    }
+    const match = CONFIG_ENTRY.exec(line);
+    if (!match?.[2]) {
+      return false;
+    }
+    rows.push({
+      indent: match[1]?.length ?? 0,
+      key: match[2],
+      raw: (match[3] ?? "").trim(),
+    });
+  }
+
+  // Only root -> hosts -> host and root -> aliases can nest. Every
+  // non-comment line must belong to exactly one mapping at its own indent.
+  let cursor = 0;
+  function mapping(scope: ConfigScope, indent: number): boolean {
+    const keys = new Set<string>();
+    while (rows[cursor]?.indent === indent) {
+      const row = rows[cursor];
+      if (!row || keys.has(row.key)) {
+        return false;
+      }
+      cursor += 1;
+      keys.add(row.key);
+      const value = configValue(scope, row, host);
+      if (value === false) {
+        return false;
+      }
+      if (value !== true) {
+        const next = rows[cursor];
+        if (!next || next.indent <= indent || !mapping(value, next.indent)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  return mapping("root", 0) && cursor === rows.length;
+};
+
+const canonicalConfigFile = (directory: string, host: string): boolean => {
+  if (!isAbsolute(directory)) {
+    return false;
+  }
+  const file = join(directory, "config.yml");
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) {
+    return true;
+  }
+  if (!stat.isFile() || stat.size > 1024 * 1024) {
+    return false;
+  }
+  const bytes = readFileSync(file);
+  if (bytes.length !== stat.size) {
+    return false;
+  }
+  const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return canonicalConfig(content, host);
+};
+
+// An empty config-get answer has no terminator. Independently check the
+// complete global and local files, including both Git directories for a
+// linked checkout. Unknown locations or unreadable files hold the write.
+const canonicalConfigFiles = (
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  host: string
+) => {
+  const directories = new Set<string>();
+  if (env.GLAB_CONFIG_DIR) {
+    directories.add(env.GLAB_CONFIG_DIR);
+  } else {
+    if (!(env.HOME && isAbsolute(env.HOME))) {
+      return false;
+    }
+    directories.add(join(env.HOME, ".config", "glab-cli"));
+    if (env.XDG_CONFIG_HOME) {
+      directories.add(join(env.XDG_CONFIG_HOME, "glab-cli"));
+    }
+    if (process.platform === "darwin") {
+      directories.add(
+        join(env.HOME, "Library", "Application Support", "glab-cli")
+      );
+    }
+    if (process.platform === "win32" && env.APPDATA) {
+      directories.add(join(env.APPDATA, "glab-cli"));
+    }
+  }
+  const { gitDirectory, commonGitDirectory } = repositoryDirectories(cwd, cwd);
+  directories.add(join(gitDirectory, "glab-cli"));
+  directories.add(join(commonGitDirectory, "glab-cli"));
+  return [...directories].every((dir) => canonicalConfigFile(dir, host));
+};
+
+export const gitLabExecutable = (cwd: string, env: NodeJS.ProcessEnv) =>
+  env.PATH ? which("glab", { cwd, PATH: env.PATH }) : null;
+
+const gitLabConfigMatches = (
+  glab: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  host: string
+): boolean => {
+  const deadline = Date.now() + 6000;
+  const read = (key: string, flags: string[]) => {
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) {
+      return null;
+    }
+    const result = spawnBounded(glab, ["config", "get", key, ...flags], {
+      cwd,
+      encoding: "utf8",
+      env,
+      maxBuffer: 4096,
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout,
+    });
+    return result.status === 0 && !result.error && !result.stderr
+      ? result.stdout
+      : null;
+  };
+  const answers = new Map<string, string>();
+  const matches = (key: string, allowed: string[], ...flags: string[]) => {
+    const answer = read(key, flags);
+    if (answer === null || !allowed.includes(answer)) {
+      return false;
+    }
+    const name = [key, ...flags].join(" ");
+    const previous = answers.get(name);
+    answers.set(name, answer);
+    return previous === undefined || previous === answer;
+  };
+  const scoped = ["--host", host];
+  const inspect = () =>
+    matches("host", [`${host}\n`, `https://${host}\n`]) &&
+    matches("remote_alias", [""]) &&
+    matches("git_remote_url_var", [""]) &&
+    matches("api_host", ["", `${host}\n`]) &&
+    matches("api_host", [`${host}\n`], ...scoped) &&
+    [[], scoped].every(
+      (flags) =>
+        matches("subfolder", ["", "/\n"], ...flags) &&
+        matches("gitlab_subfolder", ["", "/\n"], ...flags) &&
+        matches("api_protocol", ["https\n"], ...flags)
+    );
+  // Reject unsupported files before invoking glab and retain the independent
+  // file check after both sets of effective configuration reads.
+  return (
+    canonicalConfigFiles(cwd, env, host) &&
+    inspect() &&
+    inspect() &&
+    canonicalConfigFiles(cwd, env, host)
+  );
+};
+
+export const verifiedGitLabExecutable = (
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  host: string,
+  expected?: string
+) => {
+  try {
+    const glab = gitLabExecutable(cwd, env);
+    return glab &&
+      (expected === undefined || expected === glab) &&
+      !hasProviderSelector(env, "glab") &&
+      gitLabConfigMatches(glab, cwd, env, host)
+      ? glab
+      : null;
+  } catch {
+    return null;
+  }
+};
+
 const glabEnvironment = (): Record<string, string> =>
   Object.fromEntries(
     Object.entries(process.env).filter(
@@ -260,7 +574,9 @@ const glabEnvironment = (): Record<string, string> =>
 
 const glabGet =
   (
-    options: Pick<FetchOptions, "glab" | "hostname" | "workingDirectory">,
+    options: Pick<FetchOptions, "glab" | "hostname" | "workingDirectory"> & {
+      environment?: NodeJS.ProcessEnv;
+    },
     deadline: number,
     callTimeoutMs: number
   ): GitLabGet =>
@@ -275,7 +591,7 @@ const glabGet =
     try {
       result = spawnSync(glabArguments(options, endpoint), {
         ...(options.workingDirectory ? { cwd: options.workingDirectory } : {}),
-        env: glabEnvironment(),
+        env: options.environment ?? glabEnvironment(),
         stderr: "pipe",
         stdin: "ignore",
         stdout: "pipe",
@@ -1002,14 +1318,37 @@ export const fetchGitLabRemoteInventory = (
 export interface GitLabProtectedTargetRequest {
   base: string;
   branch: string;
+  environment?: NodeJS.ProcessEnv;
+  glab?: string;
   head: string;
   hostname: string;
   iid: number;
   project: string;
+  projectId?: number;
   workingDirectory: string;
 }
 
 const PROTECTED_TARGET_TIMEOUT_MS = 10_000;
+
+const verifiedGitLabGet = (
+  request: GitLabProtectedTargetRequest,
+  deadline: number
+) => {
+  const environment = request.environment ?? { ...process.env };
+  const glab = verifiedGitLabExecutable(
+    request.workingDirectory,
+    environment,
+    request.hostname,
+    request.glab
+  );
+  return glab
+    ? glabGet(
+        { ...request, environment, glab },
+        deadline,
+        PROTECTED_TARGET_TIMEOUT_MS
+      )
+    : null;
+};
 
 const protectedTargetRow = (get: GitLabGet, endpoint: string) => {
   const response = get(endpoint);
@@ -1053,18 +1392,7 @@ export const observeGitLabSourceRetention = (
   const started = now();
   const deadline = started + PROTECTED_TARGET_TIMEOUT_MS;
   try {
-    const executable = injected
-      ? null
-      : which("glab", { PATH: process.env.PATH ?? "" });
-    const get =
-      injected ??
-      (executable
-        ? glabGet(
-            { ...request, glab: executable },
-            deadline,
-            PROTECTED_TARGET_TIMEOUT_MS
-          )
-        : null);
+    const get = injected ?? verifiedGitLabGet(request, deadline);
     if (!get) {
       return "unverified";
     }
@@ -1197,18 +1525,7 @@ export const observeGitLabProtectedTarget = (
   const started = now();
   const deadline = started + PROTECTED_TARGET_TIMEOUT_MS;
   try {
-    const executable = injected
-      ? null
-      : which("glab", { PATH: process.env.PATH ?? "" });
-    const get =
-      injected ??
-      (executable
-        ? glabGet(
-            { ...request, glab: executable },
-            deadline,
-            PROTECTED_TARGET_TIMEOUT_MS
-          )
-        : null);
+    const get = injected ?? verifiedGitLabGet(request, deadline);
     if (!get) {
       return null;
     }
@@ -1222,6 +1539,7 @@ export const observeGitLabProtectedTarget = (
     );
     if (
       !(project && isPositiveId(project.id)) ||
+      (request.projectId !== undefined && request.projectId !== project.id) ||
       project.path_with_namespace !== request.project
     ) {
       return null;

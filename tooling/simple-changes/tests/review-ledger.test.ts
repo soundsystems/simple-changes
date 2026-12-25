@@ -1406,6 +1406,62 @@ describe("post-return gate and approval", () => {
     ).toBe("reviewer-not-independent");
   });
 
+  test("a fully waived range still needs a verified reviewer on acceptance and revalidation", () => {
+    const ledger = emptyReviewLedger();
+    addHead(ledger, C1, [C1]);
+    const missing = { ...REVIEWER_B, instance: null, session: null };
+    expect(decide(ledger, C1, missing).acceptanceReason).toBe(
+      "coverage-incomplete"
+    );
+    const waiver = waiverFor(ledger, C1, { gaps: {}, unattributed: [C1] });
+    expect(
+      decide(ledger, C1, missing, { adversarial: true }).acceptanceReason
+    ).toBe("no-effective-authors");
+    for (const verified of [
+      missing,
+      { ...REVIEWER_B, instance: null },
+      { ...REVIEWER_B, session: null },
+    ]) {
+      const reason = verified === missing ? "independence-unproven" : null;
+      expect(decide(ledger, C1, verified).acceptanceReason).toBe(reason);
+      const proposal = ledger.proposals[PROPOSAL];
+      if (!proposal) {
+        throw new Error("missing fixture proposal");
+      }
+      proposal.attempts = [
+        {
+          acceptanceReason: null,
+          accepted: true,
+          attemptId: randomUUID(),
+          authorsDigest: waiver.authorsDigest,
+          coverageWaiverId: waiver.waiverId,
+          effort: "xhigh",
+          effortSource: "configured",
+          findingsCount: 0,
+          headRevision: C1,
+          recordedAt: STAMP,
+          requested: { effort: "xhigh", harness: "codex", model: "model-beta" },
+          verdict: "clean",
+          verified,
+        },
+      ];
+      expect(
+        reviewApproval({
+          adversarial: false,
+          currentHead: C1,
+          freshEvidence: {
+            checks: true,
+            discussions: true,
+            providerApproval: true,
+          },
+          ledger,
+          proposalId: PROPOSAL,
+          repairRequired: false,
+        })
+      ).toMatchObject({ approved: !reason, reasons: reason ? [reason] : [] });
+    }
+  });
+
   test("an unattributed commit fails without a waiver and passes with a waiver naming exactly that commit", () => {
     const ledger = emptyReviewLedger();
     attestInMemory(ledger, C1, author("alpha"));

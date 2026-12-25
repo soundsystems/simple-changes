@@ -232,10 +232,10 @@ const coverageOf = (
   cwd: string,
   base: string,
   head: string,
-  publication = false
+  publication = false,
+  commits = rangeCommits(cwd, base, head)
 ): AuthorCoverage => {
   const { commonGitDirectory } = locateRepository(cwd).repository;
-  const commits = rangeCommits(cwd, base, head);
   const state = readReviewLedger(commonGitDirectory);
   const ledger = { errors: state.errors, path: state.path, state: state.state };
   if (state.state === "malformed") {
@@ -348,11 +348,11 @@ const exactObject = (cwd: string, value: string, option: string): string => {
   );
 };
 
-export const publicationCoverage = (
+export const publicationRange = (
   cwd: string,
   baseInput: string,
   headInput: string
-): AuthorCoverage => {
+) => {
   // Matching revision counts cannot detect a shallow boundary on another
   // parent of a merge, even when the target is a proven ancestor.
   const shallow = runGit(cwd, ["rev-parse", "--is-shallow-repository"], true);
@@ -372,7 +372,16 @@ export const publicationCoverage = (
       { guard: "range-base-not-ancestor" }
     );
   }
-  return coverageOf(cwd, base, head, true);
+  return { base, commits: rangeCommits(cwd, base, head), head };
+};
+
+export const publicationCoverage = (
+  cwd: string,
+  baseInput: string,
+  headInput: string
+): AuthorCoverage => {
+  const { base, commits, head } = publicationRange(cwd, baseInput, headInput);
+  return coverageOf(cwd, base, head, true, commits);
 };
 
 /** Coverage of what `targetRef` still lacks from `head`, for a ready handoff. */

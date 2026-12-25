@@ -721,6 +721,22 @@ ordinary Git command in the current checkout, so it is listed with what
 triggers it, what it can touch, how to opt out, and the check that enforces the
 boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
+**Claimed worktree merge hook.**
+
+- On a linked worktree claim, `installClaimCommitHook` in
+  `claimed-commit-hook.ts` can install a `post-merge` script and its installation
+  record under that worktree’s Git directory and set its local `core.hooksPath`.
+  It requires worktree configuration to be enabled already and leaves existing
+  hook settings and active shared hooks alone.
+- Set `SIMPLE_CHANGES_CLAIM_COMMIT_HOOK=0` to skip installation and capture.
+  `claim-post-commit.ts` records authorship in the review ledger only for a
+  verified clean two-parent merge by the active claim session. Use explicit
+  [author attestation](skills/simple-changes/references/change-requests.md#claimed-worktree-author-capture)
+  for ordinary commits or when capture is unavailable.
+- Release and takeover remove only verified, unchanged managed hooks and their
+  matching worktree setting. Inspect any retained installation before relying
+  on shared hooks added later.
+
 **Turn-end Stop hook (opt-in).**
 
 - Triggered by:

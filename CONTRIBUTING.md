@@ -94,10 +94,15 @@ any form it does not support rather than guessing what it does. It gates:
   commit, or, for `git pull`, from `main`'s own upstream. `git merge --abort`
   and `--quit` pass.
 
+Use the controlled `glab mr create` and `glab mr update` commands for GitLab
+merge requests. The gate permits `glab api` to post a discussion note with
+one literal body. For GitHub, the gate permits the supported `gh api` routes
+for creating, updating and commenting on pull requests. Both providers
+also support deleting a non-target branch.
+
 Everything else that could move `main` is refused: a merge that names no
 exact SHA or names another project; any other `gh api` or `glab api` mutation
-except creating, updating, or commenting on a proposal and deleting a
-non-target branch (so no GraphQL mutation, no `merge-async`, no repository
+(so no GraphQL mutation, no `merge-async`, no repository
 commit API); a provider API mutation that names its own host with `--hostname` or a
 full URL; a provider option outside the supported set, or with an
 attached value such as `-XPUT` or `-Rother/project`, or a short cluster such

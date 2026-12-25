@@ -457,6 +457,8 @@ export interface ProcessGroupRunOptions {
   discardOutput?: boolean;
   /** Extra environment for the child, on top of this process's own. */
   environment: Record<string, string>;
+  /** Dispatch with exactly the environment already verified by the guard. */
+  exactEnvironment?: boolean;
   /**
    * In-memory input written to the child's stdin, which is then closed.
    * Without it the child's stdin is ignored.
@@ -529,10 +531,9 @@ export const runInProcessGroup = (
     const child = dependencies.spawn(command, [...args], {
       cwd,
       detached: dependencies.platform !== "win32",
-      env: {
-        ...process.env,
-        ...options.environment,
-      },
+      env: options.exactEnvironment
+        ? options.environment
+        : { ...process.env, ...options.environment },
       stdio: [
         options.stdin === undefined ? "ignore" : "pipe",
         ...(options.streamOutputToStderr

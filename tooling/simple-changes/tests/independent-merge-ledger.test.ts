@@ -1,13 +1,16 @@
-import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { afterEach, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { sha256 } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   consumeIndependentMergeTicket as consumeTicket,
   issueIndependentMergeTicket as issueTicket,
 } from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
+import {
+  emptyReviewLedger,
+  headCoverage,
+} from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
+import { createTestRepository, git } from "./helpers.ts";
 
 const fixtureClock = () => 1000;
 const issueIndependentMergeTicket = (
@@ -22,34 +25,53 @@ const consumeIndependentMergeTicket = (
   clock = fixtureClock
 ) => consumeTicket(directory, id, inspect, clock);
 
-const fixture = () =>
-  ({
+const snapshot = (
+  repository: string,
+  target: string,
+  head: string,
+  commits: string[]
+) => {
+  const ledger = emptyReviewLedger();
+  for (const sha of commits) {
+    ledger.attestations[sha] = [
+      {
+        agent: "model",
+        harness: "codex",
+        instance: "author",
+        logicalId: "author",
+        recordedAt: "2026-01-01T00:00:00Z",
+        session: "author",
+      },
+    ];
+  }
+  const { authorsDigest } = headCoverage(ledger, commits);
+  return {
     binding: {
-      checkout: "registered-path",
+      checkout: repository,
       ciEvidence: "ci-digest",
       controllerSession: "controller-1",
       executorSession: "executor-1",
-      head: "head",
+      head,
       holdEvidence: "hold-digest",
       proposal: "proposal-1",
       reviewEvidence: "review-digest",
       run: "run-1",
       shipmentUnit: "unit-1",
-      target: "target",
+      target,
       targetRef: "refs/heads/main",
     },
     coverage: {
-      head: "head",
+      head,
       ledger: {
-        attestations: {},
+        ...ledger,
         proposals: {
           "proposal-1": {
             attempts: [],
             heads: {
-              head: {
-                authorsDigest: "",
-                base: "target",
-                commits: [],
+              [head]: {
+                authorsDigest,
+                base: target,
+                commits,
                 copyAuthors: [],
                 gaps: {},
                 unattributed: [],
@@ -58,12 +80,10 @@ const fixture = () =>
             },
           },
         },
-        replays: {},
-        schemaVersion: 1 as const,
       },
       proposal: "proposal-1",
-      repository: "",
-      target: "target",
+      repository,
+      target,
       waiverId: null,
     },
     evidence: {
@@ -95,17 +115,45 @@ const fixture = () =>
       instance: null,
       session: "reviewer-1",
     },
-  }) satisfies ReturnType<Parameters<typeof issueIndependentMergeTicket>[1]>;
+  } satisfies ReturnType<Parameters<typeof issueIndependentMergeTicket>[1]>;
+};
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) {
+    cleanup();
+  }
+});
 
 const ledger = () => {
-  const directory = mkdtempSync(join(tmpdir(), "sc54-ticket-"));
-  execFileSync("git", ["init", "--quiet", directory]);
-  return join(directory, ".git");
+  const { root, cleanup } = createTestRepository();
+  cleanups.push(cleanup);
+  const target = git(root, ["rev-parse", "HEAD"]);
+  const commit = (parent: string) =>
+    git(root, ["commit-tree", "HEAD^{tree}", "-p", parent, "-m", "fixture"]);
+  const first = commit(target);
+  const head = commit(first);
+  return {
+    directory: join(root, ".git"),
+    fixture: () => snapshot(root, target, head, [first, head]),
+    partial: () => snapshot(root, target, head, [head]),
+  };
 };
+
+test("a matching digest of an incomplete inventory cannot qualify either handoff step", () => {
+  const { directory, fixture, partial } = ledger();
+  const id = issueIndependentMergeTicket(directory, fixture);
+  expect(() => issueIndependentMergeTicket(directory, partial)).toThrow(
+    "historical-authors-not-current"
+  );
+  expect(() => consumeIndependentMergeTicket(directory, id, partial)).toThrow(
+    "historical-authors-not-current"
+  );
+});
 
 const LOCK_MESSAGE = /lock/i;
 test("binds fresh evidence and excludes another contender while spending", () => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const id = issueIndependentMergeTicket(directory, fixture);
   expect(
     consumeIndependentMergeTicket(directory, id, () => {
@@ -131,7 +179,7 @@ test.each([
   "ciEvidence",
   "holdEvidence",
 ] as const)("does not spend the ticket when %s changes", (key) => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const id = issueIndependentMergeTicket(directory, fixture);
   expect(() =>
     consumeIndependentMergeTicket(directory, id, () => {
@@ -148,7 +196,7 @@ test.each([
 });
 
 test("consumption honors a shorter freshly observed expiration", () => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const id = issueIndependentMergeTicket(directory, fixture);
   const freshlyExpired = () => {
     const observed = fixture();
@@ -168,7 +216,7 @@ test("consumption honors a shorter freshly observed expiration", () => {
 test.each([Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN])(
   "never spends when the independently refreshed deadline is nonfinite (%s)",
   (expiresAtMs) => {
-    const directory = ledger();
+    const { directory, fixture } = ledger();
     const id = issueIndependentMergeTicket(directory, fixture);
     expect(() =>
       consumeIndependentMergeTicket(directory, id, () => {
@@ -183,7 +231,7 @@ test.each([Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN])(
 );
 
 test("does not issue or spend a ticket after a backwards clock sample", () => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const issueTimes = [1000, 999];
   expect(() =>
     issueIndependentMergeTicket(
@@ -208,7 +256,7 @@ test("does not issue or spend a ticket after a backwards clock sample", () => {
 });
 
 test("a durable ticket that outlasts its expiration is spent but returns no authority", () => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const id = issueIndependentMergeTicket(directory, fixture);
   const times = [1000, 1500, 2000];
   expect(() =>
@@ -225,7 +273,7 @@ test("a durable ticket that outlasts its expiration is spent but returns no auth
 });
 
 test("a partial clock rollback after durable spending withholds authority", () => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const id = issueIndependentMergeTicket(directory, fixture);
   const times = [1000, 1700, 1500];
   expect(() =>
@@ -242,7 +290,7 @@ test("a partial clock rollback after durable spending withholds authority", () =
 });
 
 test("directory persistence failure withholds authority and preserves the spend marker", () => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const id = issueIndependentMergeTicket(directory, fixture);
   const unavailable = () => {
     throw new Error("directory sync unavailable");
@@ -260,7 +308,7 @@ const HASHED_AUDIT_FILE = /^ticket-v2-[0-9a-f]{64}$/u;
 test.each(["directory-sync", "clock-rollback"] as const)(
   "failed issuance (%s) leaves only an unusable digest on disk",
   (failure) => {
-    const directory = ledger();
+    const { directory, fixture } = ledger();
     const audit = join(directory, "simple-changes", "independent-merge");
     const samples = [1000, 1500, 1400];
     if (failure === "directory-sync") {
@@ -289,7 +337,7 @@ test.each(["directory-sync", "clock-rollback"] as const)(
 );
 
 test("only a successfully returned nonce resolves its durable ticket", () => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const audit = join(directory, "simple-changes", "independent-merge");
   const id = issueIndependentMergeTicket(directory, fixture);
   const filename = `ticket-v2-${sha256(id)}`;
@@ -302,7 +350,7 @@ test("only a successfully returned nonce resolves its durable ticket", () => {
 });
 
 test("refuses degraded provider capability before issuance or consumption", () => {
-  const directory = ledger();
+  const { directory, fixture } = ledger();
   const sourceOnly = () => {
     const observed = fixture();
     return {

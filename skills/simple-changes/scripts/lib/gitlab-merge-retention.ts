@@ -1,7 +1,8 @@
 import { basename } from "node:path";
 import {
   type GitLabSourceRetentionRequest,
-  GLAB_SELECTION_VARIABLES,
+  gitLabExecutable,
+  hasProviderSelector,
   observeGitLabSourceRetention,
 } from "../adapters/gitlab-remote-inventory.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
@@ -63,8 +64,9 @@ export const guardedGitLabRetention = (
   agentId: string,
   env: NodeJS.ProcessEnv,
   getOrigin = gitLabRemoteForTargetRef,
-  observe = observeGitLabSourceRetention
-): (() => void) | null => {
+  observe = observeGitLabSourceRetention,
+  checkout = lease.primaryCheckout
+) => {
   const [command = "", ...args] = argv;
   if (!(GLAB.test(basename(command)) && hasGitLabMerge(args))) {
     return null;
@@ -88,10 +90,17 @@ export const guardedGitLabRetention = (
     lease.primaryCheckout,
     lease.targetRef
   );
+  const local =
+    checkout === lease.primaryCheckout
+      ? origin
+      : getOrigin(checkout, lease.targetRef);
   const opening = lease.openingRemoteInventory;
   if (
     command !== "glab" ||
     "failure" in origin ||
+    "failure" in local ||
+    local.hostname !== origin.hostname ||
+    local.project !== origin.project ||
     origin.hostname !== "gitlab.com" ||
     !opening ||
     opening.provider !== "gitlab" ||
@@ -100,7 +109,7 @@ export const guardedGitLabRetention = (
     REMOTE_REF.exec(lease.targetRef)?.[1] !== opening.targetBranch ||
     !opening.initialInventoryComplete ||
     !opening.finalInventoryComplete ||
-    GLAB_SELECTION_VARIABLES.some((key) => env[key] !== undefined)
+    hasProviderSelector(env, "glab")
   ) {
     return unsafe(
       "GitLab source retention not verified for the exact canonical project. No merge was started."
@@ -135,12 +144,14 @@ export const guardedGitLabRetention = (
   const request: GitLabSourceRetentionRequest = {
     base: opening.targetRevision,
     branch: opening.targetBranch,
+    environment: env,
+    glab: gitLabExecutable(checkout, env) ?? "",
     head: candidate.head,
     hostname: origin.hostname,
     iid: Number(candidate.id),
     project: origin.project,
     sourceBranch: source.name,
-    workingDirectory: lease.primaryCheckout,
+    workingDirectory: checkout,
   };
   const state = observe(request);
   if (state !== "retention-observed") {
@@ -150,7 +161,7 @@ export const guardedGitLabRetention = (
         : "GitLab did not prove retention for this exact live MR and branch pair. No merge was started."
     );
   }
-  return () => {
+  const afterMerge = () => {
     if (
       observe(request, undefined, Date.now, "after-merge") !==
       "retention-observed"
@@ -161,4 +172,5 @@ export const guardedGitLabRetention = (
       );
     }
   };
+  return Object.assign(afterMerge, { executable: request.glab });
 };

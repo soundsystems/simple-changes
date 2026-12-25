@@ -1,9 +1,14 @@
 import { expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type GitLabGet,
   observeGitLabProtectedTarget,
   observeGitLabSourceRetention,
 } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
+import { configDefaults } from "./fake-glab.ts";
+import { git, writeFixture } from "./helpers.ts";
 
 const target = {
   base: "a".repeat(40),
@@ -163,6 +168,92 @@ const retainingRows = {
 };
 const retentionFixture = (url: string) =>
   retainingRows[url as keyof typeof retainingRows];
+
+test.skipIf(process.platform === "win32")(
+  "canonical glab files verify retention and protected targets without Bun.YAML",
+  () => {
+    const runtime = (globalThis as unknown as { Bun: { YAML?: unknown } }).Bun;
+    const parser = runtime.YAML;
+    const root = mkdtempSync(join(tmpdir(), "glab-config-"));
+    const request = {
+      ...retention,
+      environment: { GLAB_CONFIG_DIR: root, PATH: root },
+      workingDirectory: root,
+    };
+    try {
+      runtime.YAML = undefined;
+      git(root, ["init", "-b", "main"]);
+      writeFixture(
+        root,
+        "glab",
+        [
+          "#!/bin/sh",
+          ": > called",
+          configDefaults,
+          '[ "$1 $2 $3 $4" = "api --hostname gitlab.com --include" ] || exit 99',
+          'case "$5" in',
+          ...Object.entries(retainingRows).map(
+            ([endpoint, body]) =>
+              `${endpoint}) body='${JSON.stringify(body)}';;`
+          ),
+          "*) exit 99;;",
+          "esac",
+          `printf 'HTTP/2 200 OK\\n\\n%s\\n' "$body"`,
+        ].join("\n")
+      );
+      chmodSync(join(root, "glab"), 0o755);
+      for (const config of [
+        "host: gitlab.com\nhost: gitlab.com",
+        "gitlab_api_url: https://other.example",
+        "hosts:\n  gitlab.com:\n    api_host: gitlab.com\n    api_host: gitlab.com",
+        "hosts:\n  gitlab.com:\n    api_protocol: http",
+        "hosts:\n  gitlab.com:\n    subfolder: /other",
+        "hosts:\n  gitlab.com:\n    api_host:",
+        "hosts:\n  gitlab.com:\n    editor: vim\n   browser: firefox",
+        "hosts: {gitlab.com: {}}",
+        "hosts:\n\tgitlab.com: {}",
+        "editor: |\n  vim",
+        "editor: &name vim\nbrowser: *name",
+        "git_protocol: ssh\n---\nhost: gitlab.com",
+        "editor: vim\ntrailing text",
+        "# fixture\n".repeat(8193),
+        "#".repeat(8193),
+      ]) {
+        writeFixture(root, "config.yml", config);
+        expect(observeGitLabSourceRetention(request)).toBe("unverified");
+      }
+      expect(existsSync(join(root, "called"))).toBe(false);
+      writeFixture(
+        root,
+        "config.yml",
+        [
+          "# Default host and display settings",
+          "host: https://gitlab.com",
+          "git_protocol: ssh",
+          "editor:",
+          'browser: ""',
+          "check_update: true",
+          'remote_alias: ""',
+          "aliases: {}",
+          "",
+          "hosts:",
+          "    gitlab.com:",
+          "        api_protocol: https",
+          "        api_host: 'gitlab.com'",
+          '        token: ""',
+          "        user: fixture",
+          "    other.example:",
+          "        api_host: other.example",
+        ].join("\r\n")
+      );
+      expect(observeGitLabSourceRetention(request)).toBe("retention-observed");
+      expect(observeGitLabProtectedTarget(request)).toBe(target.base);
+    } finally {
+      runtime.YAML = parser;
+      rmSync(root, { force: true, recursive: true });
+    }
+  }
+);
 
 test.each([false, null])(
   "retention observation reads two exact MR records and both live refs with %s preference",

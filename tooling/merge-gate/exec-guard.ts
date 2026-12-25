@@ -9,10 +9,8 @@
  * any form it does not support rather than guessing what it does, and exits
  * 0 for every other command:
  *
- * - a provider merge: `glab mr merge -R <project> --sha <sha>`, a non-GET
- *   `glab api` or `gh api` call to a merge request or pull request `merge`
- *   endpoint with `sha=<sha>`, or `gh pr merge -R <repo> --match-head-commit
- *   <sha>`, whose head must also contain the fetched upstream target;
+ * - the canonical source-preserving GitLab CLI merge, or a GitHub CLI
+ *   or API merge pinned to the checked head containing the fetched target;
  * - `git push <remote> <refspec>...` to a target branch;
  * - `git merge --ff-only` or `git pull --ff-only` while a target branch is
  *   checked out, to a published or receipted commit.
@@ -34,6 +32,7 @@ import {
 } from "../../skills/simple-changes/scripts/lib/git-complete.ts";
 import { retainedGitLabMerge } from "../../skills/simple-changes/scripts/lib/gitlab-merge-command.ts";
 import { isLossyName } from "../../skills/simple-changes/scripts/lib/inventory.ts";
+import { classifyProposalCommand } from "../../skills/simple-changes/scripts/lib/proposal-publish-guard.ts";
 import { git, receiptProblem, resolveCommit } from "./merge-gate.ts";
 
 export interface GuardDecision {
@@ -923,22 +922,17 @@ const API_ROUTES: ReadonlyArray<{
   {
     method: "PUT",
     route: (rest) =>
-      rest.length === 2 && rest[0] === "merge_requests" ? "allow" : null,
+      rest.length === 2 &&
+      rest[0] === "merge_requests" &&
+      PROPOSAL_NUMBER_PATTERN.test(rest[1] ?? "")
+        ? "allow"
+        : null,
   },
   {
     method: "POST",
     route: (rest) =>
       rest.length === 3 && rest[0] === "merge_requests" && rest[2] === "notes"
         ? "allow"
-        : null,
-  },
-  {
-    method: "PUT",
-    route: (rest) =>
-      rest.length === 3 &&
-      (rest[0] === "merge_requests" || rest[0] === "pulls") &&
-      rest[2] === "merge"
-        ? "merge"
         : null,
   },
   {
@@ -949,6 +943,13 @@ const API_ROUTES: ReadonlyArray<{
         : null,
   },
   // GitHub: repos/<owner>/<repo>/...
+  {
+    method: "PUT",
+    route: (rest) =>
+      rest.length === 3 && rest[0] === "pulls" && rest[2] === "merge"
+        ? "merge"
+        : null,
+  },
   {
     method: "POST",
     route: (rest) =>
@@ -992,11 +993,12 @@ const projectOf = (
 };
 
 const apiMerge = (
-  args: readonly string[],
+  argv: readonly string[],
+  after: number,
   context: GuardContext,
   tool: string
 ): GuardDecision => {
-  const call = parseApiCall(args, tool);
+  const call = parseApiCall(argv.slice(after), tool);
   if ("allow" in call) {
     return call;
   }
@@ -1027,7 +1029,12 @@ const apiMerge = (
       : allow(`${what} deletes a non-target branch`);
   }
   if (route === "allow") {
-    return allow(`${what} does not merge`);
+    return tool === "glab"
+      ? gitLabProposal(argv, "api")
+      : allow(`${what} does not merge`);
+  }
+  if (tool !== "gh" || call.segments[0] !== "repos") {
+    return refuse("Only GitHub pull requests support API merges.");
   }
   const [sha] = call.shas;
   if (call.shas.length !== 1 || !sha || !SHA_PATTERN.test(sha)) {
@@ -1054,22 +1061,6 @@ interface CliMergeGrammar {
  * short value such as `-Rother/project` or a cluster such as `-sd` is
  * refused, so the guard reads the same project and head the CLI would.
  */
-const GLAB_MERGE: CliMergeGrammar = {
-  flags: new Set([
-    "-s",
-    "--squash",
-    "-d",
-    "--remove-source-branch",
-    "-r",
-    "--rebase",
-    "-y",
-    "--yes",
-    "--auto-merge",
-  ]),
-  shaFlag: "--sha",
-  valued: ["--sha", "-R", "--repo", "-m", "--message", "--squash-message"],
-  what: "glab mr merge",
-};
 const GH_MERGE: CliMergeGrammar = {
   flags: new Set([
     "-m",
@@ -1186,6 +1177,24 @@ const providerWords = (
   return { action: words[1] ?? null, after, group: words[0] ?? null };
 };
 
+// The previous controller checks only explicit merge actions. Apply
+// the closed MR grammar here too, before a write can schedule a merge.
+const gitLabProposal = (
+  argv: readonly string[],
+  group: "api" | "mr"
+): GuardDecision => {
+  try {
+    classifyProposalCommand(argv);
+    return allow();
+  } catch {
+    return refuse(
+      group === "api"
+        ? "GitLab MR API writes require a single literal note body. Use the controlled MR commands for creation or updates."
+        : "Use the supported GitLab proposal options without scheduling a merge."
+    );
+  }
+};
+
 const analyzeProvider = (
   argv: readonly string[],
   context: GuardContext
@@ -1207,17 +1216,14 @@ const analyzeProvider = (
         return requireProviderMerge(
           context,
           candidate.head,
-          GLAB_MERGE.what,
+          "glab mr merge",
           project
         );
       }
     }
-    if (argv.some((arg) => arg.includes("://"))) {
-      return refuse(
-        "A GitLab project URL requires the exact immediate source-preserving merge command."
-      );
-    }
-    return cliMerge(argv, context, GLAB_MERGE);
+    return refuse(
+      "GitLab requires the exact immediate source-preserving merge command."
+    );
   }
   if (tool === "gh" && group === "pr" && action === "merge") {
     return cliMerge(argv, context, GH_MERGE);
@@ -1228,11 +1234,12 @@ const analyzeProvider = (
     );
   }
   if (group === "api") {
-    return apiMerge(argv.slice(after), context, tool);
+    return apiMerge(argv, after, context, tool);
   }
-  // Other groups (including stack synchronization) can publish proposals
-  // implicitly. The runtime checks individual proposal actions separately.
-  return group === (tool === "gh" ? "pr" : "mr")
+  if (tool === "glab" && group === "mr") {
+    return gitLabProposal(argv, group);
+  }
+  return tool === "gh" && group === "pr"
     ? allow()
     : refuse("The merge gate cannot verify this provider command group.");
 };

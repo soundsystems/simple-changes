@@ -18,6 +18,10 @@ import type { WorktreeClaim } from "./types.ts";
 
 const git = (cwd: string, ...args: string[]) =>
   spawnSync("git", args, { cwd, encoding: "utf8", timeout: 3000 });
+const hooksPath = (cwd: string, ...scope: string[]) =>
+  git(cwd, "config", ...scope, "-z", "--get-all", "core.hooksPath");
+const isHooksPathUnset = (result: ReturnType<typeof hooksPath>) =>
+  result.status === 1 && !result.stdout && !result.stderr;
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const CLAIM_ID = /^claim-[a-f0-9-]+$/;
 const hookPath = (claim: WorktreeClaim) => {
@@ -26,7 +30,7 @@ const hookPath = (claim: WorktreeClaim) => {
   }
   const dir = git(claim.path, "rev-parse", "--absolute-git-dir");
   if (dir.status !== 0) {
-    return;
+    throw new Error("Cannot locate the claim's Git directory.");
   }
   const common = realpathSync(claim.commonGitDirectory);
   const metadata = realpathSync(dir.stdout.trim());
@@ -81,11 +85,9 @@ export function installClaimCommitHook(claim: WorktreeClaim) {
     if (extension.status !== 0 || extension.stdout.trim() !== "true") {
       return false;
     }
-    const hooksPath = (...scope: string[]) =>
-      git(claim.path, "config", ...scope, "-z", "--get-all", "core.hooksPath");
-    const configured = hooksPath();
+    const configured = hooksPath(claim.path);
     if (configured.status === 0 && configured.stdout === `${path}\0`) {
-      const local = hooksPath("--worktree");
+      const local = hooksPath(claim.path, "--worktree");
       if (
         local.status !== 0 ||
         local.stdout !== configured.stdout ||
@@ -106,35 +108,7 @@ export function installClaimCommitHook(claim: WorktreeClaim) {
     ) {
       return false;
     }
-    mkdirSync(path, { mode: 0o700 });
-    const file = join(path, "post-merge");
-    try {
-      writeFileSync(join(path, INSTALLATION), JSON.stringify(installation), {
-        flag: "wx",
-        mode: 0o600,
-      });
-      writeFileSync(file, script(claim, "post-merge", installation), {
-        flag: "wx",
-        mode: 0o700,
-      });
-    } catch {
-      rmdirSync(path);
-      return false;
-    }
-    if (
-      git(claim.path, "config", "--worktree", "core.hooksPath", path).status ===
-      0
-    ) {
-      return true;
-    }
-    // A failed config command can still have changed the setting.
-    if (
-      git(claim.path, "config", "--worktree", "--get-all", "core.hooksPath")
-        .status === 1
-    ) {
-      removeScripts(claim, path);
-    }
-    return false;
+    return writeClaimHook(claim, path);
   } catch {
     return false;
   }
@@ -157,6 +131,56 @@ const installedPaths = (file: string): string[] | null => {
     ? paths
     : null;
 };
+
+// A prior write may have stopped after recording this installation.
+// Resume only that exact metadata-only state. Never replace a script.
+function writeClaimHook(claim: WorktreeClaim, path: string) {
+  const metadata = join(path, INSTALLATION);
+  try {
+    try {
+      mkdirSync(path, { mode: 0o700 });
+      writeFileSync(metadata, JSON.stringify(installation), {
+        flag: "wx",
+        mode: 0o600,
+      });
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== "EEXIST" ||
+        !lstatSync(path).isDirectory() ||
+        readdirSync(path).length !== 1 ||
+        JSON.stringify(installedPaths(metadata)) !==
+          JSON.stringify(installation)
+      ) {
+        throw error;
+      }
+    }
+    writeFileSync(
+      join(path, "post-merge"),
+      script(claim, "post-merge", installation),
+      {
+        flag: "wx",
+        mode: 0o700,
+      }
+    );
+    if (
+      git(claim.path, "config", "--worktree", "core.hooksPath", path).status ===
+      0
+    ) {
+      return true;
+    }
+    // A failed config command can still have changed the setting.
+    if (isHooksPathUnset(hooksPath(claim.path, "--worktree"))) {
+      removeScripts(claim, path);
+      return false;
+    }
+  } catch {
+    // Failed writes and partial cleanup also require inspection.
+  }
+  process.stderr.write(
+    `Claim hook installation incomplete. Inspect ${JSON.stringify(path)} before retrying. Use explicit author attestation.\n`
+  );
+  return false;
+}
 
 // A matching wrapper alone does not establish that an older helper will
 // honor the opt-out. Check the installed files without running either.
@@ -211,35 +235,58 @@ function removeScripts(claim: WorktreeClaim, path: string) {
   rmdirSync(path);
 }
 
-export function removeClaimCommitHook(claim: WorktreeClaim) {
-  try {
-    const path = hookPath(claim);
-    if (!(path && managedScripts(claim, path))) {
-      return;
-    }
-    const config = git(
-      claim.path,
+function clearClaimHookPath(cwd: string, path: string) {
+  const config = hooksPath(cwd, "--worktree");
+  return (
+    config.status === 0 &&
+    !config.stderr &&
+    config.stdout === `${path}\0` &&
+    git(
+      cwd,
       "config",
       "--worktree",
-      "--get-all",
-      "core.hooksPath"
-    );
-    if (
-      config.status === 0 &&
-      config.stdout === `${path}\n` &&
-      git(
-        claim.path,
-        "config",
-        "--worktree",
-        "--fixed-value",
-        "--unset",
-        "core.hooksPath",
-        path
-      ).status === 0
+      "--fixed-value",
+      "--unset",
+      "core.hooksPath",
+      path
+    ).status === 0 &&
+    isHooksPathUnset(hooksPath(cwd, "--worktree"))
+  );
+}
+
+export function removeClaimCommitHook(
+  claim: WorktreeClaim
+): "absent" | "removed" | "retained" {
+  let path: string | undefined;
+  try {
+    path = hookPath(claim);
+    if (!path) {
+      return "absent";
+    }
+    if (!lstatSync(path, { throwIfNoEntry: false })) {
+      // A missing directory can still be configured and mask shared hooks.
+      const config = hooksPath(claim.path);
+      if (
+        isHooksPathUnset(config) ||
+        (config.status === 0 &&
+          !config.stderr &&
+          config.stdout.endsWith("\0") &&
+          !config.stdout.split("\0").includes(path))
+      ) {
+        return "absent";
+      }
+    } else if (
+      managedScripts(claim, path) &&
+      clearClaimHookPath(claim.path, path)
     ) {
       removeScripts(claim, path);
+      return "removed";
     }
   } catch {
     // A human edit or missing checkout is never a reason to replace a hook.
   }
+  process.stderr.write(
+    `Claim hook cleanup could not be confirmed. Inspect core.hooksPath and ${JSON.stringify(path ?? claim.path)}.\n`
+  );
+  return "retained";
 }

@@ -6,7 +6,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   rmdirSync,
   statSync,
   unlinkSync,
@@ -14,6 +13,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifiedGitDirectories } from "./git-location.ts";
 import type { WorktreeClaim } from "./types.ts";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -29,11 +29,18 @@ const hookPath = (claim: WorktreeClaim) => {
     return;
   }
   const dir = git(claim.path, "rev-parse", "--absolute-git-dir");
-  if (dir.status !== 0) {
+  if (dir.status !== 0 || dir.stderr || !dir.stdout.endsWith("\n")) {
     throw new Error("Cannot locate the claim's Git directory.");
   }
-  const common = realpathSync(claim.commonGitDirectory);
-  const metadata = realpathSync(dir.stdout.trim());
+  const { commonGitDirectory: common, gitDirectory: metadata } =
+    verifiedGitDirectories(
+      claim.path,
+      {
+        commonGitDirectory: claim.commonGitDirectory,
+        gitDirectory: dir.stdout,
+      },
+      claim.path
+    );
   if (
     metadata === common ||
     !metadata.startsWith(`${join(common, "worktrees")}/`)

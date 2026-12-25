@@ -992,6 +992,27 @@ const projectOf = (
   return null;
 };
 
+// Publication pins github.com before the guard sees the command. Accept
+// that exact pin only for a literal body edit in a configured project.
+const pinnedGitHubBody = (
+  argv: readonly string[],
+  context: GuardContext
+): boolean => {
+  if (argv[0] !== "gh" || argv[1] !== "api") {
+    return false;
+  }
+  try {
+    const request = classifyProposalCommand(argv);
+    return (
+      request?.mode === "body" &&
+      request.options.get("--hostname") === "github.com" &&
+      context.projects.includes(request.options.get("--repo") ?? "")
+    );
+  } catch {
+    return false;
+  }
+};
+
 const apiMerge = (
   argv: readonly string[],
   after: number,
@@ -1005,7 +1026,7 @@ const apiMerge = (
   if (call.method === "GET") {
     return allow(`${tool} api GET reads only`);
   }
-  if (call.hostOverride) {
+  if (call.hostOverride && !pinnedGitHubBody(argv, context)) {
     return refuse(
       `${tool} api ${call.method} names its own host (--hostname or a full URL), so the guard cannot tie its project to this repository; run it against the configured host`
     );

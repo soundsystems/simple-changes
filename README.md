@@ -908,6 +908,21 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   all installations and forks first: older versions can still remove copies.
   See [cleanup and completion](skills/simple-changes/references/cleanup-and-completion.md#ask-before-cleanup).
 
+**Proposal and branch verification.**
+
+- Triggered by: guarded proposal publication, GitLab source retention and
+  protected-target checks.
+- Can touch: the CLI reads GitHub or GitLab project and proposal data through
+  `gh api` or `glab api`. To verify the GitLab destination, it also runs
+  `glab config get` and reads complete global and repository `glab` configuration
+  files in memory. Those files can contain credentials. The check reports
+  no file contents or parser diagnostics.
+- Opt out: use Preview for local planning. Verification is required to
+  proceed with these operations.
+- Enforced by: `proposal-publish-guard.ts` binds the destination before
+  provider reads. `gitlab-remote-inventory.ts` checks bounded files and
+  repeated routing answers. The provider CLI handles authentication.
+
 **Git and `glab` with the user's existing credentials.**
 
 - Triggered by: queue, integrate, and ship work, where agents push branches and

@@ -8,6 +8,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,7 +43,7 @@ function hookWithConfigFailure(
   copy: string,
   claim: WorktreeClaim,
   operation: "installClaimCommitHook" | "removeClaimCommitHook",
-  failFlag: string
+  failure: string | { flag: string; mode: "bytes:3" }
 ) {
   const cleanup: (() => void)[] = [];
   try {
@@ -52,9 +53,9 @@ function hookWithConfigFailure(
         let warning = "";
         process.stderr.write = text => { warning += text; return true; };
         console.log(JSON.stringify({ outcome: ${operation}(${JSON.stringify(claim)}), warning }));`,
-        failFlag,
-        flag: "",
-        lost: 0,
+        ...(typeof failure === "string"
+          ? { failFlag: failure, flag: "", lost: 0 }
+          : { ...failure, lost: 1 }),
       },
       (dispose) => cleanup.push(dispose)
     ).reply;
@@ -90,6 +91,10 @@ test.skipIf(process.platform === "win32")(
       };
       const copy = join(root, "claimed-commit-hook.ts");
       copyFileSync(join(dirname(cli), "lib", "claimed-commit-hook.ts"), copy);
+      symlinkSync(
+        join(dirname(cli), "lib", "git-location.ts"),
+        join(root, "git-location.ts")
+      );
       const helper = join(root, "claim-post-commit.ts");
       const current = join(dirname(cli), "lib", "claim-post-commit.ts");
       copyFileSync(current, helper);
@@ -101,6 +106,16 @@ test.skipIf(process.platform === "win32")(
       const file = join(hooks, "post-merge");
       const original = readFileSync(file, "utf8");
       expect(original).toContain(helper);
+      expect(
+        hookWithConfigFailure(copy, claim, "removeClaimCommitHook", {
+          flag: "rev-parse --absolute-git-dir",
+          mode: "bytes:3",
+        })
+      ).toEqual({
+        outcome: "retained",
+        warning: expect.stringContaining(path),
+      });
+      expect(configured()).toBe(hooks);
       expect(installClaimCommitHook(claim)).toBe(true);
       renameSync(helper, join(root, "saved-helper.ts"));
       expect(installClaimCommitHook(claim)).toBe(false);

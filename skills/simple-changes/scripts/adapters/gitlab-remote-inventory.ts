@@ -195,7 +195,7 @@ const excerpt = (bytes: Uint8Array): string => {
 };
 
 const signInAdvice = (hostname: string): string =>
-  `install or sign in to \`glab\` for ${hostname} yourself; Simple Changes never handles credentials`;
+  `install or sign in to \`glab\` for ${hostname} yourself. Leave authentication to \`glab\`.`;
 
 /** The fetch's limits, which tests may shorten through the environment. */
 export const fetchLimits = (): {

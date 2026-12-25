@@ -746,12 +746,20 @@ exit 98
       expect(() => ghRun(ghEdit, { GIT_CONFIG_COUNT: "1" })).toThrow(
         "canonical target"
       );
-      expect(ghRun(ghPatch)).toEqual([
-        "gh",
-        ...ghPatch,
-        "--hostname",
-        "github.com",
-      ]);
+      const pinned = ghRun(ghPatch);
+      expect(pinned).toEqual(["gh", ...ghPatch, "--hostname", "github.com"]);
+      const gate = { cwd: root, projects: ["fixture/site"], targets: ["main"] };
+      expect(evaluateCommand(pinned, gate).allow).toBe(true);
+      expect(
+        evaluateCommand(pinned, { ...gate, projects: ["other/site"] }).allow
+      ).toBe(false);
+      for (const args of [
+        [...pinned, "-f", "base=other"],
+        [...pinned, "--hostname", "github.com"],
+        [...pinned.slice(0, -1), "other.invalid"],
+      ]) {
+        expect(evaluateCommand(args, gate).allow).toBe(false);
+      }
       for (const args of [
         [...ghEdit.slice(0, -1), "--base"],
         [...ghEdit.slice(0, -1), "-"],
@@ -1175,16 +1183,15 @@ exit 98
           if (tip === head) {
             expect(publishNext).toThrow("target moved");
             review("fixture-model");
+            expect(() => publishNext(strict)).toThrow("target moved");
+            expect(() => publishNext(saved)).toThrow("target moved");
+            expect(publishNext).toThrow("target moved");
+            review("independent-model");
           }
           expect(() => publishNext(saved)).toThrow(next);
           ledger.attestations[next] = [author];
           save();
           expect(() => publishNext(saved)).not.toThrow();
-          if (tip === head) {
-            expect(publishNext).toThrow("target moved");
-            expect(() => publishNext(strict)).toThrow("target moved");
-            review("independent-model");
-          }
           expect(publishNext).not.toThrow();
           expect(() => publishNext(strict)).not.toThrow();
           stub({ ...merged, state: "opened" });
@@ -1238,8 +1245,7 @@ exit 98
           )
         );
 
-        // Two consecutive advances under a real lease. Only the older
-        // proposal needs the run's explicit request to use the saved gate.
+        // A stale empty request cannot relax the older review on this lease.
         const first = commit(head);
         const second = commit(first);
         const next = commit(second);
@@ -1290,9 +1296,10 @@ exit 98
         dispatch.mockClear();
         await expect(advance()).rejects.toThrow("target moved");
         await expect(advance(strict)).rejects.toThrow("target moved");
+        await expect(advance(saved)).rejects.toThrow("target moved");
         expect(dispatch).not.toHaveBeenCalled();
-        await advance(saved);
         review("independent-model", earlier);
+        await advance(saved);
         await advance();
         expect(dispatch).toHaveBeenCalledTimes(2);
 

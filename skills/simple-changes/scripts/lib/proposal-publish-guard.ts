@@ -909,9 +909,12 @@ const verifiedAdvance = (
     primaryCheckout,
     {
       historicalProviderReads: "disabled",
-      // Only an explicit run request can select the saved gate. With no
-      // request, use only reviews that pass even the strictest run gate.
-      ...(authoringRequest === undefined ? {} : { request: authoringRequest }),
+      // An invocation-local sidecar cannot prove what resume enforced.
+      // Only carry a tightening request. Otherwise require the ledger's
+      // strict fallback for every predecessor of a moved target.
+      ...(authoringRequest?.roles.review?.adversarial
+        ? { request: authoringRequest }
+        : {}),
     }
   );
   let tip = current;

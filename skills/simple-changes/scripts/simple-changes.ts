@@ -165,6 +165,7 @@ import {
   reconcileRemoteBranchesFromPages,
   reconciliationFailure,
 } from "./lib/loop-lease-remote.ts";
+import { worktreePreflight } from "./lib/loop-lease-status.ts";
 import { isUnmutatedScopelessRun } from "./lib/loop-lease-verify.ts";
 import { auditMarkdown } from "./lib/markdown.ts";
 import {
@@ -416,7 +417,7 @@ import {
   standaloneWorktreeCleanup,
 } from "./lib/worktree-maintenance.ts";
 
-const VERSION = "0.53.0";
+const VERSION = "0.54.0";
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
 const PLAIN_SHELL_WORD_PATTERN = /^[\w./-]+$/u;
 const PACKAGE_ROOT = resolve(dirname(SCRIPT_FILE), "..");
@@ -499,7 +500,8 @@ Usage:
   simple-changes loop start --mode MODE --agent-id ID [--changelog-required]
     [--opening-remote-inventory FILE] [--authoring-request JSON|@FILE]
     [--policy-request JSON|@FILE] [--json] [--repo PATH]
-  simple-changes loop status [--json] [--repo PATH]
+  simple-changes loop status [--worktree-preflight] [--json] [--repo PATH]
+    --worktree-preflight lists unclaimed additions, branch switches and missing paths without scanning contents.
   simple-changes loop queue-status --run-id ID --agent-id ID [--authoring-request JSON|@FILE] [--json] [--repo PATH]
   simple-changes loop replan-status [--json] [--repo PATH]
   simple-changes loop legacy-archive-status --agent-id ID [--json] [--repo PATH]
@@ -579,6 +581,7 @@ Usage:
   simple-changes worktree request --claim-id ID --run-id ID
     --request-action request-pause|request-detach|notify-resume
     [--json] [--repo PATH]
+  simple-changes worktree prepare --agent-id ID --worktree PATH --adapter ID --branch NAME --head SHA [--confirm] [--owner-ref REF] [--json] [--repo PATH]
   simple-changes worktree claim --agent-id ID --worktree PATH --adapter ID
     [--owner-ref REF] [--json] [--repo PATH]
   simple-changes worktree pause --agent-id ID --worktree PATH --run-id ID
@@ -932,6 +935,7 @@ interface CliOptions {
   waitLock: boolean;
   waitLockTimeoutMs?: number;
   worktreePath?: string;
+  worktreePreflight?: boolean;
   // reviewer room --would-author: the authors about to be dispatched.
   wouldAuthors: string[];
   write: boolean;
@@ -1081,6 +1085,7 @@ const BOOLEAN_OPTIONS = new Set([
   "--tag-automation-authorized",
   "--ui-artifacts",
   "--wait-lock",
+  "--worktree-preflight",
   "--write",
   "--yes",
   // setup --authoring confirms with --confirm (the same as --yes).
@@ -1819,10 +1824,14 @@ const applyValuedOption = (
   options.settleMs = settleMs;
 };
 
-const applyTurnGuardBooleanOption = (
+const applyCommandBooleanOption = (
   options: CliOptions,
   option: string
 ): boolean => {
+  if (option === "--worktree-preflight") {
+    options.worktreePreflight = true;
+    return true;
+  }
   if (option === "--quick-start") {
     options.quickStart = true;
     return true;
@@ -2005,7 +2014,7 @@ export const parseCommandLine = (
       read(argument, () => {
         if (
           !(
-            applyTurnGuardBooleanOption(options, argument) ||
+            applyCommandBooleanOption(options, argument) ||
             applyRemoteBooleanOption(options, argument)
           )
         ) {
@@ -5826,7 +5835,42 @@ const leaseRuntimeFreshness = (lease: LoopLease): RuntimeFreshness =>
 const renderFreshnessWarning = (freshness: RuntimeFreshness | null): string =>
   freshness?.message ? `Warning: ${freshness.message}\n` : "";
 
+const renderWorktreePreflight = (
+  report: ReturnType<typeof worktreePreflight>
+): string => {
+  const name = (branch: string | null) =>
+    branch === null ? "(detached)" : JSON.stringify(branch);
+  const lines = report.findings.map((item) => {
+    const path = JSON.stringify(item.path);
+    if (item.kind === "late-claim") {
+      return `Late claim ${path} on ${name(item.branch)}. Recheck scope before integration.`;
+    }
+    if (item.kind === "unclaimed-addition") {
+      return `Unclaimed addition ${path} on ${name(item.branch)}`;
+    }
+    if (item.kind === "stale-claim") {
+      return `Stale claim ${item.claimId} still holds ${path} (recorded ${name(item.recordedBranch)})`;
+    }
+    const recorded = `${item.source} recorded ${name(item.recordedBranch)}`;
+    if (item.kind === "branch-switched") {
+      return `Branch switched at ${path} to ${name(item.branch)} (${recorded})`;
+    }
+    return `${item.kind === "absent" ? "Absent from disk" : "Missing from Git's list"} at ${path} (${recorded})`;
+  });
+  return [
+    `Worktree preflight for ${report.runId} (${lines.length} findings)`,
+    ...lines,
+    report.note,
+    "",
+  ].join("\n");
+};
+
 const runLoopStatus = (options: CliOptions): void => {
+  if (options.worktreePreflight) {
+    const report = worktreePreflight(options.repo);
+    writeOutput(report, options.json, renderWorktreePreflight(report));
+    return;
+  }
   const status = loopStatus(options.repo);
   const guidanceLines = [
     ...(status.liveness
@@ -6432,7 +6476,14 @@ const runWorktreeClaim = (options: CliOptions, agentId: string): void => {
     options.ownerRef,
     (current) => {
       commitHookInstalled = installClaimCommitHook(current);
-    }
+    },
+    options.positional[0] === "prepare"
+      ? {
+          branch: requireCliOption(options.branchName, "--branch"),
+          head: requireCliOption(options.headRef, "--head"),
+          reconcile: options.yes,
+        }
+      : undefined
   );
   const capabilityProbe = probeCoordinationAdapter(
     claim.owner.adapter,
@@ -6710,7 +6761,7 @@ const runWorktreeCommand = (options: CliOptions): void => {
   const [action] = options.positional;
   if (!action) {
     throw new SimpleChangesError(
-      "worktree requires status, observe, equivalence, refresh-index, cleanup, archives, restore-archive, prune-archives, request, claim, pause, detach, attach, resume-ready, release, or takeover",
+      "worktree requires prepare, status, observe, equivalence, refresh-index, cleanup, archives, restore-archive, prune-archives, request, claim, pause, detach, attach, resume-ready, release, or takeover",
       EXIT_CODES.usage
     );
   }
@@ -6747,7 +6798,7 @@ const runWorktreeCommand = (options: CliOptions): void => {
     return;
   }
   const agentId = requireCliOption(options.agentId, "--agent-id");
-  if (action === "claim") {
+  if (action === "claim" || action === "prepare") {
     runWorktreeClaim(options, agentId);
     return;
   }
@@ -7835,6 +7886,7 @@ const SESSION_COMMANDS = new Set([
   "proposal record-authors",
   "worktree attach",
   "worktree claim",
+  "worktree prepare",
   "worktree detach",
   "worktree pause",
   "worktree release",
@@ -8160,6 +8212,41 @@ const executeCommand = async (
   }
 };
 
+// Reject an invalid diagnostic before reading other option inputs or giving
+// the refusal log a command to record. Values and words after -- are data.
+const validateWorktreePreflight = (command: string, args: string[]): void => {
+  const flag = "--worktree-preflight";
+  if (!args.includes(flag)) {
+    return;
+  }
+  const allowed = new Set([flag, "status", "--json", "--repo", "--help", "-h"]);
+  let requested = false;
+  let valid = command === "loop";
+  const words = args.values();
+  for (const word of words) {
+    if (word === "--") {
+      valid = false;
+      break;
+    }
+    requested ||= word === flag;
+    if (!allowed.delete(word)) {
+      valid = false;
+    }
+    if (VALUED_OPTIONS.has(word)) {
+      const { value } = words.next();
+      if (!value || value.startsWith("--")) {
+        valid = false;
+      }
+    }
+  }
+  if (requested && (!valid || allowed.has("status"))) {
+    throw new SimpleChangesError(
+      "--worktree-preflight applies only to loop status [--json] [--repo PATH].",
+      EXIT_CODES.usage
+    );
+  }
+};
+
 const validatePresetOptions = (
   command: string,
   options: CliOptions,
@@ -8256,6 +8343,7 @@ export const runCli = async (args: string[]): Promise<number> => {
   const [command = "help", ...rest] = args;
   let line: ParsedCommandLine | null = null;
   try {
+    validateWorktreePreflight(command, rest);
     line = parseCommandLine(rest);
     const restriction = hostRestriction(command, line.options);
     if (restriction) {

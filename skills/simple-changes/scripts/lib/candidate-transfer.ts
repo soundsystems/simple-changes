@@ -1,4 +1,4 @@
-import { lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { spawnSync } from "bun";
@@ -69,6 +69,16 @@ const idle = (directory: string, scope: RunScope, witness: TransferWitness) => {
     directory,
     directory
   );
+  const state = join(common, "simple-changes");
+  if (
+    lstatSync(state, { throwIfNoEntry: false }) &&
+    (!lstatSync(state).isDirectory() ||
+      readdirSync(state).some((name) => name.startsWith("prepare-")))
+  ) {
+    throw new Error(
+      "Transfer requires verified idle custody. Inspect pending worktree preparation."
+    );
+  }
   const locks = [
     loopLeasePath(common),
     join(gitDirectory, "index.lock"),

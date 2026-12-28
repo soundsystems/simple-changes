@@ -32,6 +32,18 @@ for (const mode of [
       expect(invoke(["--version"]).exitCode).toBe(0);
       for (const args of [
         ["worktree", "claim", "--worktree", target, "--adapter", "manual"],
+        [
+          "worktree",
+          "prepare",
+          "--worktree",
+          join(fixture.base, "new"),
+          "--branch",
+          "new",
+          "--head",
+          git(fixture.root, ["rev-parse", "HEAD"]),
+          "--adapter",
+          "codex",
+        ],
         ["worktree", "observe"],
         ["loop", "turn-check"],
         ["prepare-agent", "--run-id", "run-demo", "--purpose", "demo"],

@@ -20,13 +20,20 @@ the mirror: older Skills CLI releases, and lock entries without a recorded
 source URL, re-resolve a stored source as GitHub shorthand, so a GitLab install
 may not update in place, while an install from the mirror records
 `sourceType: github` and `skills update` works with every release. The
-commands below therefore use the mirror; the installed tree is byte-identical
+Skills CLI commands below therefore use the mirror; the installed tree is byte-identical
 either way.
 
-Clone this repository, then from its root:
+For the standalone CLI, check availability with
+`pnpm view simple-changes@0.54.0 version repository.url`. Confirm the
+Sound Systems GitLab repository and release before installing. If the registry
+has no matching release, use the tagged source. A Git tag alone does not
+confirm package publication. Installing the CLI does not update local skill
+copies or project forks.
+
+Clone the canonical repository, then from its root:
 
 ```sh
-git clone https://github.com/soundsystems/simple-changes.git
+git clone --branch v0.54.0 https://gitlab.com/soundsystems/simple-changes.git
 cd simple-changes
 bun install
 bun run simple-changes initialize --mode sync

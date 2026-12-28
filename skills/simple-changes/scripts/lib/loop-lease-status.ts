@@ -1,9 +1,20 @@
-import { captureInventory } from "./inventory.ts";
+import { isAbsolute, join, resolve } from "node:path";
+import { completeListing } from "./git-complete.ts";
+import { checkoutMarkerTarget } from "./git-location.ts";
+import {
+  assertExactBranch,
+  captureInventory,
+  isLossyName,
+  locateRepository,
+  parseWorktreeList,
+} from "./inventory.ts";
+import { validRefName } from "./local-target-sync.ts";
 import {
   controllerLifecycle,
   effectiveShipmentScopeFrozenAt,
   type LeaseLiveness,
   leaseLiveness,
+  loopLeasePath,
   loopManifestDigest,
   readControllerBinding,
   readLeaseFromCommonDirectory,
@@ -13,15 +24,289 @@ import {
 import { archiveRecordedCommand } from "./loop-lease-recovery.ts";
 import { openingScopeFailure, owesFirstScope } from "./loop-lease-shipment.ts";
 import {
+  commandWord,
   controllerRepo,
   emptyVerification,
   registeredController,
   unmutatedCloseReady,
   verificationAgainst,
 } from "./loop-lease-verify.ts";
+import {
+  checkoutEntry,
+  linkedCheckoutDirectories,
+} from "./managed-worktrees.ts";
+import { withGitDeadline } from "./process.ts";
 import { closesAsQueued } from "./queued-completion.ts";
+import { withReadOnlyGit } from "./read-only-git.ts";
 import type { LoopLease, LoopVerification } from "./types.ts";
 import { violationGuidanceCommands } from "./violation-guidance.ts";
+import {
+  readCoordinationDocumentFromCommonDirectory,
+  worktreeCoordinationPath,
+} from "./worktree-coordination.ts";
+
+// Only an explicit detachment is null. Inexact names refuse the report.
+type Branch = string | null;
+interface RecordedPath {
+  path: string;
+  recordedBranch: Branch;
+  source: "manifest" | "claim";
+}
+type Finding =
+  | { kind: "late-claim"; path: string; branch: Branch }
+  | { kind: "unclaimed-addition"; path: string; branch: Branch }
+  | {
+      kind: "stale-claim";
+      path: string;
+      recordedBranch: Branch;
+      claimId: string;
+    }
+  | (RecordedPath & { kind: "branch-switched"; branch: Branch })
+  | (RecordedPath & { kind: "absent" | "unlisted" });
+
+const byPath = <T extends { branch: Branch; path: string }>(rows: T[]) => {
+  const indexed = new Map<string, T>();
+  for (const row of rows) {
+    const { branch, path } = row;
+    assertExactBranch(branch, "the worktree preflight");
+    if (
+      !isAbsolute(path) ||
+      resolve(path) !== path ||
+      isLossyName(path) ||
+      indexed.has(path) ||
+      (branch !== null && !validRefName(`refs/heads/${branch}`))
+    ) {
+      throw new Error("Worktree preflight found an ambiguous path or branch.");
+    }
+    indexed.set(path, row);
+  }
+  return indexed;
+};
+
+// Require an explicit local branch or detached marker before using the
+// inventory parser. In particular, a missing branch line is not detachment.
+const CHECKOUT_RECORD =
+  /^worktree [^\n]+\nHEAD (?:[0-9a-f]{40}|[0-9a-f]{64})\n(?:branch refs\/heads\/[^\n]+|detached)(?:\nlocked(?: [^\n]*)?)?(?:\nprunable(?: [^\n]*)?)?$/u;
+
+const listedCheckouts = (directory: string, common: string) => {
+  const { stdout, stderr } = completeListing(
+    directory,
+    ["worktree", "list", "--porcelain"],
+    "\n\n",
+    false
+  );
+  if (
+    stderr ||
+    !stdout
+      .slice(0, -2)
+      .split("\n\n")
+      .every(
+        (block) =>
+          CHECKOUT_RECORD.test(block) &&
+          isAbsolute(block.slice("worktree ".length, block.indexOf("\n")))
+      )
+  ) {
+    throw new Error("Git did not give an exact worktree listing.");
+  }
+  const rows = parseWorktreeList(stdout);
+  const branches = new Set<string>();
+  for (const { branch } of rows) {
+    if (!branch) {
+      continue;
+    }
+    if (branches.has(branch)) {
+      throw new Error("Duplicate branch registration in preflight.");
+    }
+    branches.add(branch);
+  }
+  const listed = byPath(rows);
+  const primary = rows[0]?.path;
+  if (
+    !primary ||
+    checkoutMarkerTarget(primary, { repository: directory }) !== common
+  ) {
+    throw new Error(
+      "Cannot confirm the primary checkout in Git's worktree list."
+    );
+  }
+  // Consume each non-primary path exactly once. A cut at a record boundary
+  // still ends with a blank line, and two records can name the same path.
+  const unmatched = new Set(listed.keys());
+  unmatched.delete(primary);
+  const links = new Map<string, string>();
+  for (const { checkout, gitDirectory } of linkedCheckoutDirectories(common)) {
+    if (!unmatched.delete(checkout)) {
+      throw new Error("Duplicate or unlisted linked checkout record.");
+    }
+    links.set(checkout, gitDirectory);
+  }
+  if (unmatched.size) {
+    throw new Error(
+      "Git's worktree list disagrees with its linked checkout records."
+    );
+  }
+  return { links, listed };
+};
+
+const hasStateFile = (path: string) => {
+  const entry = checkoutEntry(path);
+  if (entry && (!entry.isFile() || entry.size > 16 * 1024 * 1024)) {
+    throw new Error(
+      "Worktree preflight requires regular state files of at most 16 MiB each."
+    );
+  }
+  return entry !== null;
+};
+
+const preflightClaims = (common: string) => {
+  if (!hasStateFile(worktreeCoordinationPath(common))) {
+    return [];
+  }
+  const document = readCoordinationDocumentFromCommonDirectory(common, {
+    requirePresent: true,
+  });
+  const ids = new Set<string>();
+  for (const claim of document.claims) {
+    if (ids.has(claim.claimId)) {
+      throw new Error("Duplicate worktree claim ID in coordination state.");
+    }
+    ids.add(claim.claimId);
+    if (
+      claim.commonGitDirectory !== common ||
+      claim.repositoryId !== document.repositoryId
+    ) {
+      throw new Error("Worktree claim belongs to a different repository.");
+    }
+  }
+  // The ownership check keeps stale claims until release.
+  return document.claims.filter(({ state }) => state !== "released");
+};
+
+const preflightRecords = (common: string) => {
+  const lease = hasStateFile(loopLeasePath(common))
+    ? readLeaseFromCommonDirectory(common)
+    : null;
+  if (!lease) {
+    throw new Error(
+      "No active loop manifest to compare with Git's worktree list."
+    );
+  }
+  if (lease.commonGitDirectory !== common) {
+    throw new Error(
+      "Worktree preflight state belongs to a different repository."
+    );
+  }
+  return {
+    claims: byPath(preflightClaims(common)),
+    manifest: byPath(lease.worktrees),
+    runId: lease.runId,
+  };
+};
+
+const checkoutPresent = (
+  path: string,
+  gitDirectory: string | undefined,
+  prunable = false
+) => {
+  const entry = checkoutEntry(path);
+  if (!entry) {
+    return false;
+  }
+  if (!entry.isDirectory() || prunable) {
+    throw new Error(`Uncertain checkout at ${JSON.stringify(path)}.`);
+  }
+  if (
+    gitDirectory &&
+    (!checkoutEntry(join(path, ".git"))?.isFile() ||
+      checkoutMarkerTarget(path, { repository: path }) !== gitDirectory)
+  ) {
+    throw new Error(
+      `Cannot confirm the linked checkout marker at ${JSON.stringify(path)}.`
+    );
+  }
+  return true;
+};
+
+const inspectWorktrees = (directory: string) => {
+  const { commonGitDirectory: common } = locateRepository(directory).repository;
+  const { claims, manifest, runId } = preflightRecords(common);
+  const { links, listed } = listedCheckouts(directory, common);
+  const findings: Finding[] = [];
+  const paths = new Set([
+    ...listed.keys(),
+    ...manifest.keys(),
+    ...claims.keys(),
+  ]);
+  for (const path of [...paths].sort()) {
+    const current = listed.get(path);
+    const present = checkoutPresent(path, links.get(path), current?.prunable);
+    const registered = manifest.get(path);
+    const claim = claims.get(path);
+    if (
+      current &&
+      present &&
+      !registered &&
+      claim?.state === "active" &&
+      claim.branch === current.branch
+    ) {
+      findings.push({ branch: current.branch, kind: "late-claim", path });
+    }
+    if (current && !registered && !claim) {
+      if (!present) {
+        throw new Error(
+          `Git lists an absent addition at ${JSON.stringify(path)}.`
+        );
+      }
+      findings.push({
+        branch: current.branch,
+        kind: "unclaimed-addition",
+        path,
+      });
+      continue;
+    }
+    const compare = (
+      source: RecordedPath["source"],
+      recordedBranch: Branch
+    ) => {
+      const evidence = { path, recordedBranch, source };
+      if (!present) {
+        findings.push({ ...evidence, kind: "absent" });
+      } else if (!current) {
+        findings.push({ ...evidence, kind: "unlisted" });
+      } else if (current.branch !== recordedBranch) {
+        findings.push({
+          ...evidence,
+          branch: current.branch,
+          kind: "branch-switched",
+        });
+      }
+    };
+    if (registered) {
+      compare("manifest", registered.branch);
+    }
+    if (claim?.state === "stale") {
+      findings.push({
+        claimId: claim.claimId,
+        kind: "stale-claim",
+        path,
+        recordedBranch: claim.branch,
+      });
+    }
+    if (claim && claim.branch !== registered?.branch) {
+      compare("claim", claim.branch);
+    }
+  }
+  return {
+    findings,
+    note: `Local paths and branches only. Contents, claim freshness and collisions were not checked. Full merge verification uses simple-changes loop verify --run-id ${runId} --for merge --repo ${commandWord(directory)}`,
+    runId,
+  };
+};
+
+export const worktreePreflight = (directory: string) =>
+  withReadOnlyGit(() =>
+    withGitDeadline(5000, () => inspectWorktrees(directory))
+  );
 
 export interface LoopGuidance {
   headline: string;

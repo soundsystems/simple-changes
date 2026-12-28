@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   exportCandidate,
@@ -225,6 +225,12 @@ test("transfer reconstructs only pinned paths without adopting a session", () =>
       evidence
     )
   ).toThrow();
+  const state = join(dest, ".git", "simple-changes");
+  mkdirSync(state, { recursive: true });
+  const pending = join(state, "prepare-interrupted.json");
+  writeFileSync(pending, "{}");
+  expect(receive).toThrow("idle custody");
+  unlinkSync(pending);
   const linked = join(fixture.base, "linked");
   git(dest, ["worktree", "add", "-b", "linked", linked]);
   writeFileSync(
@@ -288,7 +294,10 @@ import {
   recordProposalAuthors,
   resolveReviewer,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
-import { nativeAuthorClaim } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import {
+  claimWorktree,
+  nativeAuthorClaim,
+} from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 
 for (const known of [true, false]) {
   test(`native signed Grok event requires a claim and records only a witnessed model (known: ${known})`, () => {
@@ -305,6 +314,22 @@ for (const known of [true, false]) {
         nativeAuthorClaim(path, scope, { ...host, session: bad as string })
       ).toThrow();
     }
+    // A communication address can reserve work, never attest authorship.
+    const manual = join(fixture.base, "manual");
+    git(root, ["worktree", "add", "-b", "manual", manual]);
+    const reportedClaim = claimWorktree(
+      manual,
+      host.actor,
+      manual,
+      "grok-build",
+      host.session
+    );
+    expect(() => nativeAuthorClaim(manual, scope, host)).toThrow(
+      "free, exact linked branch"
+    );
+    expect(() =>
+      nativeAuthorClaim(manual, scope, host, reportedClaim.claimId)
+    ).toThrow();
     const claim = nativeAuthorClaim(path, scope, host);
     writeFileSync(join(path, "change.txt"), "change\n");
     git(path, ["add", "change.txt"]);

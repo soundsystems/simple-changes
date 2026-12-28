@@ -4,7 +4,7 @@ description: Use when a user asks to sync with remote main, package, queue, publ
 license: Apache-2.0
 compatibility: Requires Git and Bun 1.2 or later
 metadata:
-  version: "0.53.0"
+  version: "0.54.0"
 ---
 
 # Simple Changes
@@ -215,8 +215,16 @@ your scratch files, in your own `simple-changes workdir --agent-id "$AGENT_ID"`
 directory; delete nothing outside it.
 
 When an active loop assigns a new author into that same integration unit, run
-`simple-changes prepare-agent` before edits. Independent agents create an
-isolated worktree and immediately run `worktree claim`. A claim is the lock:
+`simple-changes prepare-agent` before edits. Independent Claude Code or Codex authors can run
+`worktree prepare --worktree ../new-checkout --branch feature/example --head <full-current-HEAD> --adapter <harness> --agent-id <id>`
+in a writable session. Wait for the claim before editing. If interrupted,
+inspect `worktree status` and keep any files. Retry only an unchanged,
+fully created checkout with the same command and session plus `--confirm`
+after checking the original process and all children have stopped. An incomplete
+reservation requires inspection. Existing independent checkouts still use
+`worktree claim`. A coordination adapter name alone grants no authorship.
+Use `loop status --worktree-preflight` for an early inventory check.
+It does not replace full verification. A claim is the lock:
 while it is active, no controller packages, merges, or cleans that checkout.
 After registration,
 both run-prepared and independently claimed authors edit, generate, format,

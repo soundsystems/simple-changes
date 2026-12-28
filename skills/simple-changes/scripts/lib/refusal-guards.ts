@@ -385,6 +385,7 @@ export const REFUSAL_GUARD_IDS = [
   "worktree-not-registered",
   "worktree-parent-missing",
   "worktree-path-unsafe",
+  "worktree-preparation",
   "worktree-unique-commits",
   "worktree-unregistered-reuse",
 ] as const;

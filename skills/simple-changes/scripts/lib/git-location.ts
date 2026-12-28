@@ -299,7 +299,7 @@ export const ensureStateDirectoryOf = (directory: string): string => {
 // directory, the path after `gitdir: ` when it is a file, null when there is
 // none. Like Git, only trailing line ends are removed, so a path with a line
 // break inside it is kept whole.
-const checkoutMarkerTarget = (
+export const checkoutMarkerTarget = (
   root: string,
   context: GitLocationContext
 ): string | null => {

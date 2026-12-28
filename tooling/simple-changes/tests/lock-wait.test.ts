@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -335,6 +335,16 @@ describe("bounded loop-lock waits for metadata writers", () => {
     await holder.child.exited;
     const stale = readOwner(checkout.common);
     expect(stale?.pid).toBe(holder.pid);
+    const second = join(
+      dirname(loopLockPath(checkout.common)),
+      "worktree-coordination.lock"
+    );
+    mkdirSync(second);
+    const busy = errorReport(await runCli(attestArgs(checkout)));
+    expect(busy.error).toContain("Preserve both locks");
+    expect(busy.error).not.toContain(checkout.common);
+    expect(existsSync(second)).toBe(true);
+    expect(readOwner(checkout.common)).toEqual(stale);
     const refused = await runCli(
       attestArgs(checkout, "--wait-lock", "--timeout-ms", "120000")
     );

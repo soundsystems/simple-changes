@@ -297,6 +297,35 @@ const writeLockOwner = (
   renameSync(temporaryPath, ownerPath);
 };
 
+// A stale-looking PID is diagnostic only. It cannot identify a successor,
+// prove earlier children exited or authorize moving either lock.
+const lockGuidance = (directory: string, owner: LoopLockOwner | null) => {
+  if (!owner) {
+    return "Ownership metadata is missing or invalid. Preserve the locks and inspect the original session.";
+  }
+  if (owner.hostname !== hostname()) {
+    return "Another host is recorded. Check the original host before retrying.";
+  }
+  if (processIsAlive(owner.pid)) {
+    return `Local PID ${owner.pid} may still be active. Wait for it to finish or use --wait-lock on supported metadata writes.`;
+  }
+  if (owner.childStarting || owner.childProcessId || owner.processGroupId) {
+    return "The owner PID is absent but child work may remain. Inspect the original operation and preserve both locks.";
+  }
+  try {
+    if (
+      lstatSync(join(directory, "worktree-coordination.lock"), {
+        throwIfNoEntry: false,
+      })
+    ) {
+      return "The local owner PID is absent and a coordination lock also exists. Preserve both locks. Ask the original controller to inspect both owners and child processes. A different session cannot recover them by claiming its identity.";
+    }
+  } catch {
+    return "Cannot inspect the coordination lock. Check local permissions before retrying.";
+  }
+  return "Local PID absent. Only the original authorized owner may use loop recover after checking for surviving children.";
+};
+
 const acquireStateLock = (
   commonGitDirectory: string,
   operationName: string
@@ -309,11 +338,8 @@ const acquireStateLock = (
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       const owner = readLockOwner(commonGitDirectory);
-      const detail = owner
-        ? ` PID ${owner.pid} on ${owner.hostname} has held ${owner.operation} since ${owner.createdAt}.`
-        : " Its ownership metadata is missing or invalid.";
       throw SimpleChangesError.withCause(
-        `Active-loop state is busy at ${lockPath}.${detail} Retry after it finishes, or use loop recover only after proving the owner process is dead.`,
+        `Active-loop state is busy at the repository lock. ${lockGuidance(directory, owner)}`,
         EXIT_CODES.unsafe,
         error,
         { guard: "state-lock-busy" }

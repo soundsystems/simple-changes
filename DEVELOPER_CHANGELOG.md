@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.54.0 - 2026-12-28
+
+- Reserve new sibling checkouts outside the claim ledger, pin the source
+  head and recheck the exact branch and directory before registration.
+  Candidate transfer refuses pending reservations.
+- Keep worktree preflight read-only. Require full verification before merge.
+- Diagnose paired locks without transferring ownership. Accept narrow glab
+  defaults with independent checks of effective destination selectors.
+<!-- simple-changelogs-signature agent="gpt-6" at="2026-12-28T21:06:45Z" -->
+
 ## 0.53.0 - 2026-12-28
 
 - Bind native cleanup approval to a frozen manifest. Require exact ancestry,

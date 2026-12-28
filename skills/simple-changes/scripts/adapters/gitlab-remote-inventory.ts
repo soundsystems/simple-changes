@@ -340,12 +340,42 @@ const configValue = (
   return canonicalScalar(scope, key, raw, host);
 };
 
+// glab 1.102 writes these preferences verbatim. None selects a destination.
+// Scope each exception to a key. No general YAML tags, lists or mappings.
+const timestamp = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)$/u;
+const nullUser = /^!!null [a-zA-Z0-9_.-]+$/u;
+const registryList = /^[a-zA-Z0-9.-]+(?:,[a-zA-Z0-9.-]+)+$/u;
+const defaultPreference = (scope: ConfigScope, key: string, raw: string) => {
+  if (scope === "root") {
+    return key === "last_update_check_timestamp" && timestamp.test(raw);
+  }
+  if (scope !== "selected" && scope !== "other") {
+    return false;
+  }
+  return (
+    (key === "custom_headers" && raw === "[]") ||
+    (key === "user" && nullUser.test(raw)) ||
+    (key === "container_registry_domains" && registryList.test(raw))
+  );
+};
 const canonicalScalar = (
   scope: ConfigScope,
   key: string,
   raw: string,
   host: string
 ) => {
+  if (defaultPreference(scope, key, raw)) {
+    return true;
+  }
+  // Only accept blank defaults whose effective values are also checked
+  // twice. A blank api_host remains ambiguous and is refused.
+  if (
+    raw === "" &&
+    ((key === "remote_alias" && scope === "root") ||
+      (key === "subfolder" && scope === "selected"))
+  ) {
+    return true;
+  }
   const quoted = CONFIG_STRING.test(raw);
   if (raw && !quoted && !CONFIG_PLAIN.test(raw)) {
     return false;

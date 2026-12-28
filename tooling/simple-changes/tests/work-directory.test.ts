@@ -14,14 +14,16 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { sleepSync, spawn, spawnSync } from "bun";
 import { EXIT_CODES } from "../../../skills/simple-changes/scripts/lib/errors.ts";
 import {
   prepareAgentWorktree,
   withLoopStateLock,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { checkWindowsWorkDirectory } from "../../../skills/simple-changes/scripts/lib/windows-workdir-guard.ts";
 import {
   bindRunWorkDirectory,
   createWorkDirectory,
@@ -39,10 +41,12 @@ import {
 import { createTestRepository, git, type TestRepository } from "./helpers.ts";
 
 const decoder = new TextDecoder();
-const cliPath = new URL(
-  "../../../skills/simple-changes/scripts/simple-changes.ts",
-  import.meta.url
-).pathname;
+const cliPath = fileURLToPath(
+  new URL(
+    "../../../skills/simple-changes/scripts/simple-changes.ts",
+    import.meta.url
+  )
+);
 
 let repositories: TestRepository[] = [];
 let scratch: string[] = [];
@@ -81,7 +85,113 @@ const mode = (path: string): number => statSync(path).mode % 0o1000;
 const byPath = (left: string, right: string): number =>
   left.localeCompare(right);
 
-describe("agent work directories", () => {
+// These suites exercise POSIX mode bits, binding transfer and cleanup.
+// Windows has a separate preservation contract and retains its fixtures.
+const posix = describe.skipIf(process.platform === "win32");
+
+test.skipIf(process.platform === "win32")(
+  "POSIX cleanup leaves native records untouched",
+  () => {
+    const { location } = repository();
+    const root = join(
+      location.commonGitDirectory,
+      "simple-changes",
+      "windows-work-directories",
+      "run-old"
+    );
+    mkdirSync(root, { recursive: true });
+    const { environment } = workRoot();
+    const agent = bindRunWorkDirectory(
+      location,
+      "run-old",
+      "agent",
+      "codex:fixture",
+      null,
+      environment
+    );
+    const files = ["example.json", "example.json.123.tmp"];
+    for (const file of files) {
+      writeFileSync(join(root, file), "preserve");
+    }
+    expect(
+      removeFinishedRunWorkDirectories(location, "run-current").removed
+    ).toEqual([agent]);
+    for (const file of files) {
+      expect(readFileSync(join(root, file), "utf8")).toBe("preserve");
+    }
+  }
+);
+
+test.skipIf(process.platform !== "win32")(
+  "native Windows preserves scratch, private bindings and receipts",
+  () => {
+    const base = join(
+      homedir(),
+      `sc-preservation-${crypto.randomUUID()}-fixture`
+    );
+    checkWindowsWorkDirectory("create", base);
+    const repo = join(base, "repo");
+    checkWindowsWorkDirectory("create", repo);
+    git(repo, ["init", "-b", "main"]);
+    const location = locateWorkDirectoryRepository(repo);
+    const environment = { [WORK_ROOT_ENVIRONMENT]: join(base, "scratch") };
+    const runId = "run-native";
+    const opening = createWorkDirectory(location, "opening", environment);
+    const receipt = join(opening, "receipt");
+    writeFileSync(receipt, "preserve");
+    expect(workDirectoryContaining(location, receipt)).toBeNull();
+    const bind = (session: string | null) =>
+      bindRunWorkDirectory(
+        location,
+        runId,
+        "fixture",
+        session,
+        opening,
+        environment
+      );
+    const first = bind(null);
+    const second = bind(null);
+    expect(first).not.toBe(second);
+    expect(runWorkDirectoryBinding(location, runId, "fixture")).toBeNull();
+    const bound = bind("codex:owner");
+    expect([first, second, opening]).not.toContain(bound);
+    expect(bind("codex:owner")).toBe(bound);
+    expect(() => bind("codex:other")).toThrow("another known session");
+    const state = join(location.commonGitDirectory, "simple-changes");
+    const records = join(state, "windows-work-directories", runId);
+    const names = readdirSync(records);
+    expect(names.some((name) => name.endsWith(".tmp"))).toBe(true);
+    const saved = names.map((name) =>
+      readFileSync(join(records, name), "utf8")
+    );
+    expect(removeRunWorkDirectories(location, runId).removed).toEqual([]);
+    expect(
+      removeFinishedRunWorkDirectories(location, "run-new").removed
+    ).toEqual([]);
+    expect(() => removeWorkDirectory(location, bound, null)).toThrow(
+      "cleanup is disabled"
+    );
+    expect(
+      names.map((name) => readFileSync(join(records, name), "utf8"))
+    ).toEqual(saved);
+    expect(readFileSync(receipt, "utf8")).toBe("preserve");
+    const legacy = join(state, "work-directories", runId);
+    mkdirSync(legacy, { recursive: true });
+    const old = join(
+      legacy,
+      names.find((name) => name.endsWith(".json")) ?? "missing"
+    );
+    writeFileSync(old, "unknown");
+    expect(() => bind("codex:owner")).toThrow("Legacy Windows binding");
+    expect(readFileSync(old, "utf8")).toBe("unknown");
+    for (const path of [first, second, opening, bound]) {
+      expect(existsSync(path)).toBe(true);
+    }
+  },
+  60_000
+);
+
+posix("agent work directories", () => {
   test("creates a new private directory on every request", () => {
     const { environment, root } = workRoot();
     const { location } = repository();
@@ -363,7 +473,7 @@ describe("agent work directories", () => {
   });
 });
 
-describe("work directory identity and paths", () => {
+posix("work directory identity and paths", () => {
   test("a binding follows its agent to a new session", () => {
     const { environment } = workRoot();
     const { location } = repository();
@@ -547,7 +657,7 @@ describe("work directory identity and paths", () => {
   });
 });
 
-describe("work directory safety", () => {
+posix("work directory safety", () => {
   test("creates each missing parent privately", () => {
     const { base } = workRoot();
     const { location } = repository();
@@ -681,7 +791,7 @@ describe("work directory safety", () => {
   });
 });
 
-describe("work directories through the CLI", () => {
+posix("work directories through the CLI", () => {
   const run = (
     args: string[],
     repositoryPath: string,

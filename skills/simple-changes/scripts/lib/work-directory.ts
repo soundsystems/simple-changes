@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
+  constants,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -11,7 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import {
   basename,
   dirname,
@@ -22,26 +24,33 @@ import {
   sep,
 } from "node:path";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { completeListing } from "./git-complete.ts";
 import { ensureStateDirectory } from "./git-location.ts";
 import { sha256 } from "./hash.ts";
 import { locateRepository } from "./inventory.ts";
+import { linkedCheckoutDirectories } from "./managed-worktrees.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { runGit } from "./process.ts";
 import type { RefusalGuardId } from "./refusal-guards.ts";
 import { RUN_ID_PATTERN } from "./run-id.ts";
+import { checkWindowsWorkDirectory } from "./windows-workdir-guard.ts";
 
 // Agents write provider pages, receipts, proposal bodies, and decision files
 // that the CLI reads once. A checkout is the wrong home (untracked files make
 // it dirty) and so is the Git common directory (the CLI's own state), so each
-// agent works in a private directory under the system temporary directory.
-// Every directory is unique, and a run records the ones it uses so a clean
-// close removes exactly those: two runs, or two sessions sharing an agent ID,
-// never share or delete each other's files. The operating system sweeps
-// whatever an abandoned run leaves behind.
+// agent works in a private directory. POSIX removes a finished run's
+// directories. Native Windows preserves scratch and binding records.
 
 export const WORK_ROOT_ENVIRONMENT = "SIMPLE_CHANGES_WORK_ROOT";
 
 const BINDINGS_DIRECTORY = join("simple-changes", "work-directories");
+
+// Older controllers recursively remove work-directories/run-*. Native
+// records, including retained temporary files, must never enter that tree.
+const WINDOWS_BINDINGS_DIRECTORY = join(
+  "simple-changes",
+  "windows-work-directories"
+);
 
 export interface WorkDirectoryRepository {
   /** Every registered checkout; a work directory is never inside one. */
@@ -51,6 +60,8 @@ export interface WorkDirectoryRepository {
 
 interface WorkDirectoryBinding {
   agentId: string;
+  nativeIdentity?: string;
+  nativeRunId?: string;
   path: string;
   schemaVersion: 1;
   /** The harness session that holds it (`harness:id`), when known. */
@@ -68,6 +79,16 @@ export interface RunWorkDirectoryRemoval {
 }
 
 const WORKTREE_LINE = /^worktree (.+)$/u;
+const WINDOWS_REPO_KEY = /^[a-z0-9-]+-[a-f0-9]{12}$/u;
+const WINDOWS_AGENT_LEAF =
+  /^[a-z0-9-]+-[a-f0-9]{8}\.[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u;
+const WINDOWS_SESSION = /^[a-z0-9-]+:\S+$/u;
+const WINDOWS_IDENTITY = /^[a-f0-9]{48}$/u;
+const WINDOWS_HEAD = /^HEAD (?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+const WINDOWS_BRANCH = /^branch refs\/heads\/.+$/u;
+const WINDOWS_ANNOTATION = /^(?:locked|prunable)(?: .+)?$/su;
+const WINDOWS_PRESERVATION =
+  "Windows work-directory cleanup is disabled; all scratch and binding records are preserved pending a separate reviewed ownership lifecycle.";
 const PLAIN_SHELL_WORD_PATTERN = /^[\w./-]+$/u;
 
 // One shell word, quoted unless it is plainly safe as it is.
@@ -102,7 +123,10 @@ export const locateWorkDirectoryRepository = (
 export const sameSession = (
   left: string | null,
   right: string | null
-): boolean => left === null || right === null || left === right;
+): boolean =>
+  process.platform === "win32"
+    ? left !== null && left === right
+    : left === null || right === null || left === right;
 
 // The checkout that owns `<checkout>/.git`; a bare repository is its own.
 const owningCheckout = (commonGitDirectory: string): string =>
@@ -137,7 +161,9 @@ const configuredRoot = (environment: NodeJS.ProcessEnv): string => {
     }
     return override;
   }
-  return join(tmpdir(), `simple-changes-${process.getuid?.() ?? "user"}`);
+  return process.platform === "win32"
+    ? join(homedir(), ".simple-changes-work")
+    : join(tmpdir(), `simple-changes-${process.getuid?.() ?? "user"}`);
 };
 
 // The deepest existing ancestor of `path` (or `path` itself), resolved.
@@ -176,10 +202,99 @@ const isWithin = (parent: string, child: string): boolean => {
 
 const unsafe = (message: string, guard: RefusalGuardId): SimpleChangesError =>
   new SimpleChangesError(
-    `${message} Remove it or set ${WORK_ROOT_ENVIRONMENT} to a private directory outside every checkout.`,
+    process.platform === "win32"
+      ? `${message} Preserve existing files; choose a verified private ${WORK_ROOT_ENVIRONMENT} outside every checkout.`
+      : `${message} Remove it or set ${WORK_ROOT_ENVIRONMENT} to a private directory outside every checkout.`,
     EXIT_CODES.unsafe,
     { guard }
   );
+
+// Windows cannot use synthetic POSIX permissions or ambiguous existence.
+const windowsGuard = (
+  action: Parameters<typeof checkWindowsWorkDirectory>[0],
+  path: string
+): ReturnType<typeof checkWindowsWorkDirectory> => {
+  try {
+    return checkWindowsWorkDirectory(action, path);
+  } catch (cause) {
+    throw unsafe(
+      `Refusing Windows work directory ${path}: ${String(cause)}.`,
+      "workdir-unsafe"
+    );
+  }
+};
+
+const windowsPathExists = (path: string): boolean => {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+    if (windowsGuard("prefix", path).exists) {
+      throw new Error(
+        "Windows native proof disagrees with filesystem absence.",
+        { cause: error }
+      );
+    }
+    return false;
+  }
+};
+
+const windowsCanonicalPath = (
+  path: string
+): { existing: string; missing: string[]; path: string } => {
+  windowsGuard("prefix", path);
+  let current = path;
+  const missing: string[] = [];
+  while (!windowsPathExists(current)) {
+    const parent = dirname(current);
+    if (parent === current) {
+      throw new Error("Cannot verify existing Windows ancestor.");
+    }
+    missing.unshift(basename(current));
+    current = parent;
+  }
+  const existing = realpathSync(current);
+  return { existing, missing, path: join(existing, ...missing) };
+};
+
+const windowsRegisteredCheckouts = (directory: string): string[] => {
+  const listing = completeListing(
+    directory,
+    ["worktree", "list", "--porcelain", "-z"],
+    "\0",
+    false
+  ).stdout;
+  if (!listing.endsWith("\0\0")) {
+    throw new Error("Git worktree listing is incomplete.");
+  }
+  return listing
+    .slice(0, -2)
+    .split("\0\0")
+    .map((record) => {
+      const [first, head, branch, ...annotations] = record.split("\0");
+      if (!(first?.startsWith("worktree ") && isAbsolute(first.slice(9)))) {
+        throw new Error("Invalid checkout path.");
+      }
+      if (head === "bare") {
+        if (branch !== undefined || annotations.length) {
+          throw new Error("Invalid bare checkout record.");
+        }
+      } else if (
+        !(
+          head &&
+          WINDOWS_HEAD.test(head) &&
+          (branch === "detached" || (branch && WINDOWS_BRANCH.test(branch)))
+        ) ||
+        annotations.some((line) => !WINDOWS_ANNOTATION.test(line))
+      ) {
+        throw new Error("Incomplete checkout metadata.");
+      }
+      return first.slice(9);
+    });
+};
 
 const protectedPaths = (repository: WorkDirectoryRepository): string[] => [
   ...new Set([
@@ -193,6 +308,31 @@ const assertOutsideRepository = (
   repository: WorkDirectoryRepository,
   path: string
 ): void => {
+  if (process.platform === "win32") {
+    const owner = owningCheckout(repository.commonGitDirectory);
+    const targets = new Set([
+      ...protectedPaths(repository),
+      ...windowsRegisteredCheckouts(owner),
+      ...linkedCheckoutDirectories(repository.commonGitDirectory).map(
+        ({ checkout }) => checkout
+      ),
+    ]);
+    const ancestors = new Set(windowsGuard("identity-prefix", path).identities);
+    for (const target of targets) {
+      const canonical = realpathSync(target);
+      const identity = windowsGuard("identity", canonical).identities.at(-1);
+      if (
+        isWithin(canonical, path) ||
+        (identity !== undefined && ancestors.has(identity))
+      ) {
+        throw unsafe(
+          `Refusing a work directory inside ${target}: ${path}.`,
+          "workdir-unsafe"
+        );
+      }
+    }
+    return;
+  }
   for (const protectedPath of protectedPaths(repository)) {
     if (isWithin(canonicalPath(protectedPath).path, path)) {
       throw unsafe(
@@ -229,6 +369,10 @@ const currentUser = (): number | undefined => process.getuid?.();
 // Another user could otherwise pre-create a shared temporary path and read or
 // plant the files an agent passes to the CLI.
 const assertPrivateDirectory = (path: string): void => {
+  if (process.platform === "win32") {
+    windowsGuard("private", path);
+    return;
+  }
   const metadata = lstatSync(path);
   const uid = currentUser();
   if (
@@ -248,6 +392,10 @@ const assertPrivateDirectory = (path: string): void => {
 // a writable ancestor must be sticky, as /tmp is. Each step is checked
 // without following links, so a link swapped into the path is refused.
 const assertTrustedAncestors = (realPath: string): void => {
+  if (process.platform === "win32") {
+    windowsGuard("ancestor", realPath);
+    return;
+  }
   const uid = currentUser();
   let current = realPath;
   for (;;) {
@@ -271,6 +419,10 @@ const assertTrustedAncestors = (realPath: string): void => {
 };
 
 const ensurePrivateDirectory = (path: string): void => {
+  if (process.platform === "win32") {
+    windowsGuard("ensure", path);
+    return;
+  }
   if (!existsSync(path)) {
     try {
       mkdirSync(path, { mode: 0o700 });
@@ -283,6 +435,28 @@ const ensurePrivateDirectory = (path: string): void => {
   assertPrivateDirectory(path);
 };
 
+// A Windows work root must be independent of any managed repository/agent
+// layout, even another repository's key or an existing 8.3 alias.
+const assertIndependentWindowsRoot = (root: string): void => {
+  let current = windowsCanonicalPath(root).path;
+  for (;;) {
+    if (
+      WINDOWS_REPO_KEY.test(basename(current)) ||
+      WINDOWS_AGENT_LEAF.test(basename(current))
+    ) {
+      throw unsafe(
+        `Refusing nested managed Windows work root: ${root}.`,
+        "workdir-unsafe"
+      );
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return;
+    }
+    current = parent;
+  }
+};
+
 /**
  * Validates the root and this repository's directory under it, creating
  * them when missing, and returns the directory's real path.
@@ -292,9 +466,15 @@ export const repositoryWorkDirectory = (
   environment: NodeJS.ProcessEnv = process.env
 ): string => {
   const configured = configuredRoot(environment);
+  if (process.platform === "win32") {
+    assertIndependentWindowsRoot(configured);
+  }
   // Resolve the ancestors once, never the root itself: a root that is a
   // symlink must be refused, not followed.
-  const parent = canonicalPath(dirname(configured));
+  const parent =
+    process.platform === "win32"
+      ? windowsCanonicalPath(dirname(configured))
+      : canonicalPath(dirname(configured));
   const root = join(parent.path, basename(configured));
   assertOutsideRepository(repository, root);
   assertTrustedAncestors(parent.existing);
@@ -308,6 +488,9 @@ export const repositoryWorkDirectory = (
   assertTrustedAncestors(parent.path);
   ensurePrivateDirectory(root);
   const directory = join(root, repositoryKey(repository));
+  if (process.platform === "win32") {
+    assertOutsideRepository(repository, directory);
+  }
   ensurePrivateDirectory(directory);
   return directory;
 };
@@ -322,6 +505,14 @@ export const createWorkDirectory = (
   environment: NodeJS.ProcessEnv = process.env
 ): string => {
   const directory = repositoryWorkDirectory(repository, environment);
+  if (process.platform === "win32") {
+    const path = join(directory, agentPrefix(agentId) + randomUUID());
+    windowsGuard("create", path);
+    assertPrivateDirectory(path);
+    const real = realpathSync(path);
+    assertOutsideRepository(repository, real);
+    return real;
+  }
   const path = mkdtempSync(join(directory, agentPrefix(agentId)));
   assertPrivateDirectory(path);
   return path;
@@ -348,6 +539,12 @@ const assertRepositoryWorkDirectory = (
       "workdir-foreign"
     );
   }
+  if (process.platform === "win32") {
+    if (!WINDOWS_AGENT_LEAF.test(basename(path))) {
+      throw unsafe("Unverified Windows managed agent leaf.", "workdir-foreign");
+    }
+    assertIndependentWindowsRoot(root);
+  }
   assertTrustedAncestors(dirname(root));
   assertPrivateDirectory(root);
   assertPrivateDirectory(parent);
@@ -366,6 +563,9 @@ export const workDirectoryContaining = (
   repository: WorkDirectoryRepository,
   filePath: string
 ): string | null => {
+  if (process.platform === "win32") {
+    return null;
+  }
   let current = dirname(realpathSync(filePath));
   for (;;) {
     if (basename(dirname(current)) === repositoryKey(repository)) {
@@ -392,7 +592,8 @@ const bindingsRoot = (commonGitDirectory: string): string =>
 // name the Simple Changes state directory itself, and `.` every run's.
 const bindingsDirectory = (
   commonGitDirectory: string,
-  runId: string
+  runId: string,
+  registry = BINDINGS_DIRECTORY
 ): string => {
   if (!RUN_ID_PATTERN.test(runId)) {
     throw new SimpleChangesError(
@@ -401,19 +602,17 @@ const bindingsDirectory = (
       { guard: "run-id-invalid" }
     );
   }
-  return assertNoSymlinkAncestors(
-    commonGitDirectory,
-    join(BINDINGS_DIRECTORY, runId)
-  );
+  return assertNoSymlinkAncestors(commonGitDirectory, join(registry, runId));
 };
 
 const bindingPath = (
   commonGitDirectory: string,
   runId: string,
-  agentId: string
+  agentId: string,
+  registry = BINDINGS_DIRECTORY
 ): string =>
   join(
-    bindingsDirectory(commonGitDirectory, runId),
+    bindingsDirectory(commonGitDirectory, runId, registry),
     `${sha256(agentId).slice(0, 16)}.json`
   );
 
@@ -460,12 +659,71 @@ const boundRuns = (commonGitDirectory: string): string[] => {
     : [];
 };
 
+const readWindowsBinding = (
+  repository: WorkDirectoryRepository,
+  runId: string,
+  agentId: string
+): WorkDirectoryBinding | null => {
+  const legacy = bindingPath(repository.commonGitDirectory, runId, agentId);
+  if (windowsPathExists(legacy)) {
+    throw new Error(
+      "Legacy Windows binding exists. Preserving all records and scratch."
+    );
+  }
+  const file = bindingPath(
+    repository.commonGitDirectory,
+    runId,
+    agentId,
+    WINDOWS_BINDINGS_DIRECTORY
+  );
+  if (!windowsPathExists(file)) {
+    return null;
+  }
+  if (!lstatSync(file).isFile()) {
+    throw new Error("Windows binding is not an ordinary file.");
+  }
+  windowsGuard("private", dirname(file));
+  windowsGuard("file", file);
+  const value = JSON.parse(
+    readFileSync(file, "utf8")
+  ) as Partial<WorkDirectoryBinding>;
+  if (
+    value.schemaVersion !== 1 ||
+    value.agentId !== agentId ||
+    value.nativeRunId !== runId ||
+    typeof value.path !== "string" ||
+    typeof value.nativeIdentity !== "string" ||
+    !WINDOWS_IDENTITY.test(value.nativeIdentity) ||
+    typeof value.session !== "string" ||
+    !WINDOWS_SESSION.test(value.session)
+  ) {
+    throw new Error(
+      "Unverified Windows binding; preserving all records and scratch."
+    );
+  }
+  assertRepositoryWorkDirectory(repository, value.path);
+  if (
+    !basename(value.path).startsWith(agentPrefix(agentId)) ||
+    windowsGuard("identity", value.path).identities.at(-1) !==
+      value.nativeIdentity
+  ) {
+    throw new Error(
+      "Windows work-directory ownership does not match its recorded physical identity."
+    );
+  }
+  return value as WorkDirectoryBinding;
+};
+
 /** The directory bound to this agent in this run, when it still exists. */
 export const runWorkDirectoryBinding = (
   repository: WorkDirectoryRepository,
   runId: string,
   agentId: string
 ): RunWorkDirectoryBinding | null => {
+  if (process.platform === "win32") {
+    const native = readWindowsBinding(repository, runId, agentId);
+    return native ? { path: native.path, session: native.session } : null;
+  }
   const binding = readBinding(
     bindingPath(repository.commonGitDirectory, runId, agentId)
   );
@@ -494,6 +752,89 @@ const writeBinding = (
   renameSync(temporary, target);
 };
 
+// Windows publishes only from a verified private temporary record into a
+// verified private state directory. Exclusive copy cannot replace any
+// existing authoritative record. A partial failure remains preserved and
+// fails closed on lookup; temporary records are never deletion authority.
+const writeWindowsBinding = (
+  repository: WorkDirectoryRepository,
+  runId: string,
+  binding: WorkDirectoryBinding
+): void => {
+  const target = bindingPath(
+    repository.commonGitDirectory,
+    runId,
+    binding.agentId,
+    WINDOWS_BINDINGS_DIRECTORY
+  );
+  const state = join(repository.commonGitDirectory, "simple-changes");
+  const roots = [
+    state,
+    join(repository.commonGitDirectory, WINDOWS_BINDINGS_DIRECTORY),
+    dirname(target),
+  ];
+  for (const root of roots) {
+    windowsGuard("prefix", root);
+    windowsGuard("ensure", root);
+    windowsGuard("private", root);
+  }
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(binding, null, 2)}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  windowsGuard("file", temporary);
+  copyFileSync(temporary, target, constants.COPYFILE_EXCL);
+  windowsGuard("file", target);
+};
+
+// No transfer or adoption on Windows. Existing ownership stays intact and
+// a different known session must not silently claim it.
+const bindWindowsWorkDirectory = (
+  repository: WorkDirectoryRepository,
+  runId: string,
+  agentId: string,
+  session: string | null,
+  environment: NodeJS.ProcessEnv
+): string => {
+  // An unidentified prepare-agent may need scratch, but cannot establish
+  // authority or reuse another preparation. Every such call is fresh/unbound.
+  if (session === null) {
+    return createWorkDirectory(repository, agentId, environment);
+  }
+  if (!WINDOWS_SESSION.test(session)) {
+    throw new Error("Invalid Windows harness-session binding.");
+  }
+  const existing = readWindowsBinding(repository, runId, agentId);
+  if (existing) {
+    if (existing.session !== session) {
+      throw new Error(
+        "Windows binding belongs to another known session; preserving it."
+      );
+    }
+    return existing.path;
+  }
+  const path = createWorkDirectory(repository, agentId, environment);
+  const nativeIdentity = windowsGuard("identity", path).identities.at(-1);
+  if (!nativeIdentity) {
+    throw new Error("Windows work directory identity unavailable.");
+  }
+  writeWindowsBinding(repository, runId, {
+    agentId,
+    nativeIdentity,
+    nativeRunId: runId,
+    path,
+    schemaVersion: 1,
+    session,
+  });
+  const verified = readWindowsBinding(repository, runId, agentId);
+  if (verified?.path !== path || verified.session !== session) {
+    throw new Error("Windows binding readback failed; scratch preserved.");
+  }
+  return path;
+};
+
 /**
  * Records the run's work directory for this agent and returns it: the one
  * already bound, else `candidate` (the directory holding the opening
@@ -509,6 +850,15 @@ export const bindRunWorkDirectory = (
   candidate: string | null,
   environment: NodeJS.ProcessEnv = process.env
 ): string => {
+  if (process.platform === "win32") {
+    return bindWindowsWorkDirectory(
+      repository,
+      runId,
+      agentId,
+      session,
+      environment
+    );
+  }
   const existing = runWorkDirectoryBinding(repository, runId, agentId);
   if (existing) {
     assertRepositoryWorkDirectory(repository, existing.path);
@@ -570,6 +920,21 @@ export const removeRunWorkDirectories = (
   repository: WorkDirectoryRepository,
   runId: string
 ): RunWorkDirectoryRemoval => {
+  if (process.platform === "win32") {
+    return {
+      kept: [
+        {
+          path: join(
+            repository.commonGitDirectory,
+            WINDOWS_BINDINGS_DIRECTORY,
+            runId
+          ),
+          reason: WINDOWS_PRESERVATION,
+        },
+      ],
+      removed: [],
+    };
+  }
   const result: RunWorkDirectoryRemoval = { kept: [], removed: [] };
   for (const { binding } of runBindings(repository.commonGitDirectory, runId)) {
     if (!(binding && existsSync(binding.path))) {
@@ -605,6 +970,17 @@ export const removeFinishedRunWorkDirectories = (
   repository: WorkDirectoryRepository,
   activeRunId: string
 ): RunWorkDirectoryRemoval => {
+  if (process.platform === "win32") {
+    return {
+      kept: [
+        {
+          path: join(repository.commonGitDirectory, WINDOWS_BINDINGS_DIRECTORY),
+          reason: WINDOWS_PRESERVATION,
+        },
+      ],
+      removed: [],
+    };
+  }
   const result: RunWorkDirectoryRemoval = { kept: [], removed: [] };
   for (const runId of boundRuns(repository.commonGitDirectory)) {
     if (runId === activeRunId) {
@@ -623,6 +999,11 @@ export const removeWorkDirectory = (
   path: string,
   activeRunId: string | null
 ): string => {
+  if (process.platform === "win32") {
+    throw new SimpleChangesError(WINDOWS_PRESERVATION, EXIT_CODES.unsafe, {
+      guard: "workdir-unsafe",
+    });
+  }
   const real = realpathSync(path);
   assertRepositoryWorkDirectory(repository, real);
   if (

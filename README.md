@@ -686,8 +686,9 @@ copy only in a read-only `preservation-copy` directory in that folder, with a
 the repositories.
 During a run, `simple-changes workdir --agent-id ID` prints that folder for the
 files an agent passes to the CLI, `prepare-agent` reports one per delegated
-author, and a clean finalization removes them, except one that holds a
-`preservation-copy`. The block's markers never
+author, and on POSIX a clean finalization removes them, except one that holds a
+`preservation-copy`. [Native Windows keeps all scratch and records](skills/simple-changes/references/inventory-and-concurrency.md#agent-work-directories).
+The block's markers never
 change, so `initialize` reports a block an earlier release wrote as `stale`,
 with a `scratch-file-rule refresh --instruction-file PATH` command that
 rewrites it in place; setup with the flag does the same.
@@ -720,6 +721,22 @@ commits, pushes, and records nothing. Each behaviour below reaches past an
 ordinary Git command in the current checkout, so it is listed with what
 triggers it, what it can touch, how to opt out, and the check that enforces the
 boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+**Claimed worktree merge hook.**
+
+- On a linked worktree claim, `installClaimCommitHook` in
+  `claimed-commit-hook.ts` can install a `post-merge` script and its installation
+  record under that worktree’s Git directory and set its local `core.hooksPath`.
+  It requires worktree configuration to be enabled already and leaves existing
+  hook settings and active shared hooks alone.
+- Set `SIMPLE_CHANGES_CLAIM_COMMIT_HOOK=0` to skip installation and capture.
+  `claim-post-commit.ts` records authorship in the review ledger only for a
+  verified clean two-parent merge by the active claim session. Use explicit
+  [author attestation](skills/simple-changes/references/change-requests.md#claimed-worktree-author-capture)
+  for ordinary commits or when capture is unavailable.
+- Release and takeover remove only verified, unchanged managed hooks and their
+  matching worktree setting. Inspect any retained installation before relying
+  on shared hooks added later.
 
 **Turn-end Stop hook (opt-in).**
 
@@ -891,6 +908,33 @@ boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   Check each item again and get separate approval for that item or keep it. Update
   all installations and forks first: older versions can still remove copies.
   See [cleanup and completion](skills/simple-changes/references/cleanup-and-completion.md#ask-before-cleanup).
+
+**Native Windows work directories.**
+
+- Triggered by: preparing private scratch with `workdir` or during a run.
+- Can touch: the bundled `windows-workdir-guard.exe` checks local paths,
+  permissions and filesystem identities and creates private directories.
+  Scratch defaults to `%USERPROFILE%\.simple-changes-work`. Known sessions
+  can also create binding records under the common Git directory.
+- Opt out: use read-only Preview and avoid work directory preparation.
+  Windows retains scratch, receipts and binding records after the run.
+- Enforced by: `work-directory.ts` requires native verification, refuses
+  adoption and disables both automatic and manual removal on Windows.
+
+**Proposal and branch verification.**
+
+- Triggered by: guarded proposal publication, GitLab source retention and
+  protected-target checks.
+- Can touch: the CLI reads GitHub or GitLab project and proposal data through
+  `gh api` or `glab api`. To verify the GitLab destination, it also runs
+  `glab config get` and reads complete global and repository `glab` configuration
+  files in memory. Those files can contain credentials. The check reports
+  no file contents or parser diagnostics.
+- Opt out: use Preview for local planning. Verification is required to
+  proceed with these operations.
+- Enforced by: `proposal-publish-guard.ts` binds the destination before
+  provider reads. `gitlab-remote-inventory.ts` checks bounded files and
+  repeated routing answers. The provider CLI handles authentication.
 
 **Git and `glab` with the user's existing credentials.**
 

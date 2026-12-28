@@ -1,10 +1,13 @@
 import { createPublicKey, verify } from "node:crypto";
+import { publicationRange } from "./author-coverage.ts";
+import { confirmedAbsent } from "./git-complete.ts";
 import { sha256Json } from "./hash.ts";
 import { runGit } from "./process.ts";
 import { withReadOnlyGit } from "./read-only-git.ts";
 import {
   type CoverageWaiver,
   executorIndependence,
+  type HeadCoverage,
   headCoverage,
   latestRecordedHead,
   type ReviewLedger,
@@ -67,6 +70,19 @@ const parseTrustedPolicy = (
   }
 };
 
+// Only a confirmed miss (undefined) permits ordinary waivers. A successful
+// but empty listing can also be the lost answer for an existing policy.
+const checkPolicyAbsence = (
+  repository: string,
+  target: string
+): null | undefined => {
+  try {
+    return confirmedAbsent(repository, target, POLICY_PATH) ? undefined : null;
+  } catch {
+    return null;
+  }
+};
+
 /** Reads an opt-in only from the exact independently verified target, never source or working files. */
 export const readHistoricalImportPolicy = (
   repository: string,
@@ -96,11 +112,11 @@ export const readHistoricalImportPolicy = (
       ],
       true
     );
-    if (entry.exitCode) {
+    if (entry.exitCode || entry.stderr) {
       return null;
     }
     if (!entry.stdout) {
-      return; // Known target, intentionally no opt-in.
+      return checkPolicyAbsence(repository, target);
     }
     if (!POLICY_BLOB.test(entry.stdout)) {
       return null;
@@ -127,7 +143,7 @@ export const readHistoricalImportPolicy = (
       return null;
     }
     return parseTrustedPolicy(result.stdout, target);
-  });
+  }, true);
 
 export interface HistoricalOwnerApproval {
   reference: string;
@@ -227,17 +243,13 @@ export interface IndependentCoverageInput {
 
 /** A waiver cannot change the independently recorded contributors. */
 export const knownContributorBlocker = (
-  input: IndependentCoverageInput,
+  coverage: Extract<Decision, { ok: true }>,
   actor: RuntimeIdentity
 ): "known-contributor" | "known-independence-unproven" | null => {
-  const proposal = input.ledger.proposals[input.proposal];
-  const head = proposal?.heads[input.head];
-  if (!(head && (actor.instance || actor.session))) {
+  if (!(actor.instance || actor.session)) {
     return "known-independence-unproven";
   }
-  const known = Object.values(
-    headCoverage(input.ledger, head.commits).recordedAuthors
-  ).flat();
+  const known = Object.values(coverage.recordedAuthors).flat();
   const results = known.map((author) => executorIndependence(actor, author));
   if (results.includes("same")) {
     return "known-contributor";
@@ -257,7 +269,12 @@ export type HistoricalCoverageRefusal =
   | "historical-waiver-unneeded";
 
 type Decision =
-  | { audit: HistoricalCoverageAudit | null; authorsDigest: string; ok: true }
+  | {
+      audit: HistoricalCoverageAudit | null;
+      authorsDigest: string;
+      ok: true;
+      recordedAuthors: HeadCoverage["recordedAuthors"];
+    }
   | { ok: false; reason: HistoricalCoverageRefusal };
 
 const refuse = (reason: HistoricalCoverageRefusal): Decision => ({
@@ -269,6 +286,40 @@ const namedExactly = (waiver: CoverageWaiver, unknown: string[]): boolean =>
   validImports(waiver.unattributed) &&
   waiver.unattributed.length === unknown.length &&
   unknown.every((sha) => waiver.unattributed.includes(sha));
+
+// Only a complete real Git range can establish who must be excluded from
+// the handoff. Use the same ledger snapshot for the digest and both actors.
+const verifiedCoverage = (
+  input: IndependentCoverageInput,
+  audit: HistoricalCoverageAudit | null
+): Decision => {
+  const record = input.ledger.proposals[input.proposal]?.heads[input.head];
+  try {
+    const { base, commits } = withReadOnlyGit(
+      () => publicationRange(input.repository, input.target, input.head),
+      true
+    );
+    if (
+      record &&
+      base === input.target &&
+      JSON.stringify(commits) === JSON.stringify(record.commits)
+    ) {
+      const { authorsDigest, recordedAuthors } = headCoverage(
+        input.ledger,
+        commits
+      );
+      if (
+        record.authorsDigest === authorsDigest &&
+        (!audit || audit.authorsDigest === authorsDigest)
+      ) {
+        return { audit, authorsDigest, ok: true, recordedAuthors };
+      }
+    }
+  } catch {
+    // Incomplete local history cannot establish independent coverage.
+  }
+  return refuse("historical-authors-not-current");
+};
 
 /**
  * Recompute at review preflight, review recording, issue and execute.
@@ -296,7 +347,7 @@ export const evaluateIndependentCoverage = (
   if (coverage.fullyCovered) {
     return input.waiverId
       ? refuse("historical-waiver-unneeded")
-      : { audit: null, authorsDigest: coverage.authorsDigest, ok: true };
+      : verifiedCoverage(input, null);
   }
   if (Object.keys(coverage.gaps).length) {
     return refuse("historical-non-import-gap");
@@ -342,9 +393,8 @@ export const evaluateIndependentCoverage = (
     ownerApprovalRef: waiver.ownerApproval.reference,
     waiverId: waiver.waiverId,
   };
-  return {
-    audit: { ...audit, approvalDigest: sha256Json(audit) },
-    authorsDigest: coverage.authorsDigest,
-    ok: true,
-  };
+  return verifiedCoverage(input, {
+    ...audit,
+    approvalDigest: sha256Json(audit),
+  });
 };

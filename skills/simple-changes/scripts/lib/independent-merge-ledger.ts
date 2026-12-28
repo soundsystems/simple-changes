@@ -121,6 +121,34 @@ const recheckEligibility = (
   return nowMs;
 };
 
+const boundHistoricalReview = (
+  binding: IndependentMergeBinding,
+  coverage: IndependentCoverageInput
+) => {
+  // A provider adapter can hand off the exact clean review without restating
+  // its waiver. Read only the attempt identified by the binding, never pick
+  // an arbitrary historical waiver or reuse one from another review.
+  const proposal = Object.hasOwn(coverage.ledger.proposals, binding.proposal)
+    ? coverage.ledger.proposals[binding.proposal]
+    : undefined;
+  const review = proposal?.attempts.find(
+    (attempt) =>
+      attempt.accepted &&
+      attempt.verdict === "clean" &&
+      attempt.headRevision === binding.head &&
+      sha256Json(attempt) === binding.reviewEvidence
+  );
+  const reviewWaiver = review?.coverageWaiverId ?? null;
+  if (
+    reviewWaiver !== null &&
+    coverage.waiverId !== null &&
+    reviewWaiver !== coverage.waiverId
+  ) {
+    throw new Error("historical-coverage-waiver-mismatch");
+  }
+  return { review, waiverId: reviewWaiver ?? coverage.waiverId };
+};
+
 const validateCoverage = (
   { binding, coverage, executor, reviewer }: Snapshot,
   commonGitDirectory: string
@@ -132,7 +160,17 @@ const validateCoverage = (
   ) {
     throw new Error("historical-coverage-binding-changed");
   }
-  const decision = evaluateIndependentCoverage(coverage);
+  if (
+    locateRepository(coverage.repository).repository.commonGitDirectory !==
+    commonGitDirectory
+  ) {
+    throw new Error("historical-coverage-repository-mismatch");
+  }
+  const { review, waiverId } = boundHistoricalReview(binding, coverage);
+  const decision = evaluateIndependentCoverage({
+    ...coverage,
+    waiverId,
+  });
   if (!decision.ok) {
     throw new Error(decision.reason);
   }
@@ -143,29 +181,18 @@ const validateCoverage = (
     ["reviewer", reviewer],
     ["executor", executor],
   ] as const) {
-    const blocker = knownContributorBlocker(coverage, actor);
+    const blocker = knownContributorBlocker(decision, actor);
     if (blocker) {
       throw new Error(`${role}-${blocker}`);
     }
   }
   if (decision.audit) {
     if (
-      locateRepository(coverage.repository).repository.commonGitDirectory !==
-      commonGitDirectory
+      !review ||
+      review.authorsDigest !== decision.authorsDigest ||
+      review.coverageWaiverId !== decision.audit.waiverId ||
+      sha256Json(review.verified) !== sha256Json(reviewer)
     ) {
-      throw new Error("historical-coverage-repository-mismatch");
-    }
-    const review = coverage.ledger.proposals[binding.proposal]?.attempts.find(
-      (attempt) =>
-        attempt.accepted &&
-        attempt.verdict === "clean" &&
-        attempt.headRevision === binding.head &&
-        attempt.authorsDigest === decision.authorsDigest &&
-        attempt.coverageWaiverId === decision.audit?.waiverId &&
-        sha256Json(attempt.verified) === sha256Json(reviewer) &&
-        sha256Json(attempt) === binding.reviewEvidence
-    );
-    if (!review) {
       throw new Error("historical-review-receipt-missing-or-stale");
     }
     if (

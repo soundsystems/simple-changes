@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import type { AuthoringSidecar } from "./authoring.ts";
 import {
   decideEmergencyShipping,
   deriveEmergencyShippingStatus,
@@ -30,6 +31,7 @@ import {
   GuardedProcessGroupStillAliveError,
   runInProcessGroup,
 } from "./process.ts";
+import { prepareProposalPublish } from "./proposal-publish-guard.ts";
 import { validateSchema } from "./schema.ts";
 import type {
   EmergencyShippingLedgerEntry,
@@ -391,7 +393,8 @@ export const executeLoopMutation = async (
   repositoryPath: string,
   runId: string,
   agentIdInput: string,
-  commandInput: readonly string[]
+  commandInput: readonly string[],
+  options: GuardedLoopCommandOptions = {}
 ): Promise<LoopMutationResult> => {
   const [command, ...args] = commandInput;
   if (!command) {
@@ -450,7 +453,8 @@ export const executeLoopMutation = async (
     agentIdInput,
     "loop exec",
     async (runGuarded) =>
-      assertCommandSucceeded(command, args, await runGuarded(commandInput))
+      assertCommandSucceeded(command, args, await runGuarded(commandInput)),
+    options
   );
   return {
     command: [command, ...args],
@@ -479,6 +483,7 @@ export type GuardedLoopCommand = (
 ) => Promise<CommandResult>;
 
 export interface GuardedLoopCommandOptions {
+  authoringRequest?: AuthoringSidecar;
   /** Refuse unless the agent owns the active controller lease. */
   controllerOnly?: boolean;
 }
@@ -513,7 +518,20 @@ export const withGuardedLoopCommands = <T>(
       // The repository's guard runs last, after every lease check, and only
       // restricts: a refusal leaves the command unstarted.
       const guard = execGuardFor(inventory);
-      const runGuarded: GuardedLoopCommand = async (argv, input = {}) => {
+      const runGuarded: GuardedLoopCommand = async (requested, input = {}) => {
+        const lease = requireLease(inventory);
+        const environment = {
+          ...process.env,
+          ...input.environment,
+          LC_ALL: "C",
+        };
+        const { argv, verify } = prepareProposalPublish(
+          requested,
+          inventory,
+          environment,
+          lease,
+          options.authoringRequest
+        );
         const [command, ...args] = argv;
         if (!command) {
           throw new SimpleChangesError(
@@ -522,7 +540,7 @@ export const withGuardedLoopCommands = <T>(
           );
         }
         // Pinned heads are a lease check, so they refuse before the guard.
-        assertPinnedHeads(requireLease(inventory), inventory, argv, {
+        assertPinnedHeads(lease, inventory, argv, {
           agentId: agentIdInput,
           checkout,
           runId,
@@ -541,18 +559,25 @@ export const withGuardedLoopCommands = <T>(
         // exact argv, verify GitLab's effective source-retention policy.
         const verifyRetention = guardedGitLabRetention(
           argv,
-          requireLease(inventory),
+          lease,
           agentIdInput,
-          { ...process.env, ...input.environment }
+          environment,
+          undefined,
+          undefined,
+          checkout
         );
+        // Keep the canonical argv for the project guard, then run the
+        // exact executable that supplied the GitLab evidence.
+        const executable = verify?.() ?? verifyRetention?.executable ?? command;
         context.markChildStarting();
         const result = await runInProcessGroup(
-          command,
+          executable,
           args,
           checkout,
           context.registerProcess,
           {
-            environment: { ...input.environment, LC_ALL: "C" },
+            environment,
+            exactEnvironment: true,
             ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
             streamOutputToStderr: false,
           }

@@ -454,7 +454,7 @@ setup saves it with the policy and reports the confirmed answer as
 `authoringAnswer` and the file written, if any, as `authoring`; after
 run-only, apply `authoringAnswer` to the current request only: pass it as
 `--authoring-request` to every `initialize`, `proposal record-review`,
-`loop start --mode resume`, and `loop finalize` of the run, and save nothing; pass its `policy`
+`loop start --mode resume`, `loop exec`, and `loop finalize` of the run, and save nothing; pass its `policy`
 too, as [Run-only setup](#run-only-setup) describes. Otherwise, and
 for an existing repository, record it with `simple-changes setup --authoring
 '<json>' --scope <repository|personal> --confirm`, a transaction that writes
@@ -537,7 +537,7 @@ the run, pass setup's `policy` object, unchanged, as
 `--policy-request '<json>'` (or `@<file>`) to every later `initialize` and
 `loop start` of that run, and its `authoringAnswer`, when not null, as
 `--authoring-request` to every `initialize`, `proposal record-review`,
-`loop start --mode resume`, and `loop finalize`. Setup prints both exact values as `runRequest`
+`loop start --mode resume`, `loop exec`, and `loop finalize`. Setup prints both exact values as `runRequest`
 (`policyRequest` and `authoringRequest`); the `initialize` hand-off also
 prints the resulting status as `initialization`. Never save them.
 

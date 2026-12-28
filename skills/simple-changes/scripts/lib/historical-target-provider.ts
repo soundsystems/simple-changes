@@ -7,6 +7,13 @@ import { withReadOnlyGit } from "./read-only-git.ts";
 const GITLAB_PROPOSAL =
   /^gitlab:([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)!([1-9][0-9]*)$/u;
 
+export interface GitLabPublication {
+  environment: NodeJS.ProcessEnv;
+  glab: string;
+  projectId: number;
+  targetRef: string;
+}
+
 /** Select only the canonical target configured in this repository. Never
  * interpret fields from the waiver or proposal record as provider evidence. */
 export const observeHistoricalProtectedTarget = (
@@ -14,15 +21,19 @@ export const observeHistoricalProtectedTarget = (
   proposal: string,
   head: string,
   base: string,
-  expectedTargetRef?: string
+  expectedTargetRef?: string,
+  publication?: GitLabPublication
 ): string | null => {
   try {
+    // Capture before the read-only Git scope installs its own Git settings.
+    const environment = publication?.environment ?? { ...process.env };
     return withReadOnlyGit(() => {
       const match = GITLAB_PROPOSAL.exec(proposal);
       if (!match) {
         return null;
       }
-      const primary = captureInventory(repository).repository.primaryCheckout;
+      const { primaryCheckout: primary, currentCheckout: checkout } =
+        captureInventory(repository).repository;
       const inventory = captureInventory(primary);
       const {
         repository: { targetRemote: remote },
@@ -36,6 +47,7 @@ export const observeHistoricalProtectedTarget = (
       const ref = `${prefix}${branch}`;
       if (
         !branch ||
+        (publication && publication.targetRef !== ref) ||
         (expectedTargetRef !== undefined &&
           expectedTargetRef !== ref &&
           expectedTargetRef !== `refs/heads/${branch}`) ||
@@ -43,12 +55,17 @@ export const observeHistoricalProtectedTarget = (
       ) {
         return null;
       }
-      const origin = gitLabRemoteForTargetRef(primary, ref);
-      if (
-        "failure" in origin ||
-        origin.hostname !== "gitlab.com" ||
-        origin.project !== match[1]
-      ) {
+      const [, project, iid] = match;
+      const matchesRemote = () =>
+        [...new Set([primary, checkout])].every((cwd) => {
+          const origin = gitLabRemoteForTargetRef(cwd, ref);
+          return (
+            !("failure" in origin) &&
+            origin.hostname === "gitlab.com" &&
+            origin.project === project
+          );
+        });
+      if (!(project && matchesRemote())) {
         return null;
       }
       // A known local remote-tracking revision must agree before making any
@@ -58,30 +75,32 @@ export const observeHistoricalProtectedTarget = (
         ["show-ref", "--verify", "--hash", ref],
         true
       );
-      if (before.exitCode || before.stdout.trim() !== base) {
+      if (before.exitCode || before.stdout !== `${base}\n`) {
         return null;
       }
       const providerStartedAt = performance.now();
       const target = observeGitLabProtectedTarget({
         base,
         branch,
+        environment,
+        ...(publication && {
+          glab: publication.glab,
+          projectId: publication.projectId,
+        }),
         head,
-        hostname: origin.hostname,
-        iid: Number(match[2]),
-        project: origin.project,
-        workingDirectory: primary,
+        hostname: "gitlab.com",
+        iid: Number(iid),
+        project,
+        workingDirectory: checkout,
       });
       const after = runGit(
         primary,
         ["show-ref", "--verify", "--hash", ref],
         true
       );
-      const remoteAfter = gitLabRemoteForTargetRef(primary, ref);
       return after.exitCode === 0 &&
-        after.stdout.trim() === base &&
-        !("failure" in remoteAfter) &&
-        remoteAfter.hostname === origin.hostname &&
-        remoteAfter.project === origin.project &&
+        after.stdout === `${base}\n` &&
+        matchesRemote() &&
         captureInventory(primary).targetRef === targetRef &&
         performance.now() - providerStartedAt < 10_000
         ? target

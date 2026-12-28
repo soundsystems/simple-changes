@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import {
   chmodSync,
@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  unlinkSync,
 } from "node:fs";
 import { delimiter, join } from "node:path";
 import { which } from "bun";
@@ -23,14 +24,19 @@ import {
   consumeIndependentMergeTicket as consumeTicket,
   issueIndependentMergeTicket as issueTicket,
 } from "../../../skills/simple-changes/scripts/lib/independent-merge-ledger.ts";
-import { locateRepository } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
+import {
+  captureInventory,
+  locateRepository,
+} from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import { withLoopStateLock } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { prepareProposalPublish } from "../../../skills/simple-changes/scripts/lib/proposal-publish-guard.ts";
 import {
   type Attestation,
   evaluateReviewAcceptance,
   headCoverage,
   heldLoopLock,
   type ProposalHead,
+  proposalWaiverCoversPublication,
   type ReviewAttempt,
   type ReviewLedger,
   recordReviewAttempt,
@@ -38,6 +44,8 @@ import {
   waiveProposalCoverage,
   writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
+import { runWithFakeGit } from "./fake-git.ts";
+import { configDefaults } from "./fake-glab.ts";
 import { createTestRepository, git, writeFixture } from "./helpers.ts";
 
 const fixtureClock = () => 1000;
@@ -54,7 +62,6 @@ const consumeIndependentMergeTicket = (
 ) => consumeTicket(directory, id, inspect, clock);
 
 const proposal = "gitlab:fixtures/imports!99";
-const imports = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
 const contributor: Attestation = {
   agent: "recorded-model",
   harness: "codex",
@@ -90,6 +97,7 @@ const stubProtectedProvider = (
     diff_refs: { base_sha: base, head_sha: head, start_sha: base },
     iid: 99,
     sha: head,
+    source_branch: "feature",
     source_project_id: 17,
     state: "opened",
     target_branch: "main",
@@ -107,15 +115,20 @@ const stubProtectedProvider = (
       "glab",
       [
         "#!/bin/sh",
-        '[ "$1 $2 $3 $4" = "api --hostname gitlab.com --include" ] || exit 2',
-        `printf '%s\\n' "$5" >> ${JSON.stringify(reads)}`,
-        'case "$5" in',
+        '[ -z "$FIXTURE_CHECKOUT" ] || [ "$PWD" = "$FIXTURE_CHECKOUT" ] || exit 2',
+        configDefaults,
+        'if [ "$1 $2 $3 $4" = "api --hostname gitlab.com --include" ]; then endpoint=$5',
+        'elif [ "$1 $3 $4 $5 $6" = "api --hostname gitlab.com --method GET" ]; then endpoint=$2',
+        "else exit 2; fi",
+        `printf '%s\\n' "$endpoint" >> ${JSON.stringify(reads)}`,
+        'case "$endpoint" in',
         `  user) body='{"id":22}';;`,
         `  projects/fixtures%2Fimports) body='{"id":17,"path_with_namespace":"fixtures/imports"}';;`,
         `  projects/17/merge_requests/99) body='${exact}';;`,
         `  projects/17/repository/branches/main) body='${protectedRow(protectedValue)}';;`,
         "  *) exit 2;;",
         "esac",
+        'if [ "$6" = GET ]; then echo "$body"; exit 0; fi',
         String.raw`printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$body"`,
         "",
       ].join("\n")
@@ -124,11 +137,18 @@ const stubProtectedProvider = (
   };
   setProtection(true);
   const previous = process.env.PATH;
+  const priorConfig = process.env.GLAB_CONFIG_DIR;
+  process.env.GLAB_CONFIG_DIR = bin;
   process.env.PATH = `${bin}${delimiter}${previous ?? ""}`;
   return {
     fake,
     providerReads: () => readFileSync(reads, "utf8"),
     restore: () => {
+      if (priorConfig === undefined) {
+        delete process.env.GLAB_CONFIG_DIR;
+      } else {
+        process.env.GLAB_CONFIG_DIR = priorConfig;
+      }
       if (previous === undefined) {
         delete process.env.PATH;
       } else {
@@ -139,11 +159,18 @@ const stubProtectedProvider = (
   };
 };
 
-test("exact historical waiver is custody only, bound and recomputed under both handoff gates", () => {
+test("exact historical waiver is custody only, bound and recomputed under both handoff gates", async () => {
   const fixture = createTestRepository();
   try {
     const repo = fixture.root;
     const absent = git(repo, ["rev-parse", "HEAD"]);
+    const imported: string[] = [];
+    let tip = absent;
+    for (const name of ["first", "second", "third"]) {
+      tip = git(repo, ["commit-tree", "HEAD^{tree}", "-p", tip, "-m", name]);
+      imported.push(tip);
+    }
+    const imports = [...imported].sort();
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     const ownerPublicKey = publicKey
       .export({ format: "der", type: "spki" })
@@ -164,8 +191,16 @@ test("exact historical waiver is custody only, bound and recomputed under both h
     const target = git(repo, ["rev-parse", "HEAD"]);
     writeFixture(repo, "followup.ts", "export const followup = true;");
     git(repo, ["add", "followup.ts"]);
-    git(repo, ["commit", "-qm", "Fixture attributed follow-up"]);
-    const head = git(repo, ["rev-parse", "HEAD"]);
+    const head = git(repo, [
+      "commit-tree",
+      git(repo, ["write-tree"]),
+      "-p",
+      target,
+      "-p",
+      tip,
+      "-m",
+      "Fixture attributed follow-up",
+    ]);
 
     const ledger: ReviewLedger = {
       attestations: { [head]: [contributor] },
@@ -173,7 +208,7 @@ test("exact historical waiver is custody only, bound and recomputed under both h
       replays: {},
       schemaVersion: 1,
     };
-    const commits = [...imports, head];
+    const commits = [...imported, head];
     const current = headCoverage(ledger, commits);
     expect(current.fullyCovered).toBe(false);
     expect(current.unattributed).toEqual(imports);
@@ -269,7 +304,6 @@ test("exact historical waiver is custody only, bound and recomputed under both h
       ok: true,
     });
     expect(headCoverage(ledger, commits).unattributed).toEqual(imports);
-    expect(knownContributorBlocker(raw, contributor)).toBe("known-contributor");
     expect(
       evaluateIndependentCoverage({
         ...raw,
@@ -286,6 +320,9 @@ test("exact historical waiver is custody only, bound and recomputed under both h
     if (!(allowed.ok && allowed.audit)) {
       throw new Error("invalid fixture waiver");
     }
+    expect(knownContributorBlocker(allowed, contributor)).toBe(
+      "known-contributor"
+    );
     const reviewer = {
       agent: null,
       harness: "codex",
@@ -473,6 +510,67 @@ test("exact historical waiver is custody only, bound and recomputed under both h
           provider.fake
         );
         expect(waive(receipt).status).toBe("recorded");
+        const linked = join(fixture.base, "publication");
+        git(repo, ["worktree", "add", "--detach", linked, head]);
+        const range = {
+          authorsDigest: current.authorsDigest,
+          base: target,
+          commits,
+          head,
+        };
+        const publication = {
+          environment: {
+            FIXTURE_CHECKOUT: linked,
+            GLAB_CONFIG_DIR: fixture.base,
+            PATH: join(fixture.base, "protected-provider-fixture"),
+          },
+          glab: provider.fake,
+          projectId: 17,
+          targetRef: "refs/remotes/origin/main",
+        };
+        const publish = (binding: typeof publication) =>
+          proposalWaiverCoversPublication(linked, proposal, range, binding);
+        expect(publish(publication)).toBe(true);
+        expect(publish({ ...publication, projectId: 18 })).toBe(false);
+        const commands = await import(
+          "../../../skills/simple-changes/scripts/lib/process.ts"
+        );
+        const remote = spyOn(commands, "runGitRemote").mockReturnValue({
+          exitCode: 0,
+          stderr: "",
+          stdout: `${target}\trefs/heads/main\n${head}\trefs/heads/feature\n`,
+        });
+        try {
+          const ready = prepareProposalPublish(
+            [
+              "glab",
+              "mr",
+              "update",
+              "99",
+              "--ready",
+              "--repo",
+              "fixtures/imports",
+            ],
+            captureInventory(linked),
+            publication.environment
+          );
+          expect(ready.verify?.()).toBe(provider.fake);
+          expect(remote).toHaveBeenCalledTimes(1);
+        } finally {
+          remote.mockRestore();
+        }
+        const readsBeforeRefusal = provider.providerReads();
+        expect(proposalWaiverCoversPublication(linked, proposal, range)).toBe(
+          false
+        );
+        expect(publish({ ...publication, glab: "different" })).toBe(false);
+        expect(
+          publish({ ...publication, targetRef: "refs/remotes/origin/other" })
+        ).toBe(false);
+        writeFixture(fixture.base, "config.yml", "subfolder: /other\n");
+        expect(publish(publication)).toBe(false);
+        expect(provider.providerReads()).toBe(readsBeforeRefusal);
+        unlinkSync(join(fixture.base, "config.yml"));
         const verifyReview = (attemptId: string) =>
           recordReviewAttempt({
             attemptId,
@@ -537,7 +635,58 @@ test("exact historical waiver is custody only, bound and recomputed under both h
         expect(issueTimes).toEqual([]);
         const directory = join(common, "simple-changes", "independent-merge");
         expect(readdirSync(directory)).toEqual([]);
-        const id = issueIndependentMergeTicket(common, snapshot);
+        const carryReviewWaiver = () => ({
+          ...snapshot(),
+          coverage: { ...snapshot().coverage, waiverId: null },
+        });
+        expect(() =>
+          issueIndependentMergeTicket(common, () => ({
+            ...snapshot(),
+            coverage: {
+              ...snapshot().coverage,
+              waiverId: "4d3c144c-fe14-4ee1-b0be-e3f64022bd41",
+            },
+          }))
+        ).toThrow("historical-coverage-waiver-mismatch");
+        expect(() =>
+          issueIndependentMergeTicket(common, () => ({
+            ...carryReviewWaiver(),
+            binding: {
+              ...snapshot().binding,
+              reviewEvidence: "another-review",
+            },
+          }))
+        ).toThrow("historical-approval-missing-or-stale");
+        const id = issueIndependentMergeTicket(common, carryReviewWaiver);
+        const refuseIncomplete = () => {
+          expect(() =>
+            issueIndependentMergeTicket(common, carryReviewWaiver)
+          ).toThrow("historical-authors-not-current");
+          expect(() =>
+            consumeIndependentMergeTicket(common, id, carryReviewWaiver)
+          ).toThrow("historical-authors-not-current");
+        };
+        record.commits = [...imported].reverse().concat(head);
+        refuseIncomplete();
+        record.commits = commits;
+        record.authorsDigest = "f".repeat(64);
+        refuseIncomplete();
+        record.authorsDigest = current.authorsDigest;
+        writeFixture(repo, ".git/shallow", `${tip}\n`);
+        refuseIncomplete();
+        unlinkSync(join(repo, ".git/shallow"));
+        for (const invalid of [
+          { ciCurrent: false, diagnostic: "ci-stale" },
+          { diagnostic: "hold-active", holdClear: false },
+        ]) {
+          const { diagnostic, ...changed } = invalid;
+          expect(() =>
+            consumeIndependentMergeTicket(common, id, () => ({
+              ...carryReviewWaiver(),
+              evidence: { ...snapshot().evidence, ...changed },
+            }))
+          ).toThrow(diagnostic);
+        }
         const consumeTimes = [1000, 1500];
         const shorterFreshWindow = () => {
           const observed = snapshot();
@@ -559,6 +708,7 @@ test("exact historical waiver is custody only, bound and recomputed under both h
           existsSync(join(directory, `ticket-v2-${sha256(id)}.spent`))
         ).toBe(false);
         provider.setProtection(false);
+        expect(publish(publication)).toBe(false);
         expect(
           verifyReview("4d3c144c-fe14-4ee1-b0be-e3f64022bd40").attempt
         ).toMatchObject({
@@ -573,9 +723,9 @@ test("exact historical waiver is custody only, bound and recomputed under both h
           consumeIndependentMergeTicket(common, id, snapshot)
         ).toThrow("historical-target-proof-unavailable");
         provider.setProtection(true);
-        expect(consumeIndependentMergeTicket(common, id, snapshot)).toEqual(
-          snapshot().binding
-        );
+        expect(
+          consumeIndependentMergeTicket(common, id, carryReviewWaiver)
+        ).toEqual(snapshot().binding);
       } finally {
         provider.restore();
       }
@@ -585,10 +735,12 @@ test("exact historical waiver is custody only, bound and recomputed under both h
   }
 }, 60_000);
 
-test("ordinary unsigned gaps outside the historical policy remain reviewable", () => {
+test("ordinary unsigned gaps require confirmed policy absence or an unrelated policy", () => {
   const fixture = createTestRepository();
   try {
     const repo = fixture.root;
+    const absent = git(repo, ["rev-parse", "HEAD"]);
+    const imports = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
     const { publicKey } = generateKeyPairSync("ed25519");
     writeFixture(
       repo,
@@ -662,29 +814,66 @@ test("ordinary unsigned gaps outside the historical policy remain reviewable", (
     });
     expect(recorded.covers).toBe(true);
     branchReceipt.waivers = [recorded.waiver];
-    expect(
-      evaluateReviewAcceptance({
-        adversarial: false,
-        attempt: {
-          headRevision: head,
-          verdict: "clean",
-          verified: {
-            agent: null,
-            harness: "codex",
-            instance: "another",
-            session: "another",
-          },
+    const reviewInput = {
+      adversarial: false,
+      attempt: {
+        headRevision: head,
+        verdict: "clean" as const,
+        verified: {
+          agent: null,
+          harness: "codex",
+          instance: "another",
+          session: "another",
         },
-        currentHead: head,
-        ledger,
-        proposalId: proposal,
-        repairRequired: false,
-        repositoryRoot: repo,
-      })
-    ).toMatchObject({
+      },
+      currentHead: head,
+      ledger,
+      proposalId: proposal,
+      repairRequired: false,
+      repositoryRoot: repo,
+    };
+    expect(evaluateReviewAcceptance(reviewInput)).toMatchObject({
       accepted: true,
       coverageWaiverId: recorded.waiver.waiverId,
     });
+    branchReceipt.base = absent;
+    expect(evaluateReviewAcceptance(reviewInput).accepted).toBe(true);
+    if (process.platform === "win32") {
+      return;
+    }
+    const modulePath = join(
+      import.meta.dir,
+      "../../../skills/simple-changes/scripts/lib/review-ledger.ts"
+    );
+    const cleanup: (() => void)[] = [];
+    try {
+      // Losing a present entry and losing confirmation of a genuine miss
+      // must both hold the unsigned waiver.
+      for (const [target, flag] of [
+        [base, "ls-tree"],
+        [absent, "cat-file --batch-check=%(objectname)"],
+      ] as const) {
+        branchReceipt.base = target;
+        const { remaining, reply } = runWithFakeGit(
+          {
+            body: `import { evaluateReviewAcceptance } from ${JSON.stringify(modulePath)};
+              console.log(JSON.stringify(evaluateReviewAcceptance(${JSON.stringify(reviewInput)})));`,
+            flag,
+            lost: 1,
+          },
+          (fn) => cleanup.push(fn)
+        );
+        expect(reply).toMatchObject({
+          acceptanceReason: "historical-imports-not-opted-in",
+          accepted: false,
+        });
+        expect(remaining).toBe(0);
+      }
+    } finally {
+      for (const fn of cleanup) {
+        fn();
+      }
+    }
   } finally {
     fixture.cleanup();
   }

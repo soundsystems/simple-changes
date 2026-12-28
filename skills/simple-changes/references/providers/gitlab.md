@@ -42,11 +42,13 @@ reconciliation receipt. The receipt's `project`, `targetBranch`, and
 The GitLab merge flag is a request, not evidence that GitLab will keep a
 source branch. When a source ref must be kept, check the exact open MR before
 any merge. Bind the result to GitLab's authenticated project identity, MR IID,
-source and target branches, and exact live source and target revisions. Both
-`force_remove_source_branch` and `should_remove_source_branch` must be
-explicitly false. Treat true as a refusal, not as a reason to silently edit
-the MR or project. Treat missing fields, unsupported forks, stale reads, and
-inconsistent refs as unverified.
+source and target branches, and exact live source and target revisions.
+Require explicit `force_remove_source_branch: false`. The merge preference
+`should_remove_source_branch` must be present and have the same value
+(`false` or `null`) on both open MR reads, before and after checking the refs.
+An older controller may require both values to be false. Respect its refusal
+and leave the MR and project settings unchanged. Missing fields, unsupported
+forks, stale reads and inconsistent refs leave retention unverified.
 
 The guarded immediate GitLab merge accepts only the exact integration or
 shipping controller and requires the verified opening inventory to bind that
@@ -208,18 +210,29 @@ not gate pass:
 if [ "$1" != glab ] || [ "$2" != mr ] || [ "$3" != merge ]; then
   exit 0
 fi
-status=$(glab mr view "$4" -F json --jq '.head_pipeline.status')
+# This example requires --repo immediately after the IID.
+[ "$5" = --repo ] && [ -n "$6" ] || exit 1
+status=$(glab mr view "$4" --repo "$6" -F json --jq '.head_pipeline.status') || exit 1
 if [ "$status" != success ]; then
   echo "exec guard: the head pipeline of !$4 is ${status:-missing}" >&2
   exit 1
 fi
 ```
 
-Then `simple-changes loop exec --run-id <run> --agent-id <controller> -- glab mr
-merge <iid> --sha <head>` merges only after the guard exits 0. A refusal leaves
-the merge unstarted. A real guard also binds the pipeline to the exact `--sha`
-being merged and decides how to treat skipped or manual jobs; it never replaces
-the provider's own merge checks.
+The integration or shipping controller uses the same explicit merge command
+as in [source-branch preservation](#source-branch-preservation-before-merge).
+
+```sh
+simple-changes loop exec --run-id RUN_ID --agent-id CONTROLLER -- \
+  glab mr merge IID --repo https://gitlab.com/GROUP/PROJECT --sha FULL_HEAD \
+  --auto-merge=false --remove-source-branch=false --yes
+```
+
+A guard refusal leaves the merge unstarted. If the guard passes, the
+controller checks source retention before starting the merge. A production
+guard also binds the pipeline to the exact `--sha` being merged and decides
+how to treat skipped or manual jobs. The provider's own merge checks still
+apply.
 
 ## Recover a passed pipeline whose publication failed
 

@@ -9,10 +9,8 @@
  * any form it does not support rather than guessing what it does, and exits
  * 0 for every other command:
  *
- * - a provider merge: `glab mr merge -R <project> --sha <sha>`, a non-GET
- *   `glab api` or `gh api` call to a merge request or pull request `merge`
- *   endpoint with `sha=<sha>`, or `gh pr merge -R <repo> --match-head-commit
- *   <sha>`, whose head must also contain the fetched upstream target;
+ * - the canonical source-preserving GitLab CLI merge, or a GitHub CLI
+ *   or API merge pinned to the checked head containing the fetched target;
  * - `git push <remote> <refspec>...` to a target branch;
  * - `git merge --ff-only` or `git pull --ff-only` while a target branch is
  *   checked out, to a published or receipted commit.
@@ -28,6 +26,13 @@
 
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import {
+  completeConfigListing,
+  completeRemoteNames,
+} from "../../skills/simple-changes/scripts/lib/git-complete.ts";
+import { retainedGitLabMerge } from "../../skills/simple-changes/scripts/lib/gitlab-merge-command.ts";
+import { isLossyName } from "../../skills/simple-changes/scripts/lib/inventory.ts";
+import { classifyProposalCommand } from "../../skills/simple-changes/scripts/lib/proposal-publish-guard.ts";
 import { git, receiptProblem, resolveCommit } from "./merge-gate.ts";
 
 export interface GuardDecision {
@@ -49,6 +54,7 @@ const allow = (reason = "not a gated command"): GuardDecision => ({
 const refuse = (reason: string): GuardDecision => ({ allow: false, reason });
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+const PROVIDER_EXECUTABLE = /^(?:glab|gh)(?:\.exe)?$/iu;
 const SHELL_RISK_PATTERN = /\b(?:git|glab|gh)\b|\$(?:[@*0-9]|\{)/u;
 const SHELL_COMMAND_FLAG_PATTERN = /^-[A-Za-z]*c[A-Za-z]*$/u;
 const SHORT_CLUSTER_PATTERN = /^-[A-Za-z]{2,}$/u;
@@ -117,8 +123,19 @@ const requireProviderMerge = (
   }
   const checked = requireReceipt(context, sha, what);
   const commit = resolveCommit(context.cwd, sha);
-  if (!(checked.allow && commit)) {
+  if (!checked.allow) {
     return checked;
+  }
+  const type = git(context.cwd, ["cat-file", "-t", sha]);
+  if (
+    !commit ||
+    commit !== sha ||
+    type.exitCode !== 0 ||
+    type.stdout !== "commit"
+  ) {
+    return refuse(
+      `${what}: the supplied SHA must be the exact checked commit object`
+    );
   }
   for (const target of context.targets) {
     const copies = fetchedCopies(context.cwd, target);
@@ -152,6 +169,31 @@ const requireProviderMerge = (
   return checked;
 };
 
+const REMOTE_KEY = /^remote\.(.+)\.[^.]+$/su;
+
+// A newline-terminated `git remote` prefix can omit a divergent target.
+// Require exact agreement with the independently terminated configuration,
+// including remotes configured without a URL and names containing dots.
+const verifiedRemotes = (cwd: string): string[] | null => {
+  try {
+    // The complete readers use the directory both as cwd and with Git -C.
+    const directory = realpathSync(cwd);
+    const configured = new Set<string>();
+    for (const { key } of completeConfigListing(directory)) {
+      const name = REMOTE_KEY.exec(key)?.[1];
+      if (name) {
+        configured.add(name);
+      }
+    }
+    const names = completeRemoteNames(directory, [...configured]);
+    return names.length === configured.size && !names.some(isLossyName)
+      ? names
+      : null;
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Every fetched copy of `target`, one per remote. The guard cannot tell which
  * remote is the merge's project (a project can be named by number), so a
@@ -164,13 +206,13 @@ const fetchedCopies = (
   cwd: string,
   target: string
 ): { readable: string[]; unreadable: string[] } | null => {
-  const remotes = git(cwd, ["remote"]);
-  if (remotes.exitCode !== 0) {
+  const remotes = verifiedRemotes(cwd);
+  if (!remotes) {
     return null;
   }
   const readable: string[] = [];
   const unreadable: string[] = [];
-  for (const remote of remotes.stdout.split("\n").filter(Boolean)) {
+  for (const remote of remotes) {
     const ref = `refs/remotes/${remote}/${target}`;
     // `show-ref --exists` exits 2 only for a ref that does not exist; a
     // malformed or unreadable ref is an error, never absence.
@@ -880,22 +922,17 @@ const API_ROUTES: ReadonlyArray<{
   {
     method: "PUT",
     route: (rest) =>
-      rest.length === 2 && rest[0] === "merge_requests" ? "allow" : null,
+      rest.length === 2 &&
+      rest[0] === "merge_requests" &&
+      PROPOSAL_NUMBER_PATTERN.test(rest[1] ?? "")
+        ? "allow"
+        : null,
   },
   {
     method: "POST",
     route: (rest) =>
       rest.length === 3 && rest[0] === "merge_requests" && rest[2] === "notes"
         ? "allow"
-        : null,
-  },
-  {
-    method: "PUT",
-    route: (rest) =>
-      rest.length === 3 &&
-      (rest[0] === "merge_requests" || rest[0] === "pulls") &&
-      rest[2] === "merge"
-        ? "merge"
         : null,
   },
   {
@@ -906,6 +943,13 @@ const API_ROUTES: ReadonlyArray<{
         : null,
   },
   // GitHub: repos/<owner>/<repo>/...
+  {
+    method: "PUT",
+    route: (rest) =>
+      rest.length === 3 && rest[0] === "pulls" && rest[2] === "merge"
+        ? "merge"
+        : null,
+  },
   {
     method: "POST",
     route: (rest) =>
@@ -948,19 +992,41 @@ const projectOf = (
   return null;
 };
 
+// Publication pins github.com before the guard sees the command. Accept
+// that exact pin only for a literal body edit in a configured project.
+const pinnedGitHubBody = (
+  argv: readonly string[],
+  context: GuardContext
+): boolean => {
+  if (argv[0] !== "gh" || argv[1] !== "api") {
+    return false;
+  }
+  try {
+    const request = classifyProposalCommand(argv);
+    return (
+      request?.mode === "body" &&
+      request.options.get("--hostname") === "github.com" &&
+      context.projects.includes(request.options.get("--repo") ?? "")
+    );
+  } catch {
+    return false;
+  }
+};
+
 const apiMerge = (
-  args: readonly string[],
+  argv: readonly string[],
+  after: number,
   context: GuardContext,
   tool: string
 ): GuardDecision => {
-  const call = parseApiCall(args, tool);
+  const call = parseApiCall(argv.slice(after), tool);
   if ("allow" in call) {
     return call;
   }
   if (call.method === "GET") {
     return allow(`${tool} api GET reads only`);
   }
-  if (call.hostOverride) {
+  if (call.hostOverride && !pinnedGitHubBody(argv, context)) {
     return refuse(
       `${tool} api ${call.method} names its own host (--hostname or a full URL), so the guard cannot tie its project to this repository; run it against the configured host`
     );
@@ -984,7 +1050,12 @@ const apiMerge = (
       : allow(`${what} deletes a non-target branch`);
   }
   if (route === "allow") {
-    return allow(`${what} does not merge`);
+    return tool === "glab"
+      ? gitLabProposal(argv, "api")
+      : allow(`${what} does not merge`);
+  }
+  if (tool !== "gh" || call.segments[0] !== "repos") {
+    return refuse("Only GitHub pull requests support API merges.");
   }
   const [sha] = call.shas;
   if (call.shas.length !== 1 || !sha || !SHA_PATTERN.test(sha)) {
@@ -1011,22 +1082,6 @@ interface CliMergeGrammar {
  * short value such as `-Rother/project` or a cluster such as `-sd` is
  * refused, so the guard reads the same project and head the CLI would.
  */
-const GLAB_MERGE: CliMergeGrammar = {
-  flags: new Set([
-    "-s",
-    "--squash",
-    "-d",
-    "--remove-source-branch",
-    "-r",
-    "--rebase",
-    "-y",
-    "--yes",
-    "--auto-merge",
-  ]),
-  shaFlag: "--sha",
-  valued: ["--sha", "-R", "--repo", "-m", "--message", "--squash-message"],
-  what: "glab mr merge",
-};
 const GH_MERGE: CliMergeGrammar = {
   flags: new Set([
     "-m",
@@ -1143,6 +1198,24 @@ const providerWords = (
   return { action: words[1] ?? null, after, group: words[0] ?? null };
 };
 
+// The previous controller checks only explicit merge actions. Apply
+// the closed MR grammar here too, before a write can schedule a merge.
+const gitLabProposal = (
+  argv: readonly string[],
+  group: "api" | "mr"
+): GuardDecision => {
+  try {
+    classifyProposalCommand(argv);
+    return allow();
+  } catch {
+    return refuse(
+      group === "api"
+        ? "GitLab MR API writes require a single literal note body. Use the controlled MR commands for creation or updates."
+        : "Use the supported GitLab proposal options without scheduling a merge."
+    );
+  }
+};
+
 const analyzeProvider = (
   argv: readonly string[],
   context: GuardContext
@@ -1158,7 +1231,20 @@ const analyzeProvider = (
     group === "mr" &&
     (action === "merge" || action === "accept")
   ) {
-    return cliMerge(argv, context, GLAB_MERGE);
+    for (const project of context.projects) {
+      const candidate = retainedGitLabMerge(argv, project);
+      if (candidate) {
+        return requireProviderMerge(
+          context,
+          candidate.head,
+          "glab mr merge",
+          project
+        );
+      }
+    }
+    return refuse(
+      "GitLab requires the exact immediate source-preserving merge command."
+    );
   }
   if (tool === "gh" && group === "pr" && action === "merge") {
     return cliMerge(argv, context, GH_MERGE);
@@ -1168,7 +1254,15 @@ const analyzeProvider = (
       "gh repo sync can move a branch from another repository; the merge gate does not support it"
     );
   }
-  return group === "api" ? apiMerge(argv.slice(after), context, tool) : allow();
+  if (group === "api") {
+    return apiMerge(argv, after, context, tool);
+  }
+  if (tool === "glab" && group === "mr") {
+    return gitLabProposal(argv, group);
+  }
+  return tool === "gh" && group === "pr"
+    ? allow()
+    : refuse("The merge gate cannot verify this provider command group.");
 };
 
 // ---------------------------------------------------------------- entry
@@ -1211,6 +1305,9 @@ export const evaluateCommand = (
   }
   if (executable === "glab" || executable === "gh") {
     return analyzeProvider(argv, context);
+  }
+  if (PROVIDER_EXECUTABLE.test(executable)) {
+    return refuse("Use the canonical provider executable name.");
   }
   if (SHELLS.has(executable)) {
     const script = shellScript(argv);

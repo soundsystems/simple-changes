@@ -18,6 +18,7 @@ import {
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
+import { runWithFakeGit } from "../../simple-changes/tests/fake-git.ts";
 import { evaluateCommand, parseGuardArguments } from "../exec-guard.ts";
 import { receiptPath } from "../merge-gate.ts";
 
@@ -117,6 +118,20 @@ const repository = () => {
 
 const PROJECTS = ["84768068", "1", "a/b", "o/r"];
 
+const gitLabMerge = (sha: string) => [
+  "glab",
+  "mr",
+  "merge",
+  "86",
+  "--repo",
+  "https://gitlab.com/a/b",
+  "--sha",
+  sha,
+  "--auto-merge=false",
+  "--remove-source-branch=false",
+  "--yes",
+];
+
 const decide = (cwd: string, command: string[]) =>
   evaluateCommand(command, { cwd, projects: PROJECTS, targets: ["main"] });
 
@@ -144,9 +159,6 @@ describe("merge gate exec guard", () => {
       ["gh", "pr", "create", "--head", "merge", "--title", "sync"],
       ["gh", "-R", "o/r", "pr", "view", "7"],
       ["glab", "api", "projects/1/merge_requests/5"],
-      ["glab", "api", "projects/1/merge_requests", "--input", "payload.json"],
-      ["glab", "api", "-X", "PUT", "projects/1/merge_requests/5", "-f", "x=y"],
-      ["glab", "api", "-X", "POST", "projects/1/merge_requests/5/notes"],
       [
         "glab",
         "api",
@@ -168,26 +180,77 @@ describe("merge gate exec guard", () => {
     }
   });
 
+  test("the tracked gate checks MR options independently of the previous controller", () => {
+    const { feature, root, writeReceipt } = repository();
+    writeReceipt(feature);
+    for (const action of ["create", "new", "update"]) {
+      const argv = [
+        "glab",
+        "mr",
+        action,
+        ...(action === "update" ? ["86"] : []),
+        "--title",
+        "Review scheduling",
+        "--description",
+        "- Document --auto-merge\n- Keep manual review",
+      ];
+      expect(decide(root, argv).allow).toBe(true);
+      const keep = "--remove-source-branch=false";
+      expect(decide(root, [...argv, keep]).allow).toBe(action !== "update");
+      for (const options of [
+        ["--auto-merge"],
+        ["--auto-merge=true"],
+        ["--remove-source-branch"],
+        ["--remove-source-branch=true"],
+        ["--remove-source-branch", "false"],
+        [keep, keep],
+      ]) {
+        expect(decide(root, [...argv, ...options]).allow).toBe(false);
+      }
+    }
+    expect(decide(root, gitLabMerge(feature)).allow).toBe(true);
+  });
+
+  test("the tracked gate checks GitLab API writes independently of the previous controller", () => {
+    const api = (...args: string[]) => decide(".", ["glab", "api", ...args]);
+    const mr = "projects/1/merge_requests/5";
+    const notes = `${mr}/notes`;
+    expect(api("-X", "GET", notes, "-f", "page=2").allow).toBe(true);
+    expect(api(notes, "-f", "body=Thanks").allow).toBe(true);
+    expect(
+      api(
+        "--method",
+        "POST",
+        "projects/o%2Fr/merge_requests/5/notes",
+        "--raw-field",
+        "body=- Document --draft\n- See https://example.org/guide"
+      ).allow
+    ).toBe(true);
+    for (const args of [
+      ["projects/1/merge_requests", "--input", "payload.json"],
+      ["-X", "PUT", mr, "-f", "x=y"],
+      ["-X", "POST", notes],
+      [notes, "-f", "body="],
+      [notes, "-F", "body=Thanks"],
+      [notes, "-f", "body=Thanks", "-f", "body=Again"],
+      [notes, "-f", "body=Thanks\n/fixture"],
+      [notes, "-f", "body=Thanks", "--input", "payload.json"],
+    ]) {
+      expect(api(...args)).toMatchObject({
+        allow: false,
+        reason: expect.stringContaining("literal note body"),
+      });
+    }
+    expect(
+      decide(".", ["glab", "-R", "o/r", "api", notes, "-f", "body=Thanks"])
+        .allow
+    ).toBe(false);
+  });
+
   test("binds provider merges to a passing receipt for the exact SHA", () => {
     const { feature, root, writeReceipt } = repository();
     const merges = [
-      [
-        "glab",
-        "api",
-        "projects/84768068/merge_requests/86/merge",
-        "-X",
-        "PUT",
-        "-f",
-        `sha=${feature}`,
-      ],
-      [
-        "glab",
-        "api",
-        `projects/a%2Fb/merge_requests/86/merge?sha=${feature}`,
-        "--method=PUT",
-      ],
-      ["glab", "mr", "merge", "86", "--sha", feature, "-R", "a/b"],
-      ["glab", "mr", "accept", "86", `--sha=${feature}`, "-R", "a/b"],
+      gitLabMerge(feature),
       ["gh", "pr", "merge", "7", "--match-head-commit", feature, "-R", "o/r"],
       [
         "gh",
@@ -214,20 +277,57 @@ describe("merge gate exec guard", () => {
         command,
       });
     }
-    // A CLI merge must name its project: without -R, GITLAB_REPO, GH_REPO,
-    // or the checkout's remotes choose it, even with a receipt for the head.
+    // The project guard must enforce the route even for controllers
+    // without the new publication guard and with a passing receipt.
     for (const command of [
+      [
+        "glab",
+        "api",
+        "projects/84768068/merge_requests/86/merge",
+        "-X",
+        "PUT",
+        "-f",
+        `sha=${feature}`,
+      ],
+      [
+        "glab",
+        "api",
+        `projects/a%2Fb/merge_requests/86/merge?sha=${feature}`,
+        "--method=PUT",
+      ],
+      ["glab", "mr", "merge", "86", "--sha", feature, "-R", "a/b"],
+      ["glab", "mr", "accept", "86", `--sha=${feature}`, "-R", "a/b"],
       ["glab", "mr", "merge", "86", "--sha", feature],
-      ["gh", "pr", "merge", "7", "--match-head-commit", feature],
     ]) {
-      const decision = decide(root, command);
-      expect({ allow: decision.allow, command }).toEqual({
-        allow: false,
-        command,
-      });
-      expect(decision.reason).toContain("names no -R project");
+      expect(decide(root, command).allow).toBe(false);
     }
+    const unbound = decide(root, [
+      "gh",
+      "pr",
+      "merge",
+      "7",
+      "--match-head-commit",
+      feature,
+    ]);
+    expect(unbound.allow).toBe(false);
+    expect(unbound.reason).toContain("names no -R project");
     for (const command of [
+      [
+        "glab",
+        "api",
+        "projects/1/merge_requests/2/merge/",
+        "-X",
+        "put",
+        "-f",
+        `sha=${feature}`,
+      ],
+      [
+        "glab",
+        "api",
+        `projects/a%2Fb/merge_requests/2/%6Derge?sha=${feature}`,
+        "--method",
+        "PUT",
+      ],
       ["glab", "mr", "merge", "86"],
       ["glab", "mr", "merge", "86", "--sha", feature, "-R", "other/project"],
       [
@@ -338,16 +438,7 @@ describe("merge gate exec guard", () => {
     const { base, feature, published, root, writeReceipt } = repository();
     writeReceipt(feature);
     const forms = [
-      [
-        "glab",
-        "api",
-        "projects/84768068/merge_requests/86/merge",
-        "-X",
-        "PUT",
-        "-f",
-        `sha=${feature}`,
-      ],
-      ["glab", "mr", "merge", "86", "--sha", feature, "-R", "a/b"],
+      gitLabMerge(feature),
       ["gh", "pr", "merge", "7", "--match-head-commit", feature, "-R", "o/r"],
       [
         "gh",
@@ -412,6 +503,51 @@ describe("merge gate exec guard", () => {
     }
   });
 
+  test.skipIf(process.platform === "win32")(
+    "refuses a complete-looking remote prefix or unverified configuration",
+    () => {
+      const { feature, published, root, writeReceipt } = repository();
+      writeReceipt(published);
+      const merge = gitLabMerge(published);
+      expect(decide(root, merge).allow).toBe(true);
+      // A fetch-only remote sorts after origin. Its main is ahead of the receipt.
+      git(root, [
+        "config",
+        "remote.z.backup.fetch",
+        "+refs/heads/*:refs/remotes/z.backup/*",
+      ]);
+      git(root, ["update-ref", "refs/remotes/z.backup/main", feature]);
+      expect(decide(root, merge).reason).toContain(
+        "does not contain refs/remotes/z.backup/main"
+      );
+      const context = { cwd: root, projects: PROJECTS, targets: ["main"] };
+      const cleanup: (() => void)[] = [];
+      try {
+        for (const flag of ["remote", "config -z --list"]) {
+          const { remaining, reply } = runWithFakeGit(
+            {
+              body: `import { evaluateCommand } from ${JSON.stringify(GUARD_PATH)};
+                console.log(JSON.stringify(evaluateCommand(${JSON.stringify(merge)}, ${JSON.stringify(context)})));`,
+              flag,
+              lost: 2,
+              mode: "first-line",
+            },
+            (fn) => cleanup.push(fn)
+          );
+          expect(reply).toMatchObject({
+            allow: false,
+            reason: expect.stringContaining("remotes could not be listed"),
+          });
+          expect(remaining).toBe(0);
+        }
+      } finally {
+        for (const fn of cleanup) {
+          fn();
+        }
+      }
+    }
+  );
+
   test("refuses a provider merge whose head does not contain the published target", () => {
     const { root, writeReceipt } = repository();
     const orphan = git(root, [
@@ -421,7 +557,7 @@ describe("merge gate exec guard", () => {
       "Detached from main",
     ]);
     writeReceipt(orphan);
-    const merge = ["glab", "mr", "merge", "86", "--sha", orphan, "-R", "a/b"];
+    const merge = gitLabMerge(orphan);
     expect(decide(root, merge).reason).toContain(
       "does not contain refs/remotes/origin/main"
     );
@@ -454,16 +590,7 @@ describe("merge gate exec guard", () => {
 
   test("refuses a receipt that does not record a passing check of that commit", () => {
     const { feature, root, writeReceipt } = repository();
-    const command = [
-      "glab",
-      "mr",
-      "merge",
-      "86",
-      "--sha",
-      feature,
-      "-R",
-      "a/b",
-    ];
+    const command = gitLabMerge(feature);
     for (const overrides of [
       { exitCode: 1 },
       { command: ["bun", "run", "check"] },
@@ -586,22 +713,6 @@ describe("merge gate exec guard", () => {
       ["git", "push", "origin", "main:main"],
       ["git", "push", "origin", "HEAD:main"],
       ["git", "push", "origin", "HEAD:heads/main"],
-      [
-        "glab",
-        "api",
-        "projects/1/merge_requests/2/merge/",
-        "-X",
-        "put",
-        "-f",
-        `sha=${feature}`,
-      ],
-      [
-        "glab",
-        "api",
-        `projects/a%2Fb/merge_requests/2/%6Derge?sha=${feature}`,
-        "--method",
-        "PUT",
-      ],
       ["git", "push", "origin", "+feat/x:refs/heads/main"],
       ["git", "push", "-f", "origin", "main:main"],
       ["git", "-C", root, "push", "origin", "HEAD:main"],
@@ -835,6 +946,8 @@ describe("merge gate exec guard", () => {
           execGuard: [
             process.execPath,
             GUARD_PATH,
+            "--project",
+            "a/b",
             "--target-branch",
             "main",
             "--",
@@ -848,7 +961,7 @@ describe("merge gate exec guard", () => {
     git(root, ["commit", "-q", "-m", "Add the merge gate policy"]);
     const lease = startLoop(root, "controller", "ship");
     const marker = join(root, "..", "merged.txt");
-    const merge = ["glab", "mr", "merge", "86", "--sha", feature, "-R", "a/b"];
+    const merge = gitLabMerge(feature);
     await expect(
       executeLoopMutation(root, lease.runId, "controller", merge)
     ).rejects.toThrow("exited 1");
@@ -903,10 +1016,7 @@ describe("bun run check:receipt", () => {
       head,
       schemaVersion: 1,
     });
-    expect(
-      decide(root, ["glab", "mr", "merge", "1", "--sha", head, "-R", "a/b"])
-        .allow
-    ).toBe(true);
+    expect(decide(root, gitLabMerge(head)).allow).toBe(true);
   });
 
   test("counts submodule changes that ignore settings, module settings, or index flags hide", () => {

@@ -1,5 +1,11 @@
 import { canonicalModelId } from "./authoring.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import {
+  completeMergeBase,
+  completeRevisionCount,
+  completeRevisionList,
+} from "./git-complete.ts";
+import { isHarnessSessionId, isSessionHarness } from "./harness-session.ts";
 import { locateRepository } from "./inventory.ts";
 import { runGit } from "./process.ts";
 import {
@@ -21,7 +27,6 @@ import {
 // waived by the owner on the proposal.
 
 const MAX_COVERAGE_COMMITS = 1000;
-const LINE_SEPARATOR = /\r?\n/u;
 const PLAIN_SHELL_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/u;
 
 export type CoverageItemKind =
@@ -84,7 +89,11 @@ const resolveRevision = (
     true
   );
   const sha = result.stdout.trim();
-  if (result.exitCode !== 0 || !isCommitSha(sha)) {
+  if (
+    result.exitCode !== 0 ||
+    !isCommitSha(sha) ||
+    result.stdout !== `${sha}\n`
+  ) {
     throw new SimpleChangesError(
       `${option} ${revision} is not a commit in this repository.`,
       EXIT_CODES.usage
@@ -95,16 +104,12 @@ const resolveRevision = (
 
 /** The commit where `head` leaves `base`, or null when they share none. */
 const forkPoint = (cwd: string, base: string, head: string): string | null => {
-  const result = runGit(cwd, ["merge-base", base, head], true);
-  const sha = result.stdout.trim();
-  if (result.exitCode === 0 && isCommitSha(sha)) {
-    return sha;
-  }
-  if (result.exitCode === 1) {
-    return null;
+  const result = completeMergeBase(cwd, base, head);
+  if ("mergeBase" in result) {
+    return result.mergeBase;
   }
   throw new SimpleChangesError(
-    `Could not find where ${head} leaves ${base}: ${result.stderr.trim()}`,
+    `Could not find where ${head} leaves ${base}: ${result.failure}`,
     EXIT_CODES.inventory,
     { guard: "git-command-failed" }
   );
@@ -116,10 +121,8 @@ const rangeCommits = (cwd: string, base: string, head: string): string[] => {
   if (base === head) {
     return [];
   }
-  const count = Number.parseInt(
-    runGit(cwd, ["rev-list", "--count", `${base}..${head}`]).stdout.trim(),
-    10
-  );
+  const range = `${base}..${head}`;
+  const count = completeRevisionCount(cwd, range);
   if (!Number.isSafeInteger(count) || count > MAX_COVERAGE_COMMITS) {
     throw new SimpleChangesError(
       `${base}..${head} holds more than ${MAX_COVERAGE_COMMITS} commits; check the base.`,
@@ -127,14 +130,24 @@ const rangeCommits = (cwd: string, base: string, head: string): string[] => {
       { guard: "range-too-long" }
     );
   }
-  return runGit(cwd, [
-    "rev-list",
+  const commits = completeRevisionList(cwd, [
     "--reverse",
     "--topo-order",
-    `${base}..${head}`,
-  ])
-    .stdout.split(LINE_SEPARATOR)
-    .filter(Boolean);
+    range,
+  ]);
+  if (
+    commits.length !== count ||
+    commits.at(-1) !== head ||
+    new Set(commits).size !== count ||
+    commits.some((sha) => !isCommitSha(sha) || sha.length !== head.length)
+  ) {
+    throw new SimpleChangesError(
+      "Git did not return the complete proposal range.",
+      EXIT_CODES.inventory,
+      { guard: "git-answer-lost" }
+    );
+  }
+  return commits;
 };
 
 const ownGaps = (
@@ -218,10 +231,11 @@ const incompleteIdentities = (
 const coverageOf = (
   cwd: string,
   base: string,
-  head: string
+  head: string,
+  publication = false,
+  commits = rangeCommits(cwd, base, head)
 ): AuthorCoverage => {
   const { commonGitDirectory } = locateRepository(cwd).repository;
-  const commits = rangeCommits(cwd, base, head);
   const state = readReviewLedger(commonGitDirectory);
   const ledger = { errors: state.errors, path: state.path, state: state.state };
   if (state.state === "malformed") {
@@ -239,6 +253,27 @@ const coverageOf = (
     };
   }
   const coverage = headCoverage(state.ledger, commits);
+  // Include inherited replay authors. A waiver can account for a missing
+  // author, but cannot turn an unbound identity into a native session.
+  if (
+    publication &&
+    Object.values(coverage.authors)
+      .flat()
+      .some(
+        (author) =>
+          !(
+            author.logicalId &&
+            isSessionHarness(author.harness) &&
+            isHarnessSessionId(author.session)
+          )
+      )
+  ) {
+    throw new SimpleChangesError(
+      "Publication needs each recorded author's exact harness session and agent ID.",
+      EXIT_CODES.unsafe,
+      { guard: "author-coverage-incomplete" }
+    );
+  }
   const outstanding = outstandingItems(state.ledger, commits, coverage);
   return {
     authorsDigest: coverage.authorsDigest,
@@ -277,20 +312,97 @@ export const authorCoverage = (
   return coverageOf(repositoryPath, base, head);
 };
 
+// Publication binds the supplied object itself. Peeling a tag or expanding
+// a SHA-256 prefix would check a different ID from the one being published.
+const exactObject = (cwd: string, value: string, option: string): string => {
+  if (
+    !value ||
+    value.startsWith("-") ||
+    (option === "--head" && !isCommitSha(value))
+  ) {
+    throw new SimpleChangesError(
+      "Preflight publish requires the exact proposal head SHA and a target ref or commit ID.",
+      EXIT_CODES.usage
+    );
+  }
+  const resolved = runGit(
+    cwd,
+    ["rev-parse", "--verify", "--end-of-options", `${value}^{object}`],
+    true
+  );
+  const sha = resolved.stdout.trim();
+  if (
+    resolved.exitCode === 0 &&
+    isCommitSha(sha) &&
+    resolved.stdout === `${sha}\n` &&
+    (!isCommitSha(value) || value === sha)
+  ) {
+    const type = runGit(cwd, ["cat-file", "-t", sha], true);
+    if (type.exitCode === 0 && type.stdout === "commit\n") {
+      return sha;
+    }
+  }
+  throw new SimpleChangesError(
+    `${option} must name an exact commit object.`,
+    EXIT_CODES.usage
+  );
+};
+
+export const publicationRange = (
+  cwd: string,
+  baseInput: string,
+  headInput: string
+) => {
+  // Matching revision counts cannot detect a shallow boundary on another
+  // parent of a merge, even when the target is a proven ancestor.
+  const shallow = runGit(cwd, ["rev-parse", "--is-shallow-repository"], true);
+  if (shallow.exitCode !== 0 || shallow.stdout !== "false\n") {
+    throw new SimpleChangesError(
+      "Publication requires a verified non-shallow repository. Check the full history before publishing.",
+      EXIT_CODES.inventory,
+      { guard: "git-command-failed" }
+    );
+  }
+  const head = exactObject(cwd, headInput, "--head");
+  const base = exactObject(cwd, baseInput, "--base");
+  if (base === head || forkPoint(cwd, base, head) !== base) {
+    throw new SimpleChangesError(
+      "The proposal head must extend the exact target. Refresh the target and check the range again.",
+      EXIT_CODES.validation,
+      { guard: "range-base-not-ancestor" }
+    );
+  }
+  return { base, commits: rangeCommits(cwd, base, head), head };
+};
+
+export const publicationCoverage = (
+  cwd: string,
+  baseInput: string,
+  headInput: string
+): AuthorCoverage => {
+  const { base, commits, head } = publicationRange(cwd, baseInput, headInput);
+  return coverageOf(cwd, base, head, true, commits);
+};
+
 /** Coverage of what `targetRef` still lacks from `head`, for a ready handoff. */
 export const readyRangeCoverage = (
   cwd: string,
   targetRef: string,
   head: string
 ): AuthorCoverage => {
-  const target = targetRef.startsWith("-")
-    ? ""
+  const resolved = targetRef.startsWith("-")
+    ? null
     : runGit(
         cwd,
         ["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`],
         true
-      ).stdout.trim();
-  if (!isCommitSha(target)) {
+      );
+  const target = resolved?.stdout.trim();
+  if (
+    resolved?.exitCode !== 0 ||
+    !isCommitSha(target) ||
+    resolved.stdout !== `${target}\n`
+  ) {
     throw new SimpleChangesError(
       `The target ${targetRef} does not resolve to a commit here, so the commits it lacks cannot be listed; fetch it first.`,
       EXIT_CODES.inventory,

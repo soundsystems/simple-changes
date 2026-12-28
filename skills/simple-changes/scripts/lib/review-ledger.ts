@@ -61,7 +61,10 @@ import {
   readHistoricalImportPolicy,
   verifiesHistoricalOwner,
 } from "./historical-import-coverage.ts";
-import { observeHistoricalProtectedTarget } from "./historical-target-provider.ts";
+import {
+  type GitLabPublication,
+  observeHistoricalProtectedTarget,
+} from "./historical-target-provider.ts";
 import { type IdentityReceipt, receiptSession } from "./identity-receipt.ts";
 import { captureInventory, locateRepository } from "./inventory.ts";
 import {
@@ -2572,7 +2575,11 @@ const identityFailure = (
   ) {
     return "reviewer-not-independent";
   }
+  if (input.adversarial && authors.length === 0) {
+    return "no-effective-authors";
+  }
   if (
+    !(isToken(reviewer.instance) || isToken(reviewer.session)) ||
     authors.some(
       (author) => executorIndependence(reviewer, author) === "unknown"
     )
@@ -2581,9 +2588,6 @@ const identityFailure = (
   }
   if (!input.adversarial) {
     return null;
-  }
-  if (authors.length === 0) {
-    return "no-effective-authors";
   }
   const verdicts = authors.map((author) => diversity(reviewer, author));
   if (verdicts.includes("unknown-reviewer")) {
@@ -2624,7 +2628,8 @@ const strictReviewCoverage = (
     historicalProviderReads?: "disabled";
   },
   head: ProposalHead,
-  decision: CoverageDecision
+  decision: CoverageDecision,
+  publication?: GitLabPublication
 ): ReturnType<typeof evaluateIndependentCoverage> | null => {
   if (!decision.waiver) {
     return null;
@@ -2663,12 +2668,64 @@ const strictReviewCoverage = (
       repositoryRoot,
       input.proposalId,
       input.currentHead,
-      head.base
+      head.base,
+      undefined,
+      publication
     ) !== head.base
   ) {
     return { ok: false, reason: "historical-target-proof-unavailable" };
   }
   return evidence;
+};
+
+/** Revalidate the owner's waiver for the exact range being made review-ready. */
+export const proposalWaiverCoversPublication = (
+  repository: string,
+  proposalId: string,
+  range: {
+    authorsDigest: string | null;
+    base: string;
+    head: string;
+    commits: string[];
+  },
+  publication?: GitLabPublication
+): boolean => {
+  const { commonGitDirectory } = locateRepository(repository).repository;
+  const state = readReviewLedger(commonGitDirectory);
+  if (state.reason) {
+    return false;
+  }
+  const { ledger } = state;
+  const proposal = ownValue(ledger.proposals, proposalId);
+  const record = proposal && ownValue(proposal.heads, range.head);
+  if (
+    !(proposal && record) ||
+    latestRecordedHead(proposal) !== range.head ||
+    record.base !== range.base ||
+    JSON.stringify(record.commits) !== JSON.stringify(range.commits)
+  ) {
+    return false;
+  }
+  const coverage = headCoverage(ledger, record.commits);
+  // The publication preflight checked native identities on the first read.
+  // Do not apply a waiver to a different set of authors on this second read.
+  if (
+    coverage.authorsDigest !== range.authorsDigest ||
+    record.authorsDigest !== coverage.authorsDigest
+  ) {
+    return false;
+  }
+  const decision = coverageDecision(record, coverage);
+  if (decision.waiver?.ownerApproval && !publication) {
+    return false;
+  }
+  const historical = strictReviewCoverage(
+    { currentHead: range.head, ledger, proposalId, repositoryRoot: repository },
+    record,
+    decision,
+    publication
+  );
+  return decision.covered && !!decision.waiver && (historical?.ok ?? true);
 };
 
 /**
@@ -6620,8 +6677,11 @@ export const loadReviewLedgerForResume = (
 /** A proposal's latest recorded head and the clean review that covers it. */
 export interface ReviewedProposalHead {
   attemptId: string;
+  authorsDigest: string;
   /** The base `record-authors` recorded: the review covered `base..head`. */
   base: string;
+  /** Recorded inventory, to be checked against Git before advancing a target. */
+  commits: readonly string[];
   head: string;
   proposalId: string;
 }
@@ -6688,6 +6748,7 @@ export const reviewedProposalHeads = (
         (attempt) =>
           attempt.verdict === "clean" &&
           attempt.headRevision === head &&
+          attempt.authorsDigest === record.authorsDigest &&
           revalidateAttempt(current.ledger, proposalId, head, attempt, {
             ...settings,
             ...(options.historicalProviderReads === undefined
@@ -6698,7 +6759,9 @@ export const reviewedProposalHeads = (
       );
     const covered = (attempt: ReviewAttempt): ReviewedProposalHead => ({
       attemptId: attempt.attemptId,
+      authorsDigest: attempt.authorsDigest,
       base: record.base,
+      commits: record.commits,
       head,
       proposalId,
     });

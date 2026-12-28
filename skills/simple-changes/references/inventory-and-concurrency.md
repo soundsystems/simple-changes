@@ -384,6 +384,30 @@ author and must prepare an isolated worktree first.
 
 ## Agent work directories
 
+**Windows preservation-only mode.** Native Windows creates private directories
+under `%USERPROFILE%\.simple-changes-work` by default (or the explicitly
+configured approved private local root). The packaged native guard proves the
+ACL, ordinary non-reparse ancestry and physical checkout separation before
+creation. Missing helper, shared/redirected root, unprovable checkout inventory,
+nested managed layout or unproven ownership fails closed. It does not use the
+host's synthetic POSIX mode bits or alter execution policy.
+
+On Windows, opening receipts can be explicitly ingested but their containing
+directories are not adopted or transferred. A run gets a fresh directory or
+its exact validated current known-session binding. An unidentified preparation
+always receives fresh unbound private scratch; it never claims or reuses a
+directory, and no later session adopts that scratch. Existing unproven legacy
+or conflicting bindings stop reuse. The CLI keeps native records under
+`<common Git directory>/simple-changes/windows-work-directories`, outside the
+directory older clients sweep. It publishes a new record exclusively after
+checking the private state directory and staged file permissions. Temporary
+files never authorize reuse. All scratch, opening receipts, temporary
+and authoritative binding records remain in place on completion, next start
+and manual removal attempts. Both automatic and manual work-directory removal
+are disabled until a separately reviewed ownership lifecycle is available.
+No claim that the OS sweeps the Windows home root. This does not change POSIX
+work-directory workflows described below.
+
 Every file an agent passes to the CLI, such as provider pages, remote-inventory
 receipts, proposal bodies, decision files, and waiver or evidence JSON, goes in
 that agent's work directory. Never write one inside a checkout, where it is
@@ -393,7 +417,7 @@ untracked content that blocks cleanup, or beside one, where nothing removes it.
 WORK_DIR=$(simple-changes workdir --agent-id "$AGENT_ID")
 ```
 
-Outside a run, the command creates a new private (`0700`) directory under the
+On POSIX, outside a run, the command creates a new private (`0700`) directory under the
 system temporary directory and prints it; it needs no loop, so it serves the
 GitLab opening inventory that `loop start` requires. Call it once per task and
 keep the path. `loop start` binds the directory that holds its

@@ -418,8 +418,8 @@ says nothing was written means no state changed.
   subcommand, an option that takes a value, an empty argument, `--`, or an
   argument the parser refuses never change which command it is.
 - **Guard checks:** these read-only checks still log, since a guard firing
-  is what the log counts: `loop guard`, `loop verify`, `hold check`, and
-  `author coverage`.
+  is what the log counts: `loop guard`, `loop verify`, `hold check`,
+  `author coverage`, and `proposal preflight-publish`.
 - **Only beside existing state:** the log is written only when
   `.git/simple-changes` already exists as a plain directory, so a repository
   that holds no Simple Changes state, such as one where no loop, review
@@ -521,7 +521,7 @@ one rule.
 | `audit-event-not-regular` | A recovery audit event is an existing regular file, never a link or special file. |
 | `author-commit-unattested` | A new commit is preserved but attribution was not confirmed. Inspect the exact SHA and, only if it is your own commit, retry attestation in the same session; never recommit just to recover attribution. |
 | `author-commit-unsafe` | The staged commit helper requires the executing author's identity and session-bound active feature claim, not a target, detached checkout or Git operation in progress. |
-| `author-coverage-incomplete` | `author coverage` found a range whose authors are not fully recorded or waived (a returned exit code). |
+| `author-coverage-incomplete` | `author coverage` or `proposal preflight-publish` found a range whose authors are not fully recorded, or controlled proposal publication lacked current coverage or a matching owner waiver. |
 | `authoring-answer-invalid` | An authoring answer matches its schema. |
 | `authoring-lock-busy` | One authoring write at a time holds the authoring sidecar lock. |
 | `authoring-repair` | A malformed authoring sidecar sends the round-cap decision to the user until the owner repairs it. |
@@ -928,7 +928,7 @@ Precedence, highest first: the current request, the repository sidecar, the
 personal sidecar, then the running agent's most capable model at `xhigh`.
 The current request reaches the CLI as `--authoring-request <json-or-@path>`
 (a complete sidecar object) on `initialize`, `proposal record-review`,
-`proposal record-decision`, `reviewer room`, `loop start --mode resume`, and `loop finalize`: validated like a file, applied to that invocation,
+`proposal record-decision`, `reviewer room`, `loop start --mode resume`, `loop exec`, and `loop finalize`: validated like a file, applied to that invocation,
 never written, never an answer. It replaces roles and agent entries like any
 layer, except that `review.adversarial`, `review.escalateOnFindings`,
 `review.reviewLoop`, and the round-cap decision below combine with the saved

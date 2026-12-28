@@ -476,8 +476,10 @@ another proposal, or a waiver for another purpose requires a new decision.
 At review planning and recording, the coverage audit separates the unknown
 imports from any effective authors. The internal #54 issue and consume
 gates recompute it against the current target, reviewer and executor and pin
-the accepted review and approval digest. CI, holds, provider proof and
-executor independence do not come from this waiver. Recorded contributors
+the accepted review and approval digest. The handoff carries the waiver
+from that exact clean review; a separately supplied waiver must match it.
+CI, holds, provider proof and executor independence do not come from this
+waiver. Recorded contributors
 remain ineligible; unknown attribution stays unknown.
 
 This contract does not make any provider's source-only condition an atomic

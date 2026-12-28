@@ -299,7 +299,11 @@ const supportsDistribution = (
 
 const canonicalPath = (path: string): string => {
   try {
-    return realpathSync(path);
+    // Bun on Windows can preserve the caller’s casing for the same folder.
+    // Ask the filesystem so distinct case-sensitive folders stay distinct.
+    return process.platform === "win32"
+      ? realpathSync.native(path)
+      : realpathSync(path);
   } catch {
     return path;
   }

@@ -14,6 +14,7 @@ import { removeClaimCommitHook } from "./claimed-commit-hook.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { ensureStateDirectory, gitReportedPath } from "./git-location.ts";
 import {
+  harnessSessionsIn,
   requireHarnessSession,
   SESSION_HARNESS_IDS,
 } from "./harness-session.ts";
@@ -25,6 +26,11 @@ import {
   locateRepository,
 } from "./inventory.ts";
 import { provenCheckoutAbsent } from "./managed-worktrees.ts";
+import {
+  type NativeChannel,
+  type RunScope,
+  withNativeDecision,
+} from "./native-evidence.ts";
 import { runGit } from "./process.ts";
 import { redactSecrets } from "./redact.ts";
 import { replannedRegistrations } from "./replan-history.ts";
@@ -540,7 +546,7 @@ export const claimSessionMarks = (
  * harnesses, so, as executor independence does, this ignores the harness.
  */
 export const sessionMatchesMark = (session: string, mark: string): boolean =>
-  SESSION_HARNESS_IDS.some(
+  [...SESSION_HARNESS_IDS, ...nativeAuthors].some(
     (harness) => claimSessionDigest(`${harness}:${session}`) === mark
   );
 
@@ -1004,6 +1010,47 @@ export const observeWorktreeClaims = (
   );
 };
 
+const nativeAuthors = ["grok", "grok-bot", "grok-build"];
+export const nativeAuthorClaim = (
+  repositoryPath: string,
+  scope: RunScope,
+  host: NativeChannel,
+  releaseId?: string
+): WorktreeClaim => {
+  const { actor, harness, session } = host;
+  const path = realpathSync(repositoryPath);
+  if (
+    !(harness && nativeAuthors.includes(harness)) ||
+    harnessSessionsIn(process.env).length ||
+    host.repositoryAt(path) !== scope.repository ||
+    process.env.SIMPLE_CHANGES_HOST_RESTRICTION !== undefined
+  ) {
+    throw new Error("Conflicting or unsupported native author");
+  }
+  const binding = `${harness}:${session}`;
+  return withNativeDecision(
+    host,
+    releaseId === undefined ? "claim" : "release",
+    scope,
+    { harness, path, releaseId: releaseId ?? null },
+    () => {
+      if (host.repositoryAt(path) !== scope.repository) {
+        throw new Error("Native repository changed");
+      }
+      return releaseId === undefined
+        ? claimBoundWorktree(path, actor, path, harness, undefined, undefined, {
+            binding,
+            head: scope.head,
+          })
+        : releaseBoundClaim(path, actor, releaseId, {
+            binding,
+            head: scope.head,
+            path,
+          });
+    }
+  );
+};
+
 export const claimWorktree = (
   repositoryPath: string,
   agentIdInput: string,
@@ -1011,6 +1058,42 @@ export const claimWorktree = (
   adapterInput: string,
   ownerRefInput?: string,
   onClaim?: (claim: WorktreeClaim) => void
+): WorktreeClaim =>
+  claimBoundWorktree(
+    repositoryPath,
+    agentIdInput,
+    pathInput,
+    adapterInput,
+    ownerRefInput,
+    onClaim
+  );
+
+const assertNativeClaimTarget = (
+  native: { head: string } | undefined,
+  existing: WorktreeClaim | undefined,
+  worktree: WorktreeInventory
+): void => {
+  if (
+    native &&
+    (existing ||
+      worktree.isPrimary ||
+      worktree.headSha !== native.head ||
+      !worktree.branch ||
+      worktree.locked ||
+      worktree.prunable)
+  ) {
+    throw new Error("Native authors require a free, exact linked branch");
+  }
+};
+
+const claimBoundWorktree = (
+  repositoryPath: string,
+  agentIdInput: string,
+  pathInput: string,
+  adapterInput: string,
+  ownerRefInput?: string,
+  onClaim?: (claim: WorktreeClaim) => void,
+  native?: { binding: string; head: string }
 ): WorktreeClaim => {
   const agentId = requiredText(agentIdInput, "agent ID", 128);
   const adapter = requiredText(adapterInput, "adapter", 64);
@@ -1069,7 +1152,9 @@ export const claimWorktree = (
           { guard: "worktree-already-claimed" }
         );
       }
-      const session = executingClaimSession(process.env, "worktree claim");
+      assertNativeClaimTarget(native, existing, worktree);
+      const session =
+        native?.binding ?? executingClaimSession(process.env, "worktree claim");
       assertClaimantSession(
         document,
         inventory,
@@ -1816,6 +1901,14 @@ export const releaseWorktreeClaim = (
   repositoryPath: string,
   agentIdInput: string,
   claimIdInput: string
+): WorktreeClaim =>
+  releaseBoundClaim(repositoryPath, agentIdInput, claimIdInput);
+
+const releaseBoundClaim = (
+  repositoryPath: string,
+  agentIdInput: string,
+  claimIdInput: string,
+  native?: { binding: string; head: string; path: string }
 ): WorktreeClaim => {
   const agentId = requiredText(agentIdInput, "agent ID", 128);
   const claimId = requiredText(claimIdInput, "claim ID", 128);
@@ -1834,7 +1927,16 @@ export const releaseWorktreeClaim = (
         { guard: "claim-not-owner" }
       );
     }
-    assertClaimSession(document, claim, claimTakeoverState(inventory, claim));
+    const current = claimTakeoverState(inventory, claim);
+    if (
+      native &&
+      (native.path !== claim.path ||
+        native.head !== current.headSha ||
+        !claimBelongsToSession(document, claim, native.binding))
+    ) {
+      throw new Error("Native claim or head mismatch");
+    }
+    assertClaimSession(document, claim, current, native?.binding);
     if (!LIVE_STATES.has(claim.state)) {
       throw new SimpleChangesError(
         `Claim ${claimId} cannot transition from ${claim.state} to released.`,

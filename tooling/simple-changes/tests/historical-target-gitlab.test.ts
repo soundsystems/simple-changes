@@ -274,7 +274,19 @@ test.skipIf(process.platform === "win32")(
           "        container_registry_domains: example.org,example.org:443",
         ].join("\n")
       );
-      expect(observeGitLabProtectedTarget(request)).toBe(target.base);
+      // Simulate a slow glab startup without sleeping. The old clock
+      // started before the first config read, exhausting both observations.
+      const marker = join(root, "called");
+      const slowStartup = () =>
+        existsSync(marker) ? Date.now() : Date.now() - 12_000;
+      rmSync(marker);
+      expect(
+        observeGitLabSourceRetention(request, undefined, slowStartup)
+      ).toBe("retention-observed");
+      rmSync(marker);
+      expect(
+        observeGitLabProtectedTarget(request, undefined, slowStartup)
+      ).toBe(target.base);
     } finally {
       runtime.YAML = parser;
       rmSync(root, { force: true, recursive: true });

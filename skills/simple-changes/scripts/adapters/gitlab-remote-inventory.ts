@@ -1365,22 +1365,32 @@ const PROTECTED_TARGET_TIMEOUT_MS = 10_000;
 
 const verifiedGitLabGet = (
   request: GitLabProtectedTargetRequest,
-  deadline: number
+  injected: GitLabGet | undefined,
+  now: () => number
 ) => {
   const environment = request.environment ?? { ...process.env };
-  const glab = verifiedGitLabExecutable(
-    request.workingDirectory,
-    environment,
-    request.hostname,
-    request.glab
-  );
-  return glab
-    ? glabGet(
-        { ...request, environment, glab },
-        deadline,
-        PROTECTED_TARGET_TIMEOUT_MS
-      )
-    : null;
+  const glab = injected
+    ? null
+    : verifiedGitLabExecutable(
+        request.workingDirectory,
+        environment,
+        request.hostname,
+        request.glab
+      );
+  // Configuration is bounded separately. Start the strict evidence window
+  // only once both destination checks have succeeded.
+  const started = now();
+  const deadline = started + PROTECTED_TARGET_TIMEOUT_MS;
+  const get =
+    injected ??
+    (glab
+      ? glabGet(
+          { ...request, environment, glab },
+          deadline,
+          PROTECTED_TARGET_TIMEOUT_MS
+        )
+      : null);
+  return { deadline, get, started };
 };
 
 const protectedTargetRow = (get: GitLabGet, endpoint: string) => {
@@ -1422,10 +1432,12 @@ export const observeGitLabSourceRetention = (
   ) {
     return "unverified";
   }
-  const started = now();
-  const deadline = started + PROTECTED_TARGET_TIMEOUT_MS;
   try {
-    const get = injected ?? verifiedGitLabGet(request, deadline);
+    const { get, started, deadline } = verifiedGitLabGet(
+      request,
+      injected,
+      now
+    );
     if (!get) {
       return "unverified";
     }
@@ -1555,10 +1567,12 @@ export const observeGitLabProtectedTarget = (
   ) {
     return null;
   }
-  const started = now();
-  const deadline = started + PROTECTED_TARGET_TIMEOUT_MS;
   try {
-    const get = injected ?? verifiedGitLabGet(request, deadline);
+    const { get, started, deadline } = verifiedGitLabGet(
+      request,
+      injected,
+      now
+    );
     if (!get) {
       return null;
     }

@@ -535,6 +535,10 @@ exec "$REAL_GIT" "$@"
     const path = join(base, "held");
     git(root, ["worktree", "add", "-b", "held", path]);
     const { claim, write } = coordinationFixture(lease, path);
+    write({ ...claim, state: "paused" });
+    expect(
+      JSON.parse(runCli(root, [...args, "--json"]).stdout).findings
+    ).toEqual([{ branch: "held", kind: "late-claim", path }]);
     write({ ...claim, state: "stale" });
     const stale = {
       claimId: claim.claimId,

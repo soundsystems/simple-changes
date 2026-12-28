@@ -15,8 +15,12 @@ import { hostname } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { removeClaimCommitHook } from "./claimed-commit-hook.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { checkoutIsClean } from "./git-complete.ts";
-import { ensureStateDirectory, gitReportedPath } from "./git-location.ts";
+import { checkoutIsClean, completeListing } from "./git-complete.ts";
+import {
+  checkoutMarkerTarget,
+  ensureStateDirectory,
+  gitReportedPath,
+} from "./git-location.ts";
 import {
   harnessSessionsIn,
   requireHarnessSession,
@@ -30,7 +34,10 @@ import {
   isLossyName,
   locateRepository,
 } from "./inventory.ts";
-import { provenCheckoutAbsent } from "./managed-worktrees.ts";
+import {
+  linkedCheckoutDirectories,
+  provenCheckoutAbsent,
+} from "./managed-worktrees.ts";
 import {
   type NativeChannel,
   nativeSessionValid,
@@ -1102,25 +1109,80 @@ const readReservation = (marker: string) => {
   const record = JSON.parse(raw);
   if (
     typeof record?.branch !== "string" ||
+    !newBranchName.test(record.branch) ||
+    typeof record.path !== "string" ||
+    !exactHead.test(record.head) ||
     !Number.isSafeInteger(record.pid) ||
     record.pid <= 0 ||
     record.host !== hostname()
   ) {
     return preparationError("unknown reservation owner");
   }
-  return { branch: record.branch as string, pid: record.pid as number, raw };
+  return {
+    branch: record.branch as string,
+    head: record.head as string,
+    path: record.path as string,
+    pid: record.pid as number,
+    raw,
+  };
+};
+const conflicts = (left: string, right: string) => {
+  const a = left.toLowerCase();
+  const b = right.toLowerCase();
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+};
+export const pendingPreparations = (common: string) => {
+  const root = stateRoot(common);
+  const entry = lstatSync(root, { throwIfNoEntry: false });
+  if (!entry) {
+    return [];
+  }
+  if (!entry.isDirectory()) {
+    return preparationError("unsafe state directory");
+  }
+  return readdirSync(root)
+    .filter((file) => file.startsWith("prepare-"))
+    .map((file) => {
+      const marker = resolve(root, file);
+      const { branch, path, head, pid } = readReservation(marker);
+      if (
+        marker !== pendingPath(common, path) ||
+        redactSecrets(path) !== path ||
+        redactSecrets(branch) !== branch
+      ) {
+        return preparationError("invalid reservation");
+      }
+      return { branch, head, path, pid };
+    });
 };
 const checkReservations = (common: string, marker: string, branch: string) => {
-  for (const file of readdirSync(stateRoot(common))) {
-    const other = resolve(stateRoot(common), file);
-    if (
-      file.startsWith("prepare-") &&
-      other !== marker &&
-      readReservation(other).branch.toLowerCase() === branch.toLowerCase()
-    ) {
-      preparationError("branch already reserved");
-    }
+  if (
+    pendingPreparations(common).some(
+      (r) =>
+        pendingPath(common, r.path) !== marker && conflicts(r.branch, branch)
+    )
+  ) {
+    preparationError("branch already reserved");
   }
+};
+const branchUnavailable = (repo: string, branch: string) => {
+  const { stdout, stderr } = completeListing(
+    repo,
+    ["for-each-ref", "--format=%(refname)", "refs/heads"],
+    "\n",
+    false
+  );
+  return (
+    Boolean(stderr) ||
+    !stdout ||
+    stdout
+      .trimEnd()
+      .split("\n")
+      .some(
+        (ref) =>
+          !ref.startsWith("refs/heads/") || conflicts(ref.slice(11), branch)
+      )
+  );
 };
 const prepareCheckout = (
   repo: string,
@@ -1142,6 +1204,8 @@ const prepareCheckout = (
   if (
     dirname(root) !== dirname(path) ||
     path === root ||
+    redactSecrets(path) !== path ||
+    redactSecrets(branch) !== branch ||
     !siblingName.test(basename(path)) ||
     basename(path).endsWith(".") ||
     !newBranchName.test(branch) ||
@@ -1177,6 +1241,20 @@ const prepareCheckout = (
       preparationError("reservation changed or belongs to another session");
     }
     checkBase();
+    const links = linkedCheckoutDirectories(common).filter(
+      (entry) => entry.checkout === path
+    );
+    if (
+      links.length !== 1 ||
+      !lstatSync(resolve(path, ".git")).isFile() ||
+      checkoutMarkerTarget(path, { repository: path }) !==
+        links[0]?.gitDirectory ||
+      runGit(path, ["symbolic-ref", "HEAD"]).stdout.trim() !==
+        `refs/heads/${branch}` ||
+      runGit(path, ["rev-parse", "--verify", "HEAD"]).stdout.trim() !== head
+    ) {
+      preparationError("checkout registration changed");
+    }
     if (!checkoutIsClean(path)) {
       preparationError("checkout changed");
     }
@@ -1212,11 +1290,7 @@ const prepareCheckout = (
           c.state !== "released" && (c.path === path || c.branch === branch)
       ) ||
       lstatSync(path, { throwIfNoEntry: false }) ||
-      runGit(
-        repo,
-        ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
-        true
-      ).exitCode !== 1
+      branchUnavailable(repo, branch)
     ) {
       return preparationError("path or branch unavailable");
     }
@@ -1227,6 +1301,7 @@ const prepareCheckout = (
   if (!resume) {
     runGit(repo, ["worktree", "add", "-b", branch, "--", path, head]);
   }
+  verify();
   return { marker, verify };
 };
 

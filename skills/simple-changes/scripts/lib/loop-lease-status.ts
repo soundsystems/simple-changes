@@ -246,7 +246,8 @@ const inspectWorktrees = (directory: string) => {
       current &&
       present &&
       !registered &&
-      claim?.state === "active" &&
+      claim &&
+      claim.state !== "stale" &&
       claim.branch === current.branch
     ) {
       findings.push({ branch: current.branch, kind: "late-claim", path });

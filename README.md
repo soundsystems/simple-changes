@@ -90,6 +90,24 @@ adapters. When `simple-changelogs` is available, Simple Changes can delegate a
 focused changelog unit and validate its handoff receipt; the changelog skill
 still owns classification and writing.
 
+### Preparing an independent checkout
+
+Independent Claude Code or Codex authors can run
+`worktree prepare --worktree ../new-checkout --branch feature/example --head <full-current-HEAD> --adapter <harness> --agent-id <id>`
+in a writable session. Wait for the claim before editing. If interrupted,
+inspect `worktree status` and keep any files. Retry only an unchanged,
+fully created checkout with the same command and session plus `--confirm`
+after checking the original process and all children have stopped. An incomplete
+reservation requires inspection. Existing independent checkouts still use
+`worktree claim`. A coordination adapter name alone grants no authorship.
+Use `loop status --worktree-preflight` for an early inventory check.
+It does not replace full verification.
+
+If Git cannot finish creating the checkout, `worktree status` lists the
+reservation. Inspect the registered path and branch before any retry.
+If the checkout is absent or incomplete, keep all files and have the
+original operator investigate. A pending reservation blocks candidate transfer.
+
 ## Repository-specific forks
 
 Install Simple Changes globally once. Configure each repository first; create a

@@ -400,6 +400,7 @@ import {
   detachClaimedWorktree,
   observeWorktreeClaims,
   pauseClaimedWorktree,
+  pendingPreparations,
   readCoordinationDocumentFromCommonDirectory,
   readWorktreeCoordination,
   releaseHandoffWorktreeClaim,
@@ -6672,6 +6673,9 @@ const runWorktreeStatus = (options: CliOptions): void => {
   const state = readCoordinationDocumentFromCommonDirectory(
     inventory.repository.commonGitDirectory
   );
+  const reservations = pendingPreparations(
+    inventory.repository.commonGitDirectory
+  );
   let readyWork: ReadyWorkStatus[] | { error: string };
   try {
     readyWork = readyWorkStatus(inventory);
@@ -6679,9 +6683,9 @@ const runWorktreeStatus = (options: CliOptions): void => {
     readyWork = { error: (error as Error).message };
   }
   writeOutput(
-    { ...state, readyWork },
+    { ...state, readyWork, reservations },
     options.json,
-    `Worktree claims: ${state.claims.length}\nPause receipts: ${state.receipts.length}\n${renderReadyWork(readyWork)}`
+    `Worktree claims: ${state.claims.length}\nPause receipts: ${state.receipts.length}\n${renderReadyWork(readyWork)}${reservations.map((r) => `Pending preparation: ${JSON.stringify(r.path)} on ${JSON.stringify(r.branch)} at ${r.head}. Preserve files. Inspect PID ${r.pid} and children before the original session retries a complete checkout with --confirm.\n`).join("")}`
   );
 };
 

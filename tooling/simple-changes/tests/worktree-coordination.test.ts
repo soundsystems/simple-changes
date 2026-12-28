@@ -1097,6 +1097,9 @@ test("prepare pins a fresh checkout and registers it once, refusing a different 
     expect(() => prepare(head, "fresh", occupied)).toThrow("unavailable");
     expect(readFileSync(join(occupied, "keep"), "utf8")).toBe("keep");
     expect(readWorktreeCoordination(fixture.root).claims).toEqual([]);
+    git(fixture.root, ["branch", "topic"]);
+    expect(() => prepare(head, "topic/new")).toThrow("unavailable");
+    expect(() => statSync(target)).toThrow();
     const claim = prepare(head, "fresh");
     expect(claim.headSha).toBe(head);
     expect(claim.branch).toBe("fresh");
@@ -1172,6 +1175,24 @@ test.skipIf(process.platform === "win32")(
     writeFileSync(join(path, "later"), "dirty");
     expect(run("session-a", path, "--confirm").exitCode).not.toBe(0);
     rmSync(join(path, "later"));
+    const second = join(fixture.base, "sibling");
+    git(fixture.root, [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "worktree",
+      "add",
+      "-b",
+      "sibling",
+      second,
+      head,
+    ]);
+    const marker = join(path, ".git");
+    const original = readFileSync(marker);
+    writeFileSync(marker, readFileSync(join(second, ".git")));
+    expect(run("session-a", path, "--confirm").exitCode).not.toBe(0);
+    expect(readWorktreeCoordination(fixture.root).claims).toEqual([]);
+    expect(git(second, ["branch", "--show-current"])).toBe("sibling");
+    writeFileSync(marker, original);
     const result = run("session-a", path, "--confirm");
     expect(result.stderr.toString()).toBe("");
     expect(result.exitCode).toBe(0);

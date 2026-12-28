@@ -352,7 +352,13 @@ const creationPublication = (
       : parseOptions(
           rest,
           [REPO, TITLE, ...LABELS, DESCRIPTION, ...GITLAB_BRANCHES, HEAD],
-          [DRAFT, ["--yes", "-y"], ["--no-editor"], ["--fill", "-f"]]
+          [
+            DRAFT,
+            ["--yes", "-y"],
+            ["--no-editor"],
+            ["--fill", "-f"],
+            ["--remove-source-branch=false"],
+          ]
         );
   if (options.has("--fill")) {
     return refuse(

@@ -1028,6 +1028,8 @@ exit 98
         }
       }
       expect(run(create)).toEqual(["glab", ...create, "--head", repo[1]]);
+      const retained = [...create, "--remove-source-branch=false"];
+      expect(run(retained)).toEqual(["glab", ...retained, "--head", repo[1]]);
       expect(() =>
         guardProposalPublish(["glab", ...create], inventory, {
           ...env,

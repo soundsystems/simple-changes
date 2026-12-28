@@ -53,6 +53,8 @@ pushed head must extend the current fetched target in a non-shallow
 repository. Supply its full commit object ID to preflight. Recorded authors
 need their native harness session and agent ID.
 
+On GitLab creation, use the literal `--remove-source-branch=false` to request
+source retention. The merge still requires independent retention evidence.
 Use the explicit proposal commands. Other provider groups, including stack
 synchronization, cannot establish coverage for each affected proposal.
 Supply a literal title and description or body at creation, including for

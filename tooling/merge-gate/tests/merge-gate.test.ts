@@ -195,8 +195,17 @@ describe("merge gate exec guard", () => {
         "- Document --auto-merge\n- Keep manual review",
       ];
       expect(decide(root, argv).allow).toBe(true);
-      for (const option of ["--auto-merge", "--auto-merge=true"]) {
-        expect(decide(root, [...argv, option]).allow).toBe(false);
+      const keep = "--remove-source-branch=false";
+      expect(decide(root, [...argv, keep]).allow).toBe(action !== "update");
+      for (const options of [
+        ["--auto-merge"],
+        ["--auto-merge=true"],
+        ["--remove-source-branch"],
+        ["--remove-source-branch=true"],
+        ["--remove-source-branch", "false"],
+        [keep, keep],
+      ]) {
+        expect(decide(root, [...argv, ...options]).allow).toBe(false);
       }
     }
     expect(decide(root, gitLabMerge(feature)).allow).toBe(true);

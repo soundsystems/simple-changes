@@ -1255,6 +1255,16 @@ const prepareCheckout = (
     ) {
       preparationError("checkout registration changed");
     }
+    assertNoGitOperation(path);
+    const admin = links[0]?.gitDirectory;
+    if (
+      !admin ||
+      ["index.lock", "HEAD.lock", "sequencer"].some((entry) =>
+        lstatSync(resolve(admin, entry), { throwIfNoEntry: false })
+      )
+    ) {
+      preparationError("checkout has a pending Git operation");
+    }
     if (!checkoutIsClean(path)) {
       preparationError("checkout changed");
     }

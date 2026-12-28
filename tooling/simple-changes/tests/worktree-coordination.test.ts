@@ -1193,6 +1193,18 @@ test.skipIf(process.platform === "win32")(
     expect(readWorktreeCoordination(fixture.root).claims).toEqual([]);
     expect(git(second, ["branch", "--show-current"])).toBe("sibling");
     writeFileSync(marker, original);
+    const merge = join(
+      git(path, ["rev-parse", "--absolute-git-dir"]),
+      "MERGE_HEAD"
+    );
+    writeFileSync(merge, `${head}\n`);
+    expect(git(path, ["status", "--porcelain"])).toBe("");
+    const pending = run("session-a", path, "--confirm");
+    expect(pending.exitCode).not.toBe(0);
+    expect(pending.stderr.toString()).toContain("active Git operation");
+    expect(readWorktreeCoordination(fixture.root).claims).toEqual([]);
+    expect(readFileSync(merge, "utf8")).toBe(`${head}\n`);
+    rmSync(merge);
     const result = run("session-a", path, "--confirm");
     expect(result.stderr.toString()).toBe("");
     expect(result.exitCode).toBe(0);

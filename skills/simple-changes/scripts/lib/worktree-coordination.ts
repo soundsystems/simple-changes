@@ -28,6 +28,7 @@ import {
 import { provenCheckoutAbsent } from "./managed-worktrees.ts";
 import {
   type NativeChannel,
+  nativeSessionValid,
   type RunScope,
   withNativeDecision,
 } from "./native-evidence.ts";
@@ -1020,7 +1021,11 @@ export const nativeAuthorClaim = (
   const { actor, harness, session } = host;
   const path = realpathSync(repositoryPath);
   if (
-    !(harness && nativeAuthors.includes(harness)) ||
+    !(
+      nativeSessionValid(session) &&
+      harness &&
+      nativeAuthors.includes(harness)
+    ) ||
     harnessSessionsIn(process.env).length ||
     host.repositoryAt(path) !== scope.repository ||
     process.env.SIMPLE_CHANGES_HOST_RESTRICTION !== undefined

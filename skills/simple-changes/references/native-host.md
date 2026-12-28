@@ -24,7 +24,10 @@ next step. A successful preflight still requires the usual guards.
   callback. Do not save a reusable grant.
 - Use nativeAuthorClaim on a free linked branch, attestNativeCommit at a witnessed native commit event and nativeAuthorClaim with that exact claim ID to release it. Verify the actual repository
   and process session outside the checkout and attest only the event just
-  witnessed. This adapter API provides no fallback from an unverified Grok
+  witnessed. When the host reports a model ID, bind it as model on the channel
+  and signed author event, separately from the logical actor. Unknown model
+  evidence stays unresolved for adversarial review. Native author sessions
+  must fit the ledger limit of 128 characters. This adapter API provides no fallback from an unverified Grok
   label into the existing Codex or Claude claim ledger.
 - Use exportCandidate and verifyCandidate in scripts/lib/candidate-transfer.ts
   for a staged ordinary text patch. Quiesce both hosts and hold exclusive

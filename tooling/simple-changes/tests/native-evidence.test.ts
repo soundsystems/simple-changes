@@ -98,6 +98,26 @@ test("an exact authenticated response is single use, role and scope bound", () =
     })
   ).toThrow();
 });
+test("missing actor or session never reaches the signing channel", () => {
+  const { owner, scope } = setup();
+  let signed = false;
+  for (const field of ["actor", "session"]) {
+    for (const bad of [undefined, null, 42, {}, []]) {
+      const channel = {
+        ...owner,
+        [field]: bad,
+        answer: (challenge: string) => {
+          signed = true;
+          return owner.answer(challenge);
+        },
+      };
+      expect(() =>
+        withApprovedRequests(channel, scope, [...requests], () => true)
+      ).toThrow();
+    }
+  }
+  expect(signed).toBe(false);
+});
 test("author is bound to a witnessed harness, session, commit and tree", () => {
   const { root, scope, owner } = setup();
   const host: NativeChannel = {
@@ -260,41 +280,119 @@ test("deletes and protected actions never enter a batched decision", () => {
   expect(called).toBe(false);
 });
 
-import { attestNativeCommit } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
+import { resolveRepositoryAuthoring } from "../../../skills/simple-changes/scripts/lib/authoring.ts";
+import {
+  attestNativeCommit,
+  evaluateReviewAcceptance,
+  readReviewLedger,
+  recordProposalAuthors,
+  resolveReviewer,
+} from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { nativeAuthorClaim } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 
-test("native signed Grok event needs its own exact claim and enters the ordinary ledger", () => {
-  const { root, fixture, scope, owner } = setup();
-  const path = join(fixture.base, "feature");
-  git(root, ["worktree", "add", "-b", "feature", path]);
-  const host: NativeChannel = {
-    ...owner,
-    harness: "grok-build",
-    role: "harness",
-  };
-  const claim = nativeAuthorClaim(path, scope, host);
-  writeFileSync(join(path, "change.txt"), "change\n");
-  git(path, ["add", "change.txt"]);
-  git(path, ["commit", "-m", "fixture"]);
-  scope.head = git(path, ["rev-parse", "HEAD"]);
-  const binding = {
-    agent: host.actor,
-    harness: "grok-build" as const,
-    session: host.session,
-    tree: git(path, ["rev-parse", "HEAD^{tree}"]),
-  };
-  expect(() =>
-    attestNativeCommit(path, scope, host, binding, "wrong")
-  ).toThrow();
-  expect(
-    attestNativeCommit(path, scope, host, binding, claim.claimId).identity
-      .harness
-  ).toBe("grok-build");
-  expect(nativeAuthorClaim(path, scope, host, claim.claimId).state).toBe(
-    "released"
-  );
-}, 30_000);
-
+for (const known of [true, false]) {
+  test(`native signed Grok event requires a claim and records only a witnessed model (known: ${known})`, () => {
+    const { root, fixture, scope, owner } = setup();
+    const path = join(fixture.base, "feature");
+    git(root, ["worktree", "add", "-b", "feature", path]);
+    const host: NativeChannel = {
+      ...owner,
+      harness: "grok-build",
+      role: "harness",
+    };
+    for (const bad of [undefined, null, 123, "a".repeat(129)]) {
+      expect(() =>
+        nativeAuthorClaim(path, scope, { ...host, session: bad as string })
+      ).toThrow();
+    }
+    const claim = nativeAuthorClaim(path, scope, host);
+    writeFileSync(join(path, "change.txt"), "change\n");
+    git(path, ["add", "change.txt"]);
+    git(path, ["commit", "-m", "fixture"]);
+    scope.head = git(path, ["rev-parse", "HEAD"]);
+    const binding = {
+      agent: host.actor,
+      harness: "grok-build" as const,
+      session: host.session,
+      tree: git(path, ["rev-parse", "HEAD^{tree}"]),
+    };
+    expect(() =>
+      attestNativeCommit(path, scope, host, binding, "wrong")
+    ).toThrow();
+    const model = "grok-4";
+    const reported = { ...host, model };
+    const event = { ...binding, model };
+    expect(() =>
+      attestNativeCommit(path, scope, host, event, claim.claimId)
+    ).toThrow();
+    expect(() =>
+      attestNativeCommit(path, scope, reported, binding, claim.claimId)
+    ).toThrow();
+    const actual = attestNativeCommit(
+      path,
+      scope,
+      known ? reported : host,
+      known ? event : binding,
+      claim.claimId
+    );
+    expect(actual.identity).toMatchObject({
+      agent: known ? model : null,
+      harness: "grok-build",
+    });
+    const proposalId = "gitlab:example/project!1";
+    const { head } = scope;
+    recordProposalAuthors({
+      base: scope.target,
+      head,
+      proposalId,
+      repositoryPath: path,
+      sourceBranch: "feature",
+    });
+    const authoring = resolveRepositoryAuthoring(path, {
+      environment: { CODEX_THREAD_ID: "review-session" },
+      request: {
+        harnesses: {},
+        roles: { review: { adversarial: true, harness: "running" } },
+        schemaVersion: 1,
+      },
+    });
+    const eligibility = resolveReviewer({
+      authoring,
+      head,
+      proposalId,
+      repositoryRoot: path,
+    });
+    expect(eligibility.adversarial).toBe(true);
+    if (known) {
+      expect(eligibility.status).toBe("resolved");
+    } else {
+      expect(eligibility.reason).toBe("author-identity-missing");
+    }
+    const { ledger } = readReviewLedger(join(root, ".git"));
+    expect(
+      evaluateReviewAcceptance({
+        adversarial: true,
+        attempt: {
+          headRevision: head,
+          verdict: "clean",
+          verified: {
+            agent: "gpt-6",
+            harness: "codex",
+            instance: null,
+            session: "review-session",
+          },
+        },
+        currentHead: head,
+        ledger,
+        proposalId,
+        repairRequired: false,
+      }).accepted
+    ).toBe(known);
+    expect(nativeAuthorClaim(path, scope, host, claim.claimId).state).toBe(
+      "released"
+    );
+  }, 30_000);
+}
 test("approval plan journals each line and invalidates a changed target", () => {
   const { owner, scope } = setup();
   const lines: string[] = [];

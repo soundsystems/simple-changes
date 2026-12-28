@@ -86,7 +86,7 @@ test("Grok declarations alone never write an attestation or install a stop hook"
   }
 }, 30_000);
 
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { checkWindowsWorkDirectory } from "../../../skills/simple-changes/scripts/lib/windows-workdir-guard.ts";
 
@@ -95,43 +95,47 @@ test.skipIf(process.platform !== "win32")(
   () => {
     const path = join(homedir(), `sc-bind-${crypto.randomUUID()}-qa`);
     checkWindowsWorkDirectory("create", path);
-    git(path, ["init", "-b", "main"]);
-    git(path, [
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "base",
-    ]);
-    const state = join(path, ".git", "simple-changes");
-    checkWindowsWorkDirectory("create", state);
-    writeFileSync(join(state, "windows-work-directories"), "preserve");
-    const args = [
-      process.execPath,
-      cli,
-      "loop",
-      "start",
-      "--mode",
-      "queue",
-      "--agent-id",
-      "test",
-      "--json",
-    ];
-    const result = spawnSync(args, { cwd: path, stderr: "pipe" });
-    expect(result.exitCode).toBe(5);
-    expect(new TextDecoder().decode(result.stderr)).toContain(
-      "private bindings"
-    );
-    const status = spawnSync(
-      [process.execPath, cli, "loop", "status", "--json"],
-      { cwd: path, stdout: "pipe" }
-    );
-    expect(
-      JSON.parse(new TextDecoder().decode(status.stdout)).lease
-    ).toBeNull();
+    try {
+      git(path, ["init", "-b", "main"]);
+      git(path, [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "base",
+      ]);
+      const state = join(path, ".git", "simple-changes");
+      checkWindowsWorkDirectory("create", state);
+      writeFileSync(join(state, "windows-work-directories"), "preserve");
+      const args = [
+        process.execPath,
+        cli,
+        "loop",
+        "start",
+        "--mode",
+        "queue",
+        "--agent-id",
+        "test",
+        "--json",
+      ];
+      const result = spawnSync(args, { cwd: path, stderr: "pipe" });
+      expect(result.exitCode).toBe(5);
+      expect(new TextDecoder().decode(result.stderr)).toContain(
+        "private bindings"
+      );
+      const status = spawnSync(
+        [process.execPath, cli, "loop", "status", "--json"],
+        { cwd: path, stdout: "pipe" }
+      );
+      expect(
+        JSON.parse(new TextDecoder().decode(status.stdout)).lease
+      ).toBeNull();
+    } finally {
+      rmSync(path, { maxRetries: 3, recursive: true });
+    }
   },
   30_000
 );

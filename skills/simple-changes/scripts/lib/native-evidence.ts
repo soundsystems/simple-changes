@@ -12,6 +12,7 @@ export interface NativeChannel {
   readonly answer: (challenge: string) => Uint8Array;
   readonly harness?: string;
   readonly key: KeyObject;
+  readonly model?: string;
   readonly observe: () => RunScope;
   readonly repositoryAt: (directory: string) => string;
   readonly role: "owner" | "harness" | "custodian";
@@ -78,6 +79,8 @@ export function withNativeDecision<T>(
     role !== roles[purpose] ||
     key.type !== "public" ||
     key.asymmetricKeyType !== "ed25519" ||
+    typeof session !== "string" ||
+    typeof actor !== "string" ||
     !id.test(session) ||
     !id.test(actor)
   ) {
@@ -179,9 +182,12 @@ const withApprovedRequests = <T>(
 export interface AuthorBinding {
   agent: string;
   harness: "grok" | "grok-bot" | "grok-build" | "codex" | "claude-code";
+  model?: string;
   session: string;
   tree: string;
 }
+export const nativeSessionValid = (value: unknown): value is string =>
+  typeof value === "string" && id.test(value) && value.length <= 128;
 export const supportsNativeAuthor = (name: string) =>
   ["grok", "grok-bot", "grok-build"].includes(name);
 const harnesses = new Set([
@@ -204,6 +210,7 @@ export const withBoundAuthor = <T>(
   if (
     host.harness !== binding.harness ||
     !harnesses.has(binding.harness) ||
+    host.model !== binding.model ||
     host.actor !== binding.agent ||
     host.session !== binding.session ||
     !hash.test(binding.tree)
@@ -219,6 +226,10 @@ export const withBoundAuthor = <T>(
         ref,
       ]).stdout.trim();
     if (
+      host.model !== binding.model ||
+      host.actor !== binding.agent ||
+      host.session !== binding.session ||
+      host.harness !== binding.harness ||
       host.repositoryAt(directory) !== scope.repository ||
       read("HEAD") !== scope.head ||
       read("HEAD^{tree}") !== binding.tree

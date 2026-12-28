@@ -4761,7 +4761,10 @@ export const attestNativeCommit = (
     !supportsNativeAuthor(binding.harness) ||
     harnessSessionsIn(process.env).length ||
     !isLogicalId(host.actor) ||
-    !TOKEN_PATTERN.test(host.session) ||
+    !isToken(host.session) ||
+    (host.model !== undefined &&
+      (!(isModelName(host.model) && canonicalModelId(host.model)) ||
+        host.model === host.actor)) ||
     !claimId
   ) {
     throw new Error("Unverified or conflicting native author");
@@ -4775,7 +4778,7 @@ export const attestNativeCommit = (
         repositoryPath: directory,
       },
       {
-        agent: null,
+        agent: binding.model ?? null,
         harness: binding.harness,
         instance: null,
         session: binding.session,

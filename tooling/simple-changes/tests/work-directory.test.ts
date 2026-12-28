@@ -125,7 +125,10 @@ test.skipIf(process.platform === "win32")(
 test.skipIf(process.platform !== "win32")(
   "native Windows preserves scratch, private bindings and receipts",
   () => {
-    const base = join(homedir(), `sc-preservation-${crypto.randomUUID()}`);
+    const base = join(
+      homedir(),
+      `sc-preservation-${crypto.randomUUID()}-fixture`
+    );
     checkWindowsWorkDirectory("create", base);
     const repo = join(base, "repo");
     checkWindowsWorkDirectory("create", repo);

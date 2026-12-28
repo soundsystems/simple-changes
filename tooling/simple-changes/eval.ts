@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CURRENT_GUIDANCE_VERSION } from "../../skills/simple-changes/scripts/lib/guidance-updates.ts";
 import {
@@ -117,6 +117,9 @@ const requiredSkillFiles = [
   "CHANGELOG.md",
   "agents/openai.yaml",
   "scripts/simple-changes.ts",
+  "scripts/lib/windows-workdir-guard.ts",
+  "scripts/lib/windows-workdir-guard.cs",
+  "scripts/lib/windows-workdir-guard.exe",
   "evals/schemas/changelog-receipt.schema.json",
   "evals/schemas/repo-policy.schema.json",
   "evals/schemas/inventory.schema.json",
@@ -211,16 +214,16 @@ const walk = (directory: string): string[] =>
     const path = resolve(directory, entry.name);
     return entry.isDirectory() ? walk(path) : [path];
   });
-const discoverableSkills = walk(skillDirectory).filter((path) =>
-  path.endsWith("/SKILL.md")
+const discoverableSkills = walk(skillDirectory).filter(
+  (path) => basename(path) === "SKILL.md"
 );
 if (discoverableSkills.length !== 1) {
   failures.push(
     `Installed package must contain one SKILL.md; found ${discoverableSkills.length}`
   );
 }
-const toolingSkills = walk(moduleDirectory).filter((path) =>
-  path.endsWith("/SKILL.md")
+const toolingSkills = walk(moduleDirectory).filter(
+  (path) => basename(path) === "SKILL.md"
 );
 if (toolingSkills.length !== 0) {
   failures.push(
@@ -235,8 +238,8 @@ if (toolingSkills.length !== 0) {
 // Code and Codex invocation settings, and relative links that resolve. An
 // installed copy carries only its skill directory, so links must also stay
 // inside it.
-for (const skillPath of walk(resolve(repositoryRoot, "skills")).filter((path) =>
-  path.endsWith("/SKILL.md")
+for (const skillPath of walk(resolve(repositoryRoot, "skills")).filter(
+  (path) => basename(path) === "SKILL.md"
 )) {
   const skillRoot = dirname(skillPath);
   for (const issue of checkSkill(skillRoot, { selfContained: true }).issues) {

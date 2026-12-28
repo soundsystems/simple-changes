@@ -7439,6 +7439,12 @@ const runWorkDirectoryUse = (
   agentId: string,
   session: string | null
 ): RunWorkDirectoryUse => {
+  // The Windows preservation-only path cannot publish an unidentified
+  // session binding. Report its new private scratch as unbound, including
+  // an unidentified non-controller during an active run.
+  if (process.platform === "win32" && session === null) {
+    return { action: "unbound" };
+  }
   // Another known session reusing the controller's agent ID never binds,
   // claims, or uses the run's directory, even one the controller has not
   // bound or claimed yet: the controller would later rebind that same path,

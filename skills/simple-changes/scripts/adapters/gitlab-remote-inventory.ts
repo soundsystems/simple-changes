@@ -340,11 +340,12 @@ const configValue = (
   return canonicalScalar(scope, key, raw, host);
 };
 
-// glab 1.102 writes these preferences verbatim. None selects a destination.
+// glab 1.102 and 1.120 write these preferences verbatim. None selects a destination.
 // Scope each exception to a key. No general YAML tags, lists or mappings.
-const timestamp = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)$/u;
+const timestamp =
+  /^(?:!!str )?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)$/u;
 const nullUser = /^!!null [a-zA-Z0-9_.-]+$/u;
-const registryList = /^[a-zA-Z0-9.-]+(?:,[a-zA-Z0-9.-]+)+$/u;
+const registryList = /^[a-zA-Z0-9.-]+(?::443)?(?:,[a-zA-Z0-9.-]+(?::443)?)+$/u;
 const defaultPreference = (scope: ConfigScope, key: string, raw: string) => {
   if (scope === "root") {
     return key === "last_update_check_timestamp" && timestamp.test(raw);
@@ -523,7 +524,9 @@ const gitLabConfigMatches = (
   env: NodeJS.ProcessEnv,
   host: string
 ): boolean => {
-  const deadline = Date.now() + 6000;
+  // Bound both inspections together. A cold macOS glab can spend more
+  // than six seconds starting the 22 required configuration reads.
+  const deadline = Date.now() + GLAB_CALL_TIMEOUT_MS;
   const read = (key: string, flags: string[]) => {
     const timeout = deadline - Date.now();
     if (timeout <= 0) {

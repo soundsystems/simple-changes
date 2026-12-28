@@ -213,6 +213,10 @@ test.skipIf(process.platform === "win32")(
         "hosts: {gitlab.com: {}}",
         "hosts:\n\tgitlab.com: {}",
         "hosts:\n  gitlab.com:\n    custom_headers: [unverified]",
+        "last_update_check_timestamp: !!str !!str 2026-12-28T12:34:56-06:00",
+        "hosts:\n  gitlab.com:\n    api_host: !!str gitlab.com",
+        "hosts:\n  gitlab.com:\n    container_registry_domains: a,b:444",
+        "hosts:\n  gitlab.com:\n    container_registry_domains: a,b:443:443",
         "hosts:\n  gitlab.com:\n    api_host: !!null fake",
         "hosts:\n  gitlab.com:\n    user: !!null fake: other",
         "editor: |\n  vim",
@@ -254,6 +258,22 @@ test.skipIf(process.platform === "win32")(
         ].join("\r\n")
       );
       expect(observeGitLabSourceRetention(request)).toBe("retention-observed");
+      expect(observeGitLabProtectedTarget(request)).toBe(target.base);
+      writeFixture(
+        root,
+        "config.yml",
+        [
+          "last_update_check_timestamp: !!str 2026-12-28T12:34:56-06:00",
+          "host: gitlab.com",
+          "hosts:",
+          "    gitlab.com:",
+          "        api_protocol: https",
+          "        api_host: gitlab.com",
+          "        subfolder:",
+          "        custom_headers: []",
+          "        container_registry_domains: example.org,example.org:443",
+        ].join("\n")
+      );
       expect(observeGitLabProtectedTarget(request)).toBe(target.base);
     } finally {
       runtime.YAML = parser;

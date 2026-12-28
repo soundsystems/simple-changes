@@ -78,21 +78,33 @@ export const observeHistoricalProtectedTarget = (
       if (before.exitCode || before.stdout !== `${base}\n`) {
         return null;
       }
-      const providerStartedAt = performance.now();
-      const target = observeGitLabProtectedTarget({
-        base,
-        branch,
-        environment,
-        ...(publication && {
-          glab: publication.glab,
-          projectId: publication.projectId,
-        }),
-        head,
-        hostname: "gitlab.com",
-        iid: Number(iid),
-        project,
-        workingDirectory: checkout,
-      });
+      // The adapter first samples its clock after configuration, immediately
+      // before reading evidence. Include the local recheck in that same window.
+      let providerStartedAt = Number.NaN;
+      const evidenceClock = () => {
+        if (Number.isNaN(providerStartedAt)) {
+          providerStartedAt = performance.now();
+        }
+        return Date.now();
+      };
+      const target = observeGitLabProtectedTarget(
+        {
+          base,
+          branch,
+          environment,
+          ...(publication && {
+            glab: publication.glab,
+            projectId: publication.projectId,
+          }),
+          head,
+          hostname: "gitlab.com",
+          iid: Number(iid),
+          project,
+          workingDirectory: checkout,
+        },
+        undefined,
+        evidenceClock
+      );
       const after = runGit(
         primary,
         ["show-ref", "--verify", "--hash", ref],

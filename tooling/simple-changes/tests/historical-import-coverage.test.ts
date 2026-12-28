@@ -116,6 +116,7 @@ const stubProtectedProvider = (
       [
         "#!/bin/sh",
         '[ -z "$FIXTURE_CHECKOUT" ] || [ "$PWD" = "$FIXTURE_CHECKOUT" ] || exit 2',
+        ': > "$GLAB_CONFIG_DIR/config-started"',
         configDefaults,
         'if [ "$1 $2 $3 $4" = "api --hostname gitlab.com --include" ]; then endpoint=$5',
         'elif [ "$1 $3 $4 $5 $6" = "api --hostname gitlab.com --method GET" ]; then endpoint=$2',
@@ -509,7 +510,22 @@ test("exact historical waiver is custody only, bound and recomputed under both h
         expect(which("glab", { PATH: process.env.PATH ?? "" })).toBe(
           provider.fake
         );
-        expect(waive(receipt).status).toBe("recorded");
+        // Model twelve seconds spent starting glab before any evidence.
+        const marker = join(
+          fixture.base,
+          "protected-provider-fixture",
+          "config-started"
+        );
+        const monotonic = spyOn(performance, "now").mockImplementation(() =>
+          existsSync(marker) ? 12_000 : 0
+        );
+        try {
+          expect(existsSync(marker)).toBe(false);
+          expect(waive(receipt).status).toBe("recorded");
+          expect(existsSync(marker)).toBe(true);
+        } finally {
+          monotonic.mockRestore();
+        }
         const linked = join(fixture.base, "publication");
         git(repo, ["worktree", "add", "--detach", linked, head]);
         const range = {

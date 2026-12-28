@@ -47,6 +47,7 @@ import {
 } from "./git-location.ts";
 import {
   ambiguousSessionMessage,
+  harnessSessionsIn,
   isSessionHarness,
   mismatchedSessionMessage,
   resolveHarnessSession,
@@ -76,6 +77,13 @@ import {
   readLeaseFromCommonDirectory,
   withLoopStateLockBounded,
 } from "./loop-lease-core.ts";
+import {
+  type AuthorBinding,
+  type NativeChannel,
+  type RunScope,
+  supportsNativeAuthor,
+  withBoundAuthor,
+} from "./native-evidence.ts";
 import {
   gitExecutable,
   runGit,
@@ -4736,6 +4744,55 @@ export const attestCommits = (input: AuthorAttestInput): AuthorAttestResult => {
       EXIT_CODES.usage
     );
   }
+  return recordAttestedCommits(input, identity, logicalId);
+};
+
+// A verified native commit event can attest exactly one commit, through the
+// same ledger transaction and ownership gates as a local attestation.
+export const attestNativeCommit = (
+  directory: string,
+  scope: RunScope,
+  host: NativeChannel,
+  binding: AuthorBinding,
+  claimId: string
+) => {
+  if (
+    process.env.SIMPLE_CHANGES_HOST_RESTRICTION !== undefined ||
+    !supportsNativeAuthor(binding.harness) ||
+    harnessSessionsIn(process.env).length ||
+    !isLogicalId(host.actor) ||
+    !isToken(host.session) ||
+    (host.model !== undefined &&
+      (!(isModelName(host.model) && canonicalModelId(host.model)) ||
+        host.model === host.actor)) ||
+    !claimId
+  ) {
+    throw new Error("Unverified or conflicting native author");
+  }
+  const logicalId = host.actor;
+  return withBoundAuthor(host, scope, directory, binding, () =>
+    recordAttestedCommits(
+      {
+        authorCommitClaimId: claimId,
+        commits: [scope.head],
+        repositoryPath: directory,
+      },
+      {
+        agent: binding.model ?? null,
+        harness: binding.harness,
+        instance: null,
+        session: binding.session,
+      },
+      logicalId
+    )
+  );
+};
+
+const recordAttestedCommits = (
+  input: AuthorAttestInput,
+  identity: RuntimeIdentity,
+  logicalId: string
+): AuthorAttestResult => {
   const cwd = input.repositoryPath;
   const { commonGitDirectory } = locateRepository(cwd).repository;
   return withLedgerTransaction(

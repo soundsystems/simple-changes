@@ -335,7 +335,9 @@ describe("changelog coordination discovery", () => {
     expect(result.capabilityHelpers).toEqual([
       join(fixture.root, "skills/simple-changelogs/scripts/setup.ts"),
     ]);
-    expect(result.providers[0]).toEndWith("/skills/simple-changelogs/SKILL.md");
+    expect(result.providers[0]).toBe(
+      join(fixture.root, "skills/simple-changelogs/SKILL.md")
+    );
   });
 
   test("discovers a compatible skill from configured global roots", () => {

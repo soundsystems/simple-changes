@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.52.2 - 2026-12-28
+
+- Add native host adapters for single-use approvals and witnessed author
+  events. Hosts supply trusted keys and verify the live repository and
+  session. A harness name alone grants no authority.
+- Check candidate patch digests, base, head and tree on transfer. Require
+  fresh destination custody. Keep external service and machine failures
+  distinct from repository failures.
+- Exercise early refusals in restricted sessions and case-insensitive
+  changelog discovery on Windows.
+<!-- simple-changelogs-signature agent="gpt-6" at="2026-12-28T18:59:29Z" -->
+
 ## 0.52.1 - 2026-12-21
 
 - Accept GitLab’s `should_remove_source_branch: null` only with

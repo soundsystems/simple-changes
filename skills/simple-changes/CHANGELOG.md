@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.52.2 - 2026-12-28
+
+### Fixes
+
+- Restricted sessions stop before creating a worktree or taking a claim.
+  The refusal explains where to continue when a native approval is needed.
+- Windows finds the installed changelog provider even when the folder name
+  differs only in case.
+
+### Improvements
+
+- Supported hosts can verify a signed approval for the exact actions shown
+  to the owner and bind a commit to the author session that created it.
+- A staged text change can move between idle hosts with its patch, revision
+  IDs, review and test evidence. The destination checks the result again
+  before a new author takes responsibility.
+<!-- simple-changelogs-signature agent="gpt-6" at="2026-12-28T18:59:29Z" -->
+
 ## 0.52.1 - 2026-12-21
 
 ### Fixes

@@ -224,6 +224,34 @@ const windowsGuard = (
   }
 };
 
+// Scratch and its binding may live under different ACLs. Check both
+// binding namespaces before loop start creates a lease. Publication still
+// validates every component and the actual record under the loop lock.
+export const preflightBindingDirectories = ({
+  commonGitDirectory,
+}: WorkDirectoryRepository): void => {
+  if (process.platform !== "win32") {
+    return;
+  }
+  const state = join(commonGitDirectory, "simple-changes");
+  const native = join(commonGitDirectory, WINDOWS_BINDINGS_DIRECTORY);
+  try {
+    windowsGuard("prefix", join(commonGitDirectory, BINDINGS_DIRECTORY));
+    for (const path of [state, native]) {
+      if (windowsGuard("prefix", path).exists) {
+        windowsGuard("private", path);
+      }
+    }
+  } catch (cause) {
+    throw SimpleChangesError.withCause(
+      "Windows cannot verify the checkout's Git state directories for private bindings. Use a checkout under a trusted private parent. Changing the scratch root alone cannot repair the checkout ACL.",
+      EXIT_CODES.unsafe,
+      cause,
+      { guard: "workdir-unsafe" }
+    );
+  }
+};
+
 const windowsPathExists = (path: string): boolean => {
   try {
     lstatSync(path);

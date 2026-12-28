@@ -61,6 +61,7 @@ import {
   probeCoordinationAdapter,
 } from "./lib/coordination-adapter.ts";
 import { EXIT_CODES, SimpleChangesError } from "./lib/errors.ts";
+import { classifyFailure } from "./lib/failure-kind.ts";
 import {
   blockerKindsByPriority,
   FINALIZE_INCOMPLETE_GUARD,
@@ -222,7 +223,10 @@ import {
 } from "./lib/ready-work.ts";
 import { parseReviewerInstanceOption } from "./lib/receipt-instances.ts";
 import { redactSecrets } from "./lib/redact.ts";
-import { refusalCommandLine } from "./lib/refusal-commands.ts";
+import {
+  REFUSAL_COMMANDS,
+  refusalCommandLine,
+} from "./lib/refusal-commands.ts";
 import {
   isFinalizationGuard,
   type RefusalGuardId,
@@ -377,6 +381,7 @@ import {
   bindRunWorkDirectory,
   createWorkDirectory,
   locateWorkDirectoryRepository,
+  preflightBindingDirectories,
   type RunWorkDirectoryRemoval,
   removeFinishedRunWorkDirectories,
   removeRunWorkDirectories,
@@ -411,7 +416,7 @@ import {
   standaloneWorktreeCleanup,
 } from "./lib/worktree-maintenance.ts";
 
-const VERSION = "0.52.1";
+const VERSION = "0.52.2";
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
 const PLAIN_SHELL_WORD_PATTERN = /^[\w./-]+$/u;
 const PACKAGE_ROOT = resolve(dirname(SCRIPT_FILE), "..");
@@ -669,6 +674,7 @@ Usage:
   simple-changes proposal waive-coverage --proposal ID --head SHA
     --authors-digest SHA256 --receipt WAIVER_FILE
     [--wait-lock [--timeout-ms N]] [--json] [--repo PATH]
+  Grok declarations (grok, grok-bot, grok-build) require the authenticated native adapter.
   simple-changes author attest --commit SHA [--commit SHA ...] [--agent-id ID]
     [--contribution implementation] [--replays SHA[,SHA ...]]
     [--worktree PATH] [--instance ID] [--agent MODEL_ID] [--complete-identity]
@@ -795,6 +801,7 @@ interface CliOptions {
   // proposal record-decision --decision-id: the round-cap decision's UUID.
   decisionId?: string;
   decisionsPath?: string;
+  declaredGrok?: string;
   defaultFinish?: "open-change-request" | "integrate" | "ship";
   detached: boolean;
   disablePreset?: boolean;
@@ -1459,6 +1466,20 @@ const REPEATED_TEXT_OPTIONS: Record<
   "--readiness-evidence": "readinessEvidence",
 };
 
+const parseHarnessOption = (options: CliOptions, value: string): void => {
+  if (["grok", "grok-bot", "grok-build"].includes(value)) {
+    options.declaredGrok = value;
+    return;
+  }
+  if (value !== "claude-code" && value !== "codex") {
+    throw new SimpleChangesError(
+      "--harness must be claude-code or codex",
+      EXIT_CODES.usage
+    );
+  }
+  options.harness = value;
+};
+
 const applyLoopValuedOption = (
   options: CliOptions,
   option: string,
@@ -1543,13 +1564,7 @@ const applyLoopValuedOption = (
     return true;
   }
   if (option === "--harness") {
-    if (value !== "claude-code" && value !== "codex") {
-      throw new SimpleChangesError(
-        "--harness must be claude-code or codex",
-        EXIT_CODES.usage
-      );
-    }
-    options.harness = value;
+    parseHarnessOption(options, value);
     return true;
   }
   if (option === "--ready-receipt") {
@@ -5698,6 +5713,7 @@ const runLoopStart = (options: CliOptions): void => {
     : undefined;
   // An unsafe work root is refused before the loop, so it leaves no run.
   const workRepository = locateWorkDirectoryRepository(options.repo);
+  preflightBindingDirectories(workRepository);
   repositoryWorkDirectory(workRepository);
   // The opening inventory's work directory becomes the run's own.
   const openingWorkDirectory = options.openingRemoteInventoryPath
@@ -8114,6 +8130,24 @@ const executeCommand = async (
     process.stdout.write(HELP);
     return EXIT_CODES.success;
   }
+  if (options.declaredGrok) {
+    const conflict =
+      options.harness ||
+      options.identityReceipt ||
+      resolveHarnessSession(process.env, null).status !== "none";
+    if (command === "harness") {
+      throw new SimpleChangesError(
+        "--harness must be claude-code or codex",
+        EXIT_CODES.usage
+      );
+    }
+    throw new SimpleChangesError(
+      conflict
+        ? "The declared Grok harness disagrees with the executing harness."
+        : "Unverified Grok author. Use the authenticated native commit adapter. No claim, commit or attestation was made.",
+      EXIT_CODES.usage
+    );
+  }
   assertLockWaitApplies(command, options);
   assertCommunicationApplies(command, options);
   const restore = selectInvocationHarness(
@@ -8174,11 +8208,59 @@ export const diskSpaceAdvice = (message: string): string =>
     ? `${message} Check free disk space and run git count-objects -vH in the repository. Nothing is automatically deleted.`
     : message;
 
+// An adapter can declare a restriction, never a grant. No TTY, session
+// string or environment value is treated as proof that an owner consented.
+const hostRestriction = (
+  command: string,
+  options: CliOptions
+): string | null => {
+  const mode = process.env.SIMPLE_CHANGES_HOST_RESTRICTION;
+  if (mode === undefined || options.help) {
+    return null;
+  }
+  const { name } = refusalCommandLine(command, options);
+  const kind = Object.hasOwn(REFUSAL_COMMANDS, name)
+    ? REFUSAL_COMMANDS[name as keyof typeof REFUSAL_COMMANDS]
+    : undefined;
+  if (
+    kind === "read-only" &&
+    name !== "worktree observe" &&
+    name !== "loop turn-check"
+  ) {
+    return null;
+  }
+  if (mode === "read-only") {
+    return `Read-only host refused ${name} before execution. Open the same repository in a writable native session and recheck ownership before retrying.`;
+  }
+  if (mode === "noninteractive" || mode === "native-only-relay") {
+    return `No authenticated approval route for ${name} (${mode}). Use the existing native controller for this repository, verify its current head and approve only the matching action there. No request was sent.`;
+  }
+  return "Unknown SIMPLE_CHANGES_HOST_RESTRICTION. Check the host adapter before continuing.";
+};
+
+const reportHostRestriction = (error: string, json: boolean): number => {
+  const exitCode = EXIT_CODES.unsafe;
+  const message = json
+    ? JSON.stringify({ error, exitCode, guard: "host-restriction", ok: false })
+    : `simple-changes: ${error}`;
+  process.stderr.write(`${message}\n`);
+  return exitCode;
+};
+
+const failureAdvice = (message: string) => {
+  const failure = classifyFailure(message);
+  return failure ? { failure } : {};
+};
+
 export const runCli = async (args: string[]): Promise<number> => {
   const [command = "help", ...rest] = args;
   let line: ParsedCommandLine | null = null;
   try {
     line = parseCommandLine(rest);
+    const restriction = hostRestriction(command, line.options);
+    if (restriction) {
+      return reportHostRestriction(restriction, args.includes("--json"));
+    }
     if (line.refusal !== null) {
       throw line.refusal;
     }
@@ -8222,10 +8304,14 @@ export const runCli = async (args: string[]): Promise<number> => {
       error instanceof LoopLockWaitError ? { lockWait: error.lockWait } : {};
     process.stderr.write(
       wantsJson
-        ? `${JSON.stringify({ error: message, exitCode, ok: false, ...lockWait })}\n`
+        ? `${JSON.stringify({ error: message, exitCode, ok: false, ...lockWait, ...failureAdvice(message) })}\n`
         : `simple-changes: ${message}\n`
     );
-    if (error instanceof SimpleChangesError && line !== null) {
+    if (
+      error instanceof SimpleChangesError &&
+      line !== null &&
+      process.env.SIMPLE_CHANGES_HOST_RESTRICTION === undefined
+    ) {
       logRefusal(command, line, error);
     }
     return exitCode;

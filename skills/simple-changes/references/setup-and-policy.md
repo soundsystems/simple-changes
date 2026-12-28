@@ -853,6 +853,7 @@ one rule.
 | `worktree-not-registered` | A worktree decision names a current worktree in the role the decision needs. |
 | `worktree-parent-missing` | An agent worktree's parent folder exists as a directory; the runtime never creates it. |
 | `worktree-path-unsafe` | A worktree path a disposition names resolves safely inside the repository's worktrees. |
+| `worktree-preparation` | A new checkout or an interrupted reservation matches the exact path, branch, revision and owner session before registration. |
 | `worktree-unique-commits` | A worktree removed as delivered has no commits outside the target that are not patch-equivalent to target commits. |
 | `worktree-unregistered-reuse` | An unregistered agent worktree path or branch is never reused. |
 

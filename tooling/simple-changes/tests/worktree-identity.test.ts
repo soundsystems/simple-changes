@@ -484,6 +484,8 @@ describe("the run's identity evidence file", () => {
   test("loop start records each dirty registration, keeps only the active run's file, and a completed finalize removes it", () => {
     const { root } = repository();
     writeFixture(root, "personal.txt", "kept\n");
+    // The recorded mode is evidence. Make the fixture independent of the caller’s umask.
+    chmodSync(join(root, "personal.txt"), 0o644);
     const directory = join(
       runOf(root).commonGitDirectory,
       "simple-changes",

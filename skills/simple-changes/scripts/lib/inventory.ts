@@ -981,6 +981,75 @@ export const inventoryDigestInput = (fields: InventoryDigestFields): string =>
     worktrees: fields.worktrees,
   });
 
+const registeredWorktrees = (root: string) => {
+  // Each record ends with a blank line, so a record cut short, which could
+  // drop a checkout's branch, lock, or path, is asked again and refused.
+  const rawWorktrees = parseWorktreeList(
+    completeListing(root, ["worktree", "list", "--porcelain"], "\n\n", false)
+      .stdout
+  );
+  const primaryCheckout =
+    rawWorktrees.find((worktree) => !worktree.bare)?.path ?? root;
+  return { primaryCheckout, rawWorktrees };
+};
+
+const assertTargetMetadata = (
+  all: RawWorktree[],
+  path: string,
+  common: string
+) => {
+  const matches = all.filter((item) => item.path === path);
+  const [target] = matches;
+  if (!target) {
+    return;
+  }
+  if (
+    matches.length > 1 ||
+    (target.branch &&
+      all.some((item) => item !== target && item.branch === target.branch))
+  ) {
+    assertExactBranch(target.branch, `a checkout at ${path}`);
+    throw new SimpleChangesError(
+      "Ambiguous worktree registration.",
+      EXIT_CODES.unsafe,
+      { guard: "worktree-changed-since-observed" }
+    );
+  }
+  if (target.bare || target.prunable || !existsSync(path)) {
+    return;
+  }
+  const directories = repositoryDirectories(path, path);
+  const index = resolve(directories.gitDirectory, "index");
+  if (
+    directories.commonGitDirectory !== common ||
+    repositoryRoot(path) !== path ||
+    (target.headSha && !lstatSync(index, { throwIfNoEntry: false })?.isFile())
+  ) {
+    throw new SimpleChangesError(
+      "Worktree identity or index unavailable.",
+      EXIT_CODES.unsafe,
+      { guard: "worktree-changed-since-observed" }
+    );
+  }
+};
+
+// Never pass a partial scan to a merge, cleanup or whole-repository decision.
+// Return only the named checkout, never synthetic clean siblings.
+export const captureCoordinationTarget = (directory: string, path: string) => {
+  const root = repositoryRoot(directory);
+  const { commonGitDirectory } = repositoryDirectories(root, directory);
+  const { primaryCheckout, rawWorktrees } = registeredWorktrees(root);
+  assertTargetMetadata(rawWorktrees, path, commonGitDirectory);
+  return {
+    repository: { commonGitDirectory, primaryCheckout },
+    worktrees: inventoryWorktrees(
+      rawWorktrees.filter((item) => item.path === path),
+      primaryCheckout,
+      root
+    ),
+  };
+};
+
 export const captureInventory = (
   directory: string,
   options: CaptureInventoryOptions = {}
@@ -992,14 +1061,7 @@ export const captureInventory = (
     root,
     directory
   );
-  // Each record ends with a blank line, so a record cut short, which could
-  // drop a checkout's branch, lock, or path, is asked again and refused.
-  const rawWorktrees = parseWorktreeList(
-    completeListing(root, ["worktree", "list", "--porcelain"], "\n\n", false)
-      .stdout
-  );
-  const primaryCheckout =
-    rawWorktrees.find((worktree) => !worktree.bare)?.path ?? root;
+  const { primaryCheckout, rawWorktrees } = registeredWorktrees(root);
   const worktrees = inventoryWorktrees(
     rawWorktrees,
     primaryCheckout,

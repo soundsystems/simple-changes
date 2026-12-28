@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.53.0 - 2026-12-28
+
+### Improvements
+
+- Supported hosts can offer a read-only review when ten newly eligible
+  merged local branches accumulate. Change the threshold or turn it off.
+  A review never removes anything.
+- Review the exact linked checkouts and estimated directory sizes before
+  approving cleanup. Local branches stay by default. Removing them requires
+  explicit inclusion, and remote branches are outside the batch.
+- If a checkout changes after approval, cleanup skips it or stops for
+  inspection. The journal records outcomes so an interrupted operation
+  can be checked before deciding what to do next.
+- Taking over one linked checkout avoids scanning the contents of unrelated
+  worktrees in large repositories.
+<!-- simple-changelogs-signature agent="gpt-6" at="2026-12-28T20:14:49Z" -->
+
 ## 0.52.2 - 2026-12-28
 
 ### Fixes

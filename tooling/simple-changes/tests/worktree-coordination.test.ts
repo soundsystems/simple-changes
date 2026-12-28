@@ -61,6 +61,61 @@ afterEach(() => {
 });
 
 describe("worktree coordination", () => {
+  test("claim reads only its target and still rejects a broken target index", () => {
+    const fixture = repository();
+    const target = join(fixture.base, "target");
+    const other = join(fixture.base, "other");
+    for (const path of [target, other]) {
+      git(fixture.root, ["worktree", "add", path]);
+    }
+    writeFixture(target, "dirty.ts", "first");
+    const expected = captureInventory(target).worktrees.find(
+      (item) => item.path === target
+    );
+    const index = join(
+      git(other, ["rev-parse", "--absolute-git-dir"]).trim(),
+      "index"
+    );
+    const saved = readFileSync(index);
+    try {
+      writeFileSync(index, "broken");
+      expect(() => captureInventory(target)).toThrow();
+      const claim = claimWorktree(fixture.root, "owner", target, "claude-code");
+      expect(expected?.changeDigest).toBe(claim.changeDigest);
+      expect(readWorktreeCoordination(target).claims).toHaveLength(1);
+      expect(() =>
+        claimWorktree(fixture.root, "another", other, "claude-code")
+      ).toThrow();
+      rmSync(index);
+      expect(() =>
+        claimWorktree(fixture.root, "another", other, "claude-code")
+      ).toThrow("index unavailable");
+      const takeover = () =>
+        takeoverWorktreeClaim({
+          action: "reassign",
+          approvedBy: "fixture",
+          claimId: claim.claimId,
+          expectedBranch: claim.branch,
+          expectedHeadSha: claim.headSha ?? "",
+          expectedStatusDigest: claim.changeDigest,
+          newAgentId: "replacement",
+          reason: "fixture",
+          repositoryPath: fixture.root,
+        });
+      writeFixture(target, "dirty.ts", "second");
+      expect(takeover).toThrow("re-observe");
+      writeFixture(target, "dirty.ts", "first");
+      expect(takeover().claim.owner.agentId).toBe("replacement");
+
+      expect(
+        releaseWorktreeClaim(target, "replacement", claim.claimId).state
+      ).toBe("released");
+      expect(readWorktreeCoordination(target).claims).toHaveLength(1);
+    } finally {
+      writeFileSync(index, saved);
+    }
+  });
+
   test("distinguishes permission denial from lock contention", () => {
     if (process.platform === "win32") {
       return;

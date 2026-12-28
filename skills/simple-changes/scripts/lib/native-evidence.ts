@@ -127,7 +127,7 @@ export function withNativeDecision<T>(
 type BoundLine = PermissionRequestInput & { artifactDigest: string };
 const unsafe =
   /(?:\/\/[^/\s]+@|bearer\s|(?:token|secret|password|api[_-]?key|authorization)\s*[:=]|glpat-|gh[pousr]_|github_pat_|sk-[\w-]{12}|AKIA[A-Z0-9]{16}|PRIVATE KEY)/iu;
-const sensitive = (text: string) =>
+export const sensitive = (text: string) =>
   unsafe.test(text) || redactSecrets(text) !== text;
 const bindLine = (input: BoundLine) => {
   const { artifactDigest } = input;

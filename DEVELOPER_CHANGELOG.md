@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.53.0 - 2026-12-28
+
+- Bind native cleanup approval to a frozen manifest. Require exact ancestry,
+  a freshly verified target and exclusive control. Recheck each checkout
+  before non-force removal. Preserve ambiguous state for inspection.
+- Count newly eligible local branch tips since the last displayed preview.
+  Keep skipped paths outside the approval and persist each attempt separately.
+- Limit single-worktree status reads to the requested checkout. Exercise
+  large inventories and interrupted cleanup in disposable fixtures.
+<!-- simple-changelogs-signature agent="gpt-6" at="2026-12-28T20:14:49Z" -->
+
 ## 0.52.2 - 2026-12-28
 
 - Add native host adapters for single-use approvals and witnessed author

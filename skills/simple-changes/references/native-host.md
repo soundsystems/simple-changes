@@ -49,3 +49,13 @@ by the original controller. Reconstruct only reviewed paths on a clean
 destination and confirm the pinned tree with the prior reviewer. If any
 evidence is absent or changed, rerun checks and review before establishing
 a new native author. Never copy the old claim, locks or approvals.
+
+### Optional linked checkout review
+
+A native host can call previewBatch with named linked paths and a verified local target backed by a fresh upstream check. Pass offerBatch the previous displayed review and a display callback. Persist the returned baseline only on successful display. The default threshold counts ten newly eligible branch tips. Set a positive count or false to disable. Display is advisory and cannot authorize cleanup. Directory totals count apparent file bytes inside the checkout, excluding the shared object store.
+
+Execute separately only under an authenticated owner channel with an exclusive editor and writer fence covering all linked checkouts and refs. The host must verify upstream freshness, safety of protected branch and worktree policy, ownership and no competing controllers on each observation. Refuse unknowns. Default to retaining the local branch. Optional local deletion covers the exact approved ref and tip only. Remote operations are outside this action. The journal under the common Git directory records each intent and result. Use reconcileBatch for read-only inspection after interruption. Each attempt has a separate numbered journal. reconcileBatch reports the latest attempt. Only a completed all-skipped attempt can be followed by an identical manifest with fresh approval. Never retry an unresolved action automatically. Cleanup failure must never block shipment.
+
+Wire afterClosure only to a verified close event. Load and persist the last displayed review in the host's per-repository and target settings, never in a project-controlled file. The display callback receives skipped paths, ignored names and unmerged commit IDs only when a review is due. For a manual preview use keptFor on the original review. This evidence stays outside the approval. Without authenticated host integration, no automatic review is installed and execution stays unavailable.
+
+A single execution accepts at most ten reviewed items. If a larger review is shown, select at most ten, rebuild that exact preview and obtain a new decision. Do not split an approval or carry it over between batches.

@@ -21,6 +21,7 @@ import {
 import { sha256, sha256Json } from "./hash.ts";
 import {
   assertExactBranch,
+  captureCoordinationTarget,
   captureInventory,
   isLossyName,
   locateRepository,
@@ -317,7 +318,7 @@ export const withWorktreeCoordinationLock = <T>(
   callback: () => T
 ): T => withCoordinationLock(commonGitDirectory, operation, callback);
 
-const withGitCoordinationLocks = <T>(
+export const withGitCoordinationLocks = <T>(
   commonGitDirectory: string,
   operation: string,
   callback: () => T
@@ -616,10 +617,9 @@ const PRESERVED_BRANCH_STATES = new Set<WorktreeCoordinationState>([
   "resume-ready",
 ]);
 
-const branchTip = (
-  inventory: RepositoryInventory,
-  branch: string
-): string | null =>
+type TargetInventory = ReturnType<typeof captureCoordinationTarget>;
+
+const branchTip = (inventory: TargetInventory, branch: string): string | null =>
   runGit(
     inventory.repository.primaryCheckout,
     ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`],
@@ -639,7 +639,7 @@ const branchTip = (
  * release-only.
  */
 export const claimTakeoverState = (
-  inventory: RepositoryInventory,
+  inventory: TargetInventory,
   claim: WorktreeClaim
 ): TakeoverState => {
   const present = inventory.worktrees.find(
@@ -690,7 +690,7 @@ export const assertClaimSession = (
 // needs the agent ID free of every other session.
 const assertClaimantSession = (
   document: WorktreeCoordinationDocument,
-  inventory: RepositoryInventory,
+  inventory: TargetInventory,
   existing: WorktreeClaim | undefined,
   agentId: string,
   worktree: WorktreeInventory,
@@ -725,7 +725,7 @@ const claimNeedsRefresh = (
  */
 const assertAgentSessionFree = (
   document: WorktreeCoordinationDocument,
-  inventory: RepositoryInventory,
+  inventory: TargetInventory,
   agentId: string,
   path: string,
   session: string | null
@@ -742,7 +742,13 @@ const assertAgentSessionFree = (
     throw new SimpleChangesError(
       `Agent ${agentId} still holds claim ${live.claimId} on ${live.path} in another harness session. ${claimSessionRefusal(
         live,
-        claimTakeoverState(inventory, live),
+        claimTakeoverState(
+          captureCoordinationTarget(
+            inventory.repository.primaryCheckout,
+            live.path
+          ),
+          live
+        ),
         session
       )} Otherwise claim this checkout under an agent ID of your own.`,
       EXIT_CODES.unsafe,
@@ -764,7 +770,7 @@ const assertAgentSessionFree = (
 };
 
 const worktreeAt = (
-  inventory: ReturnType<typeof captureInventory>,
+  inventory: TargetInventory,
   pathInput: string
 ): WorktreeInventory => {
   const path = canonicalCandidate(pathInput);
@@ -979,7 +985,7 @@ const assertDetachableWorktree = (current: WorktreeInventory): void => {
 export const readWorktreeCoordination = (
   repositoryPath: string
 ): WorktreeCoordinationDocument => {
-  const inventory = captureInventory(repositoryPath);
+  const inventory = locateRepository(repositoryPath);
   return readCoordinationDocumentFromCommonDirectory(
     inventory.repository.commonGitDirectory
   );
@@ -992,7 +998,7 @@ export const worktreeClaimDocumentDigest = (
 export const observeWorktreeClaims = (
   repositoryPath: string
 ): WorktreeClaimObservation => {
-  const inventory = captureInventory(repositoryPath);
+  const inventory = locateRepository(repositoryPath);
   const { commonGitDirectory } = inventory.repository;
   return withCoordinationLock(
     commonGitDirectory,
@@ -1127,7 +1133,10 @@ const claimBoundWorktree = (
     opening.repository.commonGitDirectory,
     "worktree claim",
     () => {
-      const inventory = captureInventory(repositoryPath);
+      const inventory = captureCoordinationTarget(
+        repositoryPath,
+        canonicalCandidate(pathInput)
+      );
       const worktree = worktreeAt(inventory, pathInput);
       if (worktree.isPrimary) {
         const lease = activeLoop(inventory.repository.commonGitDirectory);
@@ -1264,7 +1273,10 @@ export const pauseClaimedWorktree = (
     opening.repository.commonGitDirectory,
     "worktree pause",
     () => {
-      const inventory = captureInventory(repositoryPath);
+      const inventory = captureCoordinationTarget(
+        repositoryPath,
+        canonicalCandidate(pathInput)
+      );
       const current = worktreeAt(inventory, pathInput);
       const blocker = pauseBlocker(current);
       if (blocker) {
@@ -1886,7 +1898,7 @@ export const attachClaimedWorktree = (
  * state as the one the owner handed off.
  */
 const releasedEvidence = (
-  inventory: RepositoryInventory,
+  inventory: TargetInventory,
   path: string
 ): Pick<WorktreeClaim, "branch" | "changeDigest" | "headSha"> | undefined => {
   const current = inventory.worktrees.find(
@@ -1921,7 +1933,6 @@ const releaseBoundClaim = (
   // Check the owner and capture the released state under the same lock as
   // the release, so a takeover cannot reassign the claim in between.
   return withCoordinationLock(commonGitDirectory, "worktree released", () => {
-    const inventory = captureInventory(repositoryPath);
     const document =
       readCoordinationDocumentFromCommonDirectory(commonGitDirectory);
     const claim = document.claims.find((item) => item.claimId === claimId);
@@ -1932,6 +1943,7 @@ const releaseBoundClaim = (
         { guard: "claim-not-owner" }
       );
     }
+    const inventory = captureCoordinationTarget(repositoryPath, claim.path);
     const current = claimTakeoverState(inventory, claim);
     if (
       native &&
@@ -2526,7 +2538,7 @@ const TAKEOVER_STATES = new Set<WorktreeCoordinationState>([
  * approval names. A reassign never covers a release-only state.
  */
 const approvedTakeoverState = (
-  inventory: RepositoryInventory,
+  inventory: TargetInventory,
   claim: WorktreeClaim,
   action: "reassign" | "release",
   newAgentId: string,
@@ -2646,8 +2658,7 @@ export const takeoverWorktreeClaim = (
     opening.repository.commonGitDirectory,
     "worktree takeover",
     () => {
-      const inventory = captureInventory(options.repositoryPath);
-      const { commonGitDirectory } = inventory.repository;
+      const { commonGitDirectory } = opening.repository;
       let document =
         readCoordinationDocumentFromCommonDirectory(commonGitDirectory);
       const claim = document.claims.find((item) => item.claimId === claimId);
@@ -2658,6 +2669,22 @@ export const takeoverWorktreeClaim = (
           { guard: "claim-unknown" }
         );
       }
+      const observe = () => {
+        const snapshot = captureCoordinationTarget(
+          options.repositoryPath,
+          claim.path
+        );
+        if (snapshot.repository.commonGitDirectory !== commonGitDirectory) {
+          throw new SimpleChangesError(
+            "Repository changed during takeover.",
+            EXIT_CODES.unsafe,
+            { guard: "worktree-changed-since-observed" }
+          );
+        }
+        return snapshot;
+      };
+      const inventory = observe();
+      const originalDigest = worktreeClaimDocumentDigest(document);
       const takeoverHistory = readWorktreeTakeovers(commonGitDirectory);
       const pendingIntent = matchingTakeoverIntent(
         takeoverHistory,
@@ -2750,6 +2777,26 @@ export const takeoverWorktreeClaim = (
         takenOverAt,
         takeoverEventId(options.action, session)
       );
+      // Revalidate while holding both locks, before the first durable write.
+      if (
+        sha256Json(observe()) !== sha256Json(inventory) ||
+        worktreeClaimDocumentDigest(
+          readCoordinationDocumentFromCommonDirectory(commonGitDirectory)
+        ) !== originalDigest ||
+        activeLoopTakeoverRefusal(
+          commonGitDirectory,
+          claim,
+          current,
+          options.action,
+          newAgentId
+        )
+      ) {
+        throw new SimpleChangesError(
+          "Takeover evidence changed. Re-observe the claim before proceeding.",
+          EXIT_CODES.unsafe,
+          { guard: "worktree-changed-since-observed" }
+        );
+      }
       persistTakeoverIntent(
         commonGitDirectory,
         takeoverHistory,

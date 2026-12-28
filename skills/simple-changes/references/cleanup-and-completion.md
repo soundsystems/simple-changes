@@ -699,7 +699,8 @@ adapter](native-host.md#optional-linked-checkout-review) can separately
 request authenticated approval for one immutable manifest of up to ten
 eligible checkouts under an exclusive writer and editor fence. Local branches
 stay by default. A threshold or preview never authorizes removal.
-For ordinary CLI cleanup, require a separately approved operation bound to its exact
+For ordinary CLI cleanup, require a separately approved single-item operation
+bound to its exact
 path, branch, head, target revision and side effects. Recheck those facts,
 holds, claims and files immediately before acting. If facts change or the
 operation cannot be limited exactly, keep the copy and say why. Provider

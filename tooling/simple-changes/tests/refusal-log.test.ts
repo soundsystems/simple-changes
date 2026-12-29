@@ -1,4 +1,13 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
+// biome-ignore lint/performance/noNamespaceImport: spyOn must patch the named imports used by the log reader.
+import * as fs from "node:fs";
 import {
   appendFileSync,
   chmodSync,
@@ -972,9 +981,8 @@ describe("generations", () => {
     const { state } = repository;
     const facts = join(repository.base, "facts.json");
     const script = join(repository.base, "report.ts");
-    // The first call on generation 1's path, from the report, runs a writer
-    // just before or just after it, which creates generation 3 and removes
-    // generation 1.
+    // Rotate before inspection, between inspection and open, or only after
+    // the descriptor exists. A successful lstat is not an open generation.
     writeFileSync(
       script,
       `import { mock } from "bun:test";
@@ -987,11 +995,11 @@ const first = join(state, "refusals.1.jsonl");
 let armed = false;
 let rotate = () => undefined;
 const onFirst = (name) => (...args) => {
-  if (!armed || args[0] !== first) {
+  if (!armed || args[0] !== first || (when !== "before" && name !== "openSync")) {
     return real[name](...args);
   }
   armed = false;
-  if (when === "before") {
+  if (when !== "after") {
     rotate();
   }
   const result = real[name](...args);
@@ -1030,6 +1038,7 @@ real.writeFileSync(facts, JSON.stringify({ kept: real.readdirSync(state).sort(),
     const count = (text: string): number => text.split("\n").length - 1;
     for (const [when, read] of [
       ["after", [1, 2]],
+      ["at-open", [2]],
       ["before", [2]],
     ] as const) {
       for (const name of readdirSync(state)) {
@@ -1948,38 +1957,47 @@ describe("logging never changes the refusal", () => {
   const refusal = (root: string) =>
     cli(["loop", "finalize", "--agent-id", "a", "--json", "--repo", root]);
 
-  test("an unwritable, linked, or replaced log leaves the output and exit code as they were", () => {
+  test("an unwritable, hard-linked, or replaced log leaves the output and exit code as they were", () => {
     const control = usedRepository();
     const expected = refusal(control.root);
     expect(expected.exitCode).toBe(EXIT_CODES.usage);
     expect(logLines(control.state)).toHaveLength(1);
 
-    // An unwritable state directory makes the append throw.
+    // Windows chmod controls the read-only file attribute, not directory ACLs.
     const unwritable = usedRepository();
-    chmodSync(unwritable.state, 0o500);
-    try {
-      expect(refusal(unwritable.root)).toEqual(expected);
-    } finally {
-      chmodSync(unwritable.state, 0o700);
+    if (process.platform === "win32") {
+      const name = refusalLogGeneration(1);
+      const log = join(unwritable.state, name);
+      writeFileSync(log, "original\n", { flag: "wx" });
+      chmodSync(log, 0o400);
+      try {
+        expect(() => appendFileSync(log, "probe")).toThrow();
+        expect(refusal(unwritable.root)).toEqual(expected);
+        expect(readFileSync(log, "utf8")).toBe("original\n");
+        expect(readdirSync(unwritable.state)).toEqual([name]);
+      } finally {
+        chmodSync(log, 0o600);
+      }
+    } else {
+      chmodSync(unwritable.state, 0o500);
+      try {
+        expect(refusal(unwritable.root)).toEqual(expected);
+      } finally {
+        chmodSync(unwritable.state, 0o700);
+      }
+      expect(readdirSync(unwritable.state)).toEqual([]);
     }
-    expect(readdirSync(unwritable.state)).toEqual([]);
-
-    // A state directory that is a link, a log that is a link, and a log
-    // with a second name are never written through.
     const linkedState = usedRepository();
     const elsewhere = join(linkedState.base, "elsewhere");
     mkdirSync(elsewhere);
     rmdirSync(linkedState.state);
-    symlinkSync(elsewhere, linkedState.state);
+    symlinkSync(
+      elsewhere,
+      linkedState.state,
+      process.platform === "win32" ? "junction" : "dir"
+    );
     expect(refusal(linkedState.root)).toEqual(expected);
     expect(readdirSync(elsewhere)).toEqual([]);
-
-    const linkedLog = usedRepository();
-    const target = join(linkedLog.base, "target.txt");
-    writeFileSync(target, "");
-    symlinkSync(target, join(linkedLog.state, refusalLogGeneration(1)));
-    expect(refusal(linkedLog.root)).toEqual(expected);
-    expect(readFileSync(target, "utf8")).toBe("");
 
     const hardLinked = usedRepository();
     const other = join(hardLinked.base, "other.txt");
@@ -1991,6 +2009,17 @@ describe("logging never changes the refusal", () => {
     const directoryLog = usedRepository();
     mkdirSync(join(directoryLog.state, refusalLogGeneration(1)));
     expect(refusal(directoryLog.root)).toEqual(expected);
+  });
+
+  test("a symbolic link to another log cannot change the refusal or its target", () => {
+    const expected = refusal(usedRepository().root);
+    expect(expected.exitCode).toBe(EXIT_CODES.usage);
+    const linkedLog = usedRepository();
+    const target = join(linkedLog.base, "target.txt");
+    writeFileSync(target, "");
+    symlinkSync(target, join(linkedLog.state, refusalLogGeneration(1)));
+    expect(refusal(linkedLog.root)).toEqual(expected);
+    expect(readFileSync(target, "utf8")).toBe("");
   });
 });
 
@@ -2095,7 +2124,7 @@ describe("report refusals", () => {
     expect(readFileSync(path, "utf8")).toBe(beforeText);
   });
 
-  test("skips a generation that is a symbolic link, a directory, or a FIFO, without waiting on it", () => {
+  const loggedRepository = () => {
     const repository = usedRepository();
     recordRefusal({
       command: "loop guard",
@@ -2105,20 +2134,97 @@ describe("report refusals", () => {
       runId: null,
       version: "0.0.0",
     });
-    const first = join(repository.state, refusalLogGeneration(1));
-    const target = join(repository.base, "target.jsonl");
-    writeFileSync(target, readFileSync(first, "utf8"));
-    symlinkSync(target, join(repository.state, refusalLogGeneration(2)));
-    mkdirSync(join(repository.state, refusalLogGeneration(3)));
-    expect(
-      spawnSync(["mkfifo", join(repository.state, refusalLogGeneration(4))])
-        .exitCode
-    ).toBe(0);
+    return repository;
+  };
+  const expectOnlyFirst = (repository: ReturnType<typeof loggedRepository>) => {
     const { entries: read, generations } = readRefusalLog(
       join(repository.root, ".git")
     );
     expect(generations).toEqual([1]);
     expect(read.map(({ guard }) => guard)).toEqual(["state-lock-busy"]);
+  };
+
+  test("an unknown generation file ID never authorizes reading bytes", () => {
+    const repository = loggedRepository();
+    const path = join(repository.state, refusalLogGeneration(1));
+    const directory = fs.lstatSync(repository.state);
+    const unknown = fs.lstatSync(path, { bigint: true });
+    unknown.ino = 0n;
+    const inspected = spyOn(fs, "lstatSync");
+    const opened = spyOn(fs, "fstatSync");
+    const read = spyOn(fs, "readSync");
+    try {
+      inspected.mockReturnValueOnce(directory).mockReturnValue(unknown);
+      opened.mockReturnValue(unknown);
+      const result = readRefusalLog(join(repository.root, ".git"));
+      expect(inspected).toHaveBeenCalledWith(path, { bigint: true });
+      expect(read).not.toHaveBeenCalled();
+      expect(result.generations).toEqual([]);
+      expect(result.entries).toEqual([]);
+    } finally {
+      inspected.mockRestore();
+      opened.mockRestore();
+      read.mockRestore();
+    }
+  });
+
+  test("never reads a different file opened after the generation was inspected", () => {
+    const repository = loggedRepository();
+    const first = join(repository.state, refusalLogGeneration(1));
+    const other = join(repository.base, "other.jsonl");
+    writeFileSync(other, readFileSync(first));
+    const realOpen = openSync;
+    const open = spyOn(fs, "openSync");
+    const read = spyOn(fs, "readSync");
+    let replaced = false;
+    try {
+      open.mockImplementation((path, flags, mode) => {
+        if (path === first) {
+          replaced = true;
+          return realOpen(other, flags, mode);
+        }
+        return realOpen(path, flags, mode);
+      });
+      const result = readRefusalLog(join(repository.root, ".git"));
+      expect(replaced).toBe(true);
+      expect(read).not.toHaveBeenCalled();
+      expect(result.generations).toEqual([]);
+      expect(result.entries).toEqual([]);
+    } finally {
+      open.mockRestore();
+      read.mockRestore();
+    }
+  });
+
+  test("skips a file symlink generation without reading it", () => {
+    const repository = loggedRepository();
+    const first = join(repository.state, refusalLogGeneration(1));
+    const target = join(repository.base, "target.jsonl");
+    writeFileSync(target, readFileSync(first, "utf8"));
+    symlinkSync(target, join(repository.state, refusalLogGeneration(2)));
+    expectOnlyFirst(repository);
+  });
+
+  test("skips nonregular generations without waiting on them", () => {
+    const repository = loggedRepository();
+    mkdirSync(join(repository.state, refusalLogGeneration(3)));
+    // Windows named pipes live outside the filesystem. Use a real
+    // directory junction as the fourth nonregular entry there.
+    if (process.platform === "win32") {
+      const directory = join(repository.base, "generation-target");
+      mkdirSync(directory);
+      symlinkSync(
+        directory,
+        join(repository.state, refusalLogGeneration(4)),
+        "junction"
+      );
+    } else {
+      expect(
+        spawnSync(["mkfifo", join(repository.state, refusalLogGeneration(4))])
+          .exitCode
+      ).toBe(0);
+    }
+    expectOnlyFirst(repository);
   });
 
   test("a repository without a log reports nothing and still writes nothing", () => {

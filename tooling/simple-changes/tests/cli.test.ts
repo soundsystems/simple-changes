@@ -29,6 +29,7 @@ import { locateWorkDirectoryRepository } from "../../../skills/simple-changes/sc
 import { worktreeCoordinationPath } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -88,7 +89,7 @@ const waitForPath = (path: string): Promise<void> =>
 
 const waitForGuardedProcess = (
   ownerPath: string
-): Promise<{ childProcessId: number; processGroupId: number }> =>
+): Promise<{ childProcessId: number; processGroupId: number | undefined }> =>
   new Promise((resolvePromise, rejectPromise) => {
     let attempts = 0;
     const interval = setInterval(() => {
@@ -98,7 +99,10 @@ const waitForGuardedProcess = (
           childProcessId?: number;
           processGroupId?: number;
         };
-        if (owner.childProcessId && owner.processGroupId) {
+        if (
+          owner.childProcessId &&
+          (process.platform === "win32" || owner.processGroupId)
+        ) {
           clearInterval(interval);
           resolvePromise({
             childProcessId: owner.childProcessId,
@@ -195,6 +199,24 @@ const remoteSnapshot = (targetRevision: string, observedAt: string) => {
     targetRevision,
   };
 };
+const claudeManualStep =
+  process.platform === "win32"
+    ? "This adapter does not support automated coordination on native Windows. Contact the exact owner in the harness UI"
+    : "Nothing was sent, and this runtime cannot see";
+const claudeProbe = {
+  adapterSupportsAutomation: process.platform !== "win32",
+  automatic: false,
+  blocker: {
+    adapter: "claude-code",
+    capability: process.platform === "win32" ? "scope" : "transport",
+    code:
+      process.platform === "win32"
+        ? "unsupported-capability"
+        : "host-transport-unverified",
+    manualNextAction: expect.stringContaining(claudeManualStep),
+  },
+};
+
 const migrationApplyPlan = (
   base: string,
   operationSet: {
@@ -950,7 +972,8 @@ describe("contract CLI", () => {
         "--",
         process.execPath,
         "-e",
-        `import { existsSync } from "node:fs";
+        `import { existsSync, writeFileSync } from "node:fs";
+writeFileSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH + ".started", String(process.pid),{flag:"wx"});
 const deadline = Date.now() + 120_000;
 while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
   if (Date.now() > deadline) { process.exit(2); }
@@ -977,7 +1000,14 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
       const guardedProcess = await waitForGuardedProcess(
         resolve(lockPath, "owner.json")
       );
-      expect(guardedProcess.processGroupId).toBe(guardedProcess.childProcessId);
+      // Windows registers the native child but has no POSIX process group.
+      await waitForPath(`${releasePath}.started`);
+      expect(readFileSync(`${releasePath}.started`, "utf8")).toBe(
+        String(guardedProcess.childProcessId)
+      );
+      expect(guardedProcess.processGroupId).toBe(
+        process.platform === "win32" ? undefined : guardedProcess.childProcessId
+      );
 
       const competing = spawnSync(
         [
@@ -1155,11 +1185,7 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     );
     expect(claimed.exitCode).toBe(0);
     expect(JSON.parse(decoder.decode(claimed.stdout))).toMatchObject({
-      capabilityProbe: {
-        adapterSupportsAutomation: true,
-        automatic: false,
-        blocker: { code: "host-transport-unverified" },
-      },
+      capabilityProbe: claudeProbe,
       claim: { owner: { ownerRef: "session-123" } },
     });
     const claimedOutput = JSON.parse(decoder.decode(claimed.stdout)) as {
@@ -1186,10 +1212,7 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     );
     expect(requested.exitCode).toBe(0);
     expect(JSON.parse(decoder.decode(requested.stdout))).toMatchObject({
-      capabilityProbe: {
-        automatic: false,
-        blocker: { capability: "transport", code: "host-transport-unverified" },
-      },
+      capabilityProbe: claudeProbe,
       request: {
         action: "request-pause",
         claimId: claimedOutput.claim.claimId,
@@ -1345,14 +1368,7 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     };
     expect(output).toMatchObject({
       capabilityProbe: {
-        adapterSupportsAutomation: true,
-        automatic: false,
-        blocker: {
-          adapter: "claude-code",
-          capability: "transport",
-          code: "host-transport-unverified",
-          manualNextAction: expect.stringContaining("Nothing was sent"),
-        },
+        ...claudeProbe,
         capabilities: { delivery: "live-bidirectional" },
         host: { harness: "codex", transport: "unverified" },
       },
@@ -1367,7 +1383,7 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     const text = cli(requestArgs(started.lease.runId, false));
     expect(text.exitCode).toBe(0);
     expect(text.stdout).toStartWith(
-      `Constructed, not sent: Pause at a safe boundary and return the exact Simple Changes pause receipt ID. Claim ${claimed.claim.claimId}; run ${started.lease.runId}; worktree ${owned}.\nNext: Nothing was sent, and this runtime cannot see`
+      `Constructed, not sent: Pause at a safe boundary and return the exact Simple Changes pause receipt ID. Claim ${claimed.claim.claimId}; run ${started.lease.runId}; worktree ${owned}.\nNext: ${claudeManualStep}`
     );
     // Nothing was sent, run, recorded, or retried.
     expect(existsSync(marker)).toBe(false);
@@ -2984,7 +3000,7 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     }
     expect(stale.path).toBe(globalPath);
     expect(stale?.refreshCommand).toContain(
-      `scratch-file-rule refresh --instruction-file ${globalPath}`
+      `scratch-file-rule refresh --instruction-file ${fixtureWord(globalPath)}`
     );
     expect(before.filter((target) => target.refreshCommand)).toEqual([stale]);
 
@@ -3118,7 +3134,7 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     const stale = reported().find((target) => target.path === agentsPath);
     expect(stale).toMatchObject({ status: "stale" });
     expect(stale?.refreshCommand).toContain(
-      `review-loop-rule refresh --instruction-file ${agentsPath}`
+      `review-loop-rule refresh --instruction-file ${fixtureWord(agentsPath)}`
     );
     const refreshed = cli([
       "review-loop-rule",
@@ -3305,7 +3321,7 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
       {
         path: agentsPath,
         refreshCommand: expect.stringContaining(
-          `scratch-file-rule refresh --instruction-file ${agentsPath}`
+          `scratch-file-rule refresh --instruction-file ${fixtureWord(agentsPath)}`
         ),
         scope: "repository",
         status: "stale",
@@ -3817,7 +3833,7 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     expect(result.exitCode).toBe(0);
     expect(output.version).not.toBe("99.0.0");
     expect(output.markdown).not.toContain("Wrong repository.");
-    expect(output.source).toEndWith("/simple-changes/CHANGELOG.md");
+    expect(output.source).toBe(resolve(dirname(cliPath), "..", "CHANGELOG.md"));
   });
 
   test("points at the canonical changelog for a release older than the packaged notes", () => {

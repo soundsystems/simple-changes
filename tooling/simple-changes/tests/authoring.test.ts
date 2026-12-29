@@ -1717,14 +1717,14 @@ describe("sidecar files", () => {
         homeDirectory: "/home/u",
         platform: "linux",
       })
-    ).toBe("/override/authoring.json");
+    ).toBe(resolve("/override/authoring.json"));
     expect(
       changelogsPersonalAuthoringPath({
         environment: { SIMPLE_CHANGELOGS_CONFIG_DIR: "/x/simple-changelogs" },
         homeDirectory: "/home/u",
         platform: "linux",
       })
-    ).toBe("/x/simple-changelogs/authoring.json");
+    ).toBe(resolve("/x/simple-changelogs/authoring.json"));
     expect(
       changelogsPersonalAuthoringPath({
         environment: {},
@@ -1732,7 +1732,9 @@ describe("sidecar files", () => {
         platform: "darwin",
       })
     ).toBe(
-      "/Users/u/Library/Application Support/simple-changelogs/authoring.json"
+      join(
+        "/Users/u/Library/Application Support/simple-changelogs/authoring.json"
+      )
     );
     expect(
       changelogsPersonalAuthoringPath({
@@ -1740,14 +1742,14 @@ describe("sidecar files", () => {
         homeDirectory: "/home/u",
         platform: "linux",
       })
-    ).toBe("/xdg/simple-changelogs/authoring.json");
+    ).toBe(join("/xdg/simple-changelogs/authoring.json"));
     expect(
       changelogsPersonalAuthoringPath({
         environment: {},
         homeDirectory: "/home/u",
         platform: "linux",
       })
-    ).toBe("/home/u/.config/simple-changelogs/authoring.json");
+    ).toBe(join("/home/u/.config/simple-changelogs/authoring.json"));
     expect(
       changelogsPersonalAuthoringPath({
         environment: { APPDATA: "C:\\\\Roaming" },

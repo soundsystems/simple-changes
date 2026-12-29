@@ -21,6 +21,8 @@ import {
 
 let repositories: TestRepository[] = [];
 
+const directoryLinkType = process.platform === "win32" ? "junction" : "dir";
+
 const temporaryFilesAreCaseSensitive = (() => {
   const probe = mkdtempSync(join(tmpdir(), "simple-changes-case-"));
   try {
@@ -380,7 +382,7 @@ describe("changelog coordination discovery", () => {
       "simple-changelogs/scripts/setup.ts",
       "export {};\n"
     );
-    symlinkSync(skillRoot, linkedRoot, "dir");
+    symlinkSync(skillRoot, linkedRoot, directoryLinkType);
 
     const result = inspectChangelogCoordination(fixture.root, {
       environment: {
@@ -718,7 +720,7 @@ describe("repository-owned renamed changelog providers", () => {
     symlinkSync(
       join(fixture.root, "tools/hash-changelog-maintainer"),
       join(fixture.root, RENAMED),
-      "dir"
+      directoryLinkType
     );
 
     expect(inspectWith(fixture, skillRoot).guidanceUpdate).toMatchObject({
@@ -793,14 +795,18 @@ describe("repository-owned renamed changelog providers", () => {
         symlinkSync(
           join(skillRoot, "hash-changelog-maintainer"),
           join(fixture.root, RENAMED),
-          "dir"
+          directoryLinkType
         );
       },
       // The whole repository skill root links to a global root.
       (fixture: TestRepository, skillRoot: string) => {
         writeProvider(skillRoot, "hash-changelog-maintainer", markerFor());
         mkdirSync(join(fixture.root, ".agents"), { recursive: true });
-        symlinkSync(skillRoot, join(fixture.root, ".agents/skills"), "dir");
+        symlinkSync(
+          skillRoot,
+          join(fixture.root, ".agents/skills"),
+          directoryLinkType
+        );
       },
       // The folder and marker are inside, but SKILL.md links outside.
       (fixture: TestRepository) => {
@@ -833,7 +839,7 @@ describe("repository-owned renamed changelog providers", () => {
         symlinkSync(
           join(fixture.base, "outside"),
           join(fixture.root, RENAMED),
-          "dir"
+          directoryLinkType
         );
       },
       // The folder is inside, but its marker links outside.
@@ -866,13 +872,17 @@ describe("repository-owned renamed changelog providers", () => {
     const skillRoot = withNewerGlobal(fixture);
     writeProvider(skillRoot, "hash-changelog-maintainer", markerFor());
     mkdirSync(join(fixture.root, ".agents"), { recursive: true });
-    symlinkSync(skillRoot, join(fixture.root, ".agents/skills"), "dir");
+    symlinkSync(
+      skillRoot,
+      join(fixture.root, ".agents/skills"),
+      directoryLinkType
+    );
     writeProvider(fixture.base, "outside/linked-folder", markerFor());
     mkdirSync(join(fixture.root, ".claude/skills"), { recursive: true });
     symlinkSync(
       join(fixture.base, "outside/linked-folder"),
       join(fixture.root, ".claude/skills/linked-folder"),
-      "dir"
+      directoryLinkType
     );
     const listing = spyOn(fs, "readdirSync");
     const reading = spyOn(fs, "readFileSync");

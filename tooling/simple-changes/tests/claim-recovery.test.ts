@@ -28,6 +28,7 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -174,9 +175,9 @@ const claimPauseAccept = (author: StaleAuthor): void => {
   const { authorPath, fixture, runId } = author;
   const stale = staleViolation(fixture.root, authorPath);
   expect(stale?.nextCommands).toEqual([
-    `simple-changes worktree claim --agent-id controller --worktree ${authorPath} --adapter claude-code --owner-ref takeover:the-user --repo ${fixture.root}`,
-    `simple-changes worktree pause --agent-id controller --worktree ${authorPath} --run-id ${runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-    `simple-changes loop accept-paused-change --run-id ${runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+    `simple-changes worktree claim --agent-id controller --worktree ${fixtureWord(authorPath)} --adapter claude-code --owner-ref takeover:the-user --repo ${fixtureWord(fixture.root)}`,
+    `simple-changes worktree pause --agent-id controller --worktree ${fixtureWord(authorPath)} --run-id ${runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+    `simple-changes loop accept-paused-change --run-id ${runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
   ]);
   claimWorktree(
     fixture.root,
@@ -217,7 +218,7 @@ describe("active-controller recovery of a vanished concurrent author", () => {
 
     const stale = staleViolation(fixture.root, authorPath);
     expect(stale?.message).toContain(
-      `If vanished-author no longer exists, ask the user to approve \`simple-changes worktree takeover --claim-id ${author.claimId} --agent-id controller --head ${current.headSha} --branch author-work-continued --status-digest ${current.changeDigest} --approved-by <user> --reason <why> --repo ${fixture.root}\``
+      `If vanished-author no longer exists, ask the user to approve \`simple-changes worktree takeover --claim-id ${author.claimId} --agent-id controller --head ${current.headSha} --branch author-work-continued --status-digest ${current.changeDigest} --approved-by <user> --reason <why> --repo ${fixtureWord(fixture.root)}\``
     );
     expect(stale?.message).toContain("without relinquishing the run");
     // The approval needs the user, so the takeover is never a printed step.

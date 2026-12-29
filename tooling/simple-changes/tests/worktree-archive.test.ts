@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "bun";
 import { SimpleChangesError } from "../../../skills/simple-changes/scripts/lib/errors.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
@@ -219,7 +219,7 @@ const listedWorktreePaths = (root: string): string[] =>
   git(root, ["worktree", "list", "--porcelain"])
     .split("\n")
     .filter((line) => line.startsWith("worktree "))
-    .map((line) => line.slice("worktree ".length));
+    .map((line) => resolve(line.slice("worktree ".length)));
 
 const archiveFolders = (common: string): string[] =>
   existsSync(worktreeArchivesRoot(common))
@@ -739,6 +739,12 @@ describe("manifests", () => {
     const differences = compareLiveWithManifest(archived.manifest);
     expect(differences).toHaveLength(1);
     expect(differences[0]).toContain(join(checkout.path, "feature.txt"));
+    writeFixture(checkout.path, "nested/extra.txt", "late arrival");
+    expect(
+      compareLiveWithManifest(archived.manifest).some((message) =>
+        message.includes(join(checkout.path, "nested", "extra.txt"))
+      )
+    ).toBe(true);
   });
 });
 
@@ -775,7 +781,7 @@ describe("restore and extract", () => {
       )
     ).toEqual([]);
     expect(git(fixture.root, ["worktree", "list", "--porcelain"])).toContain(
-      `worktree ${checkout.path}\nHEAD ${checkout.headSha}\nbranch refs/heads/feature`
+      `worktree ${checkout.path.replaceAll(sep, "/")}\nHEAD ${checkout.headSha}\nbranch refs/heads/feature`
     );
     expect(
       git(checkout.path, ["--no-optional-locks", "status", "--porcelain"])

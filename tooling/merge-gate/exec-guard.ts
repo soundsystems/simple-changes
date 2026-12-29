@@ -24,8 +24,8 @@
  * boundary.
  */
 
-import { realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, join, parse } from "node:path";
 import {
   completeConfigListing,
   completeRemoteNames,
@@ -393,8 +393,12 @@ const GIT_SAFE_SUBCOMMANDS = new Set([
   "write-tree",
 ]);
 
+const driveRoot = /^[a-zA-Z]:[\\/]$/u;
+const windowsSeparator = /[\\/]/u;
+const ambiguousComponent = /[:. ]$/u;
+
 /**
- * Where `-C` leaves Git: the filesystem resolves the path one component at a
+ * On POSIX with -C: the filesystem resolves the path one component at a
  * time, so after a symlink `..` names the link target's parent, not the
  * link's, whether it comes in the same operand (`link/..`) or a later `-C`.
  * Each component is resolved from the physical directory before it. Null
@@ -402,14 +406,32 @@ const GIT_SAFE_SUBCOMMANDS = new Set([
  */
 const changeDirectory = (from: string, to: string): string | null => {
   try {
-    let current = realpathSync(isAbsolute(to) ? "/" : from);
-    for (const component of to.split("/")) {
+    const windows = process.platform === "win32";
+    const { root } = parse(to);
+    if (windows && root && !driveRoot.test(root)) {
+      return null;
+    }
+    let current = realpathSync(root || from);
+    const tail = to.slice(root.length);
+    for (const component of tail.split(windows ? windowsSeparator : "/")) {
       if (component === "" || component === ".") {
         continue;
       }
-      current = realpathSync(
-        component === ".." ? dirname(current) : join(current, component)
-      );
+      const next =
+        component === ".." ? dirname(current) : join(current, component);
+      // Git for Windows can collapse ".." before following a junction.
+      // Refuse ambiguous components and aliases instead of guessing the target.
+      if (
+        windows &&
+        component !== ".." &&
+        (component.includes(":") || ambiguousComponent.test(component))
+      ) {
+        return null;
+      }
+      current = realpathSync(next);
+      if (windows && (lstatSync(next).isSymbolicLink() || current !== next)) {
+        return null;
+      }
     }
     return current;
   } catch {

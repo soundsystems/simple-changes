@@ -630,12 +630,44 @@ describe("merge gate exec guard", () => {
     git(other.root, ["switch", "-q", "feat/x"]);
     const unreceipted = commit(other.root, "other.txt", "other\n");
     mkdirSync(join(other.root, "nested"));
-    // receipted/link -> other/nested, so `-C link -C ..` lands in other.
-    symlinkSync(join(other.root, "nested"), join(receipted.root, "link"));
+    // On POSIX receipted/link -> other/nested, so `-C link -C ..` lands in other.
+    const windows = process.platform === "win32";
+    symlinkSync(
+      join(other.root, "nested"),
+      join(receipted.root, "link"),
+      windows ? "junction" : "dir"
+    );
+    const refusal = windows ? "cannot resolve" : unreceipted;
     const push = ["push", "origin", "HEAD:refs/heads/main"];
     expect(
       decide(receipted.base, ["git", "-C", receipted.root, ...push]).allow
     ).toBe(true);
+    if (windows) {
+      expect(
+        decide(receipted.base, [
+          "git",
+          "-C",
+          receipted.root.replaceAll("\\", "/"),
+          ...push,
+        ]).allow
+      ).toBe(true);
+      mkdirSync(join(receipted.root, "nested"));
+      expect(
+        decide(receipted.root, ["git", "-C", "nested", ...push]).allow
+      ).toBe(true);
+      for (const operand of [
+        "C:relative",
+        "\\rooted",
+        "//host/share",
+        "\\\\?\\C:\\",
+        "link",
+        "nested.",
+      ]) {
+        const result = decide(receipted.root, ["git", "-C", operand, ...push]);
+        expect(result.allow).toBe(false);
+        expect(result.reason).toContain("cannot resolve");
+      }
+    }
     const traversed = decide(receipted.base, [
       "git",
       "-C",
@@ -645,7 +677,7 @@ describe("merge gate exec guard", () => {
       ...push,
     ]);
     expect(traversed.allow).toBe(false);
-    expect(traversed.reason).toContain(unreceipted);
+    expect(traversed.reason).toContain(refusal);
     // The same in one operand, which lexical normalization would erase.
     const single = decide(receipted.base, [
       "git",
@@ -654,7 +686,7 @@ describe("merge gate exec guard", () => {
       ...push,
     ]);
     expect(single.allow).toBe(false);
-    expect(single.reason).toContain(unreceipted);
+    expect(single.reason).toContain(refusal);
     expect(
       decide(receipted.base, [
         "git",

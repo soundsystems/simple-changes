@@ -8,7 +8,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -51,7 +50,13 @@ import {
   turnCheckHookOutput,
 } from "../../../skills/simple-changes/scripts/lib/turn-guard.ts";
 import type { LoopLease } from "../../../skills/simple-changes/scripts/lib/types.ts";
-import { createTestRepository, git, type TestRepository } from "./helpers.ts";
+import {
+  createTestRepository,
+  fixtureWord,
+  git,
+  type TestRepository,
+} from "./helpers.ts";
+import { expectPrivateFile } from "./private-file.ts";
 
 const SCRIPT = resolve(
   import.meta.dir,
@@ -262,8 +267,8 @@ describe("turn-end guard", () => {
     ).toMatchObject({ questions: ["Apply migration 0042 to production?"] });
     // The printed resume names the controller checkout, so it runs anywhere.
     expect(loopStatus(repository.root).guidance.nextCommands).toEqual([
-      `simple-changes loop start --mode resume --agent-id <you> --repo ${repository.root}`,
-      `simple-changes loop close-equivalent --run-id ${lease.runId} --agent-id <you> --approved-by <user> --reason <why> --repo ${repository.root}`,
+      `simple-changes loop start --mode resume --agent-id <you> --repo ${fixtureWord(repository.root)}`,
+      `simple-changes loop close-equivalent --run-id ${lease.runId} --agent-id <you> --approved-by <user> --reason <why> --repo ${fixtureWord(repository.root)}`,
     ]);
     expect(
       turnCheck({ sessionId: SESSION, stopHookActive: false }).decision
@@ -1640,7 +1645,7 @@ describe("stop hook installer", () => {
       expect(settings.hooks.Stop).toHaveLength(2);
       expect(settings.hooks.Stop[0].hooks[0].command).toBe("echo bye");
       expect(settings.hooks.Stop[1].hooks[0].command).toBe(written.command);
-      expect(statSync(settingsPath).mode % 0o1000).toBe(0o600);
+      expectPrivateFile(settingsPath);
 
       expect(
         stopHookStatus("claude-code", installed, RUNNING, true).written

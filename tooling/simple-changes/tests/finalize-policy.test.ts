@@ -279,17 +279,26 @@ describe("finalization keeps approved repository policy", () => {
 
   test("a tracked file name that looks like a pathspec never widens a restore to the policy", () => {
     const fixture = repository();
-    const patternName = ":(glob)*.json";
+    const patternName =
+      process.platform === "win32" ? "[.]simple-changes.json" : ":(glob)*.json";
     writeFixture(fixture.root, ".simple-changes.json", openingPolicy);
     writeFixture(fixture.root, patternName, "opening\n");
     git(fixture.root, ["add", "--", ".simple-changes.json"]);
     git(fixture.root, ["--literal-pathspecs", "add", "--", patternName]);
+    // Without literal matching the fixture must actually select the policy.
+    expect(
+      git(fixture.root, ["ls-files", "--", patternName]).split("\n")
+    ).toContain(".simple-changes.json");
     git(fixture.root, ["commit", "--quiet", "-m", "Add opening files"]);
     withOrigin(fixture.root);
     advanceTarget(fixture.root, { ".simple-changes.json": approvedPolicy });
     git(fixture.root, ["checkout", "--quiet", "--detach", "origin/main"]);
     writeFixture(fixture.root, patternName, "target\n");
     git(fixture.root, ["--literal-pathspecs", "add", "--", patternName]);
+    // Without literal matching the fixture must actually select the policy.
+    expect(
+      git(fixture.root, ["ls-files", "--", patternName]).split("\n")
+    ).toContain(".simple-changes.json");
     git(fixture.root, ["commit", "--quiet", "-m", "Advance the pattern file"]);
     git(fixture.root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
     git(fixture.root, ["checkout", "--quiet", "main"]);

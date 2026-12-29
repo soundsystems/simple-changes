@@ -621,7 +621,8 @@ describe("shipment finalization", () => {
         mkdirSync(join(base, "shared"));
         symlinkSync(
           join(base, "shared"),
-          join(base, ".simple-changes-worktrees")
+          join(base, ".simple-changes-worktrees"),
+          process.platform === "win32" ? "junction" : "dir"
         );
       },
       true

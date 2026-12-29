@@ -39,6 +39,7 @@ import {
   type TestRepository,
   writeFixture,
 } from "./helpers.ts";
+import { expectPrivateFile } from "./private-file.ts";
 
 setDefaultTimeout(60_000);
 const decoder = new TextDecoder();
@@ -682,9 +683,7 @@ describe("acknowledge-update records guidance in the saved policy only", () => {
         `"disposition": "deferred",\n    "version": ${CURRENT_GUIDANCE_VERSION}`
       )
     );
-    if (process.platform !== "win32") {
-      expect(statSync(preferencesPath).mode % 0o1000).toBe(0o600);
-    }
+    expectPrivateFile(preferencesPath);
   });
 
   test("refuses, unchanged, a policy whose bytes cannot round-trip as UTF-8", () => {

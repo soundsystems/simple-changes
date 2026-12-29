@@ -44,6 +44,7 @@ import {
   type TestRepository,
   writeFixture,
 } from "./helpers.ts";
+import { expectPrivateFile } from "./private-file.ts";
 
 let repositories: TestRepository[] = [];
 setDefaultTimeout(30_000);
@@ -190,13 +191,11 @@ describe("worktree coordination", () => {
         "api_key=super-secret-value"
       )
     ).toThrow("must not contain credentials");
-    const coordinationMode = statSync(
+    expectPrivateFile(
       worktreeCoordinationPath(
         captureInventory(worktree).repository.commonGitDirectory
       )
-    ).mode;
-    // biome-ignore lint/suspicious/noBitwiseOperators: POSIX permission bits require a bit mask.
-    expect(coordinationMode & 0o777).toBe(0o600);
+    );
 
     writeFixture(worktree, "dirty.ts", "export const dirty = false;\n");
     expect(() =>
@@ -723,11 +722,7 @@ describe("worktree claim takeover", () => {
     const { commonGitDirectory } = captureInventory(worktree).repository;
     const audited = readWorktreeTakeovers(commonGitDirectory);
     expect(audited).toEqual([result.receipt]);
-    const takeoversMode = statSync(
-      worktreeTakeoversPath(commonGitDirectory)
-    ).mode;
-    // biome-ignore lint/suspicious/noBitwiseOperators: POSIX permission bits require a bit mask.
-    expect(takeoversMode & 0o777).toBe(0o600);
+    expectPrivateFile(worktreeTakeoversPath(commonGitDirectory));
 
     const untouched = captureInventory(worktree).worktrees.find(
       (item) => item.path === worktree

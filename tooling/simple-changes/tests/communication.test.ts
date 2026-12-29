@@ -8,7 +8,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -30,6 +29,7 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/policy.ts";
 import { resolveTestTimeoutMs } from "../../test-timeout.ts";
 import { createTestRepository, git, type TestRepository } from "./helpers.ts";
+import { expectPrivateFile } from "./private-file.ts";
 
 setDefaultTimeout(resolveTestTimeoutMs());
 
@@ -241,8 +241,7 @@ describe("communication sidecar writes", () => {
       path,
     });
     expect(readFileSync(path, "utf8")).toBe(sidecar("ultra-simple"));
-    // biome-ignore lint/suspicious/noBitwiseOperators: masks the permission bits of a file mode.
-    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expectPrivateFile(path);
     expect(writeCommunication(path, "ultra-simple", true)).toEqual({
       changed: false,
       path,

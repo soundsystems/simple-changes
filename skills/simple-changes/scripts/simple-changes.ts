@@ -8331,15 +8331,26 @@ const hostRestriction = (
     return `Read-only host refused ${name} before execution. Open the same repository in a writable native session and recheck ownership before retrying.`;
   }
   if (mode === "noninteractive" || mode === "native-only-relay") {
-    return `No authenticated approval route for ${name} (${mode}). Use the existing native controller for this repository, verify its current head and approve only the matching action there. No request was sent.`;
+    return `Approval verification unavailable for ${name} (${mode}). Consent is unknown. Return to the existing native controller for this repository to verify the exact action and current head before retrying. No request was sent.`;
   }
   return "Unknown SIMPLE_CHANGES_HOST_RESTRICTION. Check the host adapter before continuing.";
 };
 
 const reportHostRestriction = (error: string, json: boolean): number => {
+  const mode = process.env.SIMPLE_CHANGES_HOST_RESTRICTION;
+  const verification =
+    mode === "native-only-relay" || mode === "noninteractive"
+      ? { approvalVerification: "unavailable", requestSent: false }
+      : {};
   const exitCode = EXIT_CODES.unsafe;
   const message = json
-    ? JSON.stringify({ error, exitCode, guard: "host-restriction", ok: false })
+    ? JSON.stringify({
+        error,
+        exitCode,
+        guard: "host-restriction",
+        ok: false,
+        ...verification,
+      })
     : `simple-changes: ${error}`;
   process.stderr.write(`${message}\n`);
   return exitCode;

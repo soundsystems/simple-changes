@@ -9,9 +9,11 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/candidate-transfer.ts";
 import { classifyFailure } from "../../../skills/simple-changes/scripts/lib/failure-kind.ts";
 import {
+  type HumanPlanHost,
   type NativeChannel,
   type RunScope,
   runApprovalPlan,
+  runHumanApprovalPlan,
   withBoundAuthor,
 } from "../../../skills/simple-changes/scripts/lib/native-evidence.ts";
 import { createTestRepository, git, type TestRepository } from "./helpers.ts";
@@ -502,4 +504,253 @@ test("approval refuses sensitive lines, post-spend changes and missing success",
       () => false as never
     )
   ).toThrow("Synchronous");
+});
+
+// Contract fixture only. Keys come from setup(), never real conversations.
+test("strict human plan binds the executor and journals the verified decision only once", () => {
+  const { owner, scope } = setup();
+  const journal: string[] = [];
+  const executed: string[] = [];
+  let response: Uint8Array | undefined;
+  let calls = 0;
+  const host: HumanPlanHost = {
+    ...owner,
+    appendOnce: (entry) => {
+      journal.push(entry.challenge);
+      return journal.length === 1;
+    },
+    consumeHumanDecision: (challenge) => {
+      calls += 1;
+      response ??= owner.answer(challenge);
+      return response;
+    },
+    currentLine: () => requests[0],
+    decisionCurrent: (challenge) =>
+      JSON.parse(challenge).details.executor === "executor-A",
+    enabledForRun: () => true,
+    executingSession: () => "executor-A",
+  };
+  const run = (h: HumanPlanHost) =>
+    runHumanApprovalPlan(h, scope, [requests[0]], (item) => {
+      executed.push(item.target);
+      return true;
+    });
+  run(host);
+  expect(calls).toBe(1);
+  expect(JSON.parse(journal[0] ?? "")).toMatchObject({
+    actor: owner.actor,
+    details: {
+      confirmation: "human",
+      executor: "executor-A",
+      requests: [requests[0]],
+    },
+    scope,
+    session: owner.session,
+  });
+  expect(() => run(host)).toThrow("mismatched");
+  expect(() =>
+    run({ ...host, executingSession: () => "executor-B" })
+  ).toThrow();
+  expect(journal).toHaveLength(1);
+  expect(executed).toHaveLength(1);
+});
+
+test("strict human approval refuses missing evidence and never falls back to the interactive channel", () => {
+  const { owner, scope } = setup();
+  let executed = 0;
+  let fallback = 0;
+  let writes = 0;
+  const host = {
+    ...owner,
+    answer: () => {
+      fallback += 1;
+      return new Uint8Array(64);
+    },
+    appendOnce: () => {
+      writes += 1;
+      return true;
+    },
+    consumeHumanDecision: owner.answer,
+    currentLine: () => requests[0],
+    decisionCurrent: () => true,
+    enabledForRun: () => true,
+    executingSession: () => "executor-A",
+  };
+  const run = (h: HumanPlanHost | null) =>
+    runHumanApprovalPlan(h, scope, [requests[0]], () => {
+      executed += 1;
+      return true;
+    });
+  expect(() => run(null)).toThrow("verification unavailable");
+  const link = "codex://threads/00000000-0000-4000-8000-000000000001";
+  const unavailable: HumanPlanHost = {
+    ...host,
+    consumeHumanDecision: () => "unavailable",
+    controllerLink: link,
+  };
+  expect(() => run(unavailable)).toThrow(link);
+  expect(() =>
+    run({ ...unavailable, controllerLink: `${link}?secret=bad` })
+  ).toThrow("existing native controller for this action.");
+
+  for (const state of [
+    "unavailable",
+    "missing",
+    "expired",
+    "revoked",
+  ] as const) {
+    let calls = 0;
+    expect(() =>
+      run({
+        ...host,
+        consumeHumanDecision: () => {
+          calls += 1;
+          return state;
+        },
+      })
+    ).toThrow(state);
+    expect(calls).toBe(1);
+  }
+  expect(() => run({ ...host, role: "harness" })).toThrow();
+  expect(() => run({ ...host, decisionCurrent: () => false })).toThrow();
+  expect(() =>
+    run({ ...host, consumeHumanDecision: () => new Uint8Array(64) })
+  ).toThrow();
+  expect(() =>
+    run({ ...host, observe: () => ({ ...scope, run: "other" }) })
+  ).toThrow();
+  expect(() => run({ ...host, enabledForRun: () => false })).toThrow();
+  let session = "A";
+  expect(() =>
+    run({
+      ...host,
+      consumeHumanDecision: (text) => {
+        session = "B";
+        return owner.answer(text);
+      },
+      executingSession: () => session,
+    })
+  ).toThrow();
+  expect(() =>
+    runHumanApprovalPlan(
+      host,
+      scope,
+      [{ ...requests[0], authority: "merge", operation: "merge" }],
+      () => true
+    )
+  ).toThrow("separate");
+  expect([writes, executed, fallback]).toEqual([0, 0, 0]);
+});
+
+test("strict human approval rechecks the live decision after durable spend", () => {
+  const { owner, scope } = setup();
+  let valid = true;
+  let executed = false;
+  expect(() =>
+    runHumanApprovalPlan(
+      {
+        ...owner,
+        appendOnce: () => {
+          valid = false;
+          return true;
+        },
+        consumeHumanDecision: owner.answer,
+        currentLine: () => requests[0],
+        decisionCurrent: () => valid,
+        enabledForRun: () => true,
+        executingSession: () => "executor",
+      },
+      scope,
+      [requests[0]],
+      () => {
+        executed = true;
+        return true;
+      }
+    )
+  ).toThrow("revoked");
+  expect(executed).toBe(false);
+});
+
+test("strict human approval rechecks executor and expiry at dispatch", () => {
+  const { owner, scope } = setup();
+  const { now } = Date;
+  for (const mode of ["session", "expired", "rollback", "revoked", "actor"]) {
+    let reads = 0;
+    let spent = false;
+    let changed = false;
+    let executed = false;
+    const host: HumanPlanHost = {
+      ...owner,
+      get actor() {
+        return changed && mode === "actor" ? "different" : owner.actor;
+      },
+      appendOnce: () => {
+        spent = true;
+        if (mode === "expired" || mode === "rollback") {
+          Date.now = () => now() + (mode === "expired" ? 120_000 : -120_000);
+        }
+        return true;
+      },
+      consumeHumanDecision: owner.answer,
+      currentLine: () => {
+        reads += 1;
+        return requests[0];
+      },
+      decisionCurrent: () => !(changed && mode === "revoked"),
+      enabledForRun: () => true,
+      executingSession: () =>
+        changed && mode === "session" ? "other" : "original",
+      observe: () => {
+        changed = reads === 2;
+        return scope;
+      },
+    };
+    try {
+      expect(() =>
+        runHumanApprovalPlan(host, scope, [requests[0]], () => {
+          executed = true;
+          return true;
+        })
+      ).toThrow("revoked");
+    } finally {
+      Date.now = now;
+    }
+    expect([spent, executed]).toEqual([true, false]);
+  }
+});
+
+test("strict human adapter failures give one sanitized handoff", () => {
+  const { owner, scope } = setup();
+  const fail = () => {
+    throw new Error("private-adapter-error");
+  };
+  for (const field of [
+    "consumeHumanDecision",
+    "executingSession",
+    "decisionCurrent",
+    "appendOnce",
+  ]) {
+    let executed = false;
+    const host: HumanPlanHost = {
+      ...owner,
+      appendOnce: () => true,
+      consumeHumanDecision: owner.answer,
+      currentLine: () => requests[0],
+      decisionCurrent: () => true,
+      enabledForRun: () => true,
+      executingSession: () => "executor",
+      [field]: fail,
+    };
+    expect(() =>
+      runHumanApprovalPlan(host, scope, [requests[0]], () => {
+        executed = true;
+        return true;
+      })
+    ).toThrow(
+      field === "appendOnce"
+        ? "reconcile before retrying"
+        : "verification unavailable. Return to the existing native controller"
+    );
+    expect(executed).toBe(false);
+  }
 });

@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
+import { sha256 } from "./hash.ts";
 
 // A path's own status, or null only when it does not exist: any other
 // failure, such as a directory that cannot be searched, throws, so a record
@@ -89,7 +90,8 @@ export const slug = (value: string, fallback: string): string => {
 
 // Slugs hold only lowercase letters, digits, and single hyphens between
 // them, so `--` separates the fields of a prepared worktree's name without
-// ambiguity: different fields always give different names.
+// ambiguity. Short fields can match compact labels. Only the existing
+// path, branch and lease checks establish custody.
 const PREPARED_WORKTREE_NAME =
   /^\.simple-changes-[a-z0-9]+(?:-[a-z0-9]+)*(?:--[a-z0-9]+(?:-[a-z0-9]+)*){3}$/u;
 const MAX_NAME_BYTES = 255;
@@ -106,20 +108,38 @@ const TRAILING_HYPHENS = /-+$/u;
  */
 export const preparedWorktreePath = (
   primaryCheckout: string,
-  fields: { agent: string; purpose: string; run: string }
+  fields: { agent: string; purpose: string; run: string },
+  commonDirectory = join(primaryCheckout, ".git")
 ): string => {
   const parent = dirname(primaryCheckout);
   // `slug` trims hyphens before it truncates, so a long value can end in
   // one; trim it again so no field runs into its `--` separator.
   const field = (value: string, fallback: string): string =>
     slug(value, fallback).replace(TRAILING_HYPHENS, "") || fallback;
-  const name = `.simple-changes-${[
+  const parts = [
     field(basename(primaryCheckout), "repository"),
     field(fields.run, "run"),
     field(fields.purpose, "work"),
     field(fields.agent, "agent"),
-  ].join("--")}`;
+  ];
+  // Git also uses the basename under the common worktrees directory.
+  // Reserve 40 bytes of MAX_PATH for files under the Git directory.
+  // This is a conservative budget for new names, not proof of availability.
+  const fits = (candidate: string) =>
+    Buffer.byteLength(join(commonDirectory, "worktrees", candidate)) < 220 &&
+    join(parent, candidate, ".git.lock").length < 260;
+  let name = `.simple-changes-${parts.join("--")}`;
+  if (process.platform === "win32" && !fits(name)) {
+    name = `.simple-changes-${parts.map((part) => (part.length > 12 ? sha256(part).slice(0, 12) : part)).join("--")}`;
+  }
   const path = resolve(parent, name);
+  if (process.platform === "win32" && !fits(name)) {
+    throw new SimpleChangesError(
+      "The Windows worktree or its Git directory is too long. Use a shorter checkout path before preparing an author.",
+      EXIT_CODES.unsafe,
+      { guard: "agent-worktree-name-unsafe" }
+    );
+  }
   if (
     !PREPARED_WORKTREE_NAME.test(name) ||
     Buffer.byteLength(name) > MAX_NAME_BYTES ||

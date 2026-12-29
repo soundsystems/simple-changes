@@ -4595,6 +4595,8 @@ export interface LoopFinalizationOptions {
    * without mutation), never when it pauses or relinquishes.
    */
   onClosed?: () => void;
+  /** Stop before cleanup or controller transitions when any claim is active. */
+  preserveClaims?: boolean;
   /**
    * `--queued-proposal <branch>=<id>`, once per pushed branch of a Queue or
    * Sweep run: the proposal that carries that branch. It binds only when
@@ -4784,6 +4786,19 @@ export const finalizeLoop = (
             );
           }
           assertControllerActive(lease);
+          if (options.preserveClaims) {
+            const protectedClaims = readCoordinationDocumentFromCommonDirectory(
+              lease.commonGitDirectory
+            ).claims.filter((claim) => claim.state === "active");
+            if (protectedClaims.length > 0) {
+              throw new SimpleChangesError(
+                "Finalization stopped before cleanup. The controller remains active. Preserved active claims: " +
+                  protectedClaims.map((claim) => claim.claimId).join(", "),
+                EXIT_CODES.unsafe,
+                { guard: "coordination-claim-state" }
+              );
+            }
+          }
           const result = finalizeRun(
             repositoryPath,
             lease,

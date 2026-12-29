@@ -569,7 +569,7 @@ Usage:
     [--json] [--repo PATH]
   simple-changes loop end --run-id ID --agent-id ID [--reason TEXT]
     [--json] [--repo PATH]
-  simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT
+  simple-changes loop finalize --run-id ID --agent-id ID --reason TEXT [--preserve-claims]
     [--awaiting-user TEXT ...] [--queued-proposal BRANCH=ID ...]
     [--no-proposal TEXT] [--authoring-request JSON|@FILE]
     [--decisions FILE] [--final-remote-pages FILE | --no-remote-fetch]
@@ -868,6 +868,7 @@ interface CliOptions {
   // run-only setup printed, as JSON or @path, applied and never written.
   policyRequest?: string;
   positional: string[];
+  preserveClaims?: boolean;
   priorReceiptPath?: string;
   productionAuthorized: boolean;
   productionDeploy?: RepoPolicy["productionDeploy"];
@@ -1086,6 +1087,7 @@ const BOOLEAN_OPTIONS = new Set([
   "--tag-automation-authorized",
   "--ui-artifacts",
   "--wait-lock",
+  "--preserve-claims",
   "--worktree-preflight",
   "--write",
   "--yes",
@@ -1829,6 +1831,10 @@ const applyCommandBooleanOption = (
   options: CliOptions,
   option: string
 ): boolean => {
+  if (option === "--preserve-claims") {
+    options.preserveClaims = true;
+    return true;
+  }
   if (option === "--worktree-preflight") {
     options.worktreePreflight = true;
     return true;
@@ -5465,6 +5471,7 @@ const runLoopFinalize = (
       ? {}
       : { noProposal: options.noProposal }),
     awaitingUser: options.awaitingUser,
+    preserveClaims: options.preserveClaims === true,
     queuedProposals: options.queuedProposals,
     // Phase A: provider reads happen here, before finalize's locks.
     ...remoteInventoryOption(
@@ -8343,6 +8350,18 @@ const failureAdvice = (message: string) => {
   return failure ? { failure } : {};
 };
 
+const validateClaimPreservation = (command: string, options: CliOptions) => {
+  if (
+    options.preserveClaims &&
+    (command !== "loop" || options.positional[0] !== "finalize")
+  ) {
+    throw new SimpleChangesError(
+      "--preserve-claims applies only to loop finalize.",
+      EXIT_CODES.usage
+    );
+  }
+};
+
 export const runCli = async (args: string[]): Promise<number> => {
   const [command = "help", ...rest] = args;
   let line: ParsedCommandLine | null = null;
@@ -8356,6 +8375,7 @@ export const runCli = async (args: string[]): Promise<number> => {
     if (line.refusal !== null) {
       throw line.refusal;
     }
+    validateClaimPreservation(command, line.options);
     validatePresetOptions(command, line.options, rest);
     if (command === "setup-recovery") {
       const { yes, attemptId, positional } = line.options;

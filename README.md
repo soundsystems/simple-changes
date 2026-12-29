@@ -101,6 +101,9 @@ after checking the original process and all children have stopped. An incomplete
 reservation requires inspection. Existing independent checkouts still use
 `worktree claim`. A coordination adapter name alone grants no authorship.
 Use `loop status --worktree-preflight` for an early inventory check.
+For a handoff that must preserve every active claim, add `--preserve-claims`
+to `loop finalize`. An active claim stops finalization before cleanup and
+keeps the controller active. A reason alone does not protect a claim.
 It does not replace full verification.
 
 If Git cannot finish creating the checkout, `worktree status` lists the

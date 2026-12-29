@@ -2904,6 +2904,44 @@ describe("active integration-loop lease", () => {
     );
   });
 
+  test("preservation-only finalize protects a missing registered checkout with a live claim", () => {
+    const { root, base } = repository();
+    const path = join(base, "missing-active");
+    git(root, ["worktree", "add", "-b", "missing-active", path]);
+    const lease = startLoop(root, "controller", "integrate");
+    const claim = claimWorktree(root, "other-agent", path, "codex");
+    rmSync(path, { force: true, recursive: true });
+    writeFixture(root, "doctor-local.txt", "preserve this local edit");
+    const before = readWorktreeCoordination(root);
+    const registrations = git(root, ["worktree", "list", "--porcelain"]);
+    const args = [
+      "loop",
+      "finalize",
+      "--run-id",
+      lease.runId,
+      "--agent-id",
+      "controller",
+      "--reason",
+      "Preservation only. Keep all active claims.",
+      "--json",
+    ];
+    const refusal = runCli(root, [...args, "--preserve-claims"]);
+    expect(refusal.exitCode).toBe(5);
+    expect(refusal.stderr + refusal.stdout).toContain(claim.claimId);
+    expect(readWorktreeCoordination(root)).toEqual(before);
+    expect(git(root, ["worktree", "list", "--porcelain"])).toBe(registrations);
+    expect(readFileSync(join(root, "doctor-local.txt"), "utf8")).toBe(
+      "preserve this local edit"
+    );
+    const defaultRun = runCli(root, args);
+    expect(defaultRun.exitCode).toBe(5);
+    expect(readWorktreeCoordination(root).claims[0]).toMatchObject({
+      claimId: claim.claimId,
+      releaseReason: "worktree-absent",
+      state: "released",
+    });
+  });
+
   test("releases a claim whose worktree directory vanished and keeps its metadata at finalization", () => {
     const fixture = repository();
     const vanished = join(fixture.base, "vanished-claim");

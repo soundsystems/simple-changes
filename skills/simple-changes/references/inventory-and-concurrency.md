@@ -841,6 +841,13 @@ receipt, and recorded release reason; `worktree request` builds the
 adapter-shaped pause, detach, or resume message for one exact owner and sends
 nothing by itself: the request's `state` is always `constructed`.
 
+For a preservation-only handoff use `loop finalize --preserve-claims`.
+If any claim is active, the command lists the protected claim IDs and exits
+5 before cleanup. The controller stays active. Keep the option on retries
+until the owners reconcile their claims. With no active claims normal
+finalization proceeds, including eligible cleanup. This option protects
+claims only. Text in `--reason` never changes cleanup policy.
+
 Finalization also releases claims by evidence, never by elapsed time: the
 controller's own active claim on a clean checkout whose exact head the
 refreshed target already contains (`releaseReason: "shipped"`), and any live

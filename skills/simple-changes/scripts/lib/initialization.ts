@@ -10,6 +10,7 @@ import type {
 import type { CommunicationReport } from "./communication.ts";
 import type { PresetStatus } from "./full-self-drive.ts";
 import {
+  CURRENT_GUIDANCE_VERSION,
   type GuidanceUpdateContext,
   type GuidanceUpdateNotice,
   type GuidanceUpdateQuestion,
@@ -241,6 +242,16 @@ const initializationReason = (
   }
   if (onboardingRequired) {
     return "No repository or personal preferences exist; onboarding must finish before mutation.";
+  }
+  if (
+    updateActionRequired &&
+    (policySource === "repository" || policySource === "user")
+  ) {
+    const kind = policySource === "repository" ? "repository" : "personal";
+    const other = changelogUpdateActionRequired
+      ? " The separate Simple Changelogs notice also remains open."
+      : "";
+    return `Simple Changes guidance ${CURRENT_GUIDANCE_VERSION} needs review. The saved ${kind} policy takes precedence. This CLI cannot record a run-only deferral against it. Leave the run paused unless the owner authorizes a saved decision after review. The acknowledge-update command persists that choice in the saved policy.${other}`;
   }
   if (updateActionRequired && changelogUpdateActionRequired) {
     return "Simple Changes and Simple Changelogs both have recent updates; resolve both notices before the required changelog shipment loop begins.";

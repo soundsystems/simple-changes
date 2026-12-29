@@ -1032,13 +1032,16 @@ exit 0
     // A push URL that is the fetch URL is still one destination, so a lost
     // delete race there counts as withdrawn.
     git(fixture.root, [
-      "remote",
-      "set-url",
-      "--delete",
-      "--push",
-      "origin",
+      "config",
+      "--local",
+      "--fixed-value",
+      "--unset",
+      "remote.origin.pushurl",
       mirror,
     ]);
+    expect(
+      git(fixture.root, ["config", "--get-all", "remote.origin.pushurl"])
+    ).toBe(origin);
     rmSync(join(origin, "hooks", "pre-receive"));
     const raced = publish("Pushed once.");
     loseRace(origin);

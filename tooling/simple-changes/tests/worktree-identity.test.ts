@@ -1,8 +1,18 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
+// biome-ignore lint/performance/noNamespaceImport: simulate inaccessible Windows files only at fixture paths.
+import * as fs from "node:fs";
 import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -60,7 +70,10 @@ const repository = (): TestRepository => {
 };
 
 const RUN_ID = "run-identity-test";
-const FILE_IDENTITY = /^file:0644:[0-9a-f]{64}$/u;
+const FILE_IDENTITY =
+  process.platform === "win32"
+    ? /^file:0666:[0-9a-f]{64}$/u
+    : /^file:0644:[0-9a-f]{64}$/u;
 
 const primaryOf = (root: string): WorktreeInventory => {
   const primary = captureInventory(root).worktrees.find(
@@ -270,7 +283,12 @@ describe("proving a dirty checkout unchanged from its recorded identity", () => 
 
     for (const path of ["personal.txt", "README.md"]) {
       expect(
-        proveAfter(root, () => chmodSync(join(root, path), 0o755))
+        proveAfter(root, () => {
+          const file = join(root, path);
+          const before = lstatSync(file).mode;
+          chmodSync(file, process.platform === "win32" ? 0o444 : 0o755);
+          expect(lstatSync(file).mode).not.toBe(before);
+        })
       ).toEqual({ digestKept: true, proof: NOT_FROM_BASELINE });
       chmodSync(join(root, path), 0o644);
     }
@@ -372,12 +390,27 @@ describe("identities that cannot be compared fail toward keeping", () => {
     });
   });
 
-  test("only lstat's absence is absence; directories, files above a path, links above it and unreadable files are unknown", () => {
+  test("links above a path leave its identity unknown", () => {
     const { base, root } = repository();
+    symlinkSync(
+      base,
+      join(root, "linked-dir"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    expect(pathIdentity(root, "linked-dir/repo/README.md")).toBeNull();
+  });
+
+  test("a dangling link above a path leaves its identity unknown", () => {
+    const { root } = repository();
+    symlinkSync("missing", join(root, "dangling-dir"), "dir");
+    expect(pathIdentity(root, "dangling-dir/inside.txt")).toBeNull();
+  });
+
+  test("only lstat's absence is absence; directories, files above a path and unreadable files are unknown", () => {
+    const { root } = repository();
     writeFixture(root, "dir/inside.txt", "inside\n");
     writeFixture(root, "file.txt", "file\n");
-    symlinkSync(base, join(root, "linked-dir"));
-    symlinkSync("missing", join(root, "dangling-dir"));
+    chmodSync(join(root, "file.txt"), 0o644);
 
     expect(pathIdentity(root, "dir/absent.txt")).toEqual({
       legacy: "missing",
@@ -389,11 +422,44 @@ describe("identities that cannot be compared fail toward keeping", () => {
     });
     expect(pathIdentity(root, "dir")).toBeNull();
     expect(pathIdentity(root, "file.txt/inside.txt")).toBeNull();
-    expect(pathIdentity(root, "linked-dir/repo/README.md")).toBeNull();
-    expect(pathIdentity(root, "dangling-dir/inside.txt")).toBeNull();
+
     expect(pathIdentity(root, "dir/../file.txt")).toBeNull();
     expect(pathIdentity(root, "dir//inside.txt")).toBeNull();
-    if (process.getuid?.() !== 0) {
+    if (process.platform === "win32") {
+      const open = fs.openSync;
+      const stat = fs.lstatSync;
+      const deniedFile = spyOn(fs, "openSync").mockImplementation(((
+        path: fs.PathLike,
+        flags: fs.OpenMode,
+        mode?: fs.Mode
+      ) => {
+        if (String(path) === join(root, "file.txt")) {
+          throw Object.assign(new Error("Permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return open(path, flags, mode);
+      }) as typeof fs.openSync);
+      const deniedDirectory = spyOn(fs, "lstatSync").mockImplementation(((
+        path: fs.PathLike,
+        options?: fs.StatOptions
+      ) => {
+        if (String(path) === join(root, "dir")) {
+          throw Object.assign(new Error("Permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return stat(path, options);
+      }) as typeof fs.lstatSync);
+      try {
+        expect(pathIdentity(root, "file.txt")).toBeNull();
+        expect(pathIdentity(root, "dir/inside.txt")).toBeNull();
+        expect(pathIdentity(root, "dir/absent.txt")).toBeNull();
+      } finally {
+        deniedDirectory.mockRestore();
+        deniedFile.mockRestore();
+      }
+    } else if (process.getuid?.() !== 0) {
       chmodSync(join(root, "file.txt"), 0o000);
       expect(pathIdentity(root, "file.txt")).toBeNull();
       chmodSync(join(root, "file.txt"), 0o644);

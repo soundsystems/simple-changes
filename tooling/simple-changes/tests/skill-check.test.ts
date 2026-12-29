@@ -310,7 +310,7 @@ describe("skill check", () => {
       {
         code: "link-broken",
         message: "link ../missing.md#top does not resolve to a file",
-        path: "references/providers/one.md",
+        path: join("references", "providers", "one.md"),
       },
     ]);
   });

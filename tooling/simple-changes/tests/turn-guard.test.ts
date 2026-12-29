@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import {
   currentHarnessSession,
   listControllerSessionEntries,
@@ -1141,7 +1141,7 @@ describe("turn-end guard with background subagents", () => {
     // another repository.
     const hashStyle = (assignRun: string, directory = lease.primaryCheckout) =>
       bashCall(
-        `S=/tmp/s; W=${directory}; ${assignRun}; cd $W && sh skills/x/scripts/simple-changes-runtime.sh loop exec --run-id $R --agent-id controller -- git push`,
+        `S=/tmp/s; W=${fixtureWord(directory.split(sep).join("/"))}; ${assignRun}; cd $W && sh skills/x/scripts/simple-changes-runtime.sh loop exec --run-id $R --agent-id controller -- git push`,
         "ok",
         { agentId: SUBAGENT, at: secondsAgo(5), cwd: elsewhere.root }
       );
@@ -1939,7 +1939,7 @@ describe("stop hook installer", () => {
         installed: false,
       });
       expect(guard.installCommand).toContain(
-        `${globalScript} harness stop-hook --harness claude-code --write`
+        `${fixtureWord(globalScript)} harness stop-hook --harness claude-code --write`
       );
       expect(guard.installCommand).not.toContain(forkRoot);
 

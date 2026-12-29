@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { CURRENT_GUIDANCE_VERSION } from "../../../skills/simple-changes/scripts/lib/guidance-updates.ts";
@@ -62,6 +62,7 @@ afterEach(() => {
   homes = [];
 });
 
+const gitPath = (path: string) => path.split(sep).join("/");
 const temporaryHome = (): string => {
   const home = realpathSync(
     mkdtempSync(join(tmpdir(), "simple-changes-status-"))
@@ -309,9 +310,12 @@ describe("simple-changes status --all", () => {
     );
     const marker = join(home, "fsmonitor-ran");
     const hook = join(home, "fsmonitor-hook");
-    writeFileSync(hook, `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`);
+    writeFileSync(
+      hook,
+      `#!/bin/sh\necho ran >> '${gitPath(marker).replaceAll("'", "'\\''")}'\nexit 1\n`
+    );
     chmodSync(hook, 0o755);
-    git(repository, ["config", "core.fsmonitor", hook]);
+    git(repository, ["config", "core.fsmonitor", gitPath(hook)]);
     // Git itself runs the hook for a status outside the read-only settings.
     git(repository, ["status", "--porcelain"]);
     expect(existsSync(marker)).toBe(true);
@@ -334,13 +338,14 @@ describe("simple-changes status --all", () => {
     mkdirSync(join(traces, "events"), { recursive: true });
     writeFileSync(
       join(home, ".gitconfig"),
-      `[trace2]\n\teventTarget = ${join(traces, "events")}\n\tnormalTarget = ${join(traces, "normal.log")}\n\tperfTarget = ${join(traces, "perf.log")}\n`
+      `[trace2]\n\teventTarget = ${gitPath(join(traces, "events"))}\n\tnormalTarget = ${gitPath(join(traces, "normal.log"))}\n\tperfTarget = ${gitPath(join(traces, "perf.log"))}\n`
     );
     const env = {
       ...process.env,
       GIT_TRACE: join(traces, "trace.log"),
       HOME: home,
       SIMPLE_CHANGES_SKILL_ROOTS: "",
+      USERPROFILE: home,
     };
     const written = () => [
       ...readdirSync(traces).filter((name) => name !== "events"),
@@ -421,6 +426,7 @@ describe("simple-changes status --all", () => {
       GIT_EXEC_PATH: execPath,
       HOME: home,
       SIMPLE_CHANGES_SKILL_ROOTS: "",
+      USERPROFILE: home,
     };
     // Git itself runs both stand-ins for a stash listing in this environment.
     spawnSync(["git", "-C", repository, "stash", "list"], { env });
@@ -1108,7 +1114,12 @@ describe("simple-changes status --all", () => {
     const run = (args: string[]) => {
       const result = spawnSync([process.execPath, cliPath, ...args], {
         cwd: repository,
-        env: { ...process.env, HOME: home, SIMPLE_CHANGES_SKILL_ROOTS: "" },
+        env: {
+          ...process.env,
+          HOME: home,
+          SIMPLE_CHANGES_SKILL_ROOTS: "",
+          USERPROFILE: home,
+        },
         stderr: "pipe",
         stdout: "pipe",
       });

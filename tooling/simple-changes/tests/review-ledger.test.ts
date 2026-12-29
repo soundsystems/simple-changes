@@ -97,6 +97,7 @@ import {
 import { renderResumedReviews } from "../../../skills/simple-changes/scripts/simple-changes.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -3258,13 +3259,31 @@ describe("ledger state, locking, resume and finalization", () => {
           schemaVersion: 2,
         } as unknown as ReviewLedger)
       ).toThrow("invalid review ledger");
-      chmodSync(dirname(path), 0o500);
+      const realRename = fs.renameSync;
+      const denied =
+        process.platform === "win32" ? spyOn(fs, "renameSync") : null;
+      if (denied) {
+        denied.mockImplementation((source, target) => {
+          if (target === path) {
+            throw Object.assign(new Error("injected ledger rename failure"), {
+              code: "EACCES",
+            });
+          }
+          realRename(source, target);
+        });
+      } else {
+        chmodSync(dirname(path), 0o500);
+      }
       try {
         expect(() => writeReviewLedger(held, emptyReviewLedger())).toThrow(
           "previous ledger is unchanged"
         );
       } finally {
-        chmodSync(dirname(path), 0o700);
+        if (denied) {
+          denied.mockRestore();
+        } else {
+          chmodSync(dirname(path), 0o700);
+        }
       }
     });
     expect(readFileSync(path, "utf8")).toBe(before);
@@ -3294,10 +3313,27 @@ describe("ledger state, locking, resume and finalization", () => {
         `could not be inspected (${code})`
       );
     }
-    // A real read failure: the transaction refuses and the history stays.
+    // Windows chmod cannot deny reads. Inject EACCES at this ledger only.
     const path = reviewLedgerPath(common);
     const before = readFileSync(path, "utf8");
-    chmodSync(path, 0o000);
+    const realRead = fs.readFileSync;
+    const denied =
+      process.platform === "win32" ? spyOn(fs, "readFileSync") : null;
+    if (denied) {
+      denied.mockImplementation(((
+        file: fs.PathOrFileDescriptor,
+        options?: Parameters<typeof fs.readFileSync>[1]
+      ) => {
+        if (file === path) {
+          throw Object.assign(new Error("injected ledger read failure"), {
+            code: "EACCES",
+          });
+        }
+        return realRead(file, options);
+      }) as typeof fs.readFileSync);
+    } else {
+      chmodSync(path, 0o000);
+    }
     try {
       expect(readReviewLedger(common).errors.join(" ")).toContain(
         "could not be read"
@@ -3312,7 +3348,11 @@ describe("ledger state, locking, resume and finalization", () => {
         })
       ).toThrow("could not be read");
     } finally {
-      chmodSync(path, 0o600);
+      if (denied) {
+        denied.mockRestore();
+      } else {
+        chmodSync(path, 0o600);
+      }
     }
     expect(readFileSync(path, "utf8")).toBe(before);
     expect(readReviewLedger(common).ledger.attestations[commit]).toHaveLength(
@@ -3786,10 +3826,10 @@ describe("schema parity and the command line", () => {
       path: string;
     };
     expect(preparation.afterEveryCommit).toBe(
-      `simple-changes author attest --commit <sha> --agent-id unit-author --repo ${preparation.path} --json`
+      `simple-changes author attest --commit <sha> --agent-id unit-author --repo ${fixtureWord(preparation.path)} --json`
     );
     expect(preparation.commitAndAttest).toBe(
-      `simple-changes author commit --agent-id unit-author --repo ${preparation.path} --agent <reported-model-id> -- <message>`
+      `simple-changes author commit --agent-id unit-author --repo ${fixtureWord(preparation.path)} --agent <reported-model-id> -- <message>`
     );
     const commit = commitFile(preparation.path, "a.txt", "a\n");
     const refused = cli([

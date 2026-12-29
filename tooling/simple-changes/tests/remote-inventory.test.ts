@@ -24,6 +24,7 @@ import {
 import { fixtureEnvironment } from "./gitlab-run-fixture.ts";
 import {
   createTestRepository,
+  expectedWorkDirectoryWarning,
   git,
   type TestRepository,
   writeFixture,
@@ -891,7 +892,7 @@ describe("remote inventory through the CLI and a loop", () => {
       openingReceipt,
       "--json",
     ]);
-    expect(started.stderr).toBe("");
+    expect(started.stderr).toBe(expectedWorkDirectoryWarning({ root }));
     expect(started.exitCode).toBe(0);
     const { lease } = JSON.parse(started.stdout) as {
       lease: { openingRemoteInventory: unknown; runId: string };

@@ -393,8 +393,22 @@ try {
 
 describe("an index entry Git is told not to compare with its file", () => {
   const FLAGS = ["--assume-unchanged", "--skip-worktree"] as const;
+  const modeChange = (root: string) => {
+    if (process.platform !== "win32") {
+      chmodSync(join(root, "README.md"), 0o755);
+    }
+  };
   const flagged = (flag: string, change: (root: string) => void) => {
     const { root } = repository();
+    if (process.platform === "win32" && change === modeChange) {
+      // NTFS lacks an executable bit. Keep a real 100755 entry over
+      // non-executable worktree bytes and require the mismatch to block.
+      git(root, ["update-index", "--chmod=+x", "README.md"]);
+      git(root, ["commit", "-qm", "Executable in index"]);
+      expect(git(root, ["ls-files", "--stage", "README.md"])).toStartWith(
+        "100755 "
+      );
+    }
     git(root, ["update-index", flag, "README.md"]);
     change(root);
     expect(
@@ -416,17 +430,24 @@ describe("an index entry Git is told not to compare with its file", () => {
     }
   });
 
-  test("an edit, mode change, link or removal Git does not see keeps the checkout unclean", () => {
+  test("a link Git does not see keeps the checkout unclean", () => {
+    for (const flag of FLAGS) {
+      const root = flagged(flag, (path) => {
+        rmSync(join(path, "README.md"));
+        symlinkSync("elsewhere", join(path, "README.md"));
+      });
+      expect([flag, hiddenIndexChange(root), checkoutIsClean(root)]).toEqual([
+        flag,
+        "README.md",
+        false,
+      ]);
+    }
+  });
+
+  test("an edit, mode change or removal Git does not see keeps the checkout unclean", () => {
     const changes: [string, (root: string) => void][] = [
       ["edit", (root) => writeFixture(root, "README.md", "edited\n")],
-      ["mode", (root) => chmodSync(join(root, "README.md"), 0o755)],
-      [
-        "link",
-        (root) => {
-          rmSync(join(root, "README.md"));
-          symlinkSync("elsewhere", join(root, "README.md"));
-        },
-      ],
+      ["mode", modeChange],
       [
         "directory",
         (root) => {
@@ -495,14 +516,20 @@ describe("an index entry Git is told not to compare with its file", () => {
     const { root } = repository();
     const name = Buffer.concat([Buffer.from("notes-"), Buffer.from([0x80])]);
     const path = Buffer.concat([Buffer.from(`${root}/`), name]);
-    try {
-      writeFileSync(path, "notes\n");
-    } catch (error) {
+    let unrepresentable = process.platform === "win32";
+    if (!unrepresentable) {
+      try {
+        writeFileSync(path, "notes\n");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EILSEQ") {
+          throw error;
+        }
+        unrepresentable = true;
+      }
+    }
+    if (unrepresentable) {
       // APFS refuses invalid UTF-8 even when the Git index can hold it.
       // A lookalike file containing the right bytes must not prove a match.
-      if ((error as NodeJS.ErrnoException).code !== "EILSEQ") {
-        throw error;
-      }
       writeFixture(root, "notes-\uFFFD", "notes\n");
       writeFixture(root, ".git/info/exclude", "notes-*\n");
       const blob = gitWithInput(
@@ -526,7 +553,7 @@ describe("an index entry Git is told not to compare with its file", () => {
       );
       const index = completeIndex(root);
       if ("unreadable" in index) {
-        throw new Error("Fixture index must remain readable", { cause: error });
+        throw new Error("Fixture index must remain readable");
       }
       expect(
         index.entries.find((entry) => entry.assumeUnchanged)?.storedName

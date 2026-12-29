@@ -7,7 +7,11 @@ import { join } from "node:path";
 // retain read/write and reject grants outside the owner, SYSTEM and administrators.
 const inspectAccess = `
 $ErrorActionPreference = "Stop"
-$acl = [System.IO.File]::GetAccessControl($env:SC_TEST_FILE)
+$acl = if ([System.IO.Directory]::Exists($env:SC_TEST_FILE)) {
+  [System.IO.Directory]::GetAccessControl($env:SC_TEST_FILE)
+} else {
+  [System.IO.File]::GetAccessControl($env:SC_TEST_FILE)
+}
 $sid = [System.Security.Principal.SecurityIdentifier]
 $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if ($acl.GetOwner($sid).Value -ne $owner) { throw "Unexpected owner" }
@@ -23,6 +27,16 @@ if (($rights -band $required) -ne $required) { throw "Missing owner access" }
 'private'
 `;
 
+export function expectPrivateDirectory(path: string) {
+  const directory = lstatSync(path);
+  expect(directory.isDirectory()).toBe(true);
+  if (process.platform !== "win32") {
+    expect(directory.mode % 0o1000).toBe(0o700);
+    return;
+  }
+  expectPrivateAccess(path);
+}
+
 export function expectPrivateFile(path: string) {
   const file = lstatSync(path);
   expect(file.isFile()).toBe(true);
@@ -30,6 +44,11 @@ export function expectPrivateFile(path: string) {
     expect(file.mode % 0o1000).toBe(0o600);
     return;
   }
+  expectPrivateAccess(path);
+  closeSync(openSync(path, "r+"));
+}
+
+function expectPrivateAccess(path: string) {
   const shell = join(
     process.env.SystemRoot ?? "C:\\Windows",
     "System32",
@@ -47,5 +66,4 @@ export function expectPrivateFile(path: string) {
     }
   );
   expect(result.trim()).toBe("private");
-  closeSync(openSync(path, "r+"));
 }

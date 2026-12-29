@@ -359,6 +359,7 @@ describe("Git inventory and concurrency", () => {
   test("resolves index object IDs exactly as a per-path rev-parse would", () => {
     const fixture = repository();
     const { root } = fixture;
+    const rangePath = process.platform === "win32" ? "foo..HEAD" : "foo..";
     for (const path of [
       "tracked.txt",
       "deleted-staged.txt",
@@ -367,7 +368,7 @@ describe("Git inventory and concurrency", () => {
       "conflict.txt",
       "foo",
       "with space é.txt",
-      "foo..",
+      rangePath,
       "tilde~1",
       "caret^",
       "reflog@{u}",
@@ -446,7 +447,7 @@ describe("Git inventory and concurrency", () => {
       "1:",
       // Names `rev-parse` may read as range, ancestry, reflog, or `describe`
       // syntax, and both spellings of a name Git may precompose.
-      "foo..",
+      rangePath,
       "tilde~1",
       "caret^",
       "reflog@{u}",
@@ -471,11 +472,14 @@ describe("Git inventory and concurrency", () => {
     expect(indexObjectIds(root, paths)).toEqual(expected);
     // `rev-parse` reads `:foo..` as a range, so only the per-path fallback
     // reproduces its answer; the index entry itself holds a different ID.
-    const [, listed] = git(root, ["ls-files", "--stage", "--", "foo.."]).split(
-      " "
-    );
+    const [, listed] = git(root, [
+      "ls-files",
+      "--stage",
+      "--",
+      rangePath,
+    ]).split(" ");
     expect(listed).toBeDefined();
-    expect(expected.get("foo..")).not.toBe(listed);
+    expect(expected.get(rangePath)).not.toBe(listed);
     expect(expected.get("conflict.txt")).toBeNull();
     expect(expected.get("2:conflict.txt")).not.toBeNull();
     expect(expected.get("vendor/module")).toBe(submodule);

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sleepSync } from "bun";
 import { fetchGitLabRemoteInventory } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
@@ -316,7 +316,7 @@ describe("finalize records the final remote-branch reconciliation", () => {
     const before = sidecarFiles(run.root);
     expect(
       before.some((path) =>
-        path.startsWith("remote-branch-external-deletions/")
+        path.startsWith(`remote-branch-external-deletions${sep}`)
       )
     ).toBe(true);
     const recorded = readLoopLease(run.root)?.remoteBranchReconciliation;
@@ -851,7 +851,7 @@ describe("#25 item 2: open merge requests that lost a branch", () => {
     expect(finalized.receipt.remoteBranches?.deletedExternally).toBeUndefined();
     expect(
       sidecarFiles(run.root).some((path) =>
-        path.startsWith("remote-branch-orphaned-proposals/")
+        path.startsWith(`remote-branch-orphaned-proposals${sep}`)
       )
     ).toBe(true);
 

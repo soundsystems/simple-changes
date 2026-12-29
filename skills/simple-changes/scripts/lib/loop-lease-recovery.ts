@@ -2422,7 +2422,12 @@ export const loopReplanStatus = (repositoryPath: string) => {
 };
 
 const syncReplanPath = (path: string): void => {
-  const descriptor = openSync(path, constants.O_RDONLY);
+  // Windows FlushFileBuffers requires write access even on directories.
+  // Do not create or truncate anything. Failure still blocks the operation.
+  const descriptor = openSync(
+    path,
+    process.platform === "win32" ? constants.O_RDWR : constants.O_RDONLY
+  );
   try {
     fsyncSync(descriptor);
   } finally {

@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { spawnSync, which } from "bun";
 
 const decoder = new TextDecoder();
@@ -66,6 +66,28 @@ export interface FakeGitRun {
 // token into the `-taken` folder beside its own: a rename succeeds for
 // exactly one of several Git processes racing for the same token, while
 // macOS `rm` can report success to two of them.
+let windowsBin: string | undefined;
+const windowsGitFixture = () => {
+  if (windowsBin) {
+    return windowsBin;
+  }
+  const bin = mkdtempSync(join(tmpdir(), "simple-changes-fake-git-win-"));
+  process.once("exit", () => rmSync(bin, { force: true, recursive: true }));
+  const build = spawnSync([
+    process.execPath,
+    "build",
+    "--compile",
+    join(import.meta.dir, "fake-git-windows.ts"),
+    "--outfile",
+    join(bin, "git.exe"),
+  ]);
+  if (build.exitCode !== 0) {
+    throw new Error(decoder.decode(build.stderr));
+  }
+  windowsBin = bin;
+  return bin;
+};
+
 const fakeGitDirectory = (register: (cleanup: () => void) => void): string => {
   const realGit = which("git");
   if (!realGit) {
@@ -160,9 +182,18 @@ export const runWithFakeGit = (
       : tokenDirectory("simple-changes-fail-", run.failures);
   const script = join(bin, "child.ts");
   writeFileSync(script, run.body);
+  const fake = process.platform === "win32" ? windowsGitFixture() : bin;
+  const environment = { ...process.env };
+  if (process.platform === "win32") {
+    for (const key of Object.keys(environment)) {
+      if (key.toUpperCase() === "PATH") {
+        delete environment[key];
+      }
+    }
+  }
   const result = spawnSync([process.execPath, script], {
     env: {
-      ...process.env,
+      ...environment,
       FAKE_GIT_EMPTY_FLAG: run.flag,
       FAKE_GIT_EMPTY_MODE: run.mode ?? "empty",
       FAKE_GIT_EMPTY_TOKENS: tokens,
@@ -171,9 +202,10 @@ export const runWithFakeGit = (
       FAKE_GIT_FAIL_STDERR: run.failure?.stderr ?? "error: simulated failure",
       FAKE_GIT_FAIL_STDOUT: run.failure?.stdout ?? "",
       FAKE_GIT_FAIL_TOKENS: failures,
+      FAKE_GIT_REAL: which("git") ?? "",
       FAKE_GIT_SKIP_TOKENS: skips,
       FAKE_GIT_VERSION: run.version ?? "",
-      PATH: `${bin}:${process.env.PATH ?? ""}`,
+      PATH: `${fake}${delimiter}${process.env.PATH ?? ""}`,
     },
     stderr: "pipe",
     stdout: "pipe",

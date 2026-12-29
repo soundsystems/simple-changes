@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { EXIT_CODES } from "../../../skills/simple-changes/scripts/lib/errors.ts";
@@ -56,6 +56,15 @@ import {
  * fetching, only when the move is proven safe, and otherwise leaves it with
  * the reason in the receipt, the blocker, and the next step.
  */
+
+// Native paths in diagnostics use the host separator. Commands quote the
+// backslashes for a POSIX shell, even in an otherwise simple fixture path.
+const fixtureWord = (root: string) =>
+  process.platform === "win32" ? `'${root.replaceAll("'", "'\\''")}'` : root;
+const recordMessage = (message: string) =>
+  message
+    .replaceAll("rebase-merge/", `rebase-merge${sep}`)
+    .replaceAll("rebase-apply/", `rebase-apply${sep}`);
 
 setDefaultTimeout(
   Number(process.env.SIMPLE_CHANGES_TEST_TIMEOUT_MS ?? "") || 60_000
@@ -275,7 +284,9 @@ const expectReservedAtTarget = (
   );
   expect(step?.summary).not.toContain("switch it back");
   expect(step?.summary).not.toContain("switch main");
-  expect(step?.command).toBe(`simple-changes inventory --json --repo ${root}`);
+  expect(step?.command).toBe(
+    `simple-changes inventory --json --repo ${fixtureWord(root)}`
+  );
   expect(step?.command).not.toContain("switch");
   expect(branchAt(root)).toBe(target);
 };
@@ -742,7 +753,7 @@ describe("a symbolic local target", () => {
       "Git commands follow a symbolic ref to the ref it names"
     );
     expect(step?.command).toBe(
-      `simple-changes inventory --json --repo ${run.root}`
+      `simple-changes inventory --json --repo ${fixtureWord(run.root)}`
     );
     expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
     expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
@@ -800,7 +811,7 @@ describe("a symbolic local target", () => {
         "Git commands follow a symbolic ref to the ref it names"
       );
       expect(step?.command).toBe(
-        `simple-changes inventory --json --repo ${run.root}`
+        `simple-changes inventory --json --repo ${fixtureWord(run.root)}`
       );
       expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
       expect(git(run.root, ["symbolic-ref", "refs/heads/main"])).toBe(
@@ -1234,7 +1245,7 @@ describe("reservation records read whole and in Git's own formats", () => {
         checkoutWithRecords({ base, root }, "other", records);
         expect(() =>
           checkoutsHoldingBranches(root, join(root, ".git"), ["main", "other"])
-        ).toThrow(expected);
+        ).toThrow(recordMessage(expected));
       }
     );
 
@@ -1301,8 +1312,10 @@ describe("reservation records read whole and in Git's own formats", () => {
         }
         expect(() =>
           checkoutsHoldingBranch(root, join(root, ".git"), "main")
-        ).toThrow(expected);
-        expect(() => branchReservation(gitDirectory, "main")).toThrow(expected);
+        ).toThrow(recordMessage(expected));
+        expect(() => branchReservation(gitDirectory, "main")).toThrow(
+          recordMessage(expected)
+        );
       }
     );
   });
@@ -1364,7 +1377,7 @@ describe("reservation records read whole and in Git's own formats", () => {
   ] as const;
 
   const resume = (root: string): string =>
-    `simple-changes loop start --mode resume --agent-id controller --repo ${root}`;
+    `simple-changes loop start --mode resume --agent-id controller --repo ${fixtureWord(root)}`;
 
   for (const path of PATHS) {
     for (const shape of MALFORMED) {
@@ -1397,7 +1410,7 @@ describe("reservation records read whole and in Git's own formats", () => {
             to: run.target,
           });
           const reason = result.cleanup.localTarget?.left?.reason ?? "";
-          expect(reason).toContain(expected ?? "");
+          expect(reason).toContain(recordMessage(expected ?? ""));
           expect(reason).not.toContain("checked out in");
           // Main is where it was, or still missing.
           if (mainBefore === 0) {
@@ -1556,7 +1569,7 @@ describe("one holder scan before every move of a branch", () => {
         "Ask that checkout's owner to finish or abort the rebase or bisect that reserves it"
       );
       expect(step?.command).toBe(
-        `simple-changes inventory --json --repo ${run.root}`
+        `simple-changes inventory --json --repo ${fixtureWord(run.root)}`
       );
       expect(step?.command).not.toContain("switch");
       expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
@@ -1614,7 +1627,7 @@ describe("one holder scan before every move of a branch", () => {
       );
       expect(step?.summary).not.toContain("switch it back");
       expect(step?.command).toBe(
-        `simple-changes inventory --json --repo ${run.root}`
+        `simple-changes inventory --json --repo ${fixtureWord(run.root)}`
       );
       expect(step?.command).not.toContain("switch");
       expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
@@ -1724,7 +1737,7 @@ describe("one holder scan before every move of a branch", () => {
       expect(step?.summary).toBe(
         "The primary checkout is not on main. Once its work is shipped, preserved, or excluded, switch it back."
       );
-      expect(step?.command).toBe(`git -C ${run.root} switch main`);
+      expect(step?.command).toBe(`git -C ${fixtureWord(run.root)} switch main`);
       expect(git(run.root, ["symbolic-ref", "HEAD"])).toBe("refs/heads/side");
       expect(branchAt(run.root)).toBe(run.target);
     }
@@ -1860,7 +1873,7 @@ describe("the refusal log of a finalization the holder scan leaves open", () => 
     ["behind the target", false, ["primary-off-target", "target-behind"]],
   ] as const)(
     "main %s and reserved by a real `rebase --update-refs` in another checkout, with a clean primary on side: the CLI counts the refusal under the step's own blocker kind, with every kind that stood",
-    (_, atTarget, kinds) => {
+    (_, atTarget: boolean, kinds) => {
       const run = behindRun((fixture) => {
         git(fixture.root, ["switch", "-q", "-c", "side"]);
         if (atTarget) {
@@ -2741,7 +2754,7 @@ console.log(JSON.stringify({ blockers: result.blockers, errors: result.cleanup.e
       "Resume the run and finalize again to retry"
     );
     expect(nextStep.command).toBe(
-      `simple-changes loop start --mode resume --agent-id controller --repo ${run.root}`
+      `simple-changes loop start --mode resume --agent-id controller --repo ${fixtureWord(run.root)}`
     );
     expect(branchAt(run.root)).toBe(run.opening);
     expect(git(run.root, ["rev-parse", "HEAD"])).toBe(run.opening);
@@ -2994,7 +3007,7 @@ console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "
           "Resume the run and finalize again to retry"
         );
         expect(nextStep.command).toBe(
-          `simple-changes loop start --mode resume --agent-id controller --repo ${run.root}`
+          `simple-changes loop start --mode resume --agent-id controller --repo ${fixtureWord(run.root)}`
         );
       }
     );

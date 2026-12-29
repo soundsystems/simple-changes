@@ -859,6 +859,18 @@ const carriesEveryBranch = (token: string): boolean =>
 // carry a moving name: `<commit>:refs/heads/<branch>` is the pinned form.
 const pushTokens = (args: readonly string[]): ScannedToken[] =>
   args.flatMap((token): ScannedToken[] => {
+    if (token.startsWith("--repo=")) {
+      // Keep the option's existing name and revision checks. Its attached
+      // repository needs the same checkout check as a separate operand.
+      return [
+        scanned(token),
+        scanned(token.slice("--repo=".length), {
+          names: false,
+          path: true,
+          revision: false,
+        }),
+      ];
+    }
     if (token.startsWith("--force-with-lease=")) {
       const lease = token.slice("--force-with-lease=".length);
       const separator = lease.indexOf(":");

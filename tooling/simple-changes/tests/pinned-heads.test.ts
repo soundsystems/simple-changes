@@ -239,6 +239,21 @@ describe("pinned-head command analysis", () => {
     };
   };
 
+  test("checks both push repository option forms for a pinned checkout", () => {
+    const { head, kinds, unitPath } = analyzer();
+    const refspec = `${head}:refs/heads/copy`;
+    for (const value of [unitPath, pathToFileURL(unitPath).href]) {
+      for (const option of [["--repo", value], [`--repo=${value}`]]) {
+        expect(kinds(["git", "push", ...option, refspec])).toContain(
+          "checkout"
+        );
+      }
+    }
+    expect(kinds(["git", "push", "--repo=origin", refspec])).not.toContain(
+      "checkout"
+    );
+  });
+
   test("matches a branch name in every ref form and letter case, and nothing longer", () => {
     for (const text of [
       "feat/x",

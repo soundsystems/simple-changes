@@ -226,3 +226,12 @@ export const writeTestAdapter = (root: string) => {
   chmodSync(script, 0o700);
   return script;
 };
+
+// These fixtures print simple words or single-quoted paths. The owner-ref
+// case with embedded quotes is executed separately through a real shell.
+export const printedArgs = (command: string) =>
+  (command.match(/'[^']*'|[^ ]+/gu) ?? [])
+    .slice(1)
+    .map((word) =>
+      word.startsWith("'") && word.endsWith("'") ? word.slice(1, -1) : word
+    );

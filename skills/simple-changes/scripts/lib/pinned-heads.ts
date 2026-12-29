@@ -330,6 +330,8 @@ const RANGE_SEPARATOR = /\.{2,3}/u;
 const HEX_ABBREVIATION = /^[0-9a-f]{4,63}$/iu;
 const REVISION_SUFFIX = /[~^:]/u;
 const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//iu;
+const WINDOWS_DRIVE = /^[a-z]:/iu;
+const FILE_URL_DRIVE = /^\/[a-z]:[/\\]/iu;
 const SCP_HOST = /^[^/]*:/u;
 const PERCENT_ESCAPE = /%[0-9a-f]{2}/iu;
 
@@ -1141,13 +1143,22 @@ const foreignCheckout = (
     : null;
 };
 
+const hasWindowsDrive = (path: string) =>
+  process.platform === "win32" && WINDOWS_DRIVE.test(path);
+
 // The local path a token may name: a plain path, `~/...`, or a `file://` URL
 // (with any host and percent encoding). Other URLs and `host:path` forms are
 // not local paths.
 const localPath = (token: string, directory: string): string | null => {
   let text = token;
+  // Git for Windows accepts both separators after a drive letter. Its
+  // colon is not the host delimiter in an scp-style remote.
+  if (hasWindowsDrive(text)) {
+    return resolve(directory, text);
+  }
   if (text.toLowerCase().startsWith("file://")) {
-    const rest = text.slice("file://".length);
+    const raw = text.slice("file://".length);
+    const rest = hasWindowsDrive(raw) ? `/${raw}` : raw;
     text = rest.slice(
       rest.indexOf("/") === -1 ? rest.length : rest.indexOf("/")
     );
@@ -1157,6 +1168,11 @@ const localPath = (token: string, directory: string): string | null => {
       } catch {
         return null;
       }
+    }
+    // file:///C:/... and file://localhost/C:/... carry a leading
+    // URL slash. Decode first so encoded drive letters work as well.
+    if (process.platform === "win32" && FILE_URL_DRIVE.test(text)) {
+      text = text.slice(1);
     }
   } else if (URL_SCHEME.test(text) || SCP_HOST.test(text)) {
     return null;

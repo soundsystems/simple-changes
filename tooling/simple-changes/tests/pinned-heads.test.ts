@@ -6,8 +6,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "bun";
 import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import {
@@ -37,7 +37,9 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
+  printedArgs,
   type TestRepository,
   writeFixture,
 } from "./helpers.ts";
@@ -128,7 +130,7 @@ const nextCommands = (message: string): string[] =>
 
 // Runs a printed `simple-changes ...` line as written.
 const runPrinted = (cwd: string, command: string) =>
-  runCli(cwd, command.split(" ").slice(1));
+  runCli(cwd, printedArgs(command));
 
 // Runs each step after the previous one finishes, in order.
 const inSequence = <T, R>(
@@ -175,7 +177,7 @@ const contextFor = (root: string, pins: PinnedUnit[]): PinnedCommandContext => {
       const head = lines.find((line) => line.startsWith("HEAD "));
       return {
         headSha: head ? head.slice("HEAD ".length) : null,
-        path: path ? path.slice("worktree ".length) : "",
+        path: path ? resolve(path.slice("worktree ".length)) : "",
       };
     })
     .filter((worktree) => worktree.path);
@@ -469,11 +471,14 @@ describe("pinned-head command analysis", () => {
       "--path-format=absolute",
       "--git-dir",
     ]);
-    const encoded = `${unitPath.slice(0, -1)}%${unitPath
+    const urlPath = pathToFileURL(unitPath).pathname;
+    const encoded = `${urlPath.slice(0, -1)}%${unitPath
       .charCodeAt(unitPath.length - 1)
       .toString(16)}`;
     for (const location of [
-      `file://localhost${unitPath}`,
+      pathToFileURL(unitPath).href,
+      `file://localhost${urlPath}`,
+      unitPath.replaceAll("\\", "/"),
       `file://${encoded}`,
       join(unitPath, ".git"),
       gitDirectory,
@@ -619,7 +624,7 @@ describe("pinned-head command analysis", () => {
     const { head, root } = analyzer();
     const base = dirname(root);
     const link = join(base, "link");
-    symlinkSync(base, link);
+    symlinkSync(base, link, process.platform === "win32" ? "junction" : "dir");
     const absent: PinnedUnit = {
       branch: "feat/absent",
       owner: null,
@@ -1333,7 +1338,7 @@ describe("pinned heads in loop exec", () => {
       `- it names pinned branch feat/released of ${path} (released by author-a), recorded at ${head}.`
     );
     expect(nextCommands(refused)).toEqual([
-      `simple-changes loop exec --run-id ${runId} --agent-id controller --repo ${fixture.root} -- git merge --ff-only ${head}`,
+      `simple-changes loop exec --run-id ${runId} --agent-id controller --repo ${fixtureWord(fixture.root)} -- git merge --ff-only ${head}`,
     ]);
     // Refused before the guard: the third party never ran, nothing moved.
     expect(fixture.guardRuns()).toEqual([]);
@@ -1393,7 +1398,7 @@ describe("pinned heads in loop exec", () => {
         code: "registered-branch-moved",
         headSha: moved,
         nextCommands: [
-          `Restore the checkout at ${path} on branch feat/gone, then re-run \`simple-changes loop verify --run-id ${runId} --repo ${fixture.root}\` for its exact recovery steps.`,
+          `Restore the checkout at ${path} on branch feat/gone, then re-run \`simple-changes loop verify --run-id ${runId} --repo ${fixtureWord(fixture.root)}\` for its exact recovery steps.`,
         ],
         path,
       }),
@@ -1456,12 +1461,9 @@ describe("pinned heads in loop exec", () => {
     };
     let receipt = "";
     for (const step of steps) {
-      const args = step
-        .split(" ")
-        .slice(1)
-        .map((word) =>
-          word === "<pause-receipt-id>" ? receipt : (fill[word] ?? word)
-        );
+      const args = printedArgs(step).map((word) =>
+        word === "<pause-receipt-id>" ? receipt : (fill[word] ?? word)
+      );
       const result = runCli(fixture.root, [...args, "--json"]);
       expect({ stderr: result.stderr, step }).toEqual({ stderr: "", step });
       if (args[1] === "pause") {
@@ -1648,7 +1650,7 @@ describe("pinned heads in loop exec", () => {
     );
     expect(refused).not.toContain(head);
     expect(nextCommands(refused)).toEqual([
-      `Restore the checkout at ${path} on branch feat/legacy, then re-run \`simple-changes loop verify --run-id ${runId} --repo ${fixture.root}\` for its exact recovery steps.`,
+      `Restore the checkout at ${path} on branch feat/legacy, then re-run \`simple-changes loop verify --run-id ${runId} --repo ${fixtureWord(fixture.root)}\` for its exact recovery steps.`,
     ]);
   });
 });
@@ -1709,7 +1711,7 @@ describe("the merge gate's scope", () => {
       ])
     );
     expect(nextCommands(refused)).toEqual([
-      `simple-changes loop exec --run-id ${runId} --agent-id controller --repo ${fixture.root} -- git merge --ff-only ${newer}`,
+      `simple-changes loop exec --run-id ${runId} --agent-id controller --repo ${fixtureWord(fixture.root)} -- git merge --ff-only ${newer}`,
     ]);
   });
 

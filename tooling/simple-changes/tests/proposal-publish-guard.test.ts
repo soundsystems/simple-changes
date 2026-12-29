@@ -153,6 +153,32 @@ test("GitLab accepts only the canonical draft switch and preserves ordinary text
   }
 });
 
+// Compile a credential-free executable for Windows path lookup and dispatch.
+const nativeGlab = (directory: string, source: string) => {
+  const exe = join(directory, "glab.exe");
+  writeFixture(directory, "glab.ts", source);
+  expect(
+    spawnSync([
+      process.execPath,
+      "build",
+      "--compile",
+      join(directory, "glab.ts"),
+      "--outfile",
+      exe,
+    ]).exitCode
+  ).toBe(0);
+  return exe;
+};
+const dispatchFixture = (root: string) => {
+  if (process.platform === "win32") {
+    return nativeGlab(join(root, ".git"), "process.exit(99);");
+  }
+  const fake = join(root, ".git", "glab");
+  writeFixture(root, ".git/glab", "#!/bin/sh\nexit 99\n");
+  chmodSync(fake, 0o755);
+  return fake;
+};
+
 test("GitLab inspection and dispatch share a checkout and environment under the run lease", async () => {
   const cleanup: (() => void)[] = [];
   const adapter = await import(
@@ -189,9 +215,15 @@ test("GitLab inspection and dispatch share a checkout and environment under the 
       "controller",
       buildPreviewPlan(opening, opening, compareSnapshots(opening, opening))
     );
-    const fake = join(root, ".git", "glab");
-    writeFixture(root, ".git/glab", "#!/bin/sh\nexit 99\n");
-    chmodSync(fake, 0o755);
+    const fake = dispatchFixture(root);
+    // Match the inherited Windows spelling. Supplying both Path and PATH
+    // intentionally prevents resolution of the evidence executable.
+    const pathKey =
+      process.platform === "win32"
+        ? (Object.keys(process.env).find(
+            (key) => key.toUpperCase() === "PATH"
+          ) ?? "PATH")
+        : "PATH";
     const repo = ["--repo", "https://gitlab.com/group/project"];
     const merge = [
       "glab",
@@ -224,13 +256,15 @@ test("GitLab inspection and dispatch share a checkout and environment under the 
       async (execute) => {
         await expect(
           execute(merge, {
-            environment: { GLAB_HOST: "other.invalid", PATH: root },
+            environment: { GLAB_HOST: "other.invalid", [pathKey]: root },
           })
         ).rejects.toThrow("No merge was started");
         expect(inspect).not.toHaveBeenCalled();
         expect(dispatch).not.toHaveBeenCalled();
-        await execute(merge, { environment: { PATH: join(root, ".git") } });
-        await execute(labels, { environment: { PATH: root } });
+        await execute(merge, {
+          environment: { [pathKey]: join(root, ".git") },
+        });
+        await execute(labels, { environment: { [pathKey]: root } });
       }
     );
     expect(
@@ -242,8 +276,9 @@ test("GitLab inspection and dispatch share a checkout and environment under the 
     expect(child?.[4].exactEnvironment).toBe(true);
     for (const [request] of inspect.mock.calls) {
       expect(request.workingDirectory).toBe(root);
+      expect(request.glab).toBe(fake);
       expect(request.environment).toBe(child?.[4].environment);
-      expect(request.environment?.PATH).toBe(join(root, ".git"));
+      expect(request.environment?.[pathKey]).toBe(join(root, ".git"));
     }
   } finally {
     dispatch.mockRestore();
@@ -306,10 +341,34 @@ test("publication checks worktree fetch and push bindings before reading a propo
       git(checkout, ["config", "--worktree", "--unset", key]);
     }
     expect(transport).not.toHaveBeenCalled();
-    writeFixture(
-      root,
-      "glab",
-      `#!/bin/sh
+    if (process.platform === "win32") {
+      nativeGlab(
+        root,
+        `import { appendFileSync } from "node:fs";
+if (process.cwd() !== ${JSON.stringify(checkout)}) process.exit(99);
+const args = process.argv.slice(2);
+const [action, verb, key, flag] = args;
+if (action === "config" && verb === "get") {
+  if (process.env.FIXTURE_LOST === key) process.exit(0);
+  switch(key) {
+    case "host": console.log("https://gitlab.com"); break;
+    case "api_protocol": console.log("https"); break;
+    case "api_host": if(flag === "--host") console.log("gitlab.com"); break;
+    case "subfolder": case "gitlab_subfolder": case "remote_alias": case "git_remote_url_var": break;
+    default: process.exit(99);
+  }
+} else if(args.join(" ") === "api --hostname gitlab.com --include user"){
+  appendFileSync("retention-reads", process.env.FIXTURE_MARKER + "\\n");
+  process.exit(99);
+} else if(action === "api" && verb === "projects/fixture%2Fsite"){
+  console.log('{"id":11,"path_with_namespace":"fixture/site"}');
+} else process.exit(99);`
+      );
+    } else {
+      writeFixture(
+        root,
+        "glab",
+        `#!/bin/sh
 [ "$PWD" = "${checkout}" ] || exit 99
 ${configDefaults}
 if [ "$*" = "api --hostname gitlab.com --include user" ]; then
@@ -319,8 +378,9 @@ fi
 [ "$1 $2" = "api projects/fixture%2Fsite" ] || exit 99
 echo '{"id":11,"path_with_namespace":"fixture/site"}'
 `
-    );
-    chmodSync(join(root, "glab"), 0o755);
+      );
+      chmodSync(join(root, "glab"), 0o755);
+    }
     const observe = (extra: NodeJS.ProcessEnv) =>
       observeGitLabSourceRetention({
         base: "1".repeat(40),

@@ -280,6 +280,18 @@ describe("finalization blocker kinds", () => {
     }
   );
 
+  test("a quoted checkout containing the exact independence delimiter still points to source inventory", () => {
+    const path = JSON.stringify(
+      "author\u2028 is not shown to be independently reviewed: checkout"
+    );
+    const line = `Manually approved preserved source ${path} changed after recording: the claim changed`;
+    expect(finalizationBlockerKind(line)).toBe("preserved-source-changed");
+    expect(finalizationNextStep(lease, [line], context())).toMatchObject({
+      command: expect.stringContaining("simple-changes inventory --json"),
+      kind: "preserved-source-changed",
+    });
+  });
+
   test("a marker that does not follow a whole gate line names no failed refresh", () => {
     expect(
       finalizationBlockerKind(

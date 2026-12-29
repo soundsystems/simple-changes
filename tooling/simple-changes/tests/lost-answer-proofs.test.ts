@@ -2070,16 +2070,20 @@ try {
     expect(bytes).toBe("local edits\n");
   });
 
-  test("index flags lost or cut short twice keep the path, never read it as ordinary", () => {
-    for (const skipWorktree of [false, true]) {
-      for (const mode of ["empty", "lines:3"] as const) {
-        const { bytes, remaining, reply } = normalize(skipWorktree, 2, mode);
-        expect(remaining).toBe(0);
-        expect(reply).toEqual({ cleaned: [] });
-        expect(bytes).toBe(skipWorktree ? "local edits\n" : "v2\n");
-      }
+  test.each([
+    [false, "empty"],
+    [false, "lines:3"],
+    [true, "empty"],
+    [true, "lines:3"],
+  ] as const)(
+    "index flags lost or cut short twice keep the path (skipWorktree=%s, mode=%s)",
+    (skipWorktree, mode) => {
+      const { bytes, remaining, reply } = normalize(skipWorktree, 2, mode);
+      expect(remaining).toBe(0);
+      expect(reply).toEqual({ cleaned: [] });
+      expect(bytes).toBe(skipWorktree ? "local edits\n" : "v2\n");
     }
-  });
+  );
 });
 
 describe("a reviewed replacement removal with a lineage read lost or cut short", () => {

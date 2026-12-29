@@ -69,15 +69,24 @@ const mode = env.FAKE_GIT_EMPTY_MODE || "empty";
 if (lost && mode === "empty") {
   process.exit(0);
 }
+const override = matches("--git-common-dir") && env.FAKE_GIT_COMMON_DIR;
 const child = spawnSync([git, ...args], {
   stderr: "inherit",
   stdin: "inherit",
-  stdout: lost ? "pipe" : "inherit",
+  stdout: lost || override ? "pipe" : "inherit",
 });
 if (lost) {
   if (!child.stdout) {
     throw new Error("test Git did not capture the requested output");
   }
   await write(stdout, shortened(child.stdout, mode));
+} else if (override && child.exitCode === 0 && child.stdout) {
+  const lines = child.stdout.toString().trimEnd().split("\n");
+  const last = lines.pop() ?? "";
+  const answer = override.startsWith("cut:")
+    ? last.slice(0, -Number(override.slice(4)))
+    : override;
+  lines.push(answer === "empty" ? "" : answer);
+  await write(stdout, `${lines.join("\n")}\n`);
 }
 process.exit(lost ? 0 : child.exitCode);

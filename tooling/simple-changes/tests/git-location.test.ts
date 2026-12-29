@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync, which } from "bun";
 import {
@@ -26,6 +26,7 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import { gitAnswerIsRequired } from "../../../skills/simple-changes/scripts/lib/process.ts";
 import { recordProposalAuthors } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
+import { fakeGitEnvironment } from "./fake-git.ts";
 import {
   createTestRepository,
   git,
@@ -172,10 +173,9 @@ const recordAuthors = (
     ],
     {
       env: {
-        ...process.env,
+        ...fakeGitEnvironment(bin),
         FAKE_GIT_COMMON_DIR: commonDirectoryAnswer ?? "",
         ...environment,
-        PATH: `${bin}:${process.env.PATH ?? ""}`,
       },
       stderr: "pipe",
       stdout: "pipe",
@@ -289,7 +289,7 @@ describe("the common Git directory behind Simple Changes state", () => {
         false
       );
       expect(existsSync(join(setup.primaryGit, "simple-changes"))).toBe(false);
-      if (given.startsWith("/") && existsSync(given)) {
+      if (isAbsolute(given) && existsSync(given)) {
         expect(readdirSync(given)).not.toContain("simple-changes");
       }
       expect(untracked(setup.linked)).toBe("");
@@ -321,7 +321,10 @@ describe("the common Git directory behind Simple Changes state", () => {
       mkdtempSync(join(tmpdir(), "simple-changes-line-break-"))
     );
     cleanups.push(() => rmSync(base, { force: true, recursive: true }));
-    const primary = join(base, "main\nrepository");
+    const primary = join(
+      base,
+      process.platform === "win32" ? "main repository" : "main\nrepository"
+    );
     mkdirSync(primary);
     git(primary, ["init", "-b", "main"]);
     git(primary, [
@@ -337,6 +340,20 @@ describe("the common Git directory behind Simple Changes state", () => {
     const linked = join(base, "linked");
     git(primary, ["worktree", "add", "-b", "linked", linked]);
     const primaryGit = join(primary, ".git");
+    if (process.platform === "win32") {
+      // NTFS cannot hold this path through Win32. A line break injected
+      // into Git's answer must never resolve as the real path.
+      expect(() =>
+        verifiedGitDirectories(
+          linked,
+          {
+            commonGitDirectory: `${primaryGit.replace("main repository", "main\nrepository")}\n`,
+            gitDirectory: `${join(primaryGit, "worktrees", "linked")}\n`,
+          },
+          linked
+        )
+      ).toThrow();
+    }
     expect(locateRepository(linked).repository.commonGitDirectory).toBe(
       primaryGit
     );
@@ -361,7 +378,8 @@ describe("the common Git directory behind Simple Changes state", () => {
     mkdirSync(join(common, "simple-changes"));
     symlinkSync(
       elsewhere,
-      join(common, "simple-changes", "worktree-coordination")
+      join(common, "simple-changes", "worktree-coordination"),
+      process.platform === "win32" ? "junction" : "dir"
     );
     const worktree = join(fixture.base, "claimed");
     git(fixture.root, ["worktree", "add", "-b", "claimed", worktree]);
@@ -398,7 +416,11 @@ describe("the common Git directory behind Simple Changes state", () => {
     const common = realpathSync(join(fixture.root, ".git"));
     const state = join(common, "simple-changes");
     mkdirSync(join(state, "history"), { recursive: true });
-    symlinkSync(elsewhere, join(state, "history", "run-linked"));
+    symlinkSync(
+      elsewhere,
+      join(state, "history", "run-linked"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
     expect(() =>
       ensureStateDirectory(
         common,
@@ -415,9 +437,14 @@ describe("the common Git directory behind Simple Changes state", () => {
           join(state, "history", "run-linked", "replan-x")
         )
       ).toThrow("is not a plain directory");
-      chmodSync(state, 0o000);
+      // Windows chmod cannot deny directory traversal. Pass an entry that
+      // lstat cannot inspect instead of treating chmod as access control.
+      const entry = process.platform === "win32" ? "run-\0new" : "run-new";
+      if (process.platform !== "win32") {
+        chmodSync(state, 0o000);
+      }
       expect(() =>
-        ensureStateDirectory(common, join(state, "history", "run-new"))
+        ensureStateDirectory(common, join(state, "history", entry))
       ).toThrow("Could not inspect");
     } finally {
       chmodSync(state, 0o700);
@@ -489,7 +516,11 @@ describe("the common Git directory behind Simple Changes state", () => {
     const elsewhere = join(fixture.base, "elsewhere");
     mkdirSync(elsewhere);
     const common = realpathSync(join(fixture.root, ".git"));
-    symlinkSync(elsewhere, join(common, "simple-changes"));
+    symlinkSync(
+      elsewhere,
+      join(common, "simple-changes"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
     expect(() =>
       assertStateDestination(common, { repository: fixture.root })
     ).toThrow("is not a plain directory inside the Git directory");
@@ -571,7 +602,7 @@ describe("lost Git answers", () => {
   ) => {
     const bin = fakeGitDirectory();
     const tokens = lostAnswerTokens(lost);
-    const script = join(tokens, "..", `${tokens.split("/").at(-1)}-ask.ts`);
+    const script = join(tokens, "..", `${basename(tokens)}-ask.ts`);
     cleanups.push(() => rmSync(script, { force: true }));
     writeFileSync(
       script,
@@ -593,10 +624,9 @@ try {
     );
     const result = spawnSync([process.execPath, script], {
       env: {
-        ...process.env,
+        ...fakeGitEnvironment(bin),
         FAKE_GIT_EMPTY_FLAG: "--show-toplevel",
         FAKE_GIT_EMPTY_TOKENS: tokens,
-        PATH: `${bin}:${process.env.PATH ?? ""}`,
       },
       stderr: "pipe",
       stdout: "pipe",
@@ -617,7 +647,7 @@ try {
     cleanups.push(fixture.cleanup);
     const { remaining, reply } = askInChild(fixture.root, 1, "single");
     expect(remaining).toBe(0);
-    expect(reply.single).toBe(`${fixture.root}\n`);
+    expect(reply.single).toBe(`${fixture.root.split(sep).join("/")}\n`);
   });
 
   test("lost answers from the concurrent worker are asked again directly", () => {
@@ -629,7 +659,7 @@ try {
     expect(remaining).toBe(0);
     expect(reply.error).toBeUndefined();
     expect(reply.several).toEqual(
-      Array.from({ length: 4 }, () => `${fixture.root}\n`)
+      Array.from({ length: 4 }, () => `${fixture.root.split(sep).join("/")}\n`)
     );
   });
 

@@ -88,6 +88,23 @@ const windowsGitFixture = () => {
   return bin;
 };
 
+export const fakeGitEnvironment = (bin: string) => {
+  const fake = process.platform === "win32" ? windowsGitFixture() : bin;
+  const environment = { ...process.env };
+  if (process.platform === "win32") {
+    for (const key of Object.keys(environment)) {
+      if (key.toUpperCase() === "PATH") {
+        delete environment[key];
+      }
+    }
+  }
+  return {
+    ...environment,
+    FAKE_GIT_REAL: which("git") ?? "",
+    PATH: `${fake}${delimiter}${process.env.PATH ?? ""}`,
+  };
+};
+
 const fakeGitDirectory = (register: (cleanup: () => void) => void): string => {
   const realGit = which("git");
   if (!realGit) {
@@ -182,18 +199,9 @@ export const runWithFakeGit = (
       : tokenDirectory("simple-changes-fail-", run.failures);
   const script = join(bin, "child.ts");
   writeFileSync(script, run.body);
-  const fake = process.platform === "win32" ? windowsGitFixture() : bin;
-  const environment = { ...process.env };
-  if (process.platform === "win32") {
-    for (const key of Object.keys(environment)) {
-      if (key.toUpperCase() === "PATH") {
-        delete environment[key];
-      }
-    }
-  }
   const result = spawnSync([process.execPath, script], {
     env: {
-      ...environment,
+      ...fakeGitEnvironment(bin),
       FAKE_GIT_EMPTY_FLAG: run.flag,
       FAKE_GIT_EMPTY_MODE: run.mode ?? "empty",
       FAKE_GIT_EMPTY_TOKENS: tokens,
@@ -202,10 +210,8 @@ export const runWithFakeGit = (
       FAKE_GIT_FAIL_STDERR: run.failure?.stderr ?? "error: simulated failure",
       FAKE_GIT_FAIL_STDOUT: run.failure?.stdout ?? "",
       FAKE_GIT_FAIL_TOKENS: failures,
-      FAKE_GIT_REAL: which("git") ?? "",
       FAKE_GIT_SKIP_TOKENS: skips,
       FAKE_GIT_VERSION: run.version ?? "",
-      PATH: `${fake}${delimiter}${process.env.PATH ?? ""}`,
     },
     stderr: "pipe",
     stdout: "pipe",

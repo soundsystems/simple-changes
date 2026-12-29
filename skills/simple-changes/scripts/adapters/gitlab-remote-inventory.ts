@@ -344,6 +344,7 @@ const configValue = (
 // Scope each exception to a key. No general YAML tags, lists or mappings.
 const timestamp =
   /^(?:!!str )?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)$/u;
+const explicitTokenString = /^!!str [a-zA-Z0-9_.-]+$/u;
 const nullUser = /^!!null [a-zA-Z0-9_.-]+$/u;
 const registryList = /^[a-zA-Z0-9.-]+(?::443)?(?:,[a-zA-Z0-9.-]+(?::443)?)+$/u;
 const defaultPreference = (scope: ConfigScope, key: string, raw: string) => {
@@ -356,6 +357,7 @@ const defaultPreference = (scope: ConfigScope, key: string, raw: string) => {
   return (
     (key === "custom_headers" && raw === "[]") ||
     (key === "user" && nullUser.test(raw)) ||
+    (key === "token" && explicitTokenString.test(raw)) ||
     (key === "container_registry_domains" && registryList.test(raw))
   );
 };
@@ -481,6 +483,29 @@ const canonicalConfigFile = (directory: string, host: string): boolean => {
   return canonicalConfig(content, host);
 };
 
+// glab versions differ in whether they derive AppData from USERPROFILE
+// or use the shell's directory. A legacy profile can win over either.
+// Check every candidate before and after both effective configuration reads.
+const windowsConfigDirectories = (env: NodeJS.ProcessEnv) => {
+  const directories = new Set<string>();
+  const profile = env.USERPROFILE;
+  if (!(profile && isAbsolute(profile))) {
+    return null;
+  }
+  directories.add(join(profile, ".config", "glab-cli"));
+  directories.add(join(profile, "AppData", "Local", "glab-cli"));
+  directories.add(join(profile, "AppData", "Roaming", "glab-cli"));
+  for (const root of [env.LOCALAPPDATA, env.APPDATA, env.XDG_CONFIG_HOME]) {
+    if (root) {
+      directories.add(join(root, "glab-cli"));
+    }
+  }
+  if (env.HOME) {
+    directories.add(join(env.HOME, ".config", "glab-cli"));
+  }
+  return directories;
+};
+
 // An empty config-get answer has no terminator. Independently check the
 // complete global and local files, including both Git directories for a
 // linked checkout. Unknown locations or unreadable files hold the write.
@@ -492,6 +517,14 @@ const canonicalConfigFiles = (
   const directories = new Set<string>();
   if (env.GLAB_CONFIG_DIR) {
     directories.add(env.GLAB_CONFIG_DIR);
+  } else if (process.platform === "win32") {
+    const candidates = windowsConfigDirectories(env);
+    if (!candidates) {
+      return false;
+    }
+    for (const directory of candidates) {
+      directories.add(directory);
+    }
   } else {
     if (!(env.HOME && isAbsolute(env.HOME))) {
       return false;
@@ -505,9 +538,6 @@ const canonicalConfigFiles = (
         join(env.HOME, "Library", "Application Support", "glab-cli")
       );
     }
-    if (process.platform === "win32" && env.APPDATA) {
-      directories.add(join(env.APPDATA, "glab-cli"));
-    }
   }
   const { gitDirectory, commonGitDirectory } = repositoryDirectories(cwd, cwd);
   directories.add(join(gitDirectory, "glab-cli"));
@@ -515,8 +545,27 @@ const canonicalConfigFiles = (
   return [...directories].every((dir) => canonicalConfigFile(dir, host));
 };
 
-export const gitLabExecutable = (cwd: string, env: NodeJS.ProcessEnv) =>
-  env.PATH ? which("glab", { cwd, PATH: env.PATH }) : null;
+// Spreading a Windows environment loses case-insensitive lookup. Reject
+// duplicate spellings so file inspection and child processes cannot disagree.
+const configEnvironment = (env: NodeJS.ProcessEnv) => {
+  if (process.platform !== "win32") {
+    return env;
+  }
+  const values: NodeJS.ProcessEnv = Object.create(null);
+  for (const [name, value] of Object.entries(env)) {
+    const key = name.toUpperCase();
+    if (Object.hasOwn(values, key)) {
+      return null;
+    }
+    values[key] = value;
+  }
+  return values;
+};
+
+export const gitLabExecutable = (cwd: string, env: NodeJS.ProcessEnv) => {
+  const path = configEnvironment(env)?.PATH;
+  return path ? which("glab", { cwd, PATH: path }) : null;
+};
 
 const gitLabConfigMatches = (
   glab: string,
@@ -585,11 +634,15 @@ export const verifiedGitLabExecutable = (
   expected?: string
 ) => {
   try {
-    const glab = gitLabExecutable(cwd, env);
+    const config = configEnvironment(env);
+    if (!config) {
+      return null;
+    }
+    const glab = gitLabExecutable(cwd, config);
     return glab &&
       (expected === undefined || expected === glab) &&
       !hasProviderSelector(env, "glab") &&
-      gitLabConfigMatches(glab, cwd, env, host)
+      gitLabConfigMatches(glab, cwd, config, host)
       ? glab
       : null;
   } catch {

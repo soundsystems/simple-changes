@@ -13,6 +13,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -23,6 +24,7 @@ import {
   readLoopLease,
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { loopLeasePath } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import {
   type FinalRemoteInventory,
   reconcileRemoteBranchesFromPages,
@@ -59,7 +61,9 @@ const RELEASE_0_33_0 = "7062734bd586fcf2e9396db357526be8918a49b4";
 const repositoryRoot = resolve(import.meta.dir, "../../..");
 const decoder = new TextDecoder();
 
+const RELEASE_0_53_0 = "a2f127b88f94d390068a7c8e8e1a2e9b617b5bf2";
 let archive = "";
+let windowsArchive = "";
 let repositories: TestRepository[] = [];
 const leases: unknown[] = [];
 
@@ -81,6 +85,14 @@ beforeAll(() => {
     );
   }
   archive = mkdtempSync(join(tmpdir(), "simple-changes-0.33.0-"));
+  extractSkills(RELEASE_0_33_0, archive);
+  if (process.platform === "win32") {
+    windowsArchive = mkdtempSync(join(tmpdir(), "simple-changes-0.53.0-"));
+    extractSkills(RELEASE_0_53_0, windowsArchive);
+  }
+});
+
+function extractSkills(revision: string, destination: string) {
   const tar = spawnSync(
     [
       "sh",
@@ -88,17 +100,20 @@ beforeAll(() => {
       'git -C "$1" archive --format=tar "$2" skills/simple-changes | tar -x -C "$3"',
       "sh",
       repositoryRoot,
-      RELEASE_0_33_0,
-      archive,
+      revision,
+      destination,
     ],
     { stderr: "pipe" }
   );
   if (tar.exitCode !== 0) {
     throw new Error(`git archive failed: ${decoder.decode(tar.stderr)}`);
   }
-});
+}
 
 afterAll(() => {
+  if (windowsArchive) {
+    rmSync(windowsArchive, { force: true, recursive: true });
+  }
   if (archive) {
     rmSync(archive, { force: true, recursive: true });
   }
@@ -114,12 +129,12 @@ afterEach(() => {
 const shipRun = (options: Parameters<typeof baseShipRun>[1] = {}) =>
   baseShipRun((fixture) => repositories.push(fixture), options);
 
-/** Runs the 0.33.0 CLI from the archive. */
-const old = (root: string, args: string[]) => {
+/** Runs the unmodified 0.33.0 CLI unless explicitly given another archive. */
+const old = (root: string, args: string[], release = archive) => {
   const result = spawnSync(
     [
       process.execPath,
-      join(archive, "skills/simple-changes/scripts/simple-changes.ts"),
+      join(release, "skills/simple-changes/scripts/simple-changes.ts"),
       ...args,
     ],
     {
@@ -499,7 +514,7 @@ const behindRun = () => {
 const BEHIND_LINE = "Update local target branch main";
 
 describe("28. the local target sync under mixed runtimes", () => {
-  test("this runtime moves main and relinquishes; the 0.33.0 schema and CLI accept what it left", async () => {
+  test("this runtime moves main and relinquishes; verify native resume and 0.33.0 schema and finalization", async () => {
     const run = behindRun();
     const finalized = cliFinalize(
       { root: run.author, runId: run.runId },
@@ -525,16 +540,45 @@ describe("28. the local target sync under mixed runtimes", () => {
     ).not.toThrow();
     expect(() => validateSchema("loop-lease", first.lease)).not.toThrow();
 
-    const resumed = old(run.author, [
+    const resume = [
       "loop",
       "start",
       "--mode",
       "resume",
       "--agent-id",
       "controller",
-    ]);
-    expect(resumed.stderr).toBe("");
-    expect(resumed.exitCode).toBe(0);
+    ];
+    const leasePath = loopLeasePath(commonDirectory(run.author));
+    const savedLease = readFileSync(leasePath);
+    const savedRecord = finalizationRecord(run.root, run.runId).text;
+    const resumed = old(run.author, resume);
+    if (process.platform === "win32") {
+      // 0.33 requires POSIX ancestor mode bits even on Windows. Preserve
+      // that real refusal, then require the last released CLI to resume.
+      expect(resumed.exitCode).toBe(5);
+      expect(resumed.stdout).toBe("");
+      expect(resumed.stderr).toBe(
+        `simple-changes: Refusing a work directory under ${realpathSync(tmpdir())}, which another user could replace. Remove it or set SIMPLE_CHANGES_WORK_ROOT to a private directory outside every checkout.\n`
+      );
+      expect(readFileSync(leasePath)).toEqual(savedLease);
+      expect(finalizationRecord(run.root, run.runId).text).toBe(savedRecord);
+      expect(git(run.root, ["rev-parse", "main"])).toBe(run.target);
+      expect(readFileSync(join(run.root, "personal.txt"), "utf8")).toBe(
+        "Unrelated work\n"
+      );
+      expect(git(run.author, ["status", "--porcelain"])).toBe("");
+      const status = old(run.author, ["loop", "status", "--json"]);
+      expect(status.exitCode).toBe(0);
+      expect(JSON.parse(status.stdout).lease.runId).toBe(run.runId);
+      const supported = old(run.author, resume, windowsArchive);
+      expect(supported.stderr).toBe(
+        expectedWorkDirectoryWarning({ root: run.root })
+      );
+      expect(supported.exitCode).toBe(0);
+    } else {
+      expect(resumed.stderr).toBe("");
+      expect(resumed.exitCode).toBe(0);
+    }
     const again = old(
       run.author,
       runArgs(run, "finalize", ["--reason", "Mixed runtimes.", "--json"])

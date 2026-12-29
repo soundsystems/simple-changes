@@ -842,9 +842,9 @@ adapter-shaped pause, detach, or resume message for one exact owner and sends
 nothing by itself: the request's `state` is always `constructed`.
 
 For a preservation-only handoff use `loop finalize --preserve-claims`.
-If any claim is active, the command lists the protected claim IDs and exits
+If any claim remains unreleased, the command lists the protected claim IDs and exits
 5 before cleanup. The controller stays active. Keep the option on retries
-until the owners reconcile their claims. With no active claims normal
+until the owners reconcile their claims. With no unreleased claims normal
 finalization proceeds, including eligible cleanup. This option protects
 claims only. Text in `--reason` never changes cleanup policy.
 

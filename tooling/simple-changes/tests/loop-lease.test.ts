@@ -2904,6 +2904,85 @@ describe("active integration-loop lease", () => {
     );
   });
 
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "preservation-only finalize refuses denied directory traversal with an active lease",
+    () => {
+      const { root, base } = repository();
+      const held = join(base, "preserved");
+      git(root, ["worktree", "add", "-b", "preserved", held]);
+      const lease = startLoop(root, "controller", "integrate");
+      claimWorktree(root, "other-agent", held, "codex");
+      const state = worktreeCoordinationPath(lease.commonGitDirectory);
+      const original = readFileSync(state);
+      const registrations = git(root, ["worktree", "list", "--porcelain"]);
+      const before = readLoopLease(root);
+      const parent = dirname(state);
+      const { mode } = lstatSync(parent);
+      chmodSync(parent, 0);
+      try {
+        expect(() =>
+          finalizeLoop(root, lease.runId, "controller", "preserve claims", {
+            preserveClaims: true,
+          })
+        ).toThrow("Cannot verify preserved claims");
+      } finally {
+        chmodSync(parent, mode);
+      }
+      expect(readFileSync(state)).toEqual(original);
+      expect(readLoopLease(root)).toEqual(before);
+      expect(git(root, ["worktree", "list", "--porcelain"])).toBe(
+        registrations
+      );
+      expect(existsSync(held)).toBe(true);
+    }
+  );
+
+  test("preservation-only finalize rejects nonregular records and retains a paused missing claim", () => {
+    const { root, base } = repository();
+    const held = join(base, "paused-holder");
+    git(root, ["worktree", "add", "-b", "paused-holder", held]);
+    const lease = startLoop(root, "controller", "integrate");
+    const claim = claimWorktree(root, "pausing-owner", held, "codex");
+    pauseClaimedWorktree(
+      root,
+      "pausing-owner",
+      held,
+      lease.runId,
+      "preserve-in-place",
+      "Hold this checkout."
+    );
+    rmSync(held, { force: true, recursive: true });
+    const state = worktreeCoordinationPath(lease.commonGitDirectory);
+    const saved = join(base, "saved-claims");
+    const before = readFileSync(state);
+    const controller = readLoopLease(root);
+    const finalize = () =>
+      finalizeLoop(root, lease.runId, "controller", "preserve claims", {
+        preserveClaims: true,
+      });
+    renameSync(state, saved);
+    mkdirSync(state);
+    try {
+      expect(finalize).toThrow("Cannot verify preserved claims");
+    } finally {
+      rmSync(state, { recursive: true });
+      renameSync(saved, state);
+    }
+    expect(finalize).toThrow(claim.claimId);
+    expect(readFileSync(state)).toEqual(before);
+    expect(readLoopLease(root)).toEqual(controller);
+  });
+
+  test("preservation-only finalize allows a clean run with no claim ledger", () => {
+    const { root } = repository();
+    const lease = startLoop(root, "controller", "integrate");
+    expect(
+      finalizeLoop(root, lease.runId, "controller", "finish", {
+        preserveClaims: true,
+      }).outcome
+    ).toBe("completed");
+  });
+
   test("preservation-only finalize protects a missing registered checkout with a live claim", () => {
     const { root, base } = repository();
     const path = join(base, "missing-active");

@@ -353,20 +353,42 @@ describe("model behavior evaluation", () => {
     mkdirSync(guidance);
     mkdirSync(repository);
     writeFileSync(join(guidance, "release-notes.md"), "guidance");
+    mkdirSync(join(guidance, "nested"));
+    writeFileSync(join(guidance, "nested", "sample.txt"), "nested");
 
     try {
       const snapshot = await createReadOnlyGuidanceSnapshot(
         guidance,
         repository
       );
-      expect(
-        readFileSync(join(snapshot.path, "release-notes.md"), "utf8")
-      ).toBe("guidance");
-      expect(statSync(snapshot.path).mode.toString(8)).toEndWith("555");
-      expect(
-        statSync(join(snapshot.path, "release-notes.md")).mode.toString(8)
-      ).toEndWith("444");
-      await snapshot.cleanup();
+      try {
+        expect(
+          readFileSync(join(snapshot.path, "release-notes.md"), "utf8")
+        ).toBe("guidance");
+        if (process.platform === "win32") {
+          expect(statSync(snapshot.path).mode.toString(8)).toEndWith("444");
+          for (const name of [
+            "release-notes.md",
+            "new.txt",
+            "nested/sample.txt",
+            "nested/new.txt",
+          ]) {
+            expect(() =>
+              writeFileSync(join(snapshot.path, name), "changed")
+            ).toThrow();
+          }
+          expect(
+            readFileSync(join(snapshot.path, "nested", "sample.txt"), "utf8")
+          ).toBe("nested");
+        } else {
+          expect(statSync(snapshot.path).mode.toString(8)).toEndWith("555");
+        }
+        expect(
+          statSync(join(snapshot.path, "release-notes.md")).mode.toString(8)
+        ).toEndWith("444");
+      } finally {
+        await snapshot.cleanup();
+      }
       expect(() => statSync(snapshot.path)).toThrow();
     } finally {
       rmSync(base, { force: true, recursive: true });

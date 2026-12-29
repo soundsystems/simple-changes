@@ -7341,24 +7341,39 @@ describe("active integration-loop lease", () => {
     }
     child.unref();
     mkdirSync(lockPath, { recursive: true });
-    writeFileSync(
-      join(lockPath, "owner.json"),
-      `${JSON.stringify({
-        childProcessId: childPid,
-        createdAt: new Date(Date.now() - 60_000).toISOString(),
-        hostname: hostname(),
-        operation: "crashed loop exec",
-        pid: 2_147_483_647,
-        processGroupId: childPid,
-        token: "dead-wrapper-live-group",
-      })}\n`
-    );
+    const ownerPath = join(lockPath, "owner.json");
+    const record = `${JSON.stringify({
+      childProcessId: childPid,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      hostname: hostname(),
+      operation: "crashed loop exec",
+      pid: 2_147_483_647,
+      processGroupId: childPid,
+      token: "dead-wrapper-live-group",
+    })}\n`;
+    writeFileSync(ownerPath, record);
     try {
       expect(() => recoverLoopLock(fixture.root, "controller")).toThrow(
         "process group"
       );
+      expect(readFileSync(ownerPath, "utf8")).toBe(record);
+      if (process.platform === "win32") {
+        // Native Windows records the child PID without a POSIX group.
+        const nativeOwner = JSON.parse(record);
+        nativeOwner.processGroupId = undefined;
+        const nativeRecord = JSON.stringify(nativeOwner);
+        writeFileSync(ownerPath, nativeRecord);
+        expect(() => recoverLoopLock(fixture.root, "controller")).toThrow(
+          `active guarded child PID ${childPid}`
+        );
+        expect(readFileSync(ownerPath, "utf8")).toBe(nativeRecord);
+      }
     } finally {
-      process.kill(-childPid, "SIGTERM");
+      if (process.platform === "win32") {
+        child.kill("SIGTERM");
+      } else {
+        process.kill(-childPid, "SIGTERM");
+      }
     }
   });
 

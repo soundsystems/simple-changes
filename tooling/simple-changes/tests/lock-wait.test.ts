@@ -198,7 +198,7 @@ const NO_PROCESS_LIST = {
 };
 
 // `author attest --wait-lock` run by a holder that, like `loop exec`, holds
-// the lock while it runs the command through two shell wrappers.
+// the lock while it runs the command through two process wrappers.
 const nestedAttest = async (
   checkout: Checkout,
   extra: Record<string, string>
@@ -387,7 +387,12 @@ describe("bounded loop-lock waits for metadata writers", () => {
     expect(result.exitCode).toBe(EXIT_CODES.unsafe);
     expect(report.lockWait).toMatchObject({
       executed: false,
-      outcome: "caller-inside-owner",
+      // Windows deliberately has no ps ancestry list. The owner still
+      // records a live child, requiring immediate refusal without a write.
+      outcome:
+        process.platform === "win32"
+          ? "caller-ancestry-unknown"
+          : "caller-inside-owner",
       owner: { operation: "loop exec", pid: holderPid },
     });
     expect(report.lockWait?.waitedMs).toBeLessThan(60_000);

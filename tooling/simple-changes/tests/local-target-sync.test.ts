@@ -2982,7 +2982,7 @@ console.log(JSON.stringify(swapLocalTarget(${JSON.stringify(run.root)}, "run", "
         });
         const detail =
           how === "lost twice"
-            ? `lost Git's answer (git "${question}" exited 0 without printing its answer, twice`
+            ? `lost Git's answer (git ${JSON.stringify(question)} exited 0 without printing its answer, twice`
             : `failed (git ${question} exited 128: fatal: simulated failure)`;
         expect(localTarget.left.reason).toContain(
           `reading whether ${run.bare} is a bare repository ${detail}`

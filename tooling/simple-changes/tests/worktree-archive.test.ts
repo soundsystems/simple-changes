@@ -396,7 +396,7 @@ describe("tree scan, copy and comparison", () => {
   const windows = process.platform === "win32";
   // Bun exposes the Windows file read-only attribute, without POSIX execute bits.
   const scriptMode = windows ? 0o444 : 0o755;
-  const directoryMode = windows ? 0o666 : 0o555;
+  const directoryMode = windows ? 0o444 : 0o555;
   const buildTree = (root: string): void => {
     writeFixture(root, "a/b/c.txt", "nested\n");
     mkdirSync(join(root, "empty"));
@@ -404,7 +404,7 @@ describe("tree scan, copy and comparison", () => {
     chmodSync(join(root, "run.sh"), scriptMode);
     writeFixture(root, "ro/inside.txt", "inside\n");
     chmodSync(join(root, "ro"), 0o555);
-    symlinkSync("a/b/c.txt", join(root, "link-to-file"));
+    symlinkSync(join("a", "b", "c.txt"), join(root, "link-to-file"));
     symlinkSync("missing-target", join(root, "dangling"));
   };
 
@@ -445,7 +445,7 @@ describe("tree scan, copy and comparison", () => {
       type: "directory",
     });
     expect(byPath.get("link-to-file")).toEqual({
-      linkTarget: "a/b/c.txt",
+      linkTarget: join("a", "b", "c.txt"),
       mode: 0,
       path: "link-to-file",
       sha256: null,
@@ -469,6 +469,18 @@ describe("tree scan, copy and comparison", () => {
     expect(statSync(join(copy, "ro")).mode % 0o1000).toBe(directoryMode);
     // The source is never modified.
     expect(scanTree(source)).toEqual(scanned);
+  });
+
+  test("the copied directory retains the read-only source mode", () => {
+    const base = temporaryFolder();
+    const source = join(base, "source");
+    const copy = join(base, "copy");
+    writeFixture(source, "ro/inside.txt", "inside");
+    chmodSync(join(source, "ro"), 0o555);
+    expect(statSync(join(source, "ro")).mode % 0o1000).toBe(directoryMode);
+    expect(copyTree(source, copy)).toEqual(scanTree(source));
+    expect(statSync(join(copy, "ro")).mode % 0o1000).toBe(directoryMode);
+    expect(readFileSync(join(copy, "ro", "inside.txt"), "utf8")).toBe("inside");
   });
 
   test("copies and detects a changed file mode independently of link support", () => {

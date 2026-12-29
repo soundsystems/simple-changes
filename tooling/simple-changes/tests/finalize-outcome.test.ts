@@ -1721,10 +1721,15 @@ describe("finalize proves a dirty primary unchanged by the identity loop start r
     expect(readlinkSync(join(fixture.root, "personal.txt"))).toBe("missing-b");
   });
 
-  test("a link retargeted to bytes that are not UTF-8 keeps the run open", () => {
+  test("retargeting a dangling link to a byte-distinct spelling keeps the run open", () => {
     const bytes = (last: number) =>
       Buffer.concat([Buffer.from("missing-"), Buffer.from([last])]);
-    const fixture = changedPrimary(link(bytes(0x80)), relink(bytes(0x81)));
+    // Windows link creation accepts Unicode, not arbitrary POSIX bytes.
+    // Use two canonically equivalent spellings whose UTF-8 encodings differ.
+    const fixture =
+      process.platform === "win32"
+        ? changedPrimary(link("missing-\u00e9"), relink("missing-e\u0301"))
+        : changedPrimary(link(bytes(0x80)), relink(bytes(0x81)));
 
     expectKeptOpen(finalize(fixture), fixture.root, CHANGED_PRIMARY_REASON);
   });

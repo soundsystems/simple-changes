@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type BigIntStats,
   closeSync,
   constants,
   existsSync,
@@ -165,9 +166,18 @@ const recoveryHistoryPath = (
 
 const readImmutableRecoveryEvent = <T extends object>(path: string): T => {
   let descriptor: number;
+  let initial: BigIntStats;
   try {
-    // biome-ignore lint/suspicious/noBitwiseOperators: POSIX open flags are a bitmask.
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // O_NOFOLLOW is unavailable on Windows. Require an ordinary file and
+    // a usable identity before opening, then verify the descriptor before reading.
+    initial = lstatSync(path, { bigint: true });
+    if (!initial.isFile() || initial.ino === 0n) {
+      throw new Error("Missing regular audit file identity");
+    }
+    const flags =
+      // biome-ignore lint/suspicious/noBitwiseOperators: POSIX open flags are a bitmask.
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    descriptor = openSync(path, flags);
   } catch (error) {
     throw SimpleChangesError.withCause(
       `Recovery audit event must be an existing regular file, not a link or special file: ${path}`,
@@ -177,7 +187,12 @@ const readImmutableRecoveryEvent = <T extends object>(path: string): T => {
     );
   }
   try {
-    if (!fstatSync(descriptor).isFile()) {
+    const opened = fstatSync(descriptor, { bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.dev !== initial.dev ||
+      opened.ino !== initial.ino
+    ) {
       throw new SimpleChangesError(
         `Recovery audit event must be a regular file: ${path}`,
         EXIT_CODES.unsafe,

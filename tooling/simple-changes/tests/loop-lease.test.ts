@@ -1,6 +1,15 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+// biome-ignore lint/performance/noNamespaceImport: instrument the exact filesystem calls used by the audit reader.
+import * as fs from "node:fs";
 import {
   chmodSync,
   existsSync,
@@ -54,6 +63,7 @@ import {
   verifyLoop,
   withLoopMutationLease,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { readImmutableRecoveryEvent } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
 import {
@@ -1441,6 +1451,44 @@ describe("active integration-loop lease", () => {
     });
     expect(readLoopLease(fixture.root)).toBeNull();
   }, 60_000);
+
+  test("recovery audit events require a known and matching file identity before reading", () => {
+    const fixture = repository();
+    const path = join(fixture.base, "audit.json");
+    writeFileSync(path, '{"approved":false}\n');
+    expect(readImmutableRecoveryEvent(path)).toEqual({ approved: false });
+    const actual = fs.lstatSync(path, { bigint: true });
+    const unknown = fs.lstatSync(path, { bigint: true });
+    unknown.ino = 0n;
+    const other = fs.lstatSync(join(fixture.root, "README.md"), {
+      bigint: true,
+    });
+    expect(other.ino).not.toBe(actual.ino);
+    const differentDevice = fs.lstatSync(path, { bigint: true });
+    differentDevice.dev += 1n;
+    const inspected = spyOn(fs, "lstatSync");
+    const open = spyOn(fs, "openSync");
+    const opened = spyOn(fs, "fstatSync");
+    const read = spyOn(fs, "readFileSync");
+    const close = spyOn(fs, "closeSync");
+    try {
+      inspected.mockReturnValueOnce(unknown);
+      expect(() => readImmutableRecoveryEvent(path)).toThrow("regular file");
+      expect(open).not.toHaveBeenCalled();
+      for (const identity of [other, differentDevice]) {
+        opened.mockReturnValueOnce(identity);
+        expect(() => readImmutableRecoveryEvent(path)).toThrow("regular file");
+      }
+      expect(close).toHaveBeenCalledTimes(2);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      close.mockRestore();
+      read.mockRestore();
+      opened.mockRestore();
+      open.mockRestore();
+      inspected.mockRestore();
+    }
+  });
 
   test("rejects linked immutable recovery audit events", () => {
     for (const event of ["intent", "completed"] as const) {

@@ -29,7 +29,10 @@ import {
   grantLoopOverride,
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
-import { readLoopLease } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
+import {
+  loopLeasePath,
+  readLoopLease,
+} from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import type { WorktreeInventory } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import {
   pathIdentity,
@@ -168,13 +171,17 @@ describe("proving a dirty checkout unchanged from its recorded identity", () => 
     const { base, root } = repository();
     const bytes = (last: number) =>
       Buffer.concat([Buffer.from("../out-"), Buffer.from([last])]);
-    const proveRetarget = (fromTarget: Buffer, toTarget: Buffer) => {
+    const proveRetarget = (
+      fromTarget: string | Buffer,
+      toTarget: string | Buffer,
+      dangling = false
+    ) => {
       retarget(root, "personal.txt", fromTarget);
       const before = readWorktreeIdentity(primaryOf(root));
       expect(
         proveAfter(root, () => retarget(root, "personal.txt", toTarget))
       ).toEqual({
-        digestKept: fromTarget.toString() === toTarget.toString(),
+        digestKept: dangling || fromTarget.toString() === toTarget.toString(),
         proof: NOT_FROM_BASELINE,
       });
       const after = readWorktreeIdentity(primaryOf(root));
@@ -184,29 +191,40 @@ describe("proving a dirty checkout unchanged from its recorded identity", () => 
       }
     };
     const link = join(root, "personal.txt");
-    symlinkSync(bytes(0x80), link);
-    // A dangling target can always carry raw non-UTF-8 bytes.
-    proveRetarget(bytes(0x80), bytes(0x81));
-    let from = bytes(0x80);
-    let to = bytes(0x81);
-    try {
-      for (const last of [0x80, 0x81]) {
-        writeFileSync(
-          Buffer.concat([Buffer.from(`${base}/out-`), Buffer.from([last])]),
-          "outside\n"
-        );
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EILSEQ") {
-        throw error;
-      }
-      // APFS refuses non-UTF-8 filenames. The two live link spellings
-      // resolve to the same file there but must still have distinct proof.
+    // NTFS links accept Unicode targets. Keep byte-distinct NFC and NFD
+    // spellings separate even when both dangling targets have the same digest.
+    const unicodeFrom = join("..", "out-\u00e9");
+    const unicodeTo = join("..", "out-e\u0301");
+    const writeUnicodeFiles = () => {
       for (const name of ["out-\u00e9", "out-e\u0301"]) {
         writeFileSync(join(base, name), "outside\n");
       }
-      from = Buffer.from("../out-\u00e9");
-      to = Buffer.from("../out-e\u0301");
+    };
+    const windows = process.platform === "win32";
+    let from = windows ? unicodeFrom : bytes(0x80);
+    let to = windows ? unicodeTo : bytes(0x81);
+    symlinkSync(from, link);
+    proveRetarget(from, to, true);
+    if (windows) {
+      writeUnicodeFiles();
+    } else {
+      try {
+        for (const last of [0x80, 0x81]) {
+          writeFileSync(
+            Buffer.concat([Buffer.from(`${base}/out-`), Buffer.from([last])]),
+            "outside\n"
+          );
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EILSEQ") {
+          throw error;
+        }
+        // APFS refuses non-UTF-8 filenames. The two live link spellings
+        // resolve to the same file there but must still have distinct proof.
+        writeUnicodeFiles();
+        from = unicodeFrom;
+        to = unicodeTo;
+      }
     }
     retarget(root, "personal.txt", from);
     expect(readFileSync(link, "utf8")).toBe("outside\n");
@@ -749,7 +767,7 @@ mock.module("node:fs", () => ({
     return original.rmSync(path, ...args);
   },
   renameSync(source, target) {
-    if (target.endsWith("/active-loop.json")) fail("lease", proof);
+    if (target === ${JSON.stringify(loopLeasePath(lease.commonGitDirectory))}) fail("lease", proof);
     fail("replace", target);
     fail("new proof", target);
     return original.renameSync(source, target);

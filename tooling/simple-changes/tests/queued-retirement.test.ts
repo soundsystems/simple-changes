@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { spawnSync } from "bun";
 import {
   finalizeLoop,
@@ -225,7 +225,7 @@ const listedWorktrees = (project: Project): string[] =>
   git(project.root, ["worktree", "list", "--porcelain"])
     .split("\n")
     .filter((line) => line.startsWith("worktree "))
-    .map((line) => line.slice("worktree ".length));
+    .map((line) => line.slice("worktree ".length).replaceAll("/", sep));
 
 /** The copy is exactly as the run left it: folder, registration, branch. */
 const expectKept = (project: Project, copy: Copy): void => {

@@ -79,7 +79,12 @@ if (lost) {
   if (!child.stdout) {
     throw new Error("test Git did not capture the requested output");
   }
-  await write(stdout, shortened(child.stdout, mode));
+  // An empty status is a successful zero-byte pipe. Bun tries to truncate
+  // the pipe on an empty write, which Windows rejects with EINVAL.
+  const output = shortened(child.stdout, mode);
+  if (output.byteLength > 0) {
+    await write(stdout, output);
+  }
 } else if (override && child.exitCode === 0 && child.stdout) {
   const lines = child.stdout.toString().trimEnd().split("\n");
   const last = lines.pop() ?? "";

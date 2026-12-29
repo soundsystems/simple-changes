@@ -9922,7 +9922,7 @@ describe("first shipment scope after unrelated changes", () => {
     );
   }, 60_000);
 
-  test("allows clean detached review at target but still blocks dirty scratch", () => {
+  const checkDetachedReview = () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();
     recordShipmentScope(
       fixture.root,
@@ -10066,7 +10066,13 @@ describe("first shipment scope after unrelated changes", () => {
     expect(verifyLoop(fixture.root).violations).toContainEqual(
       expect.objectContaining({ code: "unregistered-worktree", path: gitlink })
     );
-  });
+  };
+  // Several native Windows worktree creations exceed the file's 30s default.
+  test(
+    "allows clean detached review at target but still blocks dirty scratch",
+    checkDetachedReview,
+    process.platform === "win32" ? 60_000 : 30_000
+  );
 
   test("admits an unchanged same-session reclaim only outside the frozen scope", () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();

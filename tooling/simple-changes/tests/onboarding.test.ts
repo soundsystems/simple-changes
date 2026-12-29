@@ -103,7 +103,9 @@ describe("preference storage", () => {
         platform: "darwin",
       })
     ).toBe(
-      "/Users/example/Library/Application Support/simple-changes/preferences.json"
+      resolve(
+        "/Users/example/Library/Application Support/simple-changes/preferences.json"
+      )
     );
     expect(
       resolvePersonalPolicyPath({
@@ -113,7 +115,17 @@ describe("preference storage", () => {
         homeDirectory: "/ignored",
         platform: "linux",
       })
-    ).toBe("/tmp/simple-changes-profile/simple-changes/preferences.json");
+    ).toBe(
+      resolve("/tmp/simple-changes-profile/simple-changes/preferences.json")
+    );
+    const profile = resolve("fixture-profile", "Roaming");
+    expect(
+      resolvePersonalPolicyPath({
+        environment: { APPDATA: profile },
+        homeDirectory: resolve("ignored"),
+        platform: "win32",
+      })
+    ).toBe(resolve(profile, "simple-changes", "preferences.json"));
   });
 
   test("prefers repository policy, then personal policy, then safe defaults", () => {

@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+// biome-ignore lint/performance/noNamespaceImport: spyOn targets the named imports read by the filesystem adapter.
+import * as fs from "node:fs";
 import {
   chmodSync,
   existsSync,
@@ -80,24 +82,25 @@ describe("empty managed worktree folder notes", () => {
   });
 
   test("never names a folder reached through a symbolic link", () => {
+    const directoryLink = process.platform === "win32" ? "junction" : "dir";
     const linkedRoot = managedFixture();
     const shared = join(linkedRoot.base, "shared");
     mkdirSync(join(shared, "repo"), { recursive: true });
-    symlinkSync(shared, linkedRoot.root);
+    symlinkSync(shared, linkedRoot.root, directoryLink);
     expect(emptyManagedWorktreeFolderNotes(linkedRoot.primary)).toEqual([]);
 
     const linkedRepository = managedFixture();
     const outside = join(linkedRepository.base, "outside");
     mkdirSync(outside);
     mkdirSync(linkedRepository.root);
-    symlinkSync(outside, linkedRepository.repository);
+    symlinkSync(outside, linkedRepository.repository, directoryLink);
     expect(emptyManagedWorktreeFolderNotes(linkedRepository.primary)).toEqual(
       []
     );
 
     const aliased = managedFixture();
     mkdirSync(aliased.repository, { recursive: true });
-    symlinkSync(aliased.base, join(aliased.base, "alias"));
+    symlinkSync(aliased.base, join(aliased.base, "alias"), directoryLink);
     expect(
       emptyManagedWorktreeFolderNotes(join(aliased.base, "alias", "repo"))
     ).toEqual([]);
@@ -108,12 +111,30 @@ describe("empty managed worktree folder notes", () => {
     () => {
       const fixture = managedFixture();
       mkdirSync(fixture.repository, { recursive: true });
-      chmodSync(fixture.root, 0o000);
       let notes: string[];
-      try {
-        notes = emptyManagedWorktreeFolderNotes(fixture.primary);
-      } finally {
-        chmodSync(fixture.root, 0o755);
+      if (process.platform === "win32") {
+        // Windows chmod cannot deny directory enumeration. Inject just the
+        // failed listing and check that the real directory survives.
+        const listing = spyOn(fs, "readdirSync");
+        try {
+          listing.mockImplementationOnce(() => {
+            throw Object.assign(new Error("denied fixture listing"), {
+              code: "EACCES",
+            });
+          });
+          notes = emptyManagedWorktreeFolderNotes(fixture.primary);
+          expect(listing).toHaveBeenCalledWith(fixture.root);
+          expect(notes[0]).toContain("denied fixture listing");
+        } finally {
+          listing.mockRestore();
+        }
+      } else {
+        chmodSync(fixture.root, 0o000);
+        try {
+          notes = emptyManagedWorktreeFolderNotes(fixture.primary);
+        } finally {
+          chmodSync(fixture.root, 0o755);
+        }
       }
       expect(notes).toEqual([
         expect.stringContaining(

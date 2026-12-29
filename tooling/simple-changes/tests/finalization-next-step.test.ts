@@ -34,6 +34,7 @@ import type {
 } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -837,10 +838,10 @@ describe("the next step from the state finalization leaves", () => {
     const step = result.receipt.nextStep;
     expect(step?.kind).toBe("scope-missing");
     expect(step?.command).toBe(
-      `simple-changes loop replan-status --json --repo ${root}`
+      `simple-changes loop replan-status --json --repo ${fixtureWord(root)}`
     );
     expect(step?.summary).toContain(
-      `simple-changes loop close-equivalent --run-id ${started.runId} --agent-id controller --approved-by <user> --reason <why> --repo ${root}`
+      `simple-changes loop close-equivalent --run-id ${started.runId} --agent-id controller --approved-by <user> --reason <why> --repo ${fixtureWord(root)}`
     );
     expect(JSON.stringify(step)).not.toContain("record-scope");
     // The named command works on the frozen lease and leads to the replan.
@@ -886,7 +887,7 @@ describe("the next step from the state finalization leaves", () => {
     const step = result.receipt.nextStep;
     expect(step?.kind).toBe("manifest-violations");
     expect(step?.command).toBe(
-      `simple-changes loop start --mode resume --agent-id controller --repo ${root}`
+      `simple-changes loop start --mode resume --agent-id controller --repo ${fixtureWord(root)}`
     );
     expect(step?.summary).toContain(
       `simple-changes loop allow --run-id ${started.runId} --agent-id controller --worktree ${preserved} --status-digest ${digest}`

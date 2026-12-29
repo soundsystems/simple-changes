@@ -1,15 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import {
-  chmodSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { resolve } from "node:path";
-import { spawnSync } from "bun";
 import {
   applyMigrationAuthorization,
   decideMigrationAutomation,
@@ -22,7 +14,11 @@ import type {
   MigrationTarget,
   RepoPolicy,
 } from "../../../skills/simple-changes/scripts/lib/types.ts";
-import { createTestRepository, type TestRepository } from "./helpers.ts";
+import {
+  createTestRepository,
+  type TestRepository,
+  writeTestAdapter,
+} from "./helpers.ts";
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 let repositories: TestRepository[] = [];
@@ -55,29 +51,6 @@ const now = new Date();
 const fixtureExecutable = realpathSync(
   process.platform === "win32" ? process.execPath : "/usr/bin/true"
 );
-const writeTestAdapter = (root: string) => {
-  const directory = resolve(root, "adapter");
-  mkdirSync(directory);
-  if (process.platform === "win32") {
-    const source = resolve(directory, "adapter.ts");
-    const binary = resolve(directory, "adapter.exe");
-    writeFileSync(source, 'process.stdout.write("applied");');
-    const result = spawnSync([
-      process.execPath,
-      "build",
-      "--compile",
-      source,
-      "--outfile",
-      binary,
-    ]);
-    expect(result.exitCode).toBe(0);
-    return binary;
-  }
-  const script = resolve(directory, "adapter.sh");
-  writeFileSync(script, "#!/bin/sh\nprintf applied\n", { mode: 0o700 });
-  chmodSync(script, 0o700);
-  return script;
-};
 const applyPlan = {
   ...operations,
   adapter: "exact-operation-argv-v1",

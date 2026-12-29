@@ -1,8 +1,8 @@
 import { expect } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { file, spawnSync } from "bun";
+import { file, spawnSync, which } from "bun";
 import { fetchGitLabRemoteInventory } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
 import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import {
@@ -46,6 +46,27 @@ const cliPath = fileURLToPath(
 );
 const decoder = new TextDecoder();
 
+export const fixtureEnvironment = (
+  cwd: string,
+  env: Record<string, string>
+) => {
+  const childEnv = { ...process.env };
+  if (process.platform === "win32" && env.PATH) {
+    for (const key of Object.keys(childEnv)) {
+      if (key.toUpperCase() === "PATH") {
+        delete childEnv[key];
+      }
+    }
+    if (
+      which("glab", { cwd, PATH: env.PATH })?.toLowerCase() !==
+      join(env.PATH.split(delimiter)[0] ?? "", "glab.exe").toLowerCase()
+    ) {
+      throw new Error("Expected the fixture glab executable first on PATH");
+    }
+  }
+  return { ...childEnv, ...env };
+};
+
 export const runCli = (
   cwd: string,
   args: string[],
@@ -53,7 +74,7 @@ export const runCli = (
 ) => {
   const result = spawnSync([process.execPath, cliPath, ...args], {
     cwd,
-    env: { ...process.env, SIMPLE_CHANGES_SKILL_ROOTS: "", ...env },
+    env: fixtureEnvironment(cwd, { SIMPLE_CHANGES_SKILL_ROOTS: "", ...env }),
     stderr: "pipe",
     stdout: "pipe",
   });
@@ -343,5 +364,8 @@ export const cliFinalize = (
       "--json",
       ...extra,
     ],
-    { ...(bin ? { PATH: `${bin}:${process.env.PATH}` } : {}), ...env }
+    {
+      ...(bin ? { PATH: `${bin}${delimiter}${process.env.PATH}` } : {}),
+      ...env,
+    }
   );

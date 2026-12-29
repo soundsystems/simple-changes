@@ -207,15 +207,15 @@ const checkOutRawByteBranch = (path: string, byte = 0x80): void => {
       Buffer.from("\n"),
     ])
   );
-  const made = spawnSync(
-    [
-      "sh",
-      "-c",
-      `git symbolic-ref HEAD "$(printf 'refs/heads/release/\\${byte.toString(8)}')"`,
-    ],
-    { cwd: path, stderr: "pipe", stdout: "pipe" }
-  );
-  expect(decoder.decode(made.stderr)).toBe("");
+  // Windows converts shell arguments to Unicode before Git receives them.
+  // Keep the test checkout's symbolic HEAD byte-exact, like its packed ref.
+  const head = resolve(path, git(path, ["rev-parse", "--git-path", "HEAD"]));
+  const raw = Buffer.concat([
+    Buffer.from("ref: refs/heads/release/"),
+    Buffer.from([byte, 10]),
+  ]);
+  writeFileSync(head, raw);
+  expect(readFileSync(head)).toEqual(raw);
 };
 
 // Rewrites the stored claim and its pause receipts to name `branch`, as a

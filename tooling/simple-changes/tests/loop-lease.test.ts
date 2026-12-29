@@ -82,6 +82,8 @@ import {
 import { auditWorktreeEquivalence } from "../../../skills/simple-changes/scripts/lib/worktree-equivalence.ts";
 import {
   createTestRepository,
+  expectedWorkDirectoryWarning,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -136,6 +138,43 @@ const runCli = (
 
 // Run printed recovery steps as written, filling in only their placeholders:
 // each acceptance takes the next receipt an earlier pause printed.
+// Windows reports code 1 rather than a signal for self-SIGKILL. Require
+// proof that the intended crash hook actually called the native kill.
+const observeCrash = (base: string) =>
+  process.platform === "win32"
+    ? `
+  import {writeFileSync} from "node:fs";
+  const kill = process.kill.bind(process);
+  process.kill = (pid, signal) => {
+    if (pid === process.pid && signal === "SIGKILL") {
+      writeFileSync(${JSON.stringify(join(base, "kill-request"))}, signal, {flag:"wx"});
+    }
+    return kill(pid,signal);
+  };
+`
+    : "";
+
+const expectCrash = (
+  base: string,
+  termination: { code: number | null; signal: NodeJS.Signals | null }
+) => {
+  if (process.platform === "win32") {
+    expect(readFileSync(join(base, "kill-request"), "utf8")).toBe("SIGKILL");
+    expect(termination).toEqual({ code: 1, signal: null });
+    return;
+  }
+  expect(termination).toEqual({ code: null, signal: "SIGKILL" });
+};
+
+// These fixtures print simple words or single-quoted paths. The owner-ref
+// case with embedded quotes is executed separately through a real shell.
+const printedArgs = (command: string) =>
+  (command.match(/'[^']*'|[^ ]+/gu) ?? [])
+    .slice(1)
+    .map((word) =>
+      word.startsWith("'") && word.endsWith("'") ? word.slice(1, -1) : word
+    );
+
 const runPrintedSteps = (
   cwd: string,
   commands: readonly string[],
@@ -152,9 +191,13 @@ const runPrintedSteps = (
     return placeholders[word] ?? word;
   };
   for (const command of commands) {
-    const args = command.split(" ").slice(1).map(fill);
+    const args = printedArgs(command).map(fill);
     const result = runCli(cwd, [...args, "--json"]);
-    expect({ command, stderr: result.stderr }).toEqual({ command, stderr: "" });
+    const stderr =
+      args[0] === "loop" && args[1] === "start"
+        ? expectedWorkDirectoryWarning({ root: cwd })
+        : "";
+    expect({ command, stderr: result.stderr }).toEqual({ command, stderr });
     expect(result.exitCode).toBe(0);
     if (args[1] === "pause") {
       receipts.push(
@@ -1056,7 +1099,7 @@ describe("active integration-loop lease", () => {
       process.execPath,
       [
         "-e",
-        `import { recoverPostCleanupLoop } from ${JSON.stringify(moduleUrl)}; recoverPostCleanupLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(lease.runId)}, "recovery-controller", ${JSON.stringify(receipt)});`,
+        `${observeCrash(fixture.base)}import { recoverPostCleanupLoop } from ${JSON.stringify(moduleUrl)}; recoverPostCleanupLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(lease.runId)}, "recovery-controller", ${JSON.stringify(receipt)});`,
       ],
       {
         env: {
@@ -1075,7 +1118,7 @@ describe("active integration-loop lease", () => {
         resolveTermination({ code, signal })
       );
     });
-    expect(termination).toEqual({ code: null, signal: "SIGKILL" });
+    expectCrash(fixture.base, termination);
     await sleep(5100);
     expect(recoverLoopLock(fixture.root, "recovery-controller")).toMatchObject({
       coordinationRecovered: true,
@@ -1360,7 +1403,7 @@ describe("active integration-loop lease", () => {
       process.execPath,
       [
         "-e",
-        `import { recoverPostCleanupLoop } from ${JSON.stringify(moduleUrl)}; recoverPostCleanupLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(lease.runId)}, "recovery-controller", ${JSON.stringify(receipt)});`,
+        `${observeCrash(fixture.base)}import { recoverPostCleanupLoop } from ${JSON.stringify(moduleUrl)}; recoverPostCleanupLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(lease.runId)}, "recovery-controller", ${JSON.stringify(receipt)});`,
       ],
       {
         env: {
@@ -1379,7 +1422,7 @@ describe("active integration-loop lease", () => {
         resolveTermination({ code, signal })
       );
     });
-    expect(termination).toEqual({ code: null, signal: "SIGKILL" });
+    expectCrash(fixture.base, termination);
     const { commonGitDirectory } = captureInventory(fixture.root).repository;
     expect(
       readCoordinationDocumentFromCommonDirectory(
@@ -4148,9 +4191,9 @@ describe("active integration-loop lease", () => {
         violation.path === authorPath
     );
     const sequence = [
-      `simple-changes worktree claim --agent-id subagent --worktree ${authorPath} --adapter claude-code --owner-ref task-subagent --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id subagent --worktree ${authorPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id subagent --worktree ${fixtureWord(authorPath)} --adapter claude-code --owner-ref task-subagent --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id subagent --worktree ${fixtureWord(authorPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ];
     expect(stale?.nextCommands).toEqual(sequence);
     for (const command of sequence) {
@@ -4193,14 +4236,11 @@ describe("active integration-loop lease", () => {
     // Run the printed steps as written, filling in only the placeholders.
     let receiptId = "";
     for (const command of sequence) {
-      const args = command
-        .split(" ")
-        .slice(1)
-        .map((word) =>
-          word === "<why>"
-            ? "Recover-the-released-author"
-            : word.replace("<pause-receipt-id>", receiptId)
-        );
+      const args = printedArgs(command).map((word) =>
+        word === "<why>"
+          ? "Recover-the-released-author"
+          : word.replace("<pause-receipt-id>", receiptId)
+      );
       const result = runCli(fixture.base, [...args, "--json"]);
       expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);
@@ -4472,7 +4512,7 @@ describe("active integration-loop lease", () => {
         violation.code === "coordination-claim-stale" &&
         violation.path === missing
     );
-    const restore = `Restore the checkout at ${missing} on branch missing-author, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixture.root}\` for its exact recovery steps.`;
+    const restore = `Restore the checkout at ${missing} on branch missing-author, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(fixture.root)}\` for its exact recovery steps.`;
     expect(stale?.nextCommands).toEqual([restore]);
     expect(stale?.message).toContain(`It cannot be paused yet. ${restore}`);
     expect(loopStatus(fixture.root).guidance.nextCommands).toEqual([restore]);
@@ -4546,7 +4586,7 @@ describe("active integration-loop lease", () => {
 
     const { violations } = verifyLoop(fixture.root);
     const restore = (path: string) =>
-      `Restore the checkout at ${path} on branch ${basename(path)}, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixture.root}\` for its exact recovery steps.`;
+      `Restore the checkout at ${path} on branch ${basename(path)}, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(fixture.root)}\` for its exact recovery steps.`;
     for (const path of [before, after]) {
       expect(
         violations.find(
@@ -4584,7 +4624,7 @@ describe("active integration-loop lease", () => {
           violation.path === author
       )?.nextCommands;
     const settle = (action: string) => [
-      `${action} ${author}, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixture.root}\` for its exact recovery steps.`,
+      `${action} ${author}, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(fixture.root)}\` for its exact recovery steps.`,
     ];
 
     // A conflicting merge leaves an active Git operation behind.
@@ -4630,8 +4670,8 @@ describe("active integration-loop lease", () => {
     ).toBe("relinquished");
 
     const resume = [
-      `simple-changes loop start --mode resume --agent-id <you> --repo ${fixture.root}`,
-      `simple-changes loop verify --run-id ${lease.runId} --repo ${fixture.root}`,
+      `simple-changes loop start --mode resume --agent-id <you> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(fixture.root)}`,
     ];
     const printed = () =>
       staleClaimRecoveryCommands(verifyLoop(fixture.root).violations);
@@ -4717,8 +4757,8 @@ describe("active integration-loop lease", () => {
     // The former controller still holds the primary checkout: it releases first.
     writeFixture(fixture.root, "changed.ts", "export const changed = true;\n");
     expect(steps()).toEqual([
-      `simple-changes worktree release --agent-id first-controller --claim-id ${primaryClaim.claimId} --repo ${controllerCheckout}`,
-      `simple-changes loop verify --run-id ${lease.runId} --repo ${controllerCheckout}`,
+      `simple-changes worktree release --agent-id first-controller --claim-id ${primaryClaim.claimId} --repo ${fixtureWord(controllerCheckout)}`,
+      `simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(controllerCheckout)}`,
     ]);
     releaseWorktreeClaim(
       controllerCheckout,
@@ -4731,9 +4771,9 @@ describe("active integration-loop lease", () => {
       verifyLoop(controllerCheckout).violations
     );
     expect(printed).toEqual([
-      `simple-changes worktree claim --agent-id next-controller --worktree ${fixture.root} --adapter <adapter> --repo ${controllerCheckout}`,
-      `simple-changes worktree pause --agent-id next-controller --worktree ${fixture.root} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${controllerCheckout}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id next-controller --pause-receipt <pause-receipt-id> --repo ${controllerCheckout}`,
+      `simple-changes worktree claim --agent-id next-controller --worktree ${fixtureWord(fixture.root)} --adapter <adapter> --repo ${fixtureWord(controllerCheckout)}`,
+      `simple-changes worktree pause --agent-id next-controller --worktree ${fixtureWord(fixture.root)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(controllerCheckout)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id next-controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(controllerCheckout)}`,
     ]);
     runPrintedSteps(fixture.base, printed, { "<adapter>": "codex" });
     expect(verifyLoop(controllerCheckout)).toMatchObject({
@@ -4839,9 +4879,9 @@ describe("active integration-loop lease", () => {
       const held = stale();
       expect(held[0]?.message).not.toContain("passing to a new owner");
       expect(staleClaimRecoveryCommands(held)).toEqual([
-        `simple-changes worktree claim --agent-id original-author --worktree ${path} --adapter claude-code --repo ${fixture.root}`,
-        `simple-changes worktree pause --agent-id original-author --worktree ${path} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-        `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id ${controller} --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+        `simple-changes worktree claim --agent-id original-author --worktree ${fixtureWord(path)} --adapter claude-code --repo ${fixtureWord(fixture.root)}`,
+        `simple-changes worktree pause --agent-id original-author --worktree ${fixtureWord(path)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+        `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id ${controller} --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
       ]);
 
       // A pause released before acceptance is not accepted.
@@ -4943,9 +4983,9 @@ describe("active integration-loop lease", () => {
       verifyLoop(fixture.root).violations
     );
     expect(printed).toEqual([
-      `simple-changes worktree claim --agent-id inactive-agent --worktree ${authorPath} --adapter codex --owner-ref 'Ann'\\''s task' --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id inactive-agent --worktree ${authorPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id inactive-agent --worktree ${fixtureWord(authorPath)} --adapter codex --owner-ref 'Ann'\\''s task' --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id inactive-agent --worktree ${fixtureWord(authorPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ]);
 
     // The printed claim runs as written in a POSIX shell and keeps the ID.
@@ -5034,9 +5074,9 @@ describe("active integration-loop lease", () => {
       `now held by claim ${second.claimId} of returning-agent, not by its registered claim ${first.claimId}`
     );
     expect(stale?.nextCommands).toEqual([
-      `simple-changes worktree claim --agent-id returning-agent --worktree ${authorPath} --adapter codex --owner-ref task-return --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id returning-agent --worktree ${authorPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id returning-agent --worktree ${fixtureWord(authorPath)} --adapter codex --owner-ref task-return --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id returning-agent --worktree ${fixtureWord(authorPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ]);
   });
 
@@ -5354,9 +5394,9 @@ describe("active integration-loop lease", () => {
           violation.path === retained
       );
       const printed = [
-        `simple-changes worktree claim --agent-id <owner> --worktree ${retained} --adapter <adapter> --repo ${fixture.root}`,
-        `simple-changes worktree pause --agent-id <owner> --worktree ${retained} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-        `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+        `simple-changes worktree claim --agent-id <owner> --worktree ${fixtureWord(retained)} --adapter <adapter> --repo ${fixtureWord(fixture.root)}`,
+        `simple-changes worktree pause --agent-id <owner> --worktree ${fixtureWord(retained)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+        `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
       ];
       expect(changed?.nextCommands).toEqual(printed);
       expect(staleClaimRecoveryCommands(verification.violations)).toEqual(
@@ -5507,9 +5547,9 @@ describe("active integration-loop lease", () => {
       "The worktree lease has an incomplete coordination linkage. Ask owner <owner> to run"
     );
     expect(stale?.nextCommands).toEqual([
-      `simple-changes worktree claim --agent-id <owner> --worktree ${preservedPath} --adapter <adapter> --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id <owner> --worktree ${preservedPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id <owner> --worktree ${fixtureWord(preservedPath)} --adapter <adapter> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id <owner> --worktree ${fixtureWord(preservedPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ]);
   });
 
@@ -5679,9 +5719,9 @@ describe("active integration-loop lease", () => {
       `now held by claim ${secondClaim.claimId} of second-agent, not by its registered claim ${firstClaim.claimId}`
     );
     expect(stale?.nextCommands).toEqual([
-      `simple-changes worktree claim --agent-id second-agent --worktree ${authorPath} --adapter codex --owner-ref task-second --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id second-agent --worktree ${authorPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id second-agent --worktree ${fixtureWord(authorPath)} --adapter codex --owner-ref task-second --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id second-agent --worktree ${fixtureWord(authorPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ]);
   });
 

@@ -45,6 +45,7 @@ import { runWithFakeGit } from "./fake-git.ts";
 import {
   commitWithFile,
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -57,10 +58,6 @@ import {
  * the reason in the receipt, the blocker, and the next step.
  */
 
-// Native paths in diagnostics use the host separator. Commands quote the
-// backslashes for a POSIX shell, even in an otherwise simple fixture path.
-const fixtureWord = (root: string) =>
-  process.platform === "win32" ? `'${root.replaceAll("'", "'\\''")}'` : root;
 const recordMessage = (message: string) =>
   message
     .replaceAll("rebase-merge/", `rebase-merge${sep}`)

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sleepSync } from "bun";
 import { fetchGitLabRemoteInventory } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
@@ -60,6 +60,7 @@ import {
 } from "./gitlab-run-fixture.ts";
 import {
   createTestRepository,
+  expectedWorkDirectoryWarning,
   git,
   type TestRepository,
   writeFixture,
@@ -116,9 +117,9 @@ describe("finalize records the final remote-branch reconciliation", () => {
         "Shipped release/1.",
         "--json",
       ],
-      { PATH: `${fake.bin}:${process.env.PATH}` }
+      { PATH: `${fake.bin}${delimiter}${process.env.PATH}` }
     );
-    expect(finalized.stderr).toBe("");
+    expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
     expect(finalized.exitCode).toBe(0);
     const result = JSON.parse(finalized.stdout) as ReturnType<
       typeof finalizeLoop
@@ -259,9 +260,9 @@ describe("finalize records the final remote-branch reconciliation", () => {
         "--reason",
         "Shipped release/1.",
       ],
-      { PATH: `${fake.bin}:${process.env.PATH}` }
+      { PATH: `${fake.bin}${delimiter}${process.env.PATH}` }
     );
-    expect(finalized.stderr).toBe("");
+    expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
     expect(finalized.exitCode).toBe(0);
     expect(finalized.stdout).toContain(`Completed and released ${run.runId}.`);
     expect(finalized.stdout).toContain(
@@ -1005,7 +1006,7 @@ describe("when finalize reads GitLab, and when it does not", () => {
     // The repository moved, so the scope can no longer be recorded.
     writeFixture(run.root, "later.ts", "export const later = 1;\n");
     const finalized = cliFinalize(run, fake.bin);
-    expect(finalized.stderr).toBe("");
+    expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
     expect(JSON.parse(finalized.stdout).outcome).toBe(
       "closed-without-mutation"
     );
@@ -1122,7 +1123,7 @@ describe("when finalize reads GitLab, and when it does not", () => {
           "controller",
           "--fetch",
         ],
-        { PATH: `${fake.bin}:${process.env.PATH}` }
+        { PATH: `${fake.bin}${delimiter}${process.env.PATH}` }
       );
     const unread = fetch(run.runId);
     expect(unread.exitCode).toBe(4);
@@ -1191,7 +1192,7 @@ describe("when finalize reads GitLab, and when it does not", () => {
     });
     const fake = installFakeGlab(run.base, run.finalState());
     const finalized = cliFinalize(run, fake.bin);
-    expect(finalized.stderr).toBe("");
+    expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
     expect(
       JSON.parse(finalized.stdout).receipt.remoteReconciliation.result
     ).toBe("recorded");
@@ -1243,13 +1244,13 @@ describe("when finalize reads GitLab, and when it does not", () => {
           "--json",
         ],
         {
-          PATH: `${fake.bin}:${process.env.PATH}`,
+          PATH: `${fake.bin}${delimiter}${process.env.PATH}`,
           ...(vector === "environment"
             ? { GITLAB_HOST: "gitlab.example.com" }
             : {}),
         }
       );
-      expect(finalized.stderr).toBe("");
+      expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
       const result = JSON.parse(finalized.stdout) as ReturnType<
         typeof finalizeLoop
       >;
@@ -1428,7 +1429,7 @@ console.log(JSON.stringify(gitLabRemoteForTargetRef(${JSON.stringify(root)}, "or
     const kept = await recordedByHand();
     const closed = cliFinalize(kept.run, kept.fake.bin);
     expect(kept.fake.calls()).toEqual([]);
-    expect(closed.stderr).toBe("");
+    expect(closed.stderr).toBe(expectedWorkDirectoryWarning(kept.run));
     const result = JSON.parse(closed.stdout) as ReturnType<typeof finalizeLoop>;
     expect(result.outcome).toBe("completed");
     expect(result.receipt.cleanupStatus).toBe("pending");
@@ -1449,7 +1450,7 @@ console.log(JSON.stringify(gitLabRemoteForTargetRef(${JSON.stringify(root)}, "or
       "--no-remote-fetch",
     ]);
     expect(manual.fake.calls()).toEqual([]);
-    expect(completed.stderr).toBe("");
+    expect(completed.stderr).toBe(expectedWorkDirectoryWarning(manual.run));
     expect(JSON.parse(completed.stdout).receipt.cleanupStatus).toBe("complete");
   });
 
@@ -1491,7 +1492,7 @@ console.log(JSON.stringify(gitLabRemoteForTargetRef(${JSON.stringify(root)}, "or
     const run = await rewritten("git@gitlab.example.com:");
     const fake = installFakeGlab(run.base, run.finalState());
     const finalized = cliFinalize(run, fake.bin);
-    expect(finalized.stderr).toBe("");
+    expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
     expect(
       JSON.parse(finalized.stdout).receipt.remoteReconciliation.result
     ).toBe("recorded");
@@ -1656,7 +1657,7 @@ console.log(JSON.stringify(gitLabRemoteForTargetRef(${JSON.stringify(root)}, "or
         "--decisions",
         decisions,
       ],
-      { PATH: `${fake.bin}:${process.env.PATH}` }
+      { PATH: `${fake.bin}${delimiter}${process.env.PATH}` }
     );
     expect(fetched.stderr).toBe("");
     expect(fetched.exitCode).toBe(0);
@@ -1670,7 +1671,7 @@ console.log(JSON.stringify(gitLabRemoteForTargetRef(${JSON.stringify(root)}, "or
       "Pass the same `--decisions` file to `loop finalize` after deleting these branches; the receipt does not keep a decision for a branch that is still present."
     );
     const finalized = cliFinalize(run, fake.bin);
-    expect(finalized.stderr).toBe("");
+    expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
     expect(
       JSON.parse(finalized.stdout).receipt.remoteReconciliation.result
     ).toBe("unchanged");

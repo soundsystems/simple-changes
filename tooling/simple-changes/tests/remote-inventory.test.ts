@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { linkSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { fetchGitLabRemoteInventory } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
@@ -21,6 +21,7 @@ import {
   installFakeGlab,
   mergeRequestRow,
 } from "./fake-glab.ts";
+import { fixtureEnvironment } from "./gitlab-run-fixture.ts";
 import {
   createTestRepository,
   git,
@@ -1048,7 +1049,9 @@ describe("remote inventory through the CLI and a loop", () => {
         ],
         {
           cwd: fixture.root,
-          env: { ...process.env, PATH: `${fake.bin}:${process.env.PATH}` },
+          env: fixtureEnvironment(fixture.root, {
+            PATH: `${fake.bin}${delimiter}${process.env.PATH}`,
+          }),
           stderr: "pipe",
           stdout: "pipe",
         }

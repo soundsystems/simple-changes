@@ -41,6 +41,7 @@ import {
 } from "./gitlab-run-fixture.ts";
 import {
   createTestRepository,
+  expectedWorkDirectoryWarning,
   git,
   type TestRepository,
   writeFixture,
@@ -322,7 +323,7 @@ const refreshThroughGitLab = (run: ShipRun) => {
   leases.push(readLoopLease(run.root));
   const fake = installFakeGlab(run.base, run.finalState());
   const finalized = finalizeNew(run, fake.bin);
-  expect(finalized.stderr).toBe("");
+  expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
   const result = JSON.parse(finalized.stdout);
   expect(result.outcome).toBe("completed");
   expect(result.receipt.remoteReconciliation.result).toBe("recorded");
@@ -340,7 +341,7 @@ describe("26. under this runtime's CLI", () => {
   ] as const)("a %s receipt reads as pending under %s", async (shape, list) => {
     const run = await recordedRun(shape);
     const finalized = finalizeNew(run);
-    expect(finalized.stderr).toBe("");
+    expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
     const result = JSON.parse(finalized.stdout);
     expect(result.outcome).toBe("completed");
     expect(result.receipt.cleanupStatus).toBe("pending");
@@ -381,7 +382,7 @@ describe("26. under this runtime's CLI", () => {
     const run = await recordedRun("target");
     rmSync(run.recordPath ?? "");
     const finalized = finalizeNew(run);
-    expect(finalized.stderr).toBe("");
+    expect(finalized.stderr).toBe(expectedWorkDirectoryWarning(run));
     const result = JSON.parse(finalized.stdout);
     expect(result.outcome).toBe("completed");
     expect(result.receipt.cleanupStatus).toBe("pending");
@@ -400,7 +401,7 @@ describe("26. under this runtime's CLI", () => {
     // loop end also wants local cleanup done; only the remote gate is tested.
     git(ending.root, ["branch", "-q", "-D", "release/1"]);
     const ended = runCli(ending.root, runArgs(ending, "end"));
-    expect(ended.stderr).toBe("");
+    expect(ended.stderr).toBe(expectedWorkDirectoryWarning(ending));
     expect(ended.exitCode).toBe(0);
 
     const unknown = await recordedRun("target");

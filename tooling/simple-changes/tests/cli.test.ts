@@ -32,6 +32,7 @@ import {
   git,
   type TestRepository,
   writeFixture,
+  writeTestAdapter,
 } from "./helpers.ts";
 
 const REVIEW_LOOP_BLOCK =
@@ -195,18 +196,22 @@ const remoteSnapshot = (targetRevision: string, observedAt: string) => {
   };
 };
 const migrationApplyPlan = (
+  base: string,
   operationSet: {
     digest: string;
     operations: Array<{ contentDigest: string; revision: string }>;
   },
   target: { environment: string; project: string; provider: string }
 ) => {
+  const executable = realpathSync(
+    process.platform === "win32" ? writeTestAdapter(base) : "/usr/bin/true"
+  );
   const issuedAt = new Date();
   return {
     ...operationSet,
     adapter: "exact-operation-argv-v1",
     command: [
-      realpathSync("/usr/bin/true"),
+      executable,
       "apply-exact",
       "--target",
       `${target.provider}/${target.project}/${target.environment}`,
@@ -218,7 +223,7 @@ const migrationApplyPlan = (
       ]),
     ],
     executableDigest: createHash("sha256")
-      .update(readFileSync(realpathSync("/usr/bin/true")))
+      .update(readFileSync(executable))
       .digest("hex"),
     expiresAt: new Date(issuedAt.getTime() + 10 * 60 * 1000).toISOString(),
     issuedAt: issuedAt.toISOString(),
@@ -357,6 +362,7 @@ describe("contract CLI", () => {
       "migration-apply-plan.json",
       `${JSON.stringify(
         migrationApplyPlan(
+          fixture.base,
           { digest, operations },
           {
             environment: "production",
@@ -468,6 +474,7 @@ describe("contract CLI", () => {
       "migration-apply-plan.json",
       `${JSON.stringify(
         migrationApplyPlan(
+          fixture.base,
           { digest: digest(pending), operations: pending },
           {
             environment: "production",
@@ -545,6 +552,7 @@ describe("contract CLI", () => {
       "apply-plan.json",
       `${JSON.stringify(
         migrationApplyPlan(
+          fixture.base,
           { digest, operations },
           {
             environment: "production",
@@ -629,6 +637,7 @@ describe("contract CLI", () => {
       "apply.json",
       `${JSON.stringify(
         migrationApplyPlan(
+          fixture.base,
           { digest: digest(applyOperations), operations: applyOperations },
           {
             environment: "production",
@@ -3234,7 +3243,9 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     const located = locateWorkDirectoryRepository(fixture.root);
     const linked = resolve(fixture.base, "linked");
     git(fixture.root, ["worktree", "add", "-q", "-b", "linked", linked]);
-    expect(located.checkouts).toEqual([fixture.root]);
+    expect(located.checkouts.map((path) => resolve(path))).toEqual([
+      fixture.root,
+    ]);
     const linkedPath = resolve(linked, "AGENTS.md");
     expect(() => refreshScratchFileRule(located, linkedPath)).toThrow(
       "refresh it after the run ends"

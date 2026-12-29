@@ -6,6 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { spawnSync } from "bun";
 import type { GitLabResponse } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
 
 /**
@@ -223,10 +224,11 @@ export const fakeGet = (
   };
 };
 
-const SERVER = `
+const serverSource = (stateFile: string) => `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { serve } from ${JSON.stringify(join(import.meta.dir, "fake-glab.ts"))};
-const [stateFile, ...args] = process.argv.slice(2);
+const stateFile = ${JSON.stringify(stateFile)};
+const args = process.argv.slice(2);
 const stored = JSON.parse(readFileSync(stateFile, "utf8"));
 const endpoint = args.at(-1) ?? "";
 const locked = stored.lockPath && existsSync(stored.lockPath);
@@ -312,13 +314,23 @@ export const installFakeGlab = (
   mkdirSync(bin, { recursive: true });
   const stateFile = join(directory, "fake-gitlab.json");
   const server = join(directory, "fake-glab-server.ts");
-  writeFileSync(server, SERVER);
-  const glab = join(bin, "glab");
-  writeFileSync(
-    glab,
-    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(server)} ${JSON.stringify(stateFile)} "$@"\n`
-  );
-  chmodSync(glab, 0o755);
+  const glab = join(bin, process.platform === "win32" ? "glab.exe" : "glab");
+  writeFileSync(server, serverSource(stateFile));
+  if (process.platform === "win32") {
+    const result = spawnSync(
+      [process.execPath, "build", "--compile", server, "--outfile", glab],
+      { stderr: "pipe" }
+    );
+    if (result.exitCode !== 0 || !existsSync(glab)) {
+      throw new Error(new TextDecoder().decode(result.stderr));
+    }
+  } else {
+    writeFileSync(
+      glab,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(server)} "$@"\n`
+    );
+    chmodSync(glab, 0o755);
+  }
   const update = (next: FakeGitLabState): void => {
     writeFileSync(stateFile, JSON.stringify(next));
     writeFileSync(`${stateFile}.reads`, "-1");

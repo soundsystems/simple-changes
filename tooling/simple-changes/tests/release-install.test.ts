@@ -1086,7 +1086,11 @@ try {
     const inSibling = join(sibling, "skills", "demo");
     // A path through a link that resolves into the worktree.
     const via = join(fixture.base, "via");
-    symlinkSync(join(sibling, "skills"), via);
+    symlinkSync(
+      join(sibling, "skills"),
+      via,
+      process.platform === "win32" ? "junction" : "dir"
+    );
     const linked = join(via, "demo");
     const refusal = `is inside this repository's checkout or Git directory at ${sibling}`;
     const attempt = (installPath: string, lost = 0) =>
@@ -1292,7 +1296,7 @@ const fs = require("node:fs");
 const open = fs.openSync;
 let hits = 0;
 fs.openSync = (path, ...args) => {
-  if (String(path).endsWith("/opening-repository-kind/${lease.runId}.json")) {
+  if (String(path).split(require("node:path").sep).join("/").endsWith("/opening-repository-kind/${lease.runId}.json")) {
     hits++;
     throw Object.assign(new Error("simulated read failure"), {code:"EIO"});
   }
@@ -1545,7 +1549,7 @@ test("a moved linked checkout is not a release install even with a stale gitdir 
   renameSync(moved, join(fixture.base, "former-install"));
   git(fixture.root, ["worktree", "add", "-q", "--detach", original, "v1.0.0"]);
   renameSync(original, moved);
-  expect(git(moved, ["rev-parse", "--git-common-dir"])).toBe(
+  expect(resolve(moved, git(moved, ["rev-parse", "--git-common-dir"]))).toBe(
     fixture.lease.commonGitDirectory
   );
   const attempt = await record(fixture, { installPath }).then(

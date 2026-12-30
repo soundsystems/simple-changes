@@ -90,6 +90,7 @@ import {
   worktreeCoordinationPath,
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { auditWorktreeEquivalence } from "../../../skills/simple-changes/scripts/lib/worktree-equivalence.ts";
+import { resolveTestTimeoutMs } from "../../test-timeout.ts";
 import {
   createTestRepository,
   expectedWorkDirectoryWarning,
@@ -103,7 +104,7 @@ import {
 let repositories: TestRepository[] = [];
 const TREE_ENTRY_PATTERN = /^(\d+)\s+(blob|commit)\s+([0-9a-f]+)\t/u;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
-setDefaultTimeout(30_000);
+setDefaultTimeout(resolveTestTimeoutMs());
 
 const repository = (): TestRepository => {
   const fixture = createTestRepository();

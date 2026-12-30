@@ -27,6 +27,7 @@ import {
 import { refreshScratchFileRule } from "../../../skills/simple-changes/scripts/lib/scratch-file-rule.ts";
 import { locateWorkDirectoryRepository } from "../../../skills/simple-changes/scripts/lib/work-directory.ts";
 import { worktreeCoordinationPath } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import { resolveTestTimeoutMs } from "../../test-timeout.ts";
 import {
   createTestRepository,
   fixtureWord,
@@ -40,7 +41,7 @@ const REVIEW_LOOP_BLOCK =
   /<!-- simple-changes:review-loop:start -->[\s\S]*<!-- simple-changes:review-loop:end -->/u;
 
 const decoder = new TextDecoder();
-setDefaultTimeout(30_000);
+setDefaultTimeout(resolveTestTimeoutMs());
 const testDirectory = dirname(fileURLToPath(import.meta.url));
 const cliPath = resolve(
   testDirectory,

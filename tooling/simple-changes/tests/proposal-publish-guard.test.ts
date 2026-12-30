@@ -41,6 +41,7 @@ import {
   writeReviewLedger,
 } from "../../../skills/simple-changes/scripts/lib/review-ledger.ts";
 import { evaluateCommand } from "../../merge-gate/exec-guard.ts";
+import { resolveTestTimeoutMs } from "../../test-timeout.ts";
 import { runWithFakeGit } from "./fake-git.ts";
 import { configDefaults } from "./fake-glab.ts";
 import { shipRun } from "./gitlab-run-fixture.ts";
@@ -1424,7 +1425,7 @@ exit 98
       fixture.cleanup();
     }
   },
-  20_000
+  resolveTestTimeoutMs()
 );
 
 test.each(["sha1", "sha256"])(

@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -8,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawnSync } from "bun";
+import { captureInventory } from "../../../skills/simple-changes/scripts/lib/inventory.ts";
 import {
   loopLeasePath,
   readLoopLease,
@@ -185,3 +187,51 @@ export const prepareLegacyLayoutAgentWorktree = (
   );
   return prepareAgentWorktree(repositoryPath, runId, agentId, purpose);
 };
+
+// Native paths in diagnostics use the host separator. Commands quote the
+// backslashes for a POSIX shell, even in an otherwise simple fixture path.
+export const fixtureWord = (root: string) =>
+  process.platform === "win32" ? `'${root.replaceAll("'", "'\\''")}'` : root;
+
+export const expectedWorkDirectoryWarning = (run: {
+  root: string;
+  runId?: string;
+}) =>
+  process.platform === "win32"
+    ? `Warning: kept work directory ${join(captureInventory(run.root, { skipWorktreeStatus: true }).repository.commonGitDirectory, "simple-changes", "windows-work-directories", run.runId ?? "")}: Windows work-directory cleanup is disabled; all scratch and binding records are preserved pending a separate reviewed ownership lifecycle.\n`
+    : "";
+
+export const writeTestAdapter = (root: string) => {
+  const directory = join(root, "adapter");
+  mkdirSync(directory);
+  if (process.platform === "win32") {
+    const source = join(directory, "adapter.ts");
+    const binary = join(directory, "adapter.exe");
+    writeFileSync(source, 'process.stdout.write("applied");');
+    const result = spawnSync([
+      process.execPath,
+      "build",
+      "--compile",
+      source,
+      "--outfile",
+      binary,
+    ]);
+    if (result.exitCode !== 0) {
+      throw new Error(new TextDecoder().decode(result.stderr));
+    }
+    return binary;
+  }
+  const script = join(directory, "adapter.sh");
+  writeFileSync(script, "#!/bin/sh\nprintf applied\n", { mode: 0o700 });
+  chmodSync(script, 0o700);
+  return script;
+};
+
+// These fixtures print simple words or single-quoted paths. The owner-ref
+// case with embedded quotes is executed separately through a real shell.
+export const printedArgs = (command: string) =>
+  (command.match(/'[^']*'|[^ ]+/gu) ?? [])
+    .slice(1)
+    .map((word) =>
+      word.startsWith("'") && word.endsWith("'") ? word.slice(1, -1) : word
+    );

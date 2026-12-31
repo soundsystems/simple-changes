@@ -26,7 +26,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { spawnSync } from "bun";
 import {
   applyForkPlan,
@@ -344,15 +344,21 @@ const withRawName = <T>(
   const store = mkdtempSync(join(tmpdir(), "update-local-forks-raw-name-"));
   const backing = join(store, "contents");
   writeFileSync(backing, contents);
-  const rawPath = Buffer.concat([Buffer.from(`${directory}/`), name]);
+  const rawPath = Buffer.concat([
+    Buffer.from(`${directory.split(sep).join("/")}/`),
+    name,
+  ]);
   const resolveRaw = (path: unknown): unknown =>
-    path instanceof Uint8Array && Buffer.from(path).equals(rawPath)
+    path instanceof Uint8Array &&
+    Buffer.from(
+      path.map((byte) => (sep === "\\" && byte === 92 ? 47 : byte))
+    ).equals(rawPath)
       ? backing
       : path;
   const listsDirectory = (path: unknown): boolean =>
-    (path instanceof Uint8Array
-      ? Buffer.from(path).toString()
-      : String(path)) === directory;
+    (path instanceof Uint8Array ? Buffer.from(path).toString() : String(path))
+      .split(sep)
+      .join("/") === directory.split(sep).join("/");
   const redirect =
     (original: (...args: never[]) => unknown) =>
     (path: unknown, ...rest: unknown[]): unknown =>
@@ -2684,7 +2690,16 @@ describe("update-local-forks", () => {
     writeFileSync(outside, "export const core = 1;\n");
     const core = join(fixture.fork, "runtime/scripts/lib/core.ts");
     rmSync(core);
-    symlinkSync(outside, core);
+    if (process.platform === "win32") {
+      const external = join(fixture.base, "outside-lib");
+      mkdirSync(external);
+      linkSync(outside, join(external, "core.ts"));
+      const lib = join(fixture.fork, "runtime/scripts/lib");
+      fs.renameSync(lib, join(fixture.base, "original-lib"));
+      symlinkSync(external, lib, "junction");
+    } else {
+      symlinkSync(outside, core);
+    }
     expect(() =>
       planForkUpdate({
         fork: fixture.fork,
@@ -2703,7 +2718,14 @@ describe("update-local-forks", () => {
     const outsideNotes = join(fresh.base, "outside-notes.md");
     writeFileSync(outsideNotes, "Bundled Simple Changes 0.1.0.\n");
     rmSync(join(fresh.fork, "notes.md"));
-    symlinkSync(outsideNotes, join(fresh.fork, "notes.md"));
+    if (process.platform === "win32") {
+      const external = join(fresh.base, "outside-directory");
+      mkdirSync(external);
+      linkSync(outsideNotes, join(external, "notes.md"));
+      symlinkSync(external, join(fresh.fork, "notes.md"), "junction");
+    } else {
+      symlinkSync(outsideNotes, join(fresh.fork, "notes.md"));
+    }
     expect(() => applyForkPlan(plan)).toThrow(
       "traverses a symlink inside the fork"
     );
@@ -2937,7 +2959,11 @@ describe("update-local-forks", () => {
     );
     rmSync(sidecarPath, { recursive: true });
     const dangling = settle();
-    symlinkSync(join(fixture.base, "missing"), sidecarPath);
+    symlinkSync(
+      join(fixture.base, "missing"),
+      sidecarPath,
+      process.platform === "win32" ? "junction" : "file"
+    );
     expect(() => applyForkPlan(dangling)).toThrow(
       "SPEC.md.upstream-merge changed after the plan was made"
     );
@@ -3471,6 +3497,50 @@ const isSignificant = (line: string): boolean =>
  * 0.3.0 release whose packaged files are `released` (by default the split
  * that moves `relinquish` and `LEASE_MARKER` into lease-recovery.ts).
  */
+// Windows cannot materialize a literal "<path bytes ...>" filename.
+// Keep it in the fixture's pinned Git tree only. The released tree drops
+// this path, and the fork copies only scripts, evals, references and SPEC.
+const pinDisplayLabel = (upstream: string, pin: string, label: string) => {
+  const object = (args: string[], input: string) => {
+    const result = spawnSync(["git", "-C", upstream, ...args], {
+      stderr: "pipe",
+      stdin: Buffer.from(input),
+      stdout: "pipe",
+    });
+    expect(result.exitCode).toBe(0);
+    return result.stdout.toString().trim();
+  };
+  const blob = object(["hash-object", "-w", "--stdin"], "");
+  let entry = `100644 blob ${blob}\t${label}`;
+  for (const [tree, name, replacing] of [
+    ["HEAD:skills/simple-changes", "simple-changes", label],
+    ["HEAD:skills", "skills", "simple-changes"],
+    ["HEAD", "", "skills"],
+  ] as const) {
+    const entries = git(upstream, ["ls-tree", tree])
+      .split("\n")
+      .filter((row) => !row.endsWith(`\t${replacing}`));
+    const id = object(["mktree"], [...entries, entry, ""].join("\n"));
+    if (!name) {
+      const commit = object(
+        ["commit-tree", id, "-p", pin],
+        "Add pinned label\n"
+      );
+      git(upstream, ["update-ref", "HEAD", commit, pin]);
+      expect(
+        git(upstream, [
+          "ls-tree",
+          "--name-only",
+          "HEAD:skills/simple-changes",
+        ]).split("\n")
+      ).toContain(label);
+      return commit;
+    }
+    entry = `040000 tree ${id}\t${name}`;
+  }
+  throw new Error("missing fixture root tree");
+};
+
 const movedFixture = (
   options: {
     forkFiles?: Record<string, string>;
@@ -3478,16 +3548,20 @@ const movedFixture = (
     pinned?: string;
     /** Other packaged files the pin adds, which the fork copies too. */
     pinnedExtra?: Record<string, string>;
+    pinnedLabel?: string;
     released?: Record<string, string | null>;
   } = {}
 ): Fixture => {
   const fixture = createFixture();
   const pinnedLease = options.pinned ?? LEASE_AT_PIN;
-  const pin = commitPackage(
+  const basePin = commitPackage(
     fixture.upstream,
     "feat(lease): Add the lease module",
     { ...options.pinnedExtra, "scripts/lib/lease.ts": pinnedLease }
   );
+  const pin = options.pinnedLabel
+    ? pinDisplayLabel(fixture.upstream, basePin, options.pinnedLabel)
+    : basePin;
   const fork = join(
     fixture.base,
     "Developer",
@@ -4432,8 +4506,8 @@ describe("update-local-forks moved declarations", () => {
     const fixture = movedFixture({
       forkLease: () => released,
       pinned,
-      pinnedExtra: { [label]: "" },
-      released: { [label]: null, "scripts/lib/lease.ts": released },
+      pinnedLabel: label,
+      released: { "scripts/lib/lease.ts": released },
     });
     const dist = join(fixture.source, "scripts", "dist");
     mkdirSync(dist, { recursive: true });

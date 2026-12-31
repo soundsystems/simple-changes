@@ -35,6 +35,7 @@ import {
   join,
   relative,
   resolve,
+  sep,
 } from "node:path";
 import { spawnSync } from "bun";
 
@@ -144,7 +145,7 @@ const walkFiles = (root: string, base = root): string[] => {
     if (entry.isDirectory()) {
       return SKIP_DIRECTORIES.has(entry.name) ? [] : walkFiles(path, base);
     }
-    return entry.isFile() ? [relative(base, path)] : [];
+    return entry.isFile() ? [relative(base, path).split(sep).join("/")] : [];
   });
 };
 
@@ -3864,6 +3865,7 @@ const assertDistinctFiles = (
   const identities = new Map<string, string>();
   for (const [index, forkPath] of [...touched, ...kept].entries()) {
     const status = statSync(join(forkRoot, forkPath), {
+      bigint: true,
       throwIfNoEntry: false,
     });
     if (status === undefined) {

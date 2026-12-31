@@ -683,8 +683,12 @@ const entryChanges = (
 const treeDifferences = (
   expected: ArchiveTree,
   actual: ArchiveTree,
-  prefix: string
+  prefix: string,
+  live = false
 ): string[] => {
+  // Keys stay portable. Only live paths are shown using host separators.
+  const displayed = (key: string) =>
+    prefix + (live ? key.replaceAll("/", sep) : key);
   const actualByPath = new Map(
     actual.entries.map((entry) => [entry.path, entry])
   );
@@ -696,13 +700,13 @@ const treeDifferences = (
       ? entryChanges(entry, found)
       : [`missing (a ${entry.type} was recorded)`];
     if (changes.length > 0) {
-      differences.push(`${prefix}${entry.path}: ${changes.join(", ")}`);
+      differences.push(`${displayed(entry.path)}: ${changes.join(", ")}`);
     }
   }
   for (const entry of actual.entries) {
     if (!expectedPaths.has(entry.path)) {
       differences.push(
-        `${prefix}${entry.path}: an extra ${entry.type} that was not recorded`
+        `${displayed(entry.path)}: an extra ${entry.type} that was not recorded`
       );
     }
   }
@@ -1086,10 +1090,11 @@ export const writeWorktreeArchiveManifest = (
 const scanDifferences = (
   expected: ArchiveTree,
   root: string,
-  prefix: string
+  prefix: string,
+  live = false
 ): string[] => {
   try {
-    return treeDifferences(expected, scanTree(root), prefix);
+    return treeDifferences(expected, scanTree(root), prefix, live);
   } catch (error) {
     if (error instanceof SimpleChangesError) {
       return [`${prefix || root}: could not be read (${error.message})`];
@@ -1125,12 +1130,14 @@ export const compareLiveWithManifest = (
   ...scanDifferences(
     manifest.checkout,
     manifest.source.path,
-    `${manifest.source.path}/`
+    `${manifest.source.path}${sep}`,
+    true
   ),
   ...scanDifferences(
     manifest.gitDirectory,
     manifest.privateGitDirectory,
-    `${manifest.privateGitDirectory}/`
+    `${manifest.privateGitDirectory}${sep}`,
+    true
   ),
 ];
 

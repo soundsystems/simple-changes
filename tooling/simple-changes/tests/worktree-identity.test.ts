@@ -1,8 +1,18 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
+// biome-ignore lint/performance/noNamespaceImport: simulate inaccessible Windows files only at fixture paths.
+import * as fs from "node:fs";
 import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -19,7 +29,10 @@ import {
   grantLoopOverride,
   startLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
-import { readLoopLease } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
+import {
+  loopLeasePath,
+  readLoopLease,
+} from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import type { WorktreeInventory } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import {
   pathIdentity,
@@ -60,7 +73,10 @@ const repository = (): TestRepository => {
 };
 
 const RUN_ID = "run-identity-test";
-const FILE_IDENTITY = /^file:0644:[0-9a-f]{64}$/u;
+const FILE_IDENTITY =
+  process.platform === "win32"
+    ? /^file:0666:[0-9a-f]{64}$/u
+    : /^file:0644:[0-9a-f]{64}$/u;
 
 const primaryOf = (root: string): WorktreeInventory => {
   const primary = captureInventory(root).worktrees.find(
@@ -155,13 +171,17 @@ describe("proving a dirty checkout unchanged from its recorded identity", () => 
     const { base, root } = repository();
     const bytes = (last: number) =>
       Buffer.concat([Buffer.from("../out-"), Buffer.from([last])]);
-    const proveRetarget = (fromTarget: Buffer, toTarget: Buffer) => {
+    const proveRetarget = (
+      fromTarget: string | Buffer,
+      toTarget: string | Buffer,
+      dangling = false
+    ) => {
       retarget(root, "personal.txt", fromTarget);
       const before = readWorktreeIdentity(primaryOf(root));
       expect(
         proveAfter(root, () => retarget(root, "personal.txt", toTarget))
       ).toEqual({
-        digestKept: fromTarget.toString() === toTarget.toString(),
+        digestKept: dangling || fromTarget.toString() === toTarget.toString(),
         proof: NOT_FROM_BASELINE,
       });
       const after = readWorktreeIdentity(primaryOf(root));
@@ -171,29 +191,40 @@ describe("proving a dirty checkout unchanged from its recorded identity", () => 
       }
     };
     const link = join(root, "personal.txt");
-    symlinkSync(bytes(0x80), link);
-    // A dangling target can always carry raw non-UTF-8 bytes.
-    proveRetarget(bytes(0x80), bytes(0x81));
-    let from = bytes(0x80);
-    let to = bytes(0x81);
-    try {
-      for (const last of [0x80, 0x81]) {
-        writeFileSync(
-          Buffer.concat([Buffer.from(`${base}/out-`), Buffer.from([last])]),
-          "outside\n"
-        );
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EILSEQ") {
-        throw error;
-      }
-      // APFS refuses non-UTF-8 filenames. The two live link spellings
-      // resolve to the same file there but must still have distinct proof.
+    // NTFS links accept Unicode targets. Keep byte-distinct NFC and NFD
+    // spellings separate even when both dangling targets have the same digest.
+    const unicodeFrom = join("..", "out-\u00e9");
+    const unicodeTo = join("..", "out-e\u0301");
+    const writeUnicodeFiles = () => {
       for (const name of ["out-\u00e9", "out-e\u0301"]) {
         writeFileSync(join(base, name), "outside\n");
       }
-      from = Buffer.from("../out-\u00e9");
-      to = Buffer.from("../out-e\u0301");
+    };
+    const windows = process.platform === "win32";
+    let from = windows ? unicodeFrom : bytes(0x80);
+    let to = windows ? unicodeTo : bytes(0x81);
+    symlinkSync(from, link);
+    proveRetarget(from, to, true);
+    if (windows) {
+      writeUnicodeFiles();
+    } else {
+      try {
+        for (const last of [0x80, 0x81]) {
+          writeFileSync(
+            Buffer.concat([Buffer.from(`${base}/out-`), Buffer.from([last])]),
+            "outside\n"
+          );
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EILSEQ") {
+          throw error;
+        }
+        // APFS refuses non-UTF-8 filenames. The two live link spellings
+        // resolve to the same file there but must still have distinct proof.
+        writeUnicodeFiles();
+        from = unicodeFrom;
+        to = unicodeTo;
+      }
     }
     retarget(root, "personal.txt", from);
     expect(readFileSync(link, "utf8")).toBe("outside\n");
@@ -270,7 +301,12 @@ describe("proving a dirty checkout unchanged from its recorded identity", () => 
 
     for (const path of ["personal.txt", "README.md"]) {
       expect(
-        proveAfter(root, () => chmodSync(join(root, path), 0o755))
+        proveAfter(root, () => {
+          const file = join(root, path);
+          const before = lstatSync(file).mode;
+          chmodSync(file, process.platform === "win32" ? 0o444 : 0o755);
+          expect(lstatSync(file).mode).not.toBe(before);
+        })
       ).toEqual({ digestKept: true, proof: NOT_FROM_BASELINE });
       chmodSync(join(root, path), 0o644);
     }
@@ -372,12 +408,27 @@ describe("identities that cannot be compared fail toward keeping", () => {
     });
   });
 
-  test("only lstat's absence is absence; directories, files above a path, links above it and unreadable files are unknown", () => {
+  test("links above a path leave its identity unknown", () => {
     const { base, root } = repository();
+    symlinkSync(
+      base,
+      join(root, "linked-dir"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    expect(pathIdentity(root, "linked-dir/repo/README.md")).toBeNull();
+  });
+
+  test("a dangling link above a path leaves its identity unknown", () => {
+    const { root } = repository();
+    symlinkSync("missing", join(root, "dangling-dir"), "dir");
+    expect(pathIdentity(root, "dangling-dir/inside.txt")).toBeNull();
+  });
+
+  test("only lstat's absence is absence; directories, files above a path and unreadable files are unknown", () => {
+    const { root } = repository();
     writeFixture(root, "dir/inside.txt", "inside\n");
     writeFixture(root, "file.txt", "file\n");
-    symlinkSync(base, join(root, "linked-dir"));
-    symlinkSync("missing", join(root, "dangling-dir"));
+    chmodSync(join(root, "file.txt"), 0o644);
 
     expect(pathIdentity(root, "dir/absent.txt")).toEqual({
       legacy: "missing",
@@ -389,11 +440,44 @@ describe("identities that cannot be compared fail toward keeping", () => {
     });
     expect(pathIdentity(root, "dir")).toBeNull();
     expect(pathIdentity(root, "file.txt/inside.txt")).toBeNull();
-    expect(pathIdentity(root, "linked-dir/repo/README.md")).toBeNull();
-    expect(pathIdentity(root, "dangling-dir/inside.txt")).toBeNull();
+
     expect(pathIdentity(root, "dir/../file.txt")).toBeNull();
     expect(pathIdentity(root, "dir//inside.txt")).toBeNull();
-    if (process.getuid?.() !== 0) {
+    if (process.platform === "win32") {
+      const open = fs.openSync;
+      const stat = fs.lstatSync;
+      const deniedFile = spyOn(fs, "openSync").mockImplementation(((
+        path: fs.PathLike,
+        flags: fs.OpenMode,
+        mode?: fs.Mode
+      ) => {
+        if (String(path) === join(root, "file.txt")) {
+          throw Object.assign(new Error("Permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return open(path, flags, mode);
+      }) as typeof fs.openSync);
+      const deniedDirectory = spyOn(fs, "lstatSync").mockImplementation(((
+        path: fs.PathLike,
+        options?: fs.StatOptions
+      ) => {
+        if (String(path) === join(root, "dir")) {
+          throw Object.assign(new Error("Permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return stat(path, options);
+      }) as typeof fs.lstatSync);
+      try {
+        expect(pathIdentity(root, "file.txt")).toBeNull();
+        expect(pathIdentity(root, "dir/inside.txt")).toBeNull();
+        expect(pathIdentity(root, "dir/absent.txt")).toBeNull();
+      } finally {
+        deniedDirectory.mockRestore();
+        deniedFile.mockRestore();
+      }
+    } else if (process.getuid?.() !== 0) {
       chmodSync(join(root, "file.txt"), 0o000);
       expect(pathIdentity(root, "file.txt")).toBeNull();
       chmodSync(join(root, "file.txt"), 0o644);
@@ -484,6 +568,8 @@ describe("the run's identity evidence file", () => {
   test("loop start records each dirty registration, keeps only the active run's file, and a completed finalize removes it", () => {
     const { root } = repository();
     writeFixture(root, "personal.txt", "kept\n");
+    // The recorded mode is evidence. Make the fixture independent of the caller’s umask.
+    chmodSync(join(root, "personal.txt"), 0o644);
     const directory = join(
       runOf(root).commonGitDirectory,
       "simple-changes",
@@ -681,7 +767,7 @@ mock.module("node:fs", () => ({
     return original.rmSync(path, ...args);
   },
   renameSync(source, target) {
-    if (target.endsWith("/active-loop.json")) fail("lease", proof);
+    if (target === ${JSON.stringify(loopLeasePath(lease.commonGitDirectory))}) fail("lease", proof);
     fail("replace", target);
     fail("new proof", target);
     return original.renameSync(source, target);

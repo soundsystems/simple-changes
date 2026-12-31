@@ -28,6 +28,7 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -131,7 +132,7 @@ describe("ready-work author coverage preflight", () => {
     );
     expect(message).toContain(`- ${commit}: no attested author`);
     expect(message).toContain(
-      `simple-changes author attest --commit ${commit} --agent-id author --repo ${path}`
+      `simple-changes author attest --commit ${commit} --agent-id author --repo ${fixtureWord(path)}`
     );
     expect(message).toContain("never attest it for them");
     // Nothing was recorded and the claim the author attests through remains.
@@ -437,7 +438,7 @@ describe("ready-work author coverage preflight", () => {
       `Attestations under your agent id on ${first} report no model ID.`
     );
     expect(message).toContain(
-      `simple-changes author attest --commit ${first} --agent-id author --repo ${path} --agent <model ID> [--instance <id>] --complete-identity`
+      `simple-changes author attest --commit ${first} --agent-id author --repo ${fixtureWord(path)} --agent <model ID> [--instance <id>] --complete-identity`
     );
 
     // A display name or an effort label is not a model ID either, so its
@@ -612,7 +613,7 @@ describe("author coverage command", () => {
     const refused = release(["--ready-receipt", inputPath]);
     expect(refused.exitCode).toBe(5);
     expect(refused.stderr).toContain(
-      `simple-changes author attest --commit ${commit} --agent-id author --repo ${path}`
+      `simple-changes author attest --commit ${commit} --agent-id author --repo ${fixtureWord(path)}`
     );
     attest(path, "author", [commit]);
     const released = release(["--ready-receipt", inputPath]);

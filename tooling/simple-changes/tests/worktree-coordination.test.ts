@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { spawnSync } from "bun";
 import {
   buildCoordinationRequest,
   probeCoordinationAdapter,
@@ -43,6 +44,7 @@ import {
   type TestRepository,
   writeFixture,
 } from "./helpers.ts";
+import { expectPrivateFile } from "./private-file.ts";
 
 let repositories: TestRepository[] = [];
 setDefaultTimeout(30_000);
@@ -189,13 +191,11 @@ describe("worktree coordination", () => {
         "api_key=super-secret-value"
       )
     ).toThrow("must not contain credentials");
-    const coordinationMode = statSync(
+    expectPrivateFile(
       worktreeCoordinationPath(
         captureInventory(worktree).repository.commonGitDirectory
       )
-    ).mode;
-    // biome-ignore lint/suspicious/noBitwiseOperators: POSIX permission bits require a bit mask.
-    expect(coordinationMode & 0o777).toBe(0o600);
+    );
 
     writeFixture(worktree, "dirty.ts", "export const dirty = false;\n");
     expect(() =>
@@ -722,11 +722,7 @@ describe("worktree claim takeover", () => {
     const { commonGitDirectory } = captureInventory(worktree).repository;
     const audited = readWorktreeTakeovers(commonGitDirectory);
     expect(audited).toEqual([result.receipt]);
-    const takeoversMode = statSync(
-      worktreeTakeoversPath(commonGitDirectory)
-    ).mode;
-    // biome-ignore lint/suspicious/noBitwiseOperators: POSIX permission bits require a bit mask.
-    expect(takeoversMode & 0o777).toBe(0o600);
+    expectPrivateFile(worktreeTakeoversPath(commonGitDirectory));
 
     const untouched = captureInventory(worktree).worktrees.find(
       (item) => item.path === worktree
@@ -1069,3 +1065,145 @@ describe("worktree claim takeover", () => {
     expect(releaseHandoffWorktreeClaim(own, "author")).toBeNull();
   });
 });
+
+test("prepare pins a fresh checkout and registers it once, refusing a different base and occupied path", () => {
+  const fixture = repository();
+  const target = join(fixture.base, "prepared");
+  const head = git(fixture.root, ["rev-parse", "HEAD"]).trim();
+  const old = process.env.CODEX_THREAD_ID;
+  try {
+    process.env.CODEX_THREAD_ID = "fixture-prepare";
+    const prepare = (base: string, branch: string, path = target) =>
+      claimWorktree(
+        fixture.root,
+        "author",
+        path,
+        "codex",
+        undefined,
+        undefined,
+        { branch, head: base }
+      );
+    expect(() => prepare("1".repeat(40), "fresh")).toThrow(
+      "source checkout changed"
+    );
+    const occupied = join(fixture.base, "occupied");
+    mkdirSync(occupied);
+    writeFileSync(join(occupied, "keep"), "keep");
+    expect(() => prepare(head, "fresh", occupied)).toThrow("unavailable");
+    expect(readFileSync(join(occupied, "keep"), "utf8")).toBe("keep");
+    expect(readWorktreeCoordination(fixture.root).claims).toEqual([]);
+    git(fixture.root, ["branch", "topic"]);
+    expect(() => prepare(head, "topic/new")).toThrow("unavailable");
+    expect(() => statSync(target)).toThrow();
+    const claim = prepare(head, "fresh");
+    expect(claim.headSha).toBe(head);
+    expect(claim.branch).toBe("fresh");
+    expect(() => prepare(head, "fresh")).toThrow("unavailable");
+    expect(() => prepare(head, "fresh", join(fixture.base, "other"))).toThrow(
+      "unavailable"
+    );
+    expect(readWorktreeCoordination(fixture.root).claims).toEqual([claim]);
+  } finally {
+    if (old === undefined) {
+      delete process.env.CODEX_THREAD_ID;
+    } else {
+      process.env.CODEX_THREAD_ID = old;
+    }
+  }
+});
+
+test.skipIf(process.platform === "win32")(
+  "a failed post-checkout leaves no claim and only the exact session can reconcile",
+  () => {
+    const fixture = repository();
+    const path = join(fixture.base, "interrupted");
+    const head = git(fixture.root, ["rev-parse", "HEAD"]);
+    writeFileSync(
+      join(fixture.root, ".git", "hooks", "post-checkout"),
+      "#!/bin/sh\nexit 1\n",
+      { mode: 0o700 }
+    );
+    const cli = join(
+      import.meta.dir,
+      "../../../skills/simple-changes/scripts/simple-changes.ts"
+    );
+    const run = (session: string, worktree: string, ...flags: string[]) =>
+      spawnSync(
+        [
+          process.execPath,
+          cli,
+          "worktree",
+          "prepare",
+          "--worktree",
+          worktree,
+          "--branch",
+          "interrupted",
+          "--head",
+          head,
+          "--agent-id",
+          "fixture-owner",
+          "--adapter",
+          "codex",
+          "--harness",
+          "codex",
+          "--json",
+          ...flags,
+        ],
+        {
+          cwd: fixture.root,
+          env: { ...process.env, CODEX_THREAD_ID: session },
+          stderr: "pipe",
+          stdout: "pipe",
+        }
+      );
+    expect(run("session-a", path).exitCode).not.toBe(0);
+    expect(git(path, ["rev-parse", "HEAD"])).toBe(head);
+    expect(readWorktreeCoordination(fixture.root).claims).toEqual([]);
+    expect(run("session-b", path, "--confirm").exitCode).not.toBe(0);
+    expect(run("session-a", path).exitCode).not.toBe(0);
+    const other = join(fixture.base, "second");
+    expect(run("session-b", other).exitCode).not.toBe(0);
+    expect(() => statSync(other)).toThrow();
+    expect(() => claimWorktree(path, "fixture-owner", path, "codex")).toThrow(
+      "reserved checkout"
+    );
+    writeFileSync(join(path, "later"), "dirty");
+    expect(run("session-a", path, "--confirm").exitCode).not.toBe(0);
+    rmSync(join(path, "later"));
+    const second = join(fixture.base, "sibling");
+    git(fixture.root, [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "worktree",
+      "add",
+      "-b",
+      "sibling",
+      second,
+      head,
+    ]);
+    const marker = join(path, ".git");
+    const original = readFileSync(marker);
+    writeFileSync(marker, readFileSync(join(second, ".git")));
+    expect(run("session-a", path, "--confirm").exitCode).not.toBe(0);
+    expect(readWorktreeCoordination(fixture.root).claims).toEqual([]);
+    expect(git(second, ["branch", "--show-current"])).toBe("sibling");
+    writeFileSync(marker, original);
+    const merge = join(
+      git(path, ["rev-parse", "--absolute-git-dir"]),
+      "MERGE_HEAD"
+    );
+    writeFileSync(merge, `${head}\n`);
+    expect(git(path, ["status", "--porcelain"])).toBe("");
+    const pending = run("session-a", path, "--confirm");
+    expect(pending.exitCode).not.toBe(0);
+    expect(pending.stderr.toString()).toContain("active Git operation");
+    expect(readWorktreeCoordination(fixture.root).claims).toEqual([]);
+    expect(readFileSync(merge, "utf8")).toBe(`${head}\n`);
+    rmSync(merge);
+    const result = run("session-a", path, "--confirm");
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(readWorktreeCoordination(path).claims).toHaveLength(1);
+    expect(run("session-a", path, "--confirm").exitCode).not.toBe(0);
+  }
+);

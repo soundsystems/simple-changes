@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type BigIntStats,
   closeSync,
   constants,
   existsSync,
@@ -165,9 +166,18 @@ const recoveryHistoryPath = (
 
 const readImmutableRecoveryEvent = <T extends object>(path: string): T => {
   let descriptor: number;
+  let initial: BigIntStats;
   try {
-    // biome-ignore lint/suspicious/noBitwiseOperators: POSIX open flags are a bitmask.
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // O_NOFOLLOW is unavailable on Windows. Require an ordinary file and
+    // a usable identity before opening, then verify the descriptor before reading.
+    initial = lstatSync(path, { bigint: true });
+    if (!initial.isFile() || initial.ino === 0n) {
+      throw new Error("Missing regular audit file identity");
+    }
+    const flags =
+      // biome-ignore lint/suspicious/noBitwiseOperators: POSIX open flags are a bitmask.
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    descriptor = openSync(path, flags);
   } catch (error) {
     throw SimpleChangesError.withCause(
       `Recovery audit event must be an existing regular file, not a link or special file: ${path}`,
@@ -177,7 +187,12 @@ const readImmutableRecoveryEvent = <T extends object>(path: string): T => {
     );
   }
   try {
-    if (!fstatSync(descriptor).isFile()) {
+    const opened = fstatSync(descriptor, { bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.dev !== initial.dev ||
+      opened.ino !== initial.ino
+    ) {
       throw new SimpleChangesError(
         `Recovery audit event must be a regular file: ${path}`,
         EXIT_CODES.unsafe,
@@ -297,6 +312,35 @@ const writeLockOwner = (
   renameSync(temporaryPath, ownerPath);
 };
 
+// A stale-looking PID is diagnostic only. It cannot identify a successor,
+// prove earlier children exited or authorize moving either lock.
+const lockGuidance = (directory: string, owner: LoopLockOwner | null) => {
+  if (!owner) {
+    return "Ownership metadata is missing or invalid. Preserve the locks and inspect the original session.";
+  }
+  if (owner.hostname !== hostname()) {
+    return "Another host is recorded. Check the original host before retrying.";
+  }
+  if (processIsAlive(owner.pid)) {
+    return `Local PID ${owner.pid} may still be active. Wait for it to finish or use --wait-lock on supported metadata writes.`;
+  }
+  if (owner.childStarting || owner.childProcessId || owner.processGroupId) {
+    return "The owner PID is absent but child work may remain. Inspect the original operation and preserve both locks.";
+  }
+  try {
+    if (
+      lstatSync(join(directory, "worktree-coordination.lock"), {
+        throwIfNoEntry: false,
+      })
+    ) {
+      return "The local owner PID is absent and a coordination lock also exists. Preserve both locks. Ask the original controller to inspect both owners and child processes. A different session cannot recover them by claiming its identity.";
+    }
+  } catch {
+    return "Cannot inspect the coordination lock. Check local permissions before retrying.";
+  }
+  return "Local PID absent. Only the original authorized owner may use loop recover after checking for surviving children.";
+};
+
 const acquireStateLock = (
   commonGitDirectory: string,
   operationName: string
@@ -309,11 +353,8 @@ const acquireStateLock = (
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       const owner = readLockOwner(commonGitDirectory);
-      const detail = owner
-        ? ` PID ${owner.pid} on ${owner.hostname} has held ${owner.operation} since ${owner.createdAt}.`
-        : " Its ownership metadata is missing or invalid.";
       throw SimpleChangesError.withCause(
-        `Active-loop state is busy at ${lockPath}.${detail} Retry after it finishes, or use loop recover only after proving the owner process is dead.`,
+        `Active-loop state is busy at the repository lock. ${lockGuidance(directory, owner)}`,
         EXIT_CODES.unsafe,
         error,
         { guard: "state-lock-busy" }

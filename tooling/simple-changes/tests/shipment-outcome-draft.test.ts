@@ -285,25 +285,28 @@ describe("loop draft-outcome", () => {
   test("reads a file named like pathspec magic as that file, in the draft and the recorder", () => {
     const fixture = repository();
     const { root } = fixture;
+    // Windows reserves colons. Bracket patterns match the plain sibling
+    // too unless Git receives a literal pathspec.
+    const added = process.platform === "win32" ? "[R]EADME.md" : ":README.md";
+    const removed = process.platform === "win32" ? "[n]otes.md" : ":notes.md";
     writeFixture(root, "README.md", "plain\n");
     writeFixture(root, "notes.md", "notes\n");
-    writeFixture(root, ":notes.md", "colon notes\n");
+    writeFixture(root, removed, "special notes\n");
     commitAll(root, "Base fixture");
     const lease = startLoop(root, "controller", "ship");
-    // `:README.md` arrives beside an unchanged `README.md`, and `:notes.md`
-    // is deleted while `notes.md` stays. Read as pathspecs, both names would
-    // resolve to the plain file's entry.
-    writeFixture(root, ":README.md", "colon readme\n");
-    rmSync(join(root, ":notes.md"));
+    expect(git(root, ["ls-files", "--", added])).toBe("README.md");
+    writeFixture(root, added, "special readme\n");
+    rmSync(join(root, removed));
     commitAll(root, "External change");
 
+    expect(git(root, ["ls-files", "--", removed])).toBe("notes.md");
     const { draft } = draftShipmentOutcome(root, lease.runId);
     const entries = Object.fromEntries(
       draft.additionalPaths.map(({ entry, path }) => [path, entry])
     );
     expect(entries).toEqual({
-      ":notes.md": null,
-      ":README.md": `100644:blob:${git(root, ["rev-parse", "HEAD::README.md"])}`,
+      [removed]: null,
+      [added]: `100644:blob:${git(root, ["rev-parse", `HEAD:${added}`])}`,
     });
     recordShipmentOutcome(root, lease.runId, "controller", reviewed(draft));
     expect(endLoop(root, lease.runId, "controller").ok).toBe(true);

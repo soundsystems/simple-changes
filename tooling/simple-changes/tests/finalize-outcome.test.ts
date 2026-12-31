@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   readFileSync,
   readlinkSync,
   renameSync,
@@ -10,7 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { parseAuthoringRequest } from "../../../skills/simple-changes/scripts/lib/authoring.ts";
@@ -45,6 +46,7 @@ import { claimWorktree } from "../../../skills/simple-changes/scripts/lib/worktr
 import { type FakeGitLoss, runWithFakeGit } from "./fake-git.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -1307,7 +1309,7 @@ describe("finalize records target changes the run's reviewed authors brought in"
     expect(result.cleanup.removedWorktrees).not.toContain(run.author);
     expect(existsSync(run.author)).toBe(true);
     expect(result.receipt.nextStep).toEqual({
-      command: `simple-changes loop start --mode resume --agent-id controller --authoring-request @<request.json> --repo ${run.root}`,
+      command: `simple-changes loop start --mode resume --agent-id controller --authoring-request @<request.json> --repo ${fixtureWord(run.root)}`,
       kind: "outcome-missing",
       summary: expect.stringMatching(RETRY_STEP),
     });
@@ -1719,10 +1721,15 @@ describe("finalize proves a dirty primary unchanged by the identity loop start r
     expect(readlinkSync(join(fixture.root, "personal.txt"))).toBe("missing-b");
   });
 
-  test("a link retargeted to bytes that are not UTF-8 keeps the run open", () => {
+  test("retargeting a dangling link to a byte-distinct spelling keeps the run open", () => {
     const bytes = (last: number) =>
       Buffer.concat([Buffer.from("missing-"), Buffer.from([last])]);
-    const fixture = changedPrimary(link(bytes(0x80)), relink(bytes(0x81)));
+    // Windows link creation accepts Unicode, not arbitrary POSIX bytes.
+    // Use two canonically equivalent spellings whose UTF-8 encodings differ.
+    const fixture =
+      process.platform === "win32"
+        ? changedPrimary(link("missing-\u00e9"), relink("missing-e\u0301"))
+        : changedPrimary(link(bytes(0x80)), relink(bytes(0x81)));
 
     expectKeptOpen(finalize(fixture), fixture.root, CHANGED_PRIMARY_REASON);
   });
@@ -1733,7 +1740,13 @@ describe("finalize proves a dirty primary unchanged by the identity loop start r
         writeFixture(root, "personal.txt", "unrelated work\n");
         chmodSync(join(root, "personal.txt"), 0o644);
       },
-      (root) => chmodSync(join(root, "personal.txt"), 0o755)
+      (root) => {
+        const path = join(root, "personal.txt");
+        const before = lstatSync(path).mode;
+        // Windows exposes the read-only attribute, not the executable bit.
+        chmodSync(path, process.platform === "win32" ? 0o444 : 0o755);
+        expect(lstatSync(path).mode).not.toBe(before);
+      }
     );
 
     expectKeptOpen(finalize(fixture), fixture.root, CHANGED_PRIMARY_REASON);
@@ -2139,7 +2152,7 @@ describe("finalize never closes over an edit Git is told to look away from", () 
     }
   });
 
-  test("a run author's empty file marked after `add --intent-to-add` is kept, records nothing and never closes verified", () => {
+  describe("a run author's empty file marked after `add --intent-to-add` is kept, records nothing and never closes verified", () => {
     // The target never got the file. Its entry holds only the empty blob as
     // a placeholder, which an empty file hashes to, and a mark hides it from
     // status, diff and their exit codes; an absent one also looks like a
@@ -2153,42 +2166,46 @@ describe("finalize never closes over an edit Git is told to look away from", () 
       { marks: ["--skip-worktree"], present: false },
     ] as const;
     for (const { marks, present } of cases) {
-      const run = authorRun();
-      review(run.author, run.head, "clean");
-      merge(run.root, run.head);
-      writeFixture(run.author, NAME, "");
-      git(run.author, ["add", "--intent-to-add", NAME]);
-      // One mark per call: update-index applies only the first it is given.
-      for (const mark of marks) {
-        git(run.author, ["update-index", mark, NAME]);
-      }
-      if (!present) {
-        rmSync(join(run.author, NAME));
-      }
-      // ` A`, trimmed, for the unmarked one.
-      expect(git(run.author, ["status", "--porcelain"])).toBe(
-        marks.length === 0 ? `A ${NAME}` : ""
-      );
+      test(`${marks.join(" ") || "unmarked"} (${present ? "present" : "absent"})`, () => {
+        const run = authorRun();
+        review(run.author, run.head, "clean");
+        merge(run.root, run.head);
+        writeFixture(run.author, NAME, "");
+        git(run.author, ["add", "--intent-to-add", NAME]);
+        // One mark per call: update-index applies only the first it is given.
+        for (const mark of marks) {
+          git(run.author, ["update-index", mark, NAME]);
+        }
+        if (!present) {
+          rmSync(join(run.author, NAME));
+        }
+        // ` A`, trimmed, for the unmarked one.
+        expect(git(run.author, ["status", "--porcelain"])).toBe(
+          marks.length === 0 ? `A ${NAME}` : ""
+        );
 
-      const result = finalizeLoop(
-        run.root,
-        run.lease.runId,
-        CONTROLLER,
-        "Merged."
-      );
+        const result = finalizeLoop(
+          run.root,
+          run.lease.runId,
+          CONTROLLER,
+          "Merged."
+        );
 
-      expect({
-        marks,
-        present,
-        recording: result.receipt.outcomeRecording?.status,
-        ...summary(result),
-      }).toEqual({ marks, present, recording: "not-recorded", ...OPEN });
-      expect(
-        archived(result.receiptPath).lease.shipmentOutcome
-      ).toBeUndefined();
-      expect(result.receipt.cleanup.removedWorktrees).not.toContain(run.author);
-      expect(existsSync(join(run.author, NAME))).toBe(present);
-      expect(git(run.author, ["ls-files", "--", NAME])).toBe(NAME);
+        expect({
+          marks,
+          present,
+          recording: result.receipt.outcomeRecording?.status,
+          ...summary(result),
+        }).toEqual({ marks, present, recording: "not-recorded", ...OPEN });
+        expect(
+          archived(result.receiptPath).lease.shipmentOutcome
+        ).toBeUndefined();
+        expect(result.receipt.cleanup.removedWorktrees).not.toContain(
+          run.author
+        );
+        expect(existsSync(join(run.author, NAME))).toBe(present);
+        expect(git(run.author, ["ls-files", "--", NAME])).toBe(NAME);
+      });
     }
   });
 
@@ -2293,14 +2310,18 @@ describe("proof a prepared checkout is gone", () => {
       ship(root);
       expect(
         git(root, ["worktree", "list", "--porcelain"]).split("\n")[8]
-      ).toBe(`worktree ${other.path}`);
+      ).toBe(`worktree ${other.path.replaceAll(sep, "/")}`);
       const saved = `${other.path}.saved`;
       if (state === "unreadable") {
         writeFixture(other.path, "unfinished.txt", "unfinished work\n");
       } else {
         renameSync(other.path, saved);
         if (state !== "absent") {
-          symlinkSync(`${other.path}.missing`, other.path, "dir");
+          symlinkSync(
+            `${other.path}.missing`,
+            other.path,
+            process.platform === "win32" ? "junction" : "dir"
+          );
         }
       }
       const { reply, remaining } = runWithFakeGit(

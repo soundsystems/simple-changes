@@ -111,6 +111,7 @@ export const REFUSAL_COMMANDS = {
   "worktree equivalence": "read-only",
   "worktree observe": "read-only",
   "worktree pause": "writes",
+  "worktree prepare": "writes",
   "worktree prune-archives": "writes",
   "worktree refresh-index": "writes",
   "worktree release": "writes",

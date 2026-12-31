@@ -1,11 +1,23 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+// biome-ignore lint/performance/noNamespaceImport: instrument the exact filesystem calls used by the audit reader.
+import * as fs from "node:fs";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,7 +25,7 @@ import {
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { sleep, spawnSync } from "bun";
+import { sleep, spawnSync, which } from "bun";
 import { PATCH_EQUIVALENCE_MAX_COMMITS } from "../../../skills/simple-changes/scripts/lib/cleanup-core.ts";
 import {
   captureInventory,
@@ -51,6 +63,7 @@ import {
   verifyLoop,
   withLoopMutationLease,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { readImmutableRecoveryEvent } from "../../../skills/simple-changes/scripts/lib/loop-lease-core.ts";
 import { buildPreviewPlan } from "../../../skills/simple-changes/scripts/lib/planner.ts";
 import { DEFAULT_POLICY } from "../../../skills/simple-changes/scripts/lib/policy.ts";
 import {
@@ -77,9 +90,13 @@ import {
   worktreeCoordinationPath,
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { auditWorktreeEquivalence } from "../../../skills/simple-changes/scripts/lib/worktree-equivalence.ts";
+import { resolveTestTimeoutMs } from "../../test-timeout.ts";
 import {
   createTestRepository,
+  expectedWorkDirectoryWarning,
+  fixtureWord,
   git,
+  printedArgs,
   type TestRepository,
   writeFixture,
 } from "./helpers.ts";
@@ -87,7 +104,7 @@ import {
 let repositories: TestRepository[] = [];
 const TREE_ENTRY_PATTERN = /^(\d+)\s+(blob|commit)\s+([0-9a-f]+)\t/u;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
-setDefaultTimeout(30_000);
+setDefaultTimeout(resolveTestTimeoutMs());
 
 const repository = (): TestRepository => {
   const fixture = createTestRepository();
@@ -115,11 +132,12 @@ const cliDecoder = new TextDecoder();
 
 const runCli = (
   cwd: string,
-  args: string[]
+  args: string[],
+  environment: Record<string, string> = {}
 ): { exitCode: number | null; stderr: string; stdout: string } => {
   const result = spawnSync([process.execPath, cliPath, ...args], {
     cwd,
-    env: { ...process.env, SIMPLE_CHANGES_SKILL_ROOTS: "" },
+    env: { ...process.env, SIMPLE_CHANGES_SKILL_ROOTS: "", ...environment },
     stderr: "pipe",
     stdout: "pipe",
   });
@@ -132,6 +150,34 @@ const runCli = (
 
 // Run printed recovery steps as written, filling in only their placeholders:
 // each acceptance takes the next receipt an earlier pause printed.
+// Windows reports code 1 rather than a signal for self-SIGKILL. Require
+// proof that the intended crash hook actually called the native kill.
+const observeCrash = (base: string) =>
+  process.platform === "win32"
+    ? `
+  import {writeFileSync} from "node:fs";
+  const kill = process.kill.bind(process);
+  process.kill = (pid, signal) => {
+    if (pid === process.pid && signal === "SIGKILL") {
+      writeFileSync(${JSON.stringify(join(base, "kill-request"))}, signal, {flag:"wx"});
+    }
+    return kill(pid,signal);
+  };
+`
+    : "";
+
+const expectCrash = (
+  base: string,
+  termination: { code: number | null; signal: NodeJS.Signals | null }
+) => {
+  if (process.platform === "win32") {
+    expect(readFileSync(join(base, "kill-request"), "utf8")).toBe("SIGKILL");
+    expect(termination).toEqual({ code: 1, signal: null });
+    return;
+  }
+  expect(termination).toEqual({ code: null, signal: "SIGKILL" });
+};
+
 const runPrintedSteps = (
   cwd: string,
   commands: readonly string[],
@@ -148,9 +194,13 @@ const runPrintedSteps = (
     return placeholders[word] ?? word;
   };
   for (const command of commands) {
-    const args = command.split(" ").slice(1).map(fill);
+    const args = printedArgs(command).map(fill);
     const result = runCli(cwd, [...args, "--json"]);
-    expect({ command, stderr: result.stderr }).toEqual({ command, stderr: "" });
+    const stderr =
+      args[0] === "loop" && args[1] === "start"
+        ? expectedWorkDirectoryWarning({ root: cwd })
+        : "";
+    expect({ command, stderr: result.stderr }).toEqual({ command, stderr });
     expect(result.exitCode).toBe(0);
     if (args[1] === "pause") {
       receipts.push(
@@ -369,6 +419,433 @@ afterEach(() => {
     fixture.cleanup();
   }
   repositories = [];
+});
+
+describe("loop status --worktree-preflight", () => {
+  // The Git stand-ins below use /bin/sh and a Unix PATH.
+  const unixTest = test.skipIf(process.platform === "win32");
+  const args = ["loop", "status", "--worktree-preflight"];
+  const snapshot = (root: string) =>
+    readdirSync(root, { encoding: "utf8", recursive: true })
+      .filter((path) => path !== "git.log")
+      .sort()
+      .map((path) => {
+        const file = join(root, path);
+        const stat = lstatSync(file);
+        return [
+          path,
+          stat.mtimeMs,
+          stat.isFile()
+            ? createHash("sha256").update(readFileSync(file)).digest("hex")
+            : null,
+        ];
+      });
+
+  // Synthetic coordination data only. Never acquire or release a claim.
+  const coordinationFixture = (lease: LoopLease, held: string) => {
+    const common = lease.commonGitDirectory;
+    const document = readCoordinationDocumentFromCommonDirectory(common);
+    const claim = {
+      branch: "held",
+      changeDigest: "0".repeat(64),
+      claimId: "claim-held",
+      commonGitDirectory: common,
+      createdAt: lease.createdAt,
+      headSha: lease.targetRevision,
+      owner: { adapter: "test", agentId: "fixture", ownerRef: null },
+      path: held,
+      repositoryId: document.repositoryId,
+      schemaVersion: 1,
+      state: "active",
+      updatedAt: lease.updatedAt,
+    };
+    const path = worktreeCoordinationPath(common);
+    mkdirSync(dirname(path), { recursive: true });
+    const write = (...claims: unknown[]) =>
+      writeFileSync(path, JSON.stringify({ ...document, claims }));
+    return { claim, path, write };
+  };
+
+  unixTest(
+    "lists additions and moves without running inventory or touching state, indexes or files",
+    () => {
+      const { base, root } = repository();
+      const moved = join(base, "moved path");
+      const gone = join(base, "gone");
+      git(root, ["worktree", "add", "-b", "before", moved]);
+      git(root, ["worktree", "add", "-b", "gone", gone]);
+      const lease = startLoop(root, "controller", "integrate");
+      const common = lease.commonGitDirectory;
+      const branch = "after\u00a0";
+      git(moved, ["switch", "-c", branch]);
+      git(root, ["worktree", "remove", gone]);
+      const added = join(base, "added");
+      const held = join(base, "held");
+      git(root, ["worktree", "add", "--detach", added]);
+      git(root, ["worktree", "add", "-b", "held", held]);
+      writeFixture(added, "notes", "uncommitted");
+      const { claim, write } = coordinationFixture(lease, held);
+      write(claim, {
+        ...claim,
+        branch: null,
+        claimId: "claim-old",
+        path: added,
+        state: "released",
+      });
+      mkdirSync(loopLockPath(common));
+      mkdirSync(join(common, "simple-changes", "worktree-coordination.lock"));
+      const log = join(base, "git.log");
+      writeFileSync(
+        join(base, "git"),
+        `#!/bin/sh
+echo "$3 $4 $GIT_OPTIONAL_LOCKS $GIT_NO_LAZY_FETCH" >> "$CALLS"
+exec "$REAL_GIT" "$@"
+`,
+        { mode: 0o755 }
+      );
+      const before = snapshot(base);
+      const result = runCli(base, [...args, "--repo", moved, "--json"], {
+        CALLS: log,
+        PATH: `${base}:${process.env.PATH}`,
+        REAL_GIT: which("git") ?? "",
+      });
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        findings: [
+          { branch: null, kind: "unclaimed-addition", path: added },
+          {
+            kind: "absent",
+            path: gone,
+            recordedBranch: "gone",
+            source: "manifest",
+          },
+          { branch: "held", kind: "late-claim", path: held },
+          {
+            branch,
+            kind: "branch-switched",
+            path: moved,
+            recordedBranch: "before",
+            source: "manifest",
+          },
+        ],
+        note: expect.stringContaining(
+          `simple-changes loop verify --run-id ${lease.runId} --for merge --repo '${moved}'`
+        ),
+        runId: lease.runId,
+      });
+      expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+        "rev-parse --show-toplevel 0 1",
+        "rev-parse --is-bare-repository 0 1",
+        "worktree list 0 1",
+      ]);
+      const text = runCli(root, args);
+      expect(text.stdout).toContain(
+        `Unclaimed addition "${added}" on (detached)`
+      );
+      expect(text.stdout).toContain(
+        `Branch switched at "${moved}" to "${branch}"`
+      );
+      expect(text.stdout).toContain(`Absent from disk at "${gone}"`);
+      expect(text.stdout).toContain(
+        `loop verify --run-id ${lease.runId} --for merge --repo ${root}`
+      );
+      expect(text.stdout).not.toContain("worktree claim");
+      expect(snapshot(base)).toEqual(before);
+      git(held, ["switch", "--detach"]);
+      expect(
+        JSON.parse(runCli(root, [...args, "--json"]).stdout).findings
+      ).toContainEqual({
+        branch: null,
+        kind: "branch-switched",
+        path: held,
+        recordedBranch: "held",
+        source: "claim",
+      });
+      // The administrative entry remains in Git even after the folder moves.
+      renameSync(held, join(base, "elsewhere"));
+      expect(
+        JSON.parse(runCli(root, [...args, "--json"]).stdout).findings
+      ).toContainEqual({
+        kind: "absent",
+        path: held,
+        recordedBranch: "held",
+        source: "claim",
+      });
+    }
+  );
+
+  test("keeps stale ownership visible even on the same branch or an absent checkout", () => {
+    const { base, root } = repository();
+    const lease = startLoop(root, "controller", "integrate");
+    const path = join(base, "held");
+    git(root, ["worktree", "add", "-b", "held", path]);
+    const { claim, write } = coordinationFixture(lease, path);
+    write({ ...claim, state: "paused" });
+    expect(
+      JSON.parse(runCli(root, [...args, "--json"]).stdout).findings
+    ).toEqual([{ branch: "held", kind: "late-claim", path }]);
+    write({ ...claim, state: "stale" });
+    const stale = {
+      claimId: claim.claimId,
+      kind: "stale-claim",
+      path,
+      recordedBranch: "held",
+    };
+    const findings = () =>
+      JSON.parse(runCli(root, [...args, "--json"]).stdout).findings;
+    const before = snapshot(base);
+    expect(findings()).toEqual([stale]);
+    expect(runCli(root, args).stdout).toContain(
+      "Stale claim claim-held still holds"
+    );
+    expect(snapshot(base)).toEqual(before);
+    git(path, ["switch", "--detach"]);
+    expect(findings()).toEqual([
+      stale,
+      {
+        branch: null,
+        kind: "branch-switched",
+        path,
+        recordedBranch: "held",
+        source: "claim",
+      },
+    ]);
+    renameSync(path, join(base, "elsewhere"));
+    expect(findings()).toEqual([
+      stale,
+      { kind: "absent", path, recordedBranch: "held", source: "claim" },
+    ]);
+  });
+
+  test("requires previously observed coordination and rejects duplicate claim IDs across paths", () => {
+    const { base, root } = repository();
+    const lease = startLoop(root, "controller", "integrate");
+    const common = lease.commonGitDirectory;
+    const { claim, path, write } = coordinationFixture(
+      lease,
+      join(base, "held")
+    );
+    write(claim);
+    expect(lstatSync(path).isFile()).toBe(true);
+    renameSync(path, join(base, "old-state"));
+    expect(() =>
+      readCoordinationDocumentFromCommonDirectory(common, {
+        requirePresent: true,
+      })
+    ).toThrow();
+    expect(readCoordinationDocumentFromCommonDirectory(common).claims).toEqual(
+      []
+    );
+    for (const state of ["active", "stale", "released"]) {
+      write(claim, { ...claim, path: join(base, "other"), state });
+      const before = snapshot(base);
+      const result = runCli(root, args);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toContain("Duplicate worktree claim ID");
+      expect(snapshot(base)).toEqual(before);
+    }
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "refuses unreadable coordination or linked checkout markers without writing",
+    () => {
+      const { base, root } = repository();
+      const lease = startLoop(root, "controller", "integrate");
+      const held = join(base, "held");
+      git(root, ["worktree", "add", "-b", "held", held]);
+      const { claim, path, write } = coordinationFixture(lease, held);
+      write(claim);
+      const before = snapshot(base);
+      for (const file of [path, join(held, ".git")]) {
+        const { mode } = lstatSync(file);
+        chmodSync(file, 0);
+        try {
+          const result = runCli(root, [...args, "--json"]);
+          expect(result.exitCode).not.toBe(0);
+          expect(result.stdout).toBe("");
+          expect(JSON.parse(result.stderr).ok).toBe(false);
+        } finally {
+          chmodSync(file, mode);
+        }
+      }
+      expect(snapshot(base)).toEqual(before);
+    }
+  );
+
+  unixTest(
+    "rejects unrelated flags and actions before Git or refusal logging",
+    () => {
+      const { base, root } = repository();
+      const lease = startLoop(root, "controller", "integrate");
+      writeFileSync(
+        join(base, "git"),
+        '#!/bin/sh\necho unexpected >> "$CALLS"\nexit 1\n',
+        { mode: 0o755 }
+      );
+      const before = snapshot(base);
+      for (const words of [
+        [...args, "--for", "merge"],
+        [...args, "--run-id", lease.runId],
+        [...args, "--fetch"],
+        [...args, "--write"],
+        [...args, "--repo"],
+        ["loop", "verify", "--worktree-preflight"],
+        ["loop", "--bad-option", "guard", "--worktree-preflight"],
+        ["worktree", "status", "--worktree-preflight"],
+      ]) {
+        const result = runCli(root, words, {
+          CALLS: join(base, "unexpected"),
+          PATH: `${base}:${process.env.PATH}`,
+        });
+        expect(result.exitCode).toBe(2);
+        expect(result.stderr).toContain("applies only to loop status");
+      }
+      expect(snapshot(base)).toEqual(before);
+    }
+  );
+
+  test("leaves full verification and the mutation guard strict even with zero findings", () => {
+    const { base, root } = repository();
+    const preserved = join(base, "preserved");
+    git(root, ["worktree", "add", "-b", "preserved", preserved]);
+    const lease = startLoop(root, "controller", "integrate");
+    writeFixture(preserved, "notes", "not part of the listing");
+    expect(
+      JSON.parse(runCli(root, [...args, "--json"]).stdout).findings
+    ).toEqual([]);
+    const full = JSON.parse(runCli(root, ["loop", "status", "--json"]).stdout);
+    expect(full.verification.ok).toBe(false);
+    const merge = runCli(root, [
+      "loop",
+      "verify",
+      "--run-id",
+      lease.runId,
+      "--for",
+      "merge",
+      "--local-only",
+      "--json",
+    ]);
+    expect(merge.exitCode).not.toBe(0);
+    expect(JSON.parse(merge.stdout).violations).toContainEqual(
+      expect.objectContaining({
+        code: "preserved-worktree-changed",
+        path: preserved,
+      })
+    );
+    expect(() => guardLoopMutation(root, lease.runId, "controller")).toThrow(
+      "preserved-worktree-changed"
+    );
+    git(root, ["worktree", "add", "-b", "late", join(base, "late")]);
+    expect(() => guardLoopMutation(root, lease.runId, "controller")).toThrow(
+      "unregistered-worktree"
+    );
+  });
+
+  const withListing = ({ base, root }: TestRepository) => {
+    writeFileSync(
+      join(base, "git"),
+      `#!/bin/sh
+if [ "$3" = worktree ]; then
+  printf '%s' "$LISTING"
+  exit 0
+fi
+exec "$REAL_GIT" "$@"
+`,
+      { mode: 0o755 }
+    );
+    return (listing: string) =>
+      runCli(root, [...args, "--json"], {
+        LISTING: listing,
+        PATH: `${base}:${process.env.PATH}`,
+        REAL_GIT: which("git") ?? "",
+      });
+  };
+
+  unixTest(
+    "requires one linked record per listed path and a matching readable checkout marker",
+    () => {
+      const fixture = repository();
+      const { base, root } = fixture;
+      const first = join(base, "one");
+      const second = join(base, "two");
+      git(root, ["worktree", "add", "-b", "one", first]);
+      git(root, ["worktree", "add", "-b", "two", second]);
+      startLoop(root, "controller", "integrate");
+      const listing = `${git(root, ["worktree", "list", "--porcelain"])}\n\n`;
+      const run = withListing(fixture);
+      const marker = join(second, ".git");
+      const backlink = join(
+        git(second, ["rev-parse", "--absolute-git-dir"]),
+        "gitdir"
+      );
+      const refused = () => {
+        const before = snapshot(base);
+        const result = run(listing);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stdout).toBe("");
+        expect(snapshot(base)).toEqual(before);
+        return JSON.parse(result.stderr).error;
+      };
+      expect(JSON.parse(run(listing).stdout).findings).toEqual([]);
+      renameSync(marker, join(base, "saved-marker"));
+      expect(refused()).toContain("linked checkout marker");
+      writeFileSync(marker, readFileSync(join(first, ".git")));
+      expect(refused()).toContain("linked checkout marker");
+      renameSync(join(base, "saved-marker"), marker);
+      writeFileSync(backlink, `${join(first, ".git")}\n`);
+      expect(refused()).toContain("Duplicate or unlisted");
+    }
+  );
+
+  unixTest(
+    "refuses incomplete or inexact Git listings, including loss of a whole record",
+    () => {
+      const fixture = repository();
+      const { base, root } = fixture;
+      const lease = startLoop(root, "controller", "integrate");
+      git(root, ["worktree", "add", "-b", "extra", join(base, "extra")]);
+      const run = withListing(fixture);
+      const first = `worktree ${root}\nHEAD ${lease.targetRevision}\nbranch refs/heads/main\n\n`;
+      const next = `worktree ${join(base, "extra")}\nHEAD ${lease.targetRevision}\n`;
+      const before = snapshot(root);
+      for (const listing of [
+        first,
+        first + next,
+        `${first}${next}\n`,
+        `${first}${next}branch refs/heads/\uFFFD\n\n`,
+      ]) {
+        const result = run(listing);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stdout).toBe("");
+        expect(JSON.parse(result.stderr).ok).toBe(false);
+      }
+      expect(snapshot(root)).toEqual(before);
+    }
+  );
+
+  test("refuses missing or malformed records without writing a refusal or falling back to inventory", () => {
+    const { root } = repository();
+    expect(runCli(root, args).stderr).toContain("No active loop manifest");
+    const { commonGitDirectory: common } = startLoop(
+      root,
+      "controller",
+      "integrate"
+    );
+    mkdirSync(dirname(worktreeCoordinationPath(common)), { recursive: true });
+    for (const path of [
+      worktreeCoordinationPath(common),
+      loopLeasePath(common),
+    ]) {
+      writeFileSync(path, "{}");
+      const before = snapshot(root);
+      const result = runCli(root, [...args, "--json"]);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stdout).toBe("");
+      expect(JSON.parse(result.stderr).ok).toBe(false);
+      expect(snapshot(root)).toEqual(before);
+    }
+  });
 });
 
 describe("active integration-loop lease", () => {
@@ -625,7 +1102,7 @@ describe("active integration-loop lease", () => {
       process.execPath,
       [
         "-e",
-        `import { recoverPostCleanupLoop } from ${JSON.stringify(moduleUrl)}; recoverPostCleanupLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(lease.runId)}, "recovery-controller", ${JSON.stringify(receipt)});`,
+        `${observeCrash(fixture.base)}import { recoverPostCleanupLoop } from ${JSON.stringify(moduleUrl)}; recoverPostCleanupLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(lease.runId)}, "recovery-controller", ${JSON.stringify(receipt)});`,
       ],
       {
         env: {
@@ -644,7 +1121,7 @@ describe("active integration-loop lease", () => {
         resolveTermination({ code, signal })
       );
     });
-    expect(termination).toEqual({ code: null, signal: "SIGKILL" });
+    expectCrash(fixture.base, termination);
     await sleep(5100);
     expect(recoverLoopLock(fixture.root, "recovery-controller")).toMatchObject({
       coordinationRecovered: true,
@@ -929,7 +1406,7 @@ describe("active integration-loop lease", () => {
       process.execPath,
       [
         "-e",
-        `import { recoverPostCleanupLoop } from ${JSON.stringify(moduleUrl)}; recoverPostCleanupLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(lease.runId)}, "recovery-controller", ${JSON.stringify(receipt)});`,
+        `${observeCrash(fixture.base)}import { recoverPostCleanupLoop } from ${JSON.stringify(moduleUrl)}; recoverPostCleanupLoop(${JSON.stringify(fixture.root)}, ${JSON.stringify(lease.runId)}, "recovery-controller", ${JSON.stringify(receipt)});`,
       ],
       {
         env: {
@@ -948,7 +1425,7 @@ describe("active integration-loop lease", () => {
         resolveTermination({ code, signal })
       );
     });
-    expect(termination).toEqual({ code: null, signal: "SIGKILL" });
+    expectCrash(fixture.base, termination);
     const { commonGitDirectory } = captureInventory(fixture.root).repository;
     expect(
       readCoordinationDocumentFromCommonDirectory(
@@ -975,6 +1452,44 @@ describe("active integration-loop lease", () => {
     });
     expect(readLoopLease(fixture.root)).toBeNull();
   }, 60_000);
+
+  test("recovery audit events require a known and matching file identity before reading", () => {
+    const fixture = repository();
+    const path = join(fixture.base, "audit.json");
+    writeFileSync(path, '{"approved":false}\n');
+    expect(readImmutableRecoveryEvent(path)).toEqual({ approved: false });
+    const actual = fs.lstatSync(path, { bigint: true });
+    const unknown = fs.lstatSync(path, { bigint: true });
+    unknown.ino = 0n;
+    const other = fs.lstatSync(join(fixture.root, "README.md"), {
+      bigint: true,
+    });
+    expect(other.ino).not.toBe(actual.ino);
+    const differentDevice = fs.lstatSync(path, { bigint: true });
+    differentDevice.dev += 1n;
+    const inspected = spyOn(fs, "lstatSync");
+    const open = spyOn(fs, "openSync");
+    const opened = spyOn(fs, "fstatSync");
+    const read = spyOn(fs, "readFileSync");
+    const close = spyOn(fs, "closeSync");
+    try {
+      inspected.mockReturnValueOnce(unknown);
+      expect(() => readImmutableRecoveryEvent(path)).toThrow("regular file");
+      expect(open).not.toHaveBeenCalled();
+      for (const identity of [other, differentDevice]) {
+        opened.mockReturnValueOnce(identity);
+        expect(() => readImmutableRecoveryEvent(path)).toThrow("regular file");
+      }
+      expect(close).toHaveBeenCalledTimes(2);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      close.mockRestore();
+      read.mockRestore();
+      opened.mockRestore();
+      open.mockRestore();
+      inspected.mockRestore();
+    }
+  });
 
   test("rejects linked immutable recovery audit events", () => {
     for (const event of ["intent", "completed"] as const) {
@@ -2473,6 +2988,123 @@ describe("active integration-loop lease", () => {
     );
   });
 
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "preservation-only finalize refuses denied directory traversal with an active lease",
+    () => {
+      const { root, base } = repository();
+      const held = join(base, "preserved");
+      git(root, ["worktree", "add", "-b", "preserved", held]);
+      const lease = startLoop(root, "controller", "integrate");
+      claimWorktree(root, "other-agent", held, "codex");
+      const state = worktreeCoordinationPath(lease.commonGitDirectory);
+      const original = readFileSync(state);
+      const registrations = git(root, ["worktree", "list", "--porcelain"]);
+      const before = readLoopLease(root);
+      const parent = dirname(state);
+      const { mode } = lstatSync(parent);
+      chmodSync(parent, 0);
+      try {
+        expect(() =>
+          finalizeLoop(root, lease.runId, "controller", "preserve claims", {
+            preserveClaims: true,
+          })
+        ).toThrow("Cannot verify preserved claims");
+      } finally {
+        chmodSync(parent, mode);
+      }
+      expect(readFileSync(state)).toEqual(original);
+      expect(readLoopLease(root)).toEqual(before);
+      expect(git(root, ["worktree", "list", "--porcelain"])).toBe(
+        registrations
+      );
+      expect(existsSync(held)).toBe(true);
+    }
+  );
+
+  test("preservation-only finalize rejects nonregular records and retains a paused missing claim", () => {
+    const { root, base } = repository();
+    const held = join(base, "paused-holder");
+    git(root, ["worktree", "add", "-b", "paused-holder", held]);
+    const lease = startLoop(root, "controller", "integrate");
+    const claim = claimWorktree(root, "pausing-owner", held, "codex");
+    pauseClaimedWorktree(
+      root,
+      "pausing-owner",
+      held,
+      lease.runId,
+      "preserve-in-place",
+      "Hold this checkout."
+    );
+    rmSync(held, { force: true, recursive: true });
+    const state = worktreeCoordinationPath(lease.commonGitDirectory);
+    const saved = join(base, "saved-claims");
+    const before = readFileSync(state);
+    const controller = readLoopLease(root);
+    const finalize = () =>
+      finalizeLoop(root, lease.runId, "controller", "preserve claims", {
+        preserveClaims: true,
+      });
+    renameSync(state, saved);
+    mkdirSync(state);
+    try {
+      expect(finalize).toThrow("Cannot verify preserved claims");
+    } finally {
+      rmSync(state, { recursive: true });
+      renameSync(saved, state);
+    }
+    expect(finalize).toThrow(claim.claimId);
+    expect(readFileSync(state)).toEqual(before);
+    expect(readLoopLease(root)).toEqual(controller);
+  });
+
+  test("preservation-only finalize allows a clean run with no claim ledger", () => {
+    const { root } = repository();
+    const lease = startLoop(root, "controller", "integrate");
+    expect(
+      finalizeLoop(root, lease.runId, "controller", "finish", {
+        preserveClaims: true,
+      }).outcome
+    ).toBe("completed");
+  });
+
+  test("preservation-only finalize protects a missing registered checkout with a live claim", () => {
+    const { root, base } = repository();
+    const path = join(base, "missing-active");
+    git(root, ["worktree", "add", "-b", "missing-active", path]);
+    const lease = startLoop(root, "controller", "integrate");
+    const claim = claimWorktree(root, "other-agent", path, "codex");
+    rmSync(path, { force: true, recursive: true });
+    writeFixture(root, "doctor-local.txt", "preserve this local edit");
+    const before = readWorktreeCoordination(root);
+    const registrations = git(root, ["worktree", "list", "--porcelain"]);
+    const args = [
+      "loop",
+      "finalize",
+      "--run-id",
+      lease.runId,
+      "--agent-id",
+      "controller",
+      "--reason",
+      "Preservation only. Keep all active claims.",
+      "--json",
+    ];
+    const refusal = runCli(root, [...args, "--preserve-claims"]);
+    expect(refusal.exitCode).toBe(5);
+    expect(refusal.stderr + refusal.stdout).toContain(claim.claimId);
+    expect(readWorktreeCoordination(root)).toEqual(before);
+    expect(git(root, ["worktree", "list", "--porcelain"])).toBe(registrations);
+    expect(readFileSync(join(root, "doctor-local.txt"), "utf8")).toBe(
+      "preserve this local edit"
+    );
+    const defaultRun = runCli(root, args);
+    expect(defaultRun.exitCode).toBe(5);
+    expect(readWorktreeCoordination(root).claims[0]).toMatchObject({
+      claimId: claim.claimId,
+      releaseReason: "worktree-absent",
+      state: "released",
+    });
+  });
+
   test("releases a claim whose worktree directory vanished and keeps its metadata at finalization", () => {
     const fixture = repository();
     const vanished = join(fixture.base, "vanished-claim");
@@ -3600,9 +4232,9 @@ describe("active integration-loop lease", () => {
         violation.path === authorPath
     );
     const sequence = [
-      `simple-changes worktree claim --agent-id subagent --worktree ${authorPath} --adapter claude-code --owner-ref task-subagent --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id subagent --worktree ${authorPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id subagent --worktree ${fixtureWord(authorPath)} --adapter claude-code --owner-ref task-subagent --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id subagent --worktree ${fixtureWord(authorPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ];
     expect(stale?.nextCommands).toEqual(sequence);
     for (const command of sequence) {
@@ -3645,14 +4277,11 @@ describe("active integration-loop lease", () => {
     // Run the printed steps as written, filling in only the placeholders.
     let receiptId = "";
     for (const command of sequence) {
-      const args = command
-        .split(" ")
-        .slice(1)
-        .map((word) =>
-          word === "<why>"
-            ? "Recover-the-released-author"
-            : word.replace("<pause-receipt-id>", receiptId)
-        );
+      const args = printedArgs(command).map((word) =>
+        word === "<why>"
+          ? "Recover-the-released-author"
+          : word.replace("<pause-receipt-id>", receiptId)
+      );
       const result = runCli(fixture.base, [...args, "--json"]);
       expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);
@@ -3924,7 +4553,7 @@ describe("active integration-loop lease", () => {
         violation.code === "coordination-claim-stale" &&
         violation.path === missing
     );
-    const restore = `Restore the checkout at ${missing} on branch missing-author, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixture.root}\` for its exact recovery steps.`;
+    const restore = `Restore the checkout at ${missing} on branch missing-author, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(fixture.root)}\` for its exact recovery steps.`;
     expect(stale?.nextCommands).toEqual([restore]);
     expect(stale?.message).toContain(`It cannot be paused yet. ${restore}`);
     expect(loopStatus(fixture.root).guidance.nextCommands).toEqual([restore]);
@@ -3998,7 +4627,7 @@ describe("active integration-loop lease", () => {
 
     const { violations } = verifyLoop(fixture.root);
     const restore = (path: string) =>
-      `Restore the checkout at ${path} on branch ${basename(path)}, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixture.root}\` for its exact recovery steps.`;
+      `Restore the checkout at ${path} on branch ${basename(path)}, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(fixture.root)}\` for its exact recovery steps.`;
     for (const path of [before, after]) {
       expect(
         violations.find(
@@ -4036,7 +4665,7 @@ describe("active integration-loop lease", () => {
           violation.path === author
       )?.nextCommands;
     const settle = (action: string) => [
-      `${action} ${author}, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixture.root}\` for its exact recovery steps.`,
+      `${action} ${author}, then re-run \`simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(fixture.root)}\` for its exact recovery steps.`,
     ];
 
     // A conflicting merge leaves an active Git operation behind.
@@ -4082,8 +4711,8 @@ describe("active integration-loop lease", () => {
     ).toBe("relinquished");
 
     const resume = [
-      `simple-changes loop start --mode resume --agent-id <you> --repo ${fixture.root}`,
-      `simple-changes loop verify --run-id ${lease.runId} --repo ${fixture.root}`,
+      `simple-changes loop start --mode resume --agent-id <you> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(fixture.root)}`,
     ];
     const printed = () =>
       staleClaimRecoveryCommands(verifyLoop(fixture.root).violations);
@@ -4169,8 +4798,8 @@ describe("active integration-loop lease", () => {
     // The former controller still holds the primary checkout: it releases first.
     writeFixture(fixture.root, "changed.ts", "export const changed = true;\n");
     expect(steps()).toEqual([
-      `simple-changes worktree release --agent-id first-controller --claim-id ${primaryClaim.claimId} --repo ${controllerCheckout}`,
-      `simple-changes loop verify --run-id ${lease.runId} --repo ${controllerCheckout}`,
+      `simple-changes worktree release --agent-id first-controller --claim-id ${primaryClaim.claimId} --repo ${fixtureWord(controllerCheckout)}`,
+      `simple-changes loop verify --run-id ${lease.runId} --repo ${fixtureWord(controllerCheckout)}`,
     ]);
     releaseWorktreeClaim(
       controllerCheckout,
@@ -4183,9 +4812,9 @@ describe("active integration-loop lease", () => {
       verifyLoop(controllerCheckout).violations
     );
     expect(printed).toEqual([
-      `simple-changes worktree claim --agent-id next-controller --worktree ${fixture.root} --adapter <adapter> --repo ${controllerCheckout}`,
-      `simple-changes worktree pause --agent-id next-controller --worktree ${fixture.root} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${controllerCheckout}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id next-controller --pause-receipt <pause-receipt-id> --repo ${controllerCheckout}`,
+      `simple-changes worktree claim --agent-id next-controller --worktree ${fixtureWord(fixture.root)} --adapter <adapter> --repo ${fixtureWord(controllerCheckout)}`,
+      `simple-changes worktree pause --agent-id next-controller --worktree ${fixtureWord(fixture.root)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(controllerCheckout)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id next-controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(controllerCheckout)}`,
     ]);
     runPrintedSteps(fixture.base, printed, { "<adapter>": "codex" });
     expect(verifyLoop(controllerCheckout)).toMatchObject({
@@ -4291,9 +4920,9 @@ describe("active integration-loop lease", () => {
       const held = stale();
       expect(held[0]?.message).not.toContain("passing to a new owner");
       expect(staleClaimRecoveryCommands(held)).toEqual([
-        `simple-changes worktree claim --agent-id original-author --worktree ${path} --adapter claude-code --repo ${fixture.root}`,
-        `simple-changes worktree pause --agent-id original-author --worktree ${path} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-        `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id ${controller} --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+        `simple-changes worktree claim --agent-id original-author --worktree ${fixtureWord(path)} --adapter claude-code --repo ${fixtureWord(fixture.root)}`,
+        `simple-changes worktree pause --agent-id original-author --worktree ${fixtureWord(path)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+        `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id ${controller} --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
       ]);
 
       // A pause released before acceptance is not accepted.
@@ -4395,9 +5024,9 @@ describe("active integration-loop lease", () => {
       verifyLoop(fixture.root).violations
     );
     expect(printed).toEqual([
-      `simple-changes worktree claim --agent-id inactive-agent --worktree ${authorPath} --adapter codex --owner-ref 'Ann'\\''s task' --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id inactive-agent --worktree ${authorPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id inactive-agent --worktree ${fixtureWord(authorPath)} --adapter codex --owner-ref 'Ann'\\''s task' --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id inactive-agent --worktree ${fixtureWord(authorPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ]);
 
     // The printed claim runs as written in a POSIX shell and keeps the ID.
@@ -4486,9 +5115,9 @@ describe("active integration-loop lease", () => {
       `now held by claim ${second.claimId} of returning-agent, not by its registered claim ${first.claimId}`
     );
     expect(stale?.nextCommands).toEqual([
-      `simple-changes worktree claim --agent-id returning-agent --worktree ${authorPath} --adapter codex --owner-ref task-return --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id returning-agent --worktree ${authorPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id returning-agent --worktree ${fixtureWord(authorPath)} --adapter codex --owner-ref task-return --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id returning-agent --worktree ${fixtureWord(authorPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ]);
   });
 
@@ -4806,9 +5435,9 @@ describe("active integration-loop lease", () => {
           violation.path === retained
       );
       const printed = [
-        `simple-changes worktree claim --agent-id <owner> --worktree ${retained} --adapter <adapter> --repo ${fixture.root}`,
-        `simple-changes worktree pause --agent-id <owner> --worktree ${retained} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-        `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+        `simple-changes worktree claim --agent-id <owner> --worktree ${fixtureWord(retained)} --adapter <adapter> --repo ${fixtureWord(fixture.root)}`,
+        `simple-changes worktree pause --agent-id <owner> --worktree ${fixtureWord(retained)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+        `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
       ];
       expect(changed?.nextCommands).toEqual(printed);
       expect(staleClaimRecoveryCommands(verification.violations)).toEqual(
@@ -4959,9 +5588,9 @@ describe("active integration-loop lease", () => {
       "The worktree lease has an incomplete coordination linkage. Ask owner <owner> to run"
     );
     expect(stale?.nextCommands).toEqual([
-      `simple-changes worktree claim --agent-id <owner> --worktree ${preservedPath} --adapter <adapter> --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id <owner> --worktree ${preservedPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id <owner> --worktree ${fixtureWord(preservedPath)} --adapter <adapter> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id <owner> --worktree ${fixtureWord(preservedPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ]);
   });
 
@@ -5131,9 +5760,9 @@ describe("active integration-loop lease", () => {
       `now held by claim ${secondClaim.claimId} of second-agent, not by its registered claim ${firstClaim.claimId}`
     );
     expect(stale?.nextCommands).toEqual([
-      `simple-changes worktree claim --agent-id second-agent --worktree ${authorPath} --adapter codex --owner-ref task-second --repo ${fixture.root}`,
-      `simple-changes worktree pause --agent-id second-agent --worktree ${authorPath} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixture.root}`,
-      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixture.root}`,
+      `simple-changes worktree claim --agent-id second-agent --worktree ${fixtureWord(authorPath)} --adapter codex --owner-ref task-second --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes worktree pause --agent-id second-agent --worktree ${fixtureWord(authorPath)} --run-id ${lease.runId} --disposition preserve-in-place --reason <why> --repo ${fixtureWord(fixture.root)}`,
+      `simple-changes loop accept-paused-change --run-id ${lease.runId} --agent-id controller --pause-receipt <pause-receipt-id> --repo ${fixtureWord(fixture.root)}`,
     ]);
   });
 
@@ -6761,24 +7390,39 @@ describe("active integration-loop lease", () => {
     }
     child.unref();
     mkdirSync(lockPath, { recursive: true });
-    writeFileSync(
-      join(lockPath, "owner.json"),
-      `${JSON.stringify({
-        childProcessId: childPid,
-        createdAt: new Date(Date.now() - 60_000).toISOString(),
-        hostname: hostname(),
-        operation: "crashed loop exec",
-        pid: 2_147_483_647,
-        processGroupId: childPid,
-        token: "dead-wrapper-live-group",
-      })}\n`
-    );
+    const ownerPath = join(lockPath, "owner.json");
+    const record = `${JSON.stringify({
+      childProcessId: childPid,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      hostname: hostname(),
+      operation: "crashed loop exec",
+      pid: 2_147_483_647,
+      processGroupId: childPid,
+      token: "dead-wrapper-live-group",
+    })}\n`;
+    writeFileSync(ownerPath, record);
     try {
       expect(() => recoverLoopLock(fixture.root, "controller")).toThrow(
         "process group"
       );
+      expect(readFileSync(ownerPath, "utf8")).toBe(record);
+      if (process.platform === "win32") {
+        // Native Windows records the child PID without a POSIX group.
+        const nativeOwner = JSON.parse(record);
+        nativeOwner.processGroupId = undefined;
+        const nativeRecord = JSON.stringify(nativeOwner);
+        writeFileSync(ownerPath, nativeRecord);
+        expect(() => recoverLoopLock(fixture.root, "controller")).toThrow(
+          `active guarded child PID ${childPid}`
+        );
+        expect(readFileSync(ownerPath, "utf8")).toBe(nativeRecord);
+      }
     } finally {
-      process.kill(-childPid, "SIGTERM");
+      if (process.platform === "win32") {
+        child.kill("SIGTERM");
+      } else {
+        process.kill(-childPid, "SIGTERM");
+      }
     }
   });
 
@@ -9327,7 +9971,7 @@ describe("first shipment scope after unrelated changes", () => {
     );
   }, 60_000);
 
-  test("allows clean detached review at target but still blocks dirty scratch", () => {
+  const checkDetachedReview = () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();
     recordShipmentScope(
       fixture.root,
@@ -9471,7 +10115,13 @@ describe("first shipment scope after unrelated changes", () => {
     expect(verifyLoop(fixture.root).violations).toContainEqual(
       expect.objectContaining({ code: "unregistered-worktree", path: gitlink })
     );
-  });
+  };
+  // Several native Windows worktree creations exceed the file's 30s default.
+  test(
+    "allows clean detached review at target but still blocks dirty scratch",
+    checkDetachedReview,
+    process.platform === "win32" ? 60_000 : 30_000
+  );
 
   test("admits an unchanged same-session reclaim only outside the frozen scope", () => {
     const { authorPath, fixture, lease } = shipRunWithClaimedAuthor();

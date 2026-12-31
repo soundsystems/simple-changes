@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -198,7 +198,7 @@ const NO_PROCESS_LIST = {
 };
 
 // `author attest --wait-lock` run by a holder that, like `loop exec`, holds
-// the lock while it runs the command through two shell wrappers.
+// the lock while it runs the command through two process wrappers.
 const nestedAttest = async (
   checkout: Checkout,
   extra: Record<string, string>
@@ -335,6 +335,16 @@ describe("bounded loop-lock waits for metadata writers", () => {
     await holder.child.exited;
     const stale = readOwner(checkout.common);
     expect(stale?.pid).toBe(holder.pid);
+    const second = join(
+      dirname(loopLockPath(checkout.common)),
+      "worktree-coordination.lock"
+    );
+    mkdirSync(second);
+    const busy = errorReport(await runCli(attestArgs(checkout)));
+    expect(busy.error).toContain("Preserve both locks");
+    expect(busy.error).not.toContain(checkout.common);
+    expect(existsSync(second)).toBe(true);
+    expect(readOwner(checkout.common)).toEqual(stale);
     const refused = await runCli(
       attestArgs(checkout, "--wait-lock", "--timeout-ms", "120000")
     );
@@ -377,7 +387,12 @@ describe("bounded loop-lock waits for metadata writers", () => {
     expect(result.exitCode).toBe(EXIT_CODES.unsafe);
     expect(report.lockWait).toMatchObject({
       executed: false,
-      outcome: "caller-inside-owner",
+      // Windows deliberately has no ps ancestry list. The owner still
+      // records a live child, requiring immediate refusal without a write.
+      outcome:
+        process.platform === "win32"
+          ? "caller-ancestry-unknown"
+          : "caller-inside-owner",
       owner: { operation: "loop exec", pid: holderPid },
     });
     expect(report.lockWait?.waitedMs).toBeLessThan(60_000);

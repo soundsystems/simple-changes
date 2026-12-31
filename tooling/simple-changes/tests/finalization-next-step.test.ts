@@ -34,6 +34,7 @@ import type {
 } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -278,6 +279,18 @@ describe("finalization blocker kinds", () => {
       }
     }
   );
+
+  test("a quoted checkout containing the exact independence delimiter still points to source inventory", () => {
+    const path = JSON.stringify(
+      "author\u2028 is not shown to be independently reviewed: checkout"
+    );
+    const line = `Manually approved preserved source ${path} changed after recording: the claim changed`;
+    expect(finalizationBlockerKind(line)).toBe("preserved-source-changed");
+    expect(finalizationNextStep(lease, [line], context())).toMatchObject({
+      command: expect.stringContaining("simple-changes inventory --json"),
+      kind: "preserved-source-changed",
+    });
+  });
 
   test("a marker that does not follow a whole gate line names no failed refresh", () => {
     expect(
@@ -837,10 +850,10 @@ describe("the next step from the state finalization leaves", () => {
     const step = result.receipt.nextStep;
     expect(step?.kind).toBe("scope-missing");
     expect(step?.command).toBe(
-      `simple-changes loop replan-status --json --repo ${root}`
+      `simple-changes loop replan-status --json --repo ${fixtureWord(root)}`
     );
     expect(step?.summary).toContain(
-      `simple-changes loop close-equivalent --run-id ${started.runId} --agent-id controller --approved-by <user> --reason <why> --repo ${root}`
+      `simple-changes loop close-equivalent --run-id ${started.runId} --agent-id controller --approved-by <user> --reason <why> --repo ${fixtureWord(root)}`
     );
     expect(JSON.stringify(step)).not.toContain("record-scope");
     // The named command works on the frozen lease and leads to the replan.
@@ -886,7 +899,7 @@ describe("the next step from the state finalization leaves", () => {
     const step = result.receipt.nextStep;
     expect(step?.kind).toBe("manifest-violations");
     expect(step?.command).toBe(
-      `simple-changes loop start --mode resume --agent-id controller --repo ${root}`
+      `simple-changes loop start --mode resume --agent-id controller --repo ${fixtureWord(root)}`
     );
     expect(step?.summary).toContain(
       `simple-changes loop allow --run-id ${started.runId} --agent-id controller --worktree ${preserved} --status-digest ${digest}`

@@ -32,6 +32,18 @@ for (const mode of [
       expect(invoke(["--version"]).exitCode).toBe(0);
       for (const args of [
         ["worktree", "claim", "--worktree", target, "--adapter", "manual"],
+        [
+          "worktree",
+          "prepare",
+          "--worktree",
+          join(fixture.base, "new"),
+          "--branch",
+          "new",
+          "--head",
+          git(fixture.root, ["rev-parse", "HEAD"]),
+          "--adapter",
+          "codex",
+        ],
         ["worktree", "observe"],
         ["loop", "turn-check"],
         ["prepare-agent", "--run-id", "run-demo", "--purpose", "demo"],
@@ -42,6 +54,15 @@ for (const mode of [
         expect(JSON.parse(new TextDecoder().decode(result.stderr)).guard).toBe(
           "host-restriction"
         );
+        if (mode === "native-only-relay" || mode === "noninteractive") {
+          const refusal = JSON.parse(new TextDecoder().decode(result.stderr));
+          expect(refusal).toMatchObject({
+            approvalVerification: "unavailable",
+            ok: false,
+            requestSent: false,
+          });
+          expect(refusal.error).toContain("Consent is unknown");
+        }
         expect(list()).toBe(before);
         expect(existsSync(join(fixture.root, ".git", "simple-changes"))).toBe(
           false

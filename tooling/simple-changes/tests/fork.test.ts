@@ -88,9 +88,14 @@ const CODEX_METADATA = [
 ].join("\n");
 
 describe("fork create", () => {
-  test("copies the complete release with a verified pin, distinct identity, and executable permissions", () => {
+  test("copies the complete release with a verified pin, distinct identity, and native script permissions", () => {
     const { options, upstream } = fixture();
     const source = readFileSync(join(options.sourcePath, "SKILL.md"), "utf8");
+    const windows = process.platform === "win32";
+    // A read-only script exercises an actual NTFS attribute change.
+    if (windows) {
+      chmodSync(join(options.sourcePath, "scripts/example.ts"), 0o444);
+    }
     const result = createFork(options);
     expect(result.upstreamCommit).toBe(
       git(upstream.root, ["rev-parse", "HEAD"])
@@ -109,7 +114,13 @@ describe("fork create", () => {
     ).toEqual(readFileSync(join(options.sourcePath, "scripts/example.ts")));
     expect(
       statSync(join(result.destination, "scripts/example.ts")).mode % 0o1000
-    ).toBe(0o755);
+    ).toBe(windows ? 0o444 : 0o755);
+    const execution = spawnSync([
+      process.execPath,
+      join(result.destination, "scripts/example.ts"),
+    ]);
+    expect(execution.exitCode).toBe(0);
+    expect(execution.stdout.toString().trim()).toBe("fixture");
     expect(
       readFileSync(join(result.destination, "references/example.md"), "utf8")
     ).toBe("Reference content\n");
@@ -281,11 +292,19 @@ describe("fork create", () => {
         repositoryPath: options.upstreamPath,
       })
     ).toThrow("separate from the source");
-    symlinkSync(options.sourcePath, join(target.root, "fork"));
+    symlinkSync(
+      options.sourcePath,
+      join(target.root, "fork"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
     expect(() => createFork({ ...options, destination: "fork" })).toThrow(
       "Destination already exists"
     );
-    symlinkSync(options.sourcePath, join(target.root, ".agents"));
+    symlinkSync(
+      options.sourcePath,
+      join(target.root, ".agents"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
     expect(() => createFork(options)).toThrow("real directory");
     expect(existsSync(join(options.sourcePath, "skills"))).toBe(false);
   });

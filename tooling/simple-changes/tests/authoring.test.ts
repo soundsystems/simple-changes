@@ -1598,7 +1598,7 @@ describe("model identity", () => {
 });
 
 describe("sidecar files", () => {
-  test("writes atomically, refuses malformed or symlinked targets, and leaves files on failure", () => {
+  test("writes atomically and refuses malformed or symlinked targets", () => {
     const directory = temporary("files");
     const path = join(directory, "authoring.json");
     expect(writeAuthoringSidecar(path, EMPTY, true)).toEqual({
@@ -1624,13 +1624,21 @@ describe("sidecar files", () => {
     symlinkSync(elsewhere, path);
     expect(readAuthoringFile(path).state).toBe("malformed");
     rmSync(path);
+  });
+
+  test("keeps the original sidecar and removes staging files on write failure", () => {
+    const directory = temporary("failed-write");
+    const path = join(directory, "authoring.json");
     const kept = sidecar({ gamma: { model: "kept" } });
     writeAuthoringSidecar(path, kept, true);
-    chmodSync(directory, 0o500);
+    // Windows ignores directory write bits. A read-only destination blocks
+    // the real final rename after staging succeeds.
+    const windows = process.platform === "win32";
+    chmodSync(windows ? path : directory, windows ? 0o444 : 0o500);
     try {
       expect(() => writeAuthoringSidecar(path, EMPTY, true)).toThrow();
     } finally {
-      chmodSync(directory, 0o700);
+      chmodSync(windows ? path : directory, windows ? 0o600 : 0o700);
     }
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(kept);
     expect(
@@ -1717,14 +1725,14 @@ describe("sidecar files", () => {
         homeDirectory: "/home/u",
         platform: "linux",
       })
-    ).toBe("/override/authoring.json");
+    ).toBe(resolve("/override/authoring.json"));
     expect(
       changelogsPersonalAuthoringPath({
         environment: { SIMPLE_CHANGELOGS_CONFIG_DIR: "/x/simple-changelogs" },
         homeDirectory: "/home/u",
         platform: "linux",
       })
-    ).toBe("/x/simple-changelogs/authoring.json");
+    ).toBe(resolve("/x/simple-changelogs/authoring.json"));
     expect(
       changelogsPersonalAuthoringPath({
         environment: {},
@@ -1732,7 +1740,9 @@ describe("sidecar files", () => {
         platform: "darwin",
       })
     ).toBe(
-      "/Users/u/Library/Application Support/simple-changelogs/authoring.json"
+      join(
+        "/Users/u/Library/Application Support/simple-changelogs/authoring.json"
+      )
     );
     expect(
       changelogsPersonalAuthoringPath({
@@ -1740,14 +1750,14 @@ describe("sidecar files", () => {
         homeDirectory: "/home/u",
         platform: "linux",
       })
-    ).toBe("/xdg/simple-changelogs/authoring.json");
+    ).toBe(join("/xdg/simple-changelogs/authoring.json"));
     expect(
       changelogsPersonalAuthoringPath({
         environment: {},
         homeDirectory: "/home/u",
         platform: "linux",
       })
-    ).toBe("/home/u/.config/simple-changelogs/authoring.json");
+    ).toBe(join("/home/u/.config/simple-changelogs/authoring.json"));
     expect(
       changelogsPersonalAuthoringPath({
         environment: { APPDATA: "C:\\\\Roaming" },

@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 const fixtureRoot = await mkdtemp(join(tmpdir(), "publish-skill-consumers-"));
 const script = resolve(
@@ -21,7 +21,20 @@ const script = resolve(
 const bun = process.execPath;
 // Discovery also scans global skill roots under HOME, so every run gets an
 // empty fixture HOME; otherwise real installs on this machine leak in.
-const isolatedEnv = { ...process.env, HOME: join(fixtureRoot, "empty-home") };
+const homeEnvironment = (home: string) => ({
+  ...process.env,
+  HOME: home,
+  USERPROFILE: home,
+});
+const isolatedEnv = homeEnvironment(join(fixtureRoot, "empty-home"));
+const linkInstallation = (root: string, agent: string) =>
+  symlink(
+    process.platform === "win32"
+      ? join(root, ".agents", "skills", "example-skill")
+      : "../../.agents/skills/example-skill",
+    join(root, agent, "skills", "example-skill"),
+    process.platform === "win32" ? "junction" : "dir"
+  );
 
 interface ConsumerSummary {
   repositoryRoot: string;
@@ -149,7 +162,7 @@ describe("discover-local-consumers", () => {
     };
     expect(
       output.consumers.map(({ repositoryRoot, state }) => ({
-        repository: repositoryRoot.split("/").at(-1),
+        repository: basename(repositoryRoot),
         state,
       }))
     ).toEqual([
@@ -223,10 +236,7 @@ describe("discover-local-consumers", () => {
       install(repository, "example-skill"),
     ]);
     await mkdir(join(repository, ".claude", "skills"), { recursive: true });
-    await symlink(
-      "../../.agents/skills/example-skill",
-      join(repository, ".claude", "skills", "example-skill")
-    );
+    await linkInstallation(repository, ".claude");
 
     const result = spawnSync(
       bun,
@@ -429,7 +439,7 @@ describe("discover-local-consumers", () => {
     expect(
       JSON.parse(result.stdout).consumers.map(
         ({ repositoryRoot, skill, state }: ConsumerSummary) => ({
-          repository: repositoryRoot.split("/").at(-1),
+          repository: basename(repositoryRoot),
           skill,
           state,
         })
@@ -561,10 +571,7 @@ describe("discover-local-consumers", () => {
     const home = join(fixtureRoot, "global-home");
     await installAt(home, ".agents", "example-skill");
     await mkdir(join(home, ".codex", "skills"), { recursive: true });
-    await symlink(
-      "../../.agents/skills/example-skill",
-      join(home, ".codex", "skills", "example-skill")
-    );
+    await linkInstallation(home, ".codex");
 
     const result = spawnSync(
       bun,
@@ -578,7 +585,7 @@ describe("discover-local-consumers", () => {
         home,
         "--json",
       ],
-      { encoding: "utf8", env: { ...process.env, HOME: home } }
+      { encoding: "utf8", env: homeEnvironment(home) }
     );
 
     expect(result.status).toBe(0);

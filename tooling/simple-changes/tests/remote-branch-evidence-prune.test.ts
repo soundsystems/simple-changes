@@ -32,6 +32,7 @@ import { branchRow, fakeGet } from "./fake-glab.ts";
 import { runCli } from "./gitlab-run-fixture.ts";
 import {
   createTestRepository,
+  expectedWorkDirectoryWarning,
   git,
   type TestRepository,
   writeFixture,
@@ -445,7 +446,9 @@ try {
         "--reason",
         "Nothing was changed.",
       ]);
-      expect(closed.stderr).toBe("");
+      expect(closed.stderr).toBe(
+        expectedWorkDirectoryWarning({ root, runId: lease.runId })
+      );
       expect(closed.exitCode).toBe(0);
       expect(closed.stdout).toContain(`Closed ${lease.runId} without changing`);
       expect(closed.stdout).toContain(`Removed expired pin ${old}`);

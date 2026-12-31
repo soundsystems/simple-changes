@@ -31,6 +31,7 @@ import { recordProposalAuthors } from "../../../skills/simple-changes/scripts/li
 import type { LoopLease } from "../../../skills/simple-changes/scripts/lib/types.ts";
 import {
   createTestRepository,
+  expectedWorkDirectoryWarning,
   git,
   type TestRepository,
   writeFixture,
@@ -881,7 +882,9 @@ describe("the command line", () => {
       "A shared folder has no reviews.",
     ]);
 
-    expect(closed.stderr).toBe("");
+    expect(closed.stderr).toBe(
+      expectedWorkDirectoryWarning({ root: run.root, runId: run.lease.runId })
+    );
     expect(closed.exitCode).toBe(0);
     expect(closed.stdout).toContain("Queued for review, not merged");
     expect(closed.stdout).toContain(
@@ -913,7 +916,9 @@ describe("the command line", () => {
       unit.named[0] ?? "",
     ]);
 
-    expect(closed.stderr).toBe("");
+    expect(closed.stderr).toBe(
+      expectedWorkDirectoryWarning({ root: run.root, runId: run.lease.runId })
+    );
     expect(closed.exitCode).toBe(0);
     expect(closed.stdout).toContain(
       `Queued, not merged: ${unit.branch} at ${unit.head} on origin, proposal ${PROPOSAL}.`

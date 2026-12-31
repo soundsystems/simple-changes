@@ -1,4 +1,5 @@
 import {
+  type BigIntStats,
   closeSync,
   constants,
   fstatSync,
@@ -743,7 +744,14 @@ const NOT_A_GENERATION = new Set(["ELOOP", "ENOENT", "ENXIO"]);
 // nothing away. Null when it is gone or not a regular file.
 const generationText = (path: string): string | null => {
   let descriptor: number;
+  let initial: BigIntStats;
   try {
+    // Native Windows lacks O_NOFOLLOW. Reject links before opening and
+    // verify the opened identity before reading even a single byte.
+    initial = lstatSync(path, { bigint: true });
+    if (!initial.isFile() || initial.ino === 0n) {
+      return null;
+    }
     descriptor = openSync(path, READ);
   } catch (error) {
     if (NOT_A_GENERATION.has((error as NodeJS.ErrnoException).code ?? "")) {
@@ -752,12 +760,20 @@ const generationText = (path: string): string | null => {
     throw error;
   }
   try {
-    const opened = fstatSync(descriptor);
-    if (!opened.isFile()) {
+    const actual = fstatSync(descriptor, { bigint: true });
+    if (
+      !actual.isFile() ||
+      actual.dev !== initial.dev ||
+      actual.ino !== initial.ino
+    ) {
       return null;
     }
-    const length = Math.min(opened.size, MAX_READ_BYTES);
-    const start = opened.size - length;
+    const size = Number(actual.size);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error("Refusal log generation size is not representable.");
+    }
+    const length = Math.min(size, MAX_READ_BYTES);
+    const start = size - length;
     const buffer = Buffer.alloc(length);
     let read = 0;
     while (read < length) {

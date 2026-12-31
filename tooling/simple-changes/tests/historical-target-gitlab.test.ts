@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "bun";
 import {
   type GitLabGet,
   observeGitLabProtectedTarget,
   observeGitLabSourceRetention,
+  verifiedGitLabExecutable,
 } from "../../../skills/simple-changes/scripts/adapters/gitlab-remote-inventory.ts";
 import { configDefaults } from "./fake-glab.ts";
 import { git, writeFixture } from "./helpers.ts";
@@ -212,6 +214,15 @@ test.skipIf(process.platform === "win32")(
         "hosts:\n  gitlab.com:\n    editor: vim\n   browser: firefox",
         "hosts: {gitlab.com: {}}",
         "hosts:\n\tgitlab.com: {}",
+        "hosts:\n  gitlab.com:\n    custom_headers: [unverified]",
+        "last_update_check_timestamp: !!str !!str 2026-12-28T12:34:56-06:00",
+        "hosts:\n  gitlab.com:\n    api_host: !!str gitlab.com",
+        "hosts:\n  gitlab.com:\n    container_registry_domains: a,b:444",
+        "hosts:\n  gitlab.com:\n    container_registry_domains: a,b:443:443",
+        "hosts:\n  gitlab.com:\n    api_host: !!str gitlab.com",
+        "hosts:\n  gitlab.com:\n    token: !!str fixture: extra",
+        "hosts:\n  gitlab.com:\n    api_host: !!null fake",
+        "hosts:\n  gitlab.com:\n    user: !!null fake: other",
         "editor: |\n  vim",
         "editor: &name vim\nbrowser: *name",
         "git_protocol: ssh\n---\nhost: gitlab.com",
@@ -233,7 +244,8 @@ test.skipIf(process.platform === "win32")(
           "editor:",
           'browser: ""',
           "check_update: true",
-          'remote_alias: ""',
+          "remote_alias:",
+          "last_update_check_timestamp: 2026-12-28T12:34:56-06:00",
           "aliases: {}",
           "",
           "hosts:",
@@ -241,13 +253,44 @@ test.skipIf(process.platform === "win32")(
           "        api_protocol: https",
           "        api_host: 'gitlab.com'",
           '        token: ""',
-          "        user: fixture",
+          "        user: !!null fixture",
+          "        subfolder:",
+          "        custom_headers: []",
+          "        container_registry_domains: example.org,registry.example.org",
           "    other.example:",
           "        api_host: other.example",
         ].join("\r\n")
       );
       expect(observeGitLabSourceRetention(request)).toBe("retention-observed");
       expect(observeGitLabProtectedTarget(request)).toBe(target.base);
+      writeFixture(
+        root,
+        "config.yml",
+        [
+          "last_update_check_timestamp: !!str 2026-12-28T12:34:56-06:00",
+          "host: gitlab.com",
+          "hosts:",
+          "    gitlab.com:",
+          "        api_protocol: https",
+          "        api_host: gitlab.com",
+          "        subfolder:",
+          "        custom_headers: []",
+          "        container_registry_domains: example.org,example.org:443",
+        ].join("\n")
+      );
+      // Simulate a slow glab startup without sleeping. The old clock
+      // started before the first config read, exhausting both observations.
+      const marker = join(root, "called");
+      const slowStartup = () =>
+        existsSync(marker) ? Date.now() : Date.now() - 12_000;
+      rmSync(marker);
+      expect(
+        observeGitLabSourceRetention(request, undefined, slowStartup)
+      ).toBe("retention-observed");
+      rmSync(marker);
+      expect(
+        observeGitLabProtectedTarget(request, undefined, slowStartup)
+      ).toBe(target.base);
     } finally {
       runtime.YAML = parser;
       rmSync(root, { force: true, recursive: true });
@@ -422,3 +465,98 @@ test("successful command is corroborated with a merged MR and the exact still-pr
     )
   ).toBe("unverified");
 });
+
+// Exercise the native environment copy and the independent file check with
+// a fixture that always reports safe effective values, never a real account.
+test.skipIf(process.platform !== "win32")(
+  "Windows glab checks legacy and current profiles and both linked Git directories",
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "glab-windows-"));
+    try {
+      const main = join(root, "primary");
+      const linked = join(root, "linked");
+      git(root, ["init", "-b", "main", main]);
+      git(main, [
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "fixture",
+      ]);
+      git(main, ["worktree", "add", "--detach", linked]);
+      const script = join(root, "glab.ts");
+      writeFixture(
+        root,
+        "glab.ts",
+        [
+          "const [action, verb, key] = process.argv.slice(2);",
+          'if (action !== "config" || verb !== "get") process.exit(2);',
+          'if (key === "host" || key === "api_host") console.log("gitlab.com");',
+          'if (key === "api_protocol") console.log("https");',
+        ].join("\n")
+      );
+      const exe = join(root, "glab.exe");
+      expect(
+        spawnSync([
+          process.execPath,
+          "build",
+          "--compile",
+          script,
+          "--outfile",
+          exe,
+        ]).exitCode
+      ).toBe(0);
+      const profile = join(root, "profile");
+      const local = join(root, "local");
+      const legacy = join(profile, ".config", "glab-cli");
+      const explicit = join(root, "explicit");
+      const environment = {
+        LOCALAPPDATA: local,
+        Path: root,
+        SYSTEMROOT: process.env.SYSTEMROOT,
+        USERPROFILE: profile,
+      };
+      const verify = (extra: NodeJS.ProcessEnv = {}) =>
+        verifiedGitLabExecutable(
+          linked,
+          { ...environment, ...extra },
+          "gitlab.com"
+        );
+      const safe =
+        "hosts:\r\n  gitlab.com:\r\n    token: !!str fixture-only\r\n";
+      const unsafe = "hosts:\n  gitlab.com:\n    api_host: other.invalid\n";
+      const current = join(local, "glab-cli");
+      mkdirSync(current, { recursive: true });
+      writeFixture(current, "config.yml", safe);
+      expect(verify()).toBe(exe);
+      expect(verify({ PATH: root })).toBeNull();
+      writeFixture(current, "config.yml", unsafe);
+      expect(verify()).toBeNull();
+      mkdirSync(current, { recursive: true });
+      writeFixture(current, "config.yml", safe);
+      mkdirSync(legacy, { recursive: true });
+      writeFixture(legacy, "config.yml", unsafe);
+      expect(verify()).toBeNull();
+      const override = { GLAB_CONFIG_DIR: explicit };
+      mkdirSync(explicit, { recursive: true });
+      writeFixture(explicit, "config.yml", safe);
+      expect(verify(override)).toBe(exe);
+      for (const directory of [
+        join(main, ".git"),
+        git(linked, ["rev-parse", "--absolute-git-dir"]),
+      ]) {
+        const config = join(directory, "glab-cli");
+        mkdirSync(config, { recursive: true });
+        writeFixture(config, "config.yml", unsafe);
+        expect(verify(override)).toBeNull();
+        rmSync(join(config, "config.yml"));
+      }
+    } finally {
+      rmSync(root, { force: true, recursive: true });
+    }
+  },
+  60_000
+);

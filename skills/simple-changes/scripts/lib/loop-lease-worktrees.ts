@@ -63,6 +63,28 @@ const assertLegacyRunAllowsMutation = (
   }
 };
 
+// Check Git for Windows before persisting a new preparation.
+const checkBranchLength = (primary: string, common: string, branch: string) => {
+  if (process.platform === "win32") {
+    const ref = resolve(common, "refs", "heads", `${branch}.lock`);
+    const log = resolve(common, "logs", "refs", "heads", `${branch}.lock`);
+    if (ref.length >= 260 || log.length >= 260) {
+      const setting = runGit(
+        primary,
+        ["config", "--bool", "--get", "core.longpaths"],
+        true
+      );
+      if (setting.exitCode !== 0 || setting.stdout.trim() !== "true") {
+        throw new SimpleChangesError(
+          "The Windows branch lock or reflog path is too long. Use a shorter checkout, purpose or agent name.",
+          EXIT_CODES.unsafe,
+          { guard: "agent-worktree-name-unsafe" }
+        );
+      }
+    }
+  }
+};
+
 // Whether anything, even a dangling symbolic link, already holds `path`.
 const pathEntryExists = (path: string): boolean => {
   try {
@@ -498,11 +520,20 @@ export const prepareAgentWorktree = (
       const agentSlug = slug(agentId, "agent");
       const runSlug = lease.runId.slice(4, 16);
       const branch = `simple-changes/${purpose}-${agentSlug}-${runSlug}`;
-      const path = preparedWorktreePath(lease.primaryCheckout, {
-        agent: agentSlug,
-        purpose,
-        run: runSlug,
-      });
+      const path = preparedWorktreePath(
+        lease.primaryCheckout,
+        {
+          agent: agentSlug,
+          purpose,
+          run: runSlug,
+        },
+        opening.repository.commonGitDirectory
+      );
+      checkBranchLength(
+        lease.primaryCheckout,
+        opening.repository.commonGitDirectory,
+        branch
+      );
       if (pathEntryExists(path)) {
         throw new SimpleChangesError(
           `Refusing to reuse unregistered agent worktree path ${path}.`,

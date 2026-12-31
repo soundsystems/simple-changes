@@ -14,12 +14,14 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawnSync } from "bun";
+import { sha256 } from "../../../skills/simple-changes/scripts/lib/hash.ts";
 import {
   prepareAgentWorktree,
   readLoopLease,
   startLoop,
   verifyLoop,
 } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
+import { preparedWorktreePath } from "../../../skills/simple-changes/scripts/lib/managed-worktrees.ts";
 import {
   createTestRepository,
   git,
@@ -154,14 +156,24 @@ describe("prepared worktree layout", () => {
 
   test("accepts names that end in a hyphen once shortened", () => {
     // Each value is cut at 48 characters right after a hyphen.
-    const base = realpathSync(
-      mkdtempSync(join(tmpdir(), "simple-changes-test-"))
-    );
+    // Pad short Windows paths for the branch-lock case, keeping enough
+    // UTF-8 space for the Git directory in the compact success case.
+    const parent = realpathSync(tmpdir());
+    const prefix =
+      process.platform === "win32"
+        ? "s".padEnd(Math.max(1, 59 - parent.length), "x")
+        : "simple-changes-test-";
+    const base = realpathSync(mkdtempSync(join(parent, prefix)));
     repositories.push({
       base,
       cleanup: () => rmSync(base, { force: true, recursive: true }),
       root: base,
     });
+    if (process.platform === "win32" && Buffer.byteLength(base) > 83) {
+      throw new Error(
+        "Use a shorter temporary path for the Windows long-worktree success fixture."
+      );
+    }
     const long = (letter: string) => `${letter.repeat(47)}-${letter}`;
     const root = join(base, long("r"));
     mkdirSync(root);
@@ -170,16 +182,73 @@ describe("prepared worktree layout", () => {
     git(root, ["config", "user.email", "tests@simple-changes.invalid"]);
     git(root, ["commit", "--allow-empty", "-m", "Initial fixture"]);
     const lease = startLoop(root, "controller", "integrate");
+    const expected = (value: string) =>
+      process.platform === "win32"
+        ? sha256(value.repeat(47)).slice(0, 12)
+        : value.repeat(47);
+    const run = lease.runId.slice(4, 16);
+    const branch = `simple-changes/${"p".repeat(47)}--${"a".repeat(47)}--${run}`;
+    if (process.platform === "win32") {
+      // Only configure the newly created disposable repository.
+      const lock = join(
+        root,
+        ".git",
+        "logs",
+        "refs",
+        "heads",
+        `${branch}.lock`
+      );
+      expect(lock.length).toBeGreaterThanOrEqual(260);
+      git(root, ["config", "--local", "core.longpaths", "false"]);
+      expect(() =>
+        prepareAgentWorktree(root, lease.runId, long("a"), long("p"))
+      ).toThrow("branch lock or reflog");
+      expect(readLoopLease(root)?.preparations).toEqual([]);
+      expect(git(root, ["branch", "--list", branch])).toBe("");
+      expect(readdirSync(base)).toEqual([long("r")]);
+      git(root, ["config", "--local", "core.longpaths", "true"]);
+      const occupied = join(
+        base,
+        `.simple-changes-${expected("r")}--${run}--${expected("p")}--${expected("b")}`
+      );
+      writeFileSync(occupied, "existing", { flag: "wx" });
+      expect(() =>
+        prepareAgentWorktree(root, lease.runId, long("b"), long("p"))
+      ).toThrow("unregistered agent worktree path");
+      expect(readFileSync(occupied, "utf8")).toBe("existing");
+      expect(readLoopLease(root)?.preparations).toEqual([]);
+      expect(git(root, ["branch", "--list", "simple-changes/*"])).toBe("");
+      rmSync(occupied);
+      const fields = { agent: "a", purpose: "p", run };
+      const compact = `.simple-changes-${expected("r")}--${run}--p--a`;
+      const span = Buffer.byteLength(join(base, "worktrees", compact));
+      const common = join(base, "d".repeat(218 - span));
+      expect(Buffer.byteLength(join(common, "worktrees", compact))).toBe(219);
+      const unicode = `${common.slice(0, -1)}界`;
+      expect(unicode.length).toBe(common.length);
+      expect(Buffer.byteLength(join(unicode, "worktrees", compact))).toBe(221);
+      expect(() => preparedWorktreePath(root, fields, unicode)).toThrow(
+        "Git directory is too long"
+      );
+      expect(preparedWorktreePath(root, fields, common)).toBe(
+        join(base, compact)
+      );
+      expect(() => preparedWorktreePath(root, fields, `${common}d`)).toThrow(
+        "Git directory is too long"
+      );
+    }
     const prepared = prepareAgentWorktree(
       root,
       lease.runId,
       long("a"),
       long("p")
     );
+    expect(prepared.branch).toBe(branch);
+    expect(git(prepared.path, ["branch", "--show-current"])).toBe(branch);
     expect(prepared.path).toBe(
       join(
         base,
-        `.simple-changes-${"r".repeat(47)}--${lease.runId.slice(4, 16)}--${"p".repeat(47)}--${"a".repeat(47)}`
+        `.simple-changes-${expected("r")}--${lease.runId.slice(4, 16)}--${expected("p")}--${expected("a")}`
       )
     );
     expect(readdirSync(base).sort()).toEqual(

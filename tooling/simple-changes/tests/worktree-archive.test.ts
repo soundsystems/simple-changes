@@ -1,5 +1,14 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import { createHash } from "node:crypto";
+// biome-ignore lint/performance/noNamespaceImport: isolate filesystem fault injection to each Windows fixture.
+import * as fs from "node:fs";
 import {
   appendFileSync,
   chmodSync,
@@ -18,7 +27,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "bun";
 import { SimpleChangesError } from "../../../skills/simple-changes/scripts/lib/errors.ts";
 import { validateSchema } from "../../../skills/simple-changes/scripts/lib/schema.ts";
@@ -62,6 +71,7 @@ import {
   type TestRepository,
   writeFixture,
 } from "./helpers.ts";
+import { expectPrivateDirectory } from "./private-file.ts";
 
 setDefaultTimeout(180_000);
 
@@ -122,7 +132,10 @@ const makeWritable = (path: string): void => {
   }
 };
 
+let restoreFifo: (() => void) | undefined;
 afterEach(() => {
+  restoreFifo?.();
+  restoreFifo = undefined;
   for (const fixture of repositories) {
     makeWritable(fixture.base);
     fixture.cleanup();
@@ -165,6 +178,30 @@ const digestOf = (text: string): string =>
   createHash("sha256").update(text).digest("hex");
 
 const makeFifo = (path: string): void => {
+  if (process.platform === "win32") {
+    // Windows named pipes live outside the checkout filesystem. Exercise
+    // rejection at the stat boundary with a real sentinel that must survive.
+    writeFileSync(path, "sentinel");
+    const stat = fs.lstatSync;
+    const mock = spyOn(fs, "lstatSync").mockImplementation(((
+      target: fs.PathLike,
+      options?: fs.StatOptions
+    ) => {
+      const result = stat(target, options);
+      if (String(target) === path && result) {
+        return Object.assign(result, {
+          isFIFO: () => true,
+          isFile: () => false,
+        });
+      }
+      return result;
+    }) as typeof fs.lstatSync);
+    restoreFifo = () => {
+      mock.mockRestore();
+      expect(readFileSync(path, "utf8")).toBe("sentinel");
+    };
+    return;
+  }
   const result = spawnSync(["mkfifo", path]);
   if (result.exitCode !== 0) {
     throw new Error(`mkfifo ${path} failed`);
@@ -219,7 +256,7 @@ const listedWorktreePaths = (root: string): string[] =>
   git(root, ["worktree", "list", "--porcelain"])
     .split("\n")
     .filter((line) => line.startsWith("worktree "))
-    .map((line) => line.slice("worktree ".length));
+    .map((line) => resolve(line.slice("worktree ".length)));
 
 const archiveFolders = (common: string): string[] =>
   existsSync(worktreeArchivesRoot(common))
@@ -356,14 +393,18 @@ const restore = (checkout: LinkedCheckout, archiveId: string) =>
   });
 
 describe("tree scan, copy and comparison", () => {
+  const windows = process.platform === "win32";
+  // Bun exposes the Windows file read-only attribute, without POSIX execute bits.
+  const scriptMode = windows ? 0o444 : 0o755;
+  const directoryMode = windows ? 0o444 : 0o555;
   const buildTree = (root: string): void => {
     writeFixture(root, "a/b/c.txt", "nested\n");
     mkdirSync(join(root, "empty"));
     writeFixture(root, "run.sh", "#!/bin/sh\necho hi\n");
-    chmodSync(join(root, "run.sh"), 0o755);
+    chmodSync(join(root, "run.sh"), scriptMode);
     writeFixture(root, "ro/inside.txt", "inside\n");
     chmodSync(join(root, "ro"), 0o555);
-    symlinkSync("a/b/c.txt", join(root, "link-to-file"));
+    symlinkSync(join("a", "b", "c.txt"), join(root, "link-to-file"));
     symlinkSync("missing-target", join(root, "dangling"));
   };
 
@@ -394,14 +435,17 @@ describe("tree scan, copy and comparison", () => {
       size: 7,
       type: "file",
     });
-    expect(byPath.get("run.sh")?.mode).toBe(0o755);
-    expect(byPath.get("ro")).toMatchObject({ mode: 0o555, type: "directory" });
+    expect(byPath.get("run.sh")?.mode).toBe(scriptMode);
+    expect(byPath.get("ro")).toMatchObject({
+      mode: directoryMode,
+      type: "directory",
+    });
     expect(byPath.get("empty")).toMatchObject({
       sha256: null,
       type: "directory",
     });
     expect(byPath.get("link-to-file")).toEqual({
-      linkTarget: "a/b/c.txt",
+      linkTarget: join("a", "b", "c.txt"),
       mode: 0,
       path: "link-to-file",
       sha256: null,
@@ -422,12 +466,45 @@ describe("tree scan, copy and comparison", () => {
     expect(compareTrees(scanned, scanTree(copy))).toEqual([]);
     expect(lstatSync(join(copy, "dangling")).isSymbolicLink()).toBe(true);
     expect(readlinkSync(join(copy, "dangling"))).toBe("missing-target");
-    expect(statSync(join(copy, "ro")).mode % 0o1000).toBe(0o555);
+    expect(statSync(join(copy, "ro")).mode % 0o1000).toBe(directoryMode);
     // The source is never modified.
     expect(scanTree(source)).toEqual(scanned);
   });
 
-  test("names each changed path once: a byte, a mode, a link target, an extra file", () => {
+  test("the copied directory retains the read-only source mode", () => {
+    const base = temporaryFolder();
+    const source = join(base, "source");
+    const copy = join(base, "copy");
+    writeFixture(source, "ro/inside.txt", "inside");
+    chmodSync(join(source, "ro"), 0o555);
+    expect(statSync(join(source, "ro")).mode % 0o1000).toBe(directoryMode);
+    expect(copyTree(source, copy)).toEqual(scanTree(source));
+    expect(statSync(join(copy, "ro")).mode % 0o1000).toBe(directoryMode);
+    expect(readFileSync(join(copy, "ro", "inside.txt"), "utf8")).toBe("inside");
+  });
+
+  test("copies and detects a changed file mode independently of link support", () => {
+    const base = temporaryFolder();
+    const source = join(base, "source");
+    const copy = join(base, "copy");
+    mkdirSync(source);
+    writeFixture(source, "run.sh", "echo hi");
+    chmodSync(join(source, "run.sh"), scriptMode);
+    const scanned = scanTree(source);
+    expect(scanned.entries[0]?.mode).toBe(scriptMode);
+    expect(copyTree(source, copy)).toEqual(scanned);
+    expect(scanTree(copy)).toEqual(scanned);
+    chmodSync(join(copy, "run.sh"), 0o644);
+    const mode = compareTrees(scanned, scanTree(copy));
+    expect(mode).toHaveLength(1);
+    expect(mode[0]).toContain(
+      windows
+        ? "run.sh: mode 0444 is now 0666"
+        : "run.sh: mode 0755 is now 0644"
+    );
+  });
+
+  test("names each changed path once: a byte, a link target, an extra file", () => {
     const base = temporaryFolder();
     const source = join(base, "source");
     buildTree(source);
@@ -445,12 +522,6 @@ describe("tree scan, copy and comparison", () => {
     expect(byte).toHaveLength(1);
     expect(byte[0]).toContain("a/b/c.txt");
     expect(byte[0]).toContain("contents differ");
-
-    const mode = changedCopy("mode", (root) =>
-      chmodSync(join(root, "run.sh"), 0o644)
-    );
-    expect(mode).toHaveLength(1);
-    expect(mode[0]).toContain("run.sh: mode 0755 is now 0644");
 
     const link = changedCopy("link", (root) => {
       unlinkSync(join(root, "link-to-file"));
@@ -486,9 +557,13 @@ describe("tree scan, copy and comparison", () => {
     expect(existsSync(destination)).toBe(false);
 
     const source = join(base, "source");
-    buildTree(source);
+    mkdirSync(source);
     const linkedRoot = join(base, "linked-root");
-    symlinkSync(source, linkedRoot);
+    symlinkSync(
+      source,
+      linkedRoot,
+      process.platform === "win32" ? "junction" : "dir"
+    );
     expectRefusal(() => scanTree(linkedRoot), SYMBOLIC_LINK_PATTERN);
     expectRefusal(() => measureTree(linkedRoot), SYMBOLIC_LINK_PATTERN);
     const linkCopy = join(base, "link-copy");
@@ -562,7 +637,7 @@ describe("archiving a linked checkout", () => {
     expect(copy.directory).toBe(
       worktreeArchiveDirectory(checkout.common, archiveId)
     );
-    expect(statSync(copy.directory).mode % 0o1000).toBe(0o700);
+    expectPrivateDirectory(copy.directory);
     expect(copy.checkout).toEqual(liveCheckout);
     expect(copy.gitDirectory).toEqual(liveGit);
     expect(copy.checkout.entries.map((entry) => entry.path)).toContain(".git");
@@ -739,6 +814,12 @@ describe("manifests", () => {
     const differences = compareLiveWithManifest(archived.manifest);
     expect(differences).toHaveLength(1);
     expect(differences[0]).toContain(join(checkout.path, "feature.txt"));
+    writeFixture(checkout.path, "nested/extra.txt", "late arrival");
+    expect(
+      compareLiveWithManifest(archived.manifest).some((message) =>
+        message.includes(join(checkout.path, "nested", "extra.txt"))
+      )
+    ).toBe(true);
   });
 });
 
@@ -775,7 +856,7 @@ describe("restore and extract", () => {
       )
     ).toEqual([]);
     expect(git(fixture.root, ["worktree", "list", "--porcelain"])).toContain(
-      `worktree ${checkout.path}\nHEAD ${checkout.headSha}\nbranch refs/heads/feature`
+      `worktree ${checkout.path.replaceAll(sep, "/")}\nHEAD ${checkout.headSha}\nbranch refs/heads/feature`
     );
     expect(
       git(checkout.path, ["--no-optional-locks", "status", "--porcelain"])
@@ -850,7 +931,23 @@ describe("restore and extract", () => {
     const archived = archiveCheckout(checkout);
     git(fixture.root, ["worktree", "remove", checkout.path]);
 
-    chmodSync(parent, 0o555);
+    const mkdir = fs.mkdirSync;
+    const denied = process.platform === "win32" ? spyOn(fs, "mkdirSync") : null;
+    if (denied) {
+      denied.mockImplementation(((
+        path: fs.PathLike,
+        options?: fs.MakeDirectoryOptions
+      ) => {
+        if (String(path) === checkout.path) {
+          throw Object.assign(new Error("Permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return mkdir(path, options);
+      }) as typeof fs.mkdirSync);
+    } else {
+      chmodSync(parent, 0o555);
+    }
     try {
       const refusal = expectRefusal(
         () => restore(checkout, archived.archiveId),
@@ -859,7 +956,11 @@ describe("restore and extract", () => {
       expect(refusal.message).toContain(checkout.path);
       expect(refusal.message).toContain(checkout.privateGitDirectory);
     } finally {
-      chmodSync(parent, 0o755);
+      if (denied) {
+        denied.mockRestore();
+      } else {
+        chmodSync(parent, 0o755);
+      }
     }
 
     const marker = readRestoringMarker(archived.directory);

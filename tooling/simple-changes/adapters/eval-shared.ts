@@ -9,7 +9,7 @@ import {
   rm,
 } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { spawn, stdin } from "bun";
+import { spawn, spawnSync, stdin } from "bun";
 import { validateToolingSchema } from "../schema.ts";
 
 export interface RunnerRequest {
@@ -70,6 +70,33 @@ const errorMessage = (error: unknown): string => {
   }
   return String(error);
 };
+
+// Windows chmod sets a read-only attribute, which does not prevent a
+// directory from accepting new children. Restrict only this disposable
+// snapshot, with inheritance for nested files and directories.
+const windowsSnapshotAccess = (root: string, lock: boolean) => {
+  const system = process.env.SystemRoot;
+  if (!(system && isAbsolute(system))) {
+    throw new Error("Cannot locate the Windows permission tool");
+  }
+  const args = lock
+    ? ["/deny", "*S-1-1-0:(OI)(CI)(WD,AD,DC,DE)"]
+    : ["/remove:d", "*S-1-1-0"];
+  const result = spawnSync(
+    [join(system, "System32", "icacls.exe"), root, ...args, "/L"],
+    { stderr: "pipe", stdout: "pipe" }
+  );
+  if (result.exitCode !== 0) {
+    throw new Error("Unable to set Windows guidance snapshot permissions");
+  }
+};
+
+const snapshotCleanupFailure = (error: unknown, cleanupError: unknown) =>
+  new AggregateError(
+    [error, cleanupError],
+    "Unable to create or clean up the read-only guidance snapshot",
+    { cause: error }
+  );
 
 const setReadOnly = async (root: string): Promise<void> => {
   const entries = await readdir(root, { withFileTypes: true });
@@ -148,16 +175,42 @@ export const createReadOnlyGuidanceSnapshot = async (
     canonicalRepository,
     `.simple-changes-guidance-${randomUUID()}`
   );
+  let locked: { dev: bigint; ino: bigint } | undefined;
   const cleanup = async (): Promise<void> => {
+    if (locked) {
+      const current = await lstat(snapshot, { bigint: true });
+      if (
+        !current.isDirectory() ||
+        current.dev !== locked.dev ||
+        current.ino !== locked.ino
+      ) {
+        throw new Error("Guidance snapshot changed before cleanup");
+      }
+      windowsSnapshotAccess(snapshot, false);
+      locked = undefined;
+    }
     await setWritable(snapshot);
     await rm(snapshot, { force: true, recursive: true });
   };
   try {
     await cp(source, snapshot, { recursive: true });
     await setReadOnly(snapshot);
+    if (process.platform === "win32") {
+      const identity = await lstat(snapshot, { bigint: true });
+      if (!identity.isDirectory() || identity.ino === 0n) {
+        throw new Error("Cannot identify the guidance snapshot");
+      }
+      // The permission tool can fail after the ACL has changed.
+      locked = identity;
+      windowsSnapshotAccess(snapshot, true);
+    }
     return { cleanup, path: snapshot };
   } catch (error) {
-    await cleanup();
+    try {
+      await cleanup();
+    } catch (cleanupError) {
+      throw snapshotCleanupFailure(error, cleanupError);
+    }
     throw new Error("Unable to create a read-only guidance snapshot", {
       cause: error,
     });

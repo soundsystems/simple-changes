@@ -800,3 +800,69 @@ describe("run-only setup and --policy-request", () => {
     ).toMatchObject({ ownerAgentId: "controller" });
   });
 });
+
+test("a saved policy blocks run-only guidance deferral without disturbing a claimed release", () => {
+  const context = fixture();
+  const { root } = context.repository;
+  const saved = {
+    ...DEFAULT_POLICY,
+    guidance: {
+      disposition: "reviewed",
+      version: CURRENT_GUIDANCE_VERSION - 2,
+    },
+  };
+  writeFixture(root, ".simple-changes.json", `${JSON.stringify(saved)}\n`);
+  git(root, ["add", ".simple-changes.json"]);
+  git(root, ["commit", "-m", "Save policy"]);
+  const { worktree } = claimWorktree(context, "guidance-owner");
+  writeFixture(root, "unrelated.txt", "kept\n");
+  const snapshot = () => ({
+    claim: claimStates(context),
+    clean: git(worktree, ["status", "--porcelain"]),
+    common: git(root, ["worktree", "list", "--porcelain"]),
+    kept: readFileSync(join(root, "unrelated.txt"), "utf8"),
+    policy: readFileSync(join(root, ".simple-changes.json"), "utf8"),
+    settings: readdirSync(context.configuration),
+    source: readFileSync(join(worktree, ".simple-changes.json"), "utf8"),
+  });
+  const before = snapshot();
+  expect(before.clean).toBe("");
+  expect(before.claim).toEqual(["active"]);
+  const request = JSON.stringify({
+    ...saved,
+    guidance: { disposition: "deferred", version: CURRENT_GUIDANCE_VERSION },
+  });
+  for (const args of [
+    ["--policy-request", request],
+    ["--guidance-decision", "deferred"],
+    [],
+  ]) {
+    const result = context.run([
+      "initialize",
+      "--mode",
+      "ship",
+      "--changelog-required",
+      "--repo",
+      worktree,
+      "--json",
+      ...args,
+    ]);
+    expect(result.code).toBe(0);
+    expect(result.json).toMatchObject({
+      guidanceUpdate: {
+        currentVersion: CURRENT_GUIDANCE_VERSION,
+        status: "update-available",
+      },
+      mutationAllowed: false,
+      policySource: "repository",
+      preLoopActionRequired: true,
+    });
+    expect(result.json.reason).toContain("saved repository policy");
+    expect(result.json.reason).toContain("run-only deferral");
+    expect(result.json.reason).toContain(String(CURRENT_GUIDANCE_VERSION));
+    if (args[0] === "--policy-request") {
+      expect(result.json.policyRequest).toMatchObject({ status: "ignored" });
+    }
+    expect(snapshot()).toEqual(before);
+  }
+});

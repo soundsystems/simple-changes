@@ -1,11 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import {
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,6 +38,7 @@ import {
   type TestRepository,
   writeFixture,
 } from "./helpers.ts";
+import { expectPrivateFile } from "./private-file.ts";
 
 setDefaultTimeout(60_000);
 const decoder = new TextDecoder();
@@ -172,8 +167,7 @@ describe("ready-work receipts", () => {
       releaseImpact: "patch",
     });
     const common = captureInventory(path).repository.commonGitDirectory;
-    // biome-ignore lint/suspicious/noBitwiseOperators: POSIX permission bits require a bit mask.
-    expect(statSync(readyReceiptsPath(common)).mode & 0o777).toBe(0o600);
+    expectPrivateFile(readyReceiptsPath(common));
     // The coordination document keeps a release reason older clients accept.
     expect(
       readWorktreeCoordination(path).claims.map((item) => item.releaseReason)
@@ -269,8 +263,7 @@ describe("shipment holds", () => {
       severity: "halt",
     });
     const common = captureInventory(fixture.root).repository.commonGitDirectory;
-    // biome-ignore lint/suspicious/noBitwiseOperators: POSIX permission bits require a bit mask.
-    expect(statSync(shipHoldsPath(common)).mode & 0o777).toBe(0o600);
+    expectPrivateFile(shipHoldsPath(common));
 
     const merge = checkShipHolds(fixture.root, { action: "merge" });
     expect(merge.clear).toBe(true);
@@ -1039,13 +1032,16 @@ exit 0
     // A push URL that is the fetch URL is still one destination, so a lost
     // delete race there counts as withdrawn.
     git(fixture.root, [
-      "remote",
-      "set-url",
-      "--delete",
-      "--push",
-      "origin",
+      "config",
+      "--local",
+      "--fixed-value",
+      "--unset",
+      "remote.origin.pushurl",
       mirror,
     ]);
+    expect(
+      git(fixture.root, ["config", "--get-all", "remote.origin.pushurl"])
+    ).toBe(origin);
     rmSync(join(origin, "hooks", "pre-receive"));
     const raced = publish("Pushed once.");
     loseRace(origin);

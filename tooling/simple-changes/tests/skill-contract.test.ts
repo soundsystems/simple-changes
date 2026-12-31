@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { YAML } from "bun";
 
 const skillPath = new URL(
@@ -295,12 +296,12 @@ describe("Simple Changes skill contract", () => {
   test("links every packaged reference directly from its SKILL.md", () => {
     const unlinked: string[] = [];
     for (const name of PACKAGED_SKILLS) {
-      const root = join(skillsDirectory.pathname, name);
+      const root = join(fileURLToPath(skillsDirectory), name);
       const skill = readFileSync(join(root, "SKILL.md"), "utf8");
       const references = walkMarkdown(join(root, "references"));
       expect(references.length).toBeGreaterThan(0);
       for (const reference of references) {
-        const relativePath = relative(root, reference);
+        const relativePath = relative(root, reference).split(sep).join("/");
         if (!skill.includes(`](${relativePath})`)) {
           unlinked.push(`${name}/${relativePath}`);
         }
@@ -313,12 +314,12 @@ describe("Simple Changes skill contract", () => {
     const problems: string[] = [];
     for (const name of PACKAGED_SKILLS) {
       for (const reference of walkMarkdown(
-        join(skillsDirectory.pathname, name, "references")
+        join(fileURLToPath(skillsDirectory), name, "references")
       )) {
         const source = readFileSync(reference, "utf8");
         const lineCount = source.split("\n").length - 1;
         const { contents, headings } = outlineOf(source);
-        const label = relative(skillsDirectory.pathname, reference);
+        const label = relative(fileURLToPath(skillsDirectory), reference);
         if (contents === null) {
           if (lineCount > CONTENTS_LINE_THRESHOLD) {
             problems.push(
@@ -339,7 +340,7 @@ describe("Simple Changes skill contract", () => {
     const broken: string[] = [];
     let checked = 0;
     for (const name of PACKAGED_SKILLS) {
-      const root = join(skillsDirectory.pathname, name);
+      const root = join(fileURLToPath(skillsDirectory), name);
       for (const file of [
         join(root, "SKILL.md"),
         ...walkMarkdown(join(root, "references")),
@@ -352,7 +353,7 @@ describe("Simple Changes skill contract", () => {
           checked += 1;
           if (!anchorsOf(readFileSync(resolved, "utf8")).has(anchor)) {
             broken.push(
-              `${relative(skillsDirectory.pathname, file)} -> ${target}#${anchor}`
+              `${relative(fileURLToPath(skillsDirectory), file)} -> ${target}#${anchor}`
             );
           }
         }

@@ -24,6 +24,7 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import {
   createTestRepository,
+  fixtureWord,
   git,
   type TestRepository,
   writeFixture,
@@ -188,7 +189,7 @@ describe("resume-ready receipts across an approved replan", () => {
     }
     expect(refusal).toContain(REFUSAL);
     expect(refusal).toContain(
-      `simple-changes worktree pause --agent-id other-owner --worktree ${run.unaccepted} --run-id ${next.runId} --disposition preserve-in-place`
+      `simple-changes worktree pause --agent-id other-owner --worktree ${fixtureWord(run.unaccepted)} --run-id ${next.runId} --disposition preserve-in-place`
     );
     expect(claimState(fixture.root, run.unacceptedClaim.claimId)?.state).toBe(
       "paused"

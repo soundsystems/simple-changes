@@ -2,10 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 
 const temporaryDirectories: string[] = [];
-const helper = new URL("../check-fork-sync.sh", import.meta.url).pathname;
+const helper = fileURLToPath(new URL("../check-fork-sync.sh", import.meta.url));
 
 const run = (cwd: string, argv: string[]) => {
   const result = spawnSync(argv, {

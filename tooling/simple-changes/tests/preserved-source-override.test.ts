@@ -700,8 +700,9 @@ console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outc
 
     // The approved outcome still ends the run, as for any source not proven
     // unchanged; only a verified delivery says the source is the result.
-    test("a changed stage 3 never verifies delivery, cut at loop start, at finalize, or both", () => {
-      for (const phase of ["both", "loop start", "finalize"] as const) {
+    test.each(["both", "loop start", "finalize"] as const)(
+      "a changed stage 3 never verifies delivery, cut at %s",
+      (phase) => {
         const fixture = recorded(phase !== "finalize");
         changeStageThree(fixture.author);
 
@@ -714,7 +715,7 @@ console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outc
           readFileSync(join(fixture.author, "0-conflict.txt"), "utf8")
         ).toBe("working\n");
       }
-    });
+    );
   });
 
   test("a source whose baseline a run started without identity evidence never verifies delivery", () => {
@@ -1396,8 +1397,12 @@ console.log(JSON.stringify({ deliveryStatus: result.receipt.deliveryStatus, outc
     // carries after its path; a changed source must still be a changed source.
     test("a source path holding the independence text keeps a changed source's next step", () => {
       const fixture = equivalentFixture({
+        // Windows reserves the colon. The exact delimiter is tested on
+        // every platform in finalization-next-step.test.ts.
         authorDirectory:
-          "author\u2028 is not shown to be independently reviewed: checkout",
+          process.platform === "win32"
+            ? "author\u2028 is not shown to be independently reviewed： checkout"
+            : "author\u2028 is not shown to be independently reviewed: checkout",
         authorSession: S_A,
         source: (author) => {
           git(author, ["config", "core.quotePath", "false"]);

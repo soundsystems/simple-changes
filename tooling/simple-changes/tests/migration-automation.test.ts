@@ -1,13 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import {
-  chmodSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   applyMigrationAuthorization,
@@ -21,7 +14,11 @@ import type {
   MigrationTarget,
   RepoPolicy,
 } from "../../../skills/simple-changes/scripts/lib/types.ts";
-import { createTestRepository, type TestRepository } from "./helpers.ts";
+import {
+  createTestRepository,
+  type TestRepository,
+  writeTestAdapter,
+} from "./helpers.ts";
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 let repositories: TestRepository[] = [];
@@ -51,11 +48,14 @@ const operations: MigrationOperationSet = {
   operations: operationsList,
 };
 const now = new Date();
+const fixtureExecutable = realpathSync(
+  process.platform === "win32" ? process.execPath : "/usr/bin/true"
+);
 const applyPlan = {
   ...operations,
   adapter: "exact-operation-argv-v1",
   command: [
-    realpathSync("/usr/bin/true"),
+    fixtureExecutable,
     "apply-exact",
     "--target",
     "supabase/primary-db/production",
@@ -65,7 +65,7 @@ const applyPlan = {
     operationDigest,
   ],
   executableDigest: createHash("sha256")
-    .update(readFileSync(realpathSync("/usr/bin/true")))
+    .update(readFileSync(fixtureExecutable))
     .digest("hex"),
   expiresAt: new Date(now.getTime() + 10 * 60 * 1000).toISOString(),
   issuedAt: now.toISOString(),
@@ -105,9 +105,7 @@ describe("reviewed migration automation", () => {
   test("atomically consumes and runs one digest-bound adapter snapshot", () => {
     const fixture = createTestRepository();
     repositories.push(fixture);
-    const adapter = resolve(fixture.root, "adapter.sh");
-    writeFileSync(adapter, "#!/bin/sh\nprintf applied\n", { mode: 0o700 });
-    chmodSync(adapter, 0o700);
+    const adapter = writeTestAdapter(fixture.root);
     const plan = {
       ...applyPlan,
       command: [adapter, ...applyPlan.command.slice(1)],
@@ -140,11 +138,21 @@ describe("reviewed migration automation", () => {
   test("accepts a symlinked adapter path whose resolved target matches the digest", () => {
     const fixture = createTestRepository();
     repositories.push(fixture);
-    const adapter = resolve(fixture.root, "adapter.sh");
-    writeFileSync(adapter, "#!/bin/sh\nprintf applied\n", { mode: 0o700 });
-    chmodSync(adapter, 0o700);
-    const linked = resolve(fixture.root, "linked-adapter.sh");
-    symlinkSync(adapter, linked);
+    const adapter = writeTestAdapter(fixture.root);
+    const linkedDirectory = resolve(fixture.root, "linked");
+    const linked =
+      process.platform === "win32"
+        ? resolve(linkedDirectory, "adapter.exe")
+        : resolve(fixture.root, "linked-adapter.sh");
+    if (process.platform === "win32") {
+      symlinkSync(
+        resolve(fixture.root, "adapter"),
+        linkedDirectory,
+        "junction"
+      );
+    } else {
+      symlinkSync(adapter, linked);
+    }
     const plan = {
       ...applyPlan,
       command: [linked, ...applyPlan.command.slice(1)],
@@ -227,7 +235,11 @@ describe("reviewed migration automation", () => {
     repositories.push(fixture);
     const outside = resolve(fixture.base, "outside-state");
     mkdirSync(outside);
-    symlinkSync(outside, resolve(fixture.root, ".git/simple-changes"));
+    symlinkSync(
+      outside,
+      resolve(fixture.root, ".git/simple-changes"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
     expect(() =>
       applyMigrationAuthorization(resolve(fixture.root, ".git"), fixture.root, {
         action: "auto-apply",

@@ -277,7 +277,14 @@ describe("worktree equivalence evidence", () => {
     git(fixture.root, ["add", "script.sh"]);
     git(fixture.root, ["commit", "-m", "Add target script"]);
     writeFixture(worktree, "script.sh", "exit 0\n");
-    chmodSync(join(worktree, "script.sh"), 0o755);
+    if (process.platform === "win32") {
+      git(worktree, ["add", "--chmod=+x", "script.sh"]);
+      expect(git(worktree, ["ls-files", "--stage", "script.sh"])).toStartWith(
+        "100755 "
+      );
+    } else {
+      chmodSync(join(worktree, "script.sh"), 0o755);
+    }
 
     const report = auditWorktreeEquivalence({
       targetRef: "main",

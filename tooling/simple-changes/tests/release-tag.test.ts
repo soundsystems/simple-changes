@@ -6,7 +6,7 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { startLoop } from "../../../skills/simple-changes/scripts/lib/loop-lease.ts";
@@ -1322,14 +1322,21 @@ describe("release-tag holds and the guarded executor", () => {
     // Every listing and fetch from origin runs this wrapper; the third one,
     // the guarded hold read's listing, fails as a transient transport error,
     // so the hold check's own listing is the first to see the hold.
+    // Git invokes uploadpack with a POSIX shell, including on Windows.
+    const shellPath = (path: string) =>
+      `'${path.split(sep).join("/").replaceAll("'", "'\\''")}'`;
     const wrapper = join(fixture.base, "upload-pack.sh");
     const calls = join(fixture.base, "upload-pack-calls");
     writeFileSync(
       wrapper,
-      `#!/bin/sh\nn=$(cat '${calls}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '${calls}'\n[ "$n" = 3 ] && { echo "simulated transport failure" >&2; exit 1; }\nexec git-upload-pack "$@"\n`
+      `#!/bin/sh\nn=$(cat ${shellPath(calls)} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${shellPath(calls)}\n[ "$n" = 3 ] && { echo "simulated transport failure" >&2; exit 1; }\nexec git-upload-pack "$@"\n`
     );
     chmodSync(wrapper, 0o755);
-    git(fixture.root, ["config", "remote.origin.uploadpack", wrapper]);
+    git(fixture.root, [
+      "config",
+      "remote.origin.uploadpack",
+      shellPath(wrapper),
+    ]);
     const receipt = await run(verified(fixture));
     expect(receipt).toMatchObject({
       reasonCode: "shipment-hold",

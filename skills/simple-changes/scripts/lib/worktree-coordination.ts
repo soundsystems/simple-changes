@@ -1,18 +1,26 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { removeClaimCommitHook } from "./claimed-commit-hook.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
-import { ensureStateDirectory, gitReportedPath } from "./git-location.ts";
+import { checkoutIsClean, completeListing } from "./git-complete.ts";
+import {
+  checkoutMarkerTarget,
+  ensureStateDirectory,
+  gitReportedPath,
+} from "./git-location.ts";
 import {
   harnessSessionsIn,
   requireHarnessSession,
@@ -26,7 +34,10 @@ import {
   isLossyName,
   locateRepository,
 } from "./inventory.ts";
-import { provenCheckoutAbsent } from "./managed-worktrees.ts";
+import {
+  linkedCheckoutDirectories,
+  provenCheckoutAbsent,
+} from "./managed-worktrees.ts";
 import {
   type NativeChannel,
   nativeSessionValid,
@@ -347,10 +358,12 @@ const emptyDocument = (
 });
 
 export const readCoordinationDocumentFromCommonDirectory = (
-  commonGitDirectory: string
+  commonGitDirectory: string,
+  options: { requirePresent?: boolean } = {}
 ): WorktreeCoordinationDocument => {
   const path = worktreeCoordinationPath(commonGitDirectory);
-  if (!existsSync(path)) {
+  // Once a caller has observed the file, only a successful read counts.
+  if (!(options.requirePresent || existsSync(path))) {
     return emptyDocument(commonGitDirectory);
   }
   const document = validateSchema<WorktreeCoordinationDocument>(
@@ -1062,13 +1075,286 @@ export const nativeAuthorClaim = (
   );
 };
 
+const siblingName = /^[-a-zA-Z0-9_][-a-zA-Z0-9_.]{0,99}$/u;
+const newBranchName = /^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,159}$/u;
+const exactHead = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+interface Preparation {
+  branch: string;
+  head: string;
+  reconcile?: boolean;
+}
+const pendingPath = (common: string, path: string) =>
+  resolve(stateRoot(common), `prepare-${sha256(path.toLowerCase())}.json`);
+const preparationError = (reason: string): never => {
+  throw new SimpleChangesError(
+    `Worktree preparation stopped: ${reason}. Preserve any checkout and branch. Inspect worktree status before retrying with the original owner.`,
+    EXIT_CODES.unsafe,
+    { guard: "worktree-preparation" }
+  );
+};
+const directoryIdentity = (path: string) => {
+  const entry = lstatSync(path, { bigint: true });
+  if (!entry.isDirectory() || entry.ino === 0n || realpathSync(path) !== path) {
+    return preparationError("checkout identity is uncertain");
+  }
+  return [entry.dev.toString(), entry.ino.toString()];
+};
+
+const readReservation = (marker: string) => {
+  const file = lstatSync(marker);
+  if (!file.isFile() || file.size > 8192) {
+    return preparationError("invalid preparation record");
+  }
+  const raw = readFileSync(marker, "utf8");
+  const record = JSON.parse(raw);
+  if (
+    typeof record?.branch !== "string" ||
+    !newBranchName.test(record.branch) ||
+    typeof record.path !== "string" ||
+    !exactHead.test(record.head) ||
+    !Number.isSafeInteger(record.pid) ||
+    record.pid <= 0 ||
+    record.host !== hostname()
+  ) {
+    return preparationError("unknown reservation owner");
+  }
+  return {
+    branch: record.branch as string,
+    head: record.head as string,
+    path: record.path as string,
+    pid: record.pid as number,
+    raw,
+  };
+};
+const conflicts = (left: string, right: string) => {
+  const a = left.toLowerCase();
+  const b = right.toLowerCase();
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+};
+export const pendingPreparations = (common: string) => {
+  const root = stateRoot(common);
+  const entry = lstatSync(root, { throwIfNoEntry: false });
+  if (!entry) {
+    return [];
+  }
+  if (!entry.isDirectory()) {
+    return preparationError("unsafe state directory");
+  }
+  return readdirSync(root)
+    .filter((file) => file.startsWith("prepare-"))
+    .map((file) => {
+      const marker = resolve(root, file);
+      const { branch, path, head, pid } = readReservation(marker);
+      if (
+        marker !== pendingPath(common, path) ||
+        redactSecrets(path) !== path ||
+        redactSecrets(branch) !== branch
+      ) {
+        return preparationError("invalid reservation");
+      }
+      return { branch, head, path, pid };
+    });
+};
+const checkReservations = (common: string, marker: string, branch: string) => {
+  if (
+    pendingPreparations(common).some(
+      (r) =>
+        pendingPath(common, r.path) !== marker && conflicts(r.branch, branch)
+    )
+  ) {
+    preparationError("branch already reserved");
+  }
+};
+const branchUnavailable = (repo: string, branch: string) => {
+  const { stdout, stderr } = completeListing(
+    repo,
+    ["for-each-ref", "--format=%(refname)", "refs/heads"],
+    "\n",
+    false
+  );
+  return (
+    Boolean(stderr) ||
+    !stdout ||
+    stdout
+      .trimEnd()
+      .split("\n")
+      .some(
+        (ref) =>
+          !ref.startsWith("refs/heads/") || conflicts(ref.slice(11), branch)
+      )
+  );
+};
+const prepareCheckout = (
+  repo: string,
+  common: string,
+  path: string,
+  expected: Preparation,
+  owner: string,
+  agentId: string,
+  session: string | null
+) => {
+  const { branch, head } = expected;
+  const root = realpathSync(
+    gitReportedPath(
+      runGit(repo, ["rev-parse", "--show-toplevel"]).stdout,
+      "--show-toplevel",
+      { repository: repo }
+    )
+  );
+  if (
+    dirname(root) !== dirname(path) ||
+    path === root ||
+    redactSecrets(path) !== path ||
+    redactSecrets(branch) !== branch ||
+    !siblingName.test(basename(path)) ||
+    basename(path).endsWith(".") ||
+    !newBranchName.test(branch) ||
+    !exactHead.test(head)
+  ) {
+    return preparationError(
+      "use a new simple sibling name, branch and full current HEAD"
+    );
+  }
+  runGit(repo, ["check-ref-format", `refs/heads/${branch}`]);
+  const checkBase = () => {
+    if (
+      runGit(repo, ["rev-parse", "--verify", "HEAD"]).stdout.trim() !== head ||
+      locateRepository(repo).repository.commonGitDirectory !== common
+    ) {
+      preparationError("the source checkout changed");
+    }
+  };
+  const marker = pendingPath(common, path);
+  let { pid } = process;
+  const snapshot = () =>
+    JSON.stringify({
+      branch,
+      head,
+      host: hostname(),
+      identity: directoryIdentity(path),
+      owner,
+      path,
+      pid,
+    });
+  const verify = () => {
+    if (readReservation(marker).raw !== snapshot()) {
+      preparationError("reservation changed or belongs to another session");
+    }
+    checkBase();
+    const links = linkedCheckoutDirectories(common).filter(
+      (entry) => entry.checkout === path
+    );
+    if (
+      links.length !== 1 ||
+      !lstatSync(resolve(path, ".git")).isFile() ||
+      checkoutMarkerTarget(path, { repository: path }) !==
+        links[0]?.gitDirectory ||
+      runGit(path, ["symbolic-ref", "HEAD"]).stdout.trim() !==
+        `refs/heads/${branch}` ||
+      runGit(path, ["rev-parse", "--verify", "HEAD"]).stdout.trim() !== head
+    ) {
+      preparationError("checkout registration changed");
+    }
+    assertNoGitOperation(path);
+    const admin = links[0]?.gitDirectory;
+    if (
+      !admin ||
+      ["index.lock", "HEAD.lock", "sequencer"].some((entry) =>
+        lstatSync(resolve(admin, entry), { throwIfNoEntry: false })
+      )
+    ) {
+      preparationError("checkout has a pending Git operation");
+    }
+    if (!checkoutIsClean(path)) {
+      preparationError("checkout changed");
+    }
+  };
+  const resume = withCoordinationLock(common, "worktree prepare", () => {
+    checkBase();
+    const document = readCoordinationDocumentFromCommonDirectory(common);
+    const { claims } = document;
+    assertAgentSessionFree(
+      document,
+      captureCoordinationTarget(repo, root),
+      agentId,
+      path,
+      session
+    );
+    checkReservations(common, marker, branch);
+    if (lstatSync(marker, { throwIfNoEntry: false })) {
+      ({ pid } = readReservation(marker));
+      if (!expected.reconcile || processIsAlive(pid)) {
+        return preparationError(
+          "pending reservation. Only after the original operation and children have stopped, recheck the exact linked checkout and repeat with --confirm"
+        );
+      }
+      verify();
+      return true;
+    }
+    if (expected.reconcile) {
+      return preparationError("no pending reservation to reconcile");
+    }
+    if (
+      claims.some(
+        (c) =>
+          c.state !== "released" && (c.path === path || c.branch === branch)
+      ) ||
+      lstatSync(path, { throwIfNoEntry: false }) ||
+      branchUnavailable(repo, branch)
+    ) {
+      return preparationError("path or branch unavailable");
+    }
+    mkdirSync(path, { mode: 0o700 });
+    writeFileSync(marker, snapshot(), { flag: "wx", mode: 0o600 });
+    return false;
+  });
+  if (!resume) {
+    runGit(repo, ["worktree", "add", "-b", branch, "--", path, head]);
+  }
+  verify();
+  return { marker, verify };
+};
+
+const requireSameSession = (now: string | null, before: string | null) => {
+  if (now !== before) {
+    preparationError("session changed");
+  }
+};
+const verifyPreparation = (
+  common: string,
+  observed: string,
+  worktree: WorktreeInventory,
+  pathInput: string,
+  prepare?: Preparation,
+  pending?: ReturnType<typeof prepareCheckout>
+) => {
+  if (
+    common !== observed ||
+    (prepare &&
+      (worktree.locked ||
+        worktree.prunable ||
+        worktree.branch !== prepare.branch ||
+        worktree.headSha !== prepare.head ||
+        worktree.path !== resolve(pathInput)))
+  ) {
+    preparationError("branch, repository or head changed");
+  }
+  if (
+    !pending &&
+    lstatSync(pendingPath(common, worktree.path), { throwIfNoEntry: false })
+  ) {
+    preparationError("reserved checkout");
+  }
+  pending?.verify();
+};
 export const claimWorktree = (
   repositoryPath: string,
   agentIdInput: string,
   pathInput: string,
   adapterInput: string,
   ownerRefInput?: string,
-  onClaim?: (claim: WorktreeClaim) => void
+  onClaim?: (claim: WorktreeClaim) => void,
+  prepare?: Preparation
 ): WorktreeClaim =>
   claimBoundWorktree(
     repositoryPath,
@@ -1076,7 +1362,9 @@ export const claimWorktree = (
     pathInput,
     adapterInput,
     ownerRefInput,
-    onClaim
+    onClaim,
+    undefined,
+    prepare
   );
 
 const assertNativeClaimTarget = (
@@ -1104,7 +1392,8 @@ const claimBoundWorktree = (
   adapterInput: string,
   ownerRefInput?: string,
   onClaim?: (claim: WorktreeClaim) => void,
-  native?: { binding: string; head: string }
+  native?: { binding: string; head: string },
+  prepare?: Preparation
 ): WorktreeClaim => {
   const agentId = requiredText(agentIdInput, "agent ID", 128);
   const adapter = requiredText(adapterInput, "adapter", 64);
@@ -1129,6 +1418,40 @@ const claimBoundWorktree = (
     );
   }
   const opening = locateRepository(repositoryPath);
+  const common = opening.repository.commonGitDirectory;
+  const boundSession =
+    native?.binding ?? executingClaimSession(process.env, "worktree claim");
+  if (
+    prepare &&
+    (!boundSession?.startsWith(`${adapter}:`) ||
+      process.env.SIMPLE_CHANGES_HOST_RESTRICTION !== undefined)
+  ) {
+    return preparationError("use the matching writable native session");
+  }
+  const pending = prepare
+    ? prepareCheckout(
+        repositoryPath,
+        common,
+        resolve(pathInput),
+        prepare,
+        sha256Json([
+          agentId,
+          adapter,
+          ownerRef,
+          boundSession,
+          common,
+          realpathSync(repositoryPath),
+        ]),
+        agentId,
+        boundSession
+      )
+    : undefined;
+  const registered = (claim: WorktreeClaim) => {
+    if (pending) {
+      unlinkSync(pending.marker);
+    }
+    onClaim?.(claim);
+  };
   return withCoordinationLock(
     opening.repository.commonGitDirectory,
     "worktree claim",
@@ -1138,6 +1461,14 @@ const claimBoundWorktree = (
         canonicalCandidate(pathInput)
       );
       const worktree = worktreeAt(inventory, pathInput);
+      verifyPreparation(
+        common,
+        inventory.repository.commonGitDirectory,
+        worktree,
+        pathInput,
+        prepare,
+        pending
+      );
       if (worktree.isPrimary) {
         const lease = activeLoop(inventory.repository.commonGitDirectory);
         if (
@@ -1169,6 +1500,7 @@ const claimBoundWorktree = (
       assertNativeClaimTarget(native, existing, worktree);
       const session =
         native?.binding ?? executingClaimSession(process.env, "worktree claim");
+      requireSameSession(session, boundSession);
       assertClaimantSession(
         document,
         inventory,
@@ -1193,7 +1525,7 @@ const claimBoundWorktree = (
       assertExactBranch(worktree.branch, `a claim on ${worktree.path}`);
       if (existing) {
         if (!claimNeedsRefresh(document, existing, worktree, session)) {
-          onClaim?.(existing);
+          registered(existing);
           return existing;
         }
         const refreshed: WorktreeClaim = {
@@ -1216,7 +1548,7 @@ const claimBoundWorktree = (
           inventory.repository.commonGitDirectory,
           document
         );
-        onClaim?.(refreshed);
+        registered(refreshed);
         return refreshed;
       }
       const claim: WorktreeClaim = {
@@ -1245,7 +1577,7 @@ const claimBoundWorktree = (
         inventory.repository.commonGitDirectory,
         document
       );
-      onClaim?.(claim);
+      registered(claim);
       return claim;
     }
   );

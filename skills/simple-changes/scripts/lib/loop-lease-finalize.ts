@@ -194,6 +194,7 @@ import {
   releaseClaimUnderLock,
   releaseRecordedState,
   withWorktreeCoordinationLock,
+  worktreeCoordinationPath,
 } from "./worktree-coordination.ts";
 import {
   indexHidesChange,
@@ -4595,6 +4596,8 @@ export interface LoopFinalizationOptions {
    * without mutation), never when it pauses or relinquishes.
    */
   onClosed?: () => void;
+  /** Stop before cleanup or controller transitions when any claim remains unreleased. */
+  preserveClaims?: boolean;
   /**
    * `--queued-proposal <branch>=<id>`, once per pushed branch of a Queue or
    * Sweep run: the proposal that carries that branch. It binds only when
@@ -4750,6 +4753,54 @@ export const expiredEvidenceFields = (
   };
 };
 
+// Under both locks, only ENOENT from a direct lookup proves absence.
+// A denied parent, a link, or a vanished record after observation must
+// never look like an empty claim ledger.
+const preservationEntry = (path: string) => {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+};
+
+const preservedClaimIds = (common: string): string[] => {
+  try {
+    const path = worktreeCoordinationPath(common);
+    for (const parent of [dirname(dirname(path)), dirname(path)]) {
+      const entry = preservationEntry(parent);
+      if (!entry) {
+        return [];
+      }
+      if (!entry.isDirectory()) {
+        throw new Error("Expected a coordination directory");
+      }
+    }
+    const state = preservationEntry(path);
+    if (!state) {
+      return [];
+    }
+    if (!state.isFile()) {
+      throw new Error("Expected a regular coordination record");
+    }
+    return readCoordinationDocumentFromCommonDirectory(common, {
+      requirePresent: true,
+    })
+      .claims.filter((claim) => claim.state !== "released")
+      .map((claim) => claim.claimId);
+  } catch (error) {
+    throw SimpleChangesError.withCause(
+      "Cannot verify preserved claims. Finalization stopped before cleanup. The controller remains active.",
+      EXIT_CODES.unsafe,
+      error,
+      { guard: "coordination-claim-state" }
+    );
+  }
+};
+
 export const finalizeLoop = (
   repositoryPath: string,
   runId: string,
@@ -4773,6 +4824,11 @@ export const finalizeLoop = (
         opening.repository.commonGitDirectory,
         "loop finalize cleanup",
         () => {
+          // Inventory itself consults the ledger. Validate it first while
+          // holding both locks and disclose claim IDs only to the run owner.
+          const protectedClaims = options.preserveClaims
+            ? preservedClaimIds(opening.repository.commonGitDirectory)
+            : [];
           const inventory = captureInventory(repositoryPath);
           const lease = requireLease(inventory);
           assertMatchingRun(lease, runId);
@@ -4784,6 +4840,14 @@ export const finalizeLoop = (
             );
           }
           assertControllerActive(lease);
+          if (protectedClaims.length > 0) {
+            throw new SimpleChangesError(
+              "Finalization stopped before cleanup. The controller remains active. Preserved claims: " +
+                protectedClaims.join(", "),
+              EXIT_CODES.unsafe,
+              { guard: "coordination-claim-state" }
+            );
+          }
           const result = finalizeRun(
             repositoryPath,
             lease,

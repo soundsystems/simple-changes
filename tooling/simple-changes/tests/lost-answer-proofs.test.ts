@@ -574,7 +574,9 @@ console.log(JSON.stringify({
 
   test("a listed name is excluded literally, never as a glob or ignoring case", () => {
     const { root } = repository();
-    writeFixture(root, "*", "kept\n");
+    // A bracket expression is a real glob and also a legal Windows filename.
+    const glob = process.platform === "win32" ? "[z]z.txt" : "*";
+    writeFixture(root, glob, "kept\n");
     writeFixture(root, "zz.txt", "unlisted\n");
     const { reply } = runInChild(
       proofChild(
@@ -589,7 +591,7 @@ process.env.GIT_GLOB_PATHSPECS = "1";`
       "nul:1"
     );
     expect(reply).toEqual({
-      listed: ["*"],
+      listed: [glob],
       proof: { proven: false, reason: "listing" },
     });
   });
@@ -845,7 +847,7 @@ const patchEquivalentFixture = (change: "text" | "mode" = "text") => {
   } else {
     // A mode change only: a diff without a hunk.
     chmodSync(join(root, "README.md"), 0o755);
-    git(root, ["add", "README.md"]);
+    git(root, ["add", "--chmod=+x", "README.md"]);
   }
   git(root, ["commit", "--quiet", "-m", "Side"]);
   const side = git(root, ["rev-parse", "HEAD"]);
@@ -1290,7 +1292,7 @@ describe("local cleanup's patch proof with a diff cut short", () => {
     } else {
       writeFileSync(join(root, "f"), Buffer.from([0, 9, 9]));
       chmodSync(join(root, "f"), 0o755);
-      git(root, ["add", "f"]);
+      git(root, ["add", "--chmod=+x", "f"]);
     }
     git(root, ["commit", "--quiet", "-m", "Change the source"]);
     const source = git(root, ["rev-parse", "HEAD"]);
@@ -1303,7 +1305,7 @@ describe("local cleanup's patch proof with a diff cut short", () => {
       git(root, ["add", "a.txt"]);
     } else {
       chmodSync(join(root, "f"), 0o755);
-      git(root, ["add", "f"]);
+      git(root, ["add", "--chmod=+x", "f"]);
     }
     git(root, ["commit", "--quiet", "-m", "Ship part of it"]);
     const target = git(root, ["rev-parse", "HEAD"]);
@@ -2068,16 +2070,20 @@ try {
     expect(bytes).toBe("local edits\n");
   });
 
-  test("index flags lost or cut short twice keep the path, never read it as ordinary", () => {
-    for (const skipWorktree of [false, true]) {
-      for (const mode of ["empty", "lines:3"] as const) {
-        const { bytes, remaining, reply } = normalize(skipWorktree, 2, mode);
-        expect(remaining).toBe(0);
-        expect(reply).toEqual({ cleaned: [] });
-        expect(bytes).toBe(skipWorktree ? "local edits\n" : "v2\n");
-      }
+  test.each([
+    [false, "empty"],
+    [false, "lines:3"],
+    [true, "empty"],
+    [true, "lines:3"],
+  ] as const)(
+    "index flags lost or cut short twice keep the path (skipWorktree=%s, mode=%s)",
+    (skipWorktree, mode) => {
+      const { bytes, remaining, reply } = normalize(skipWorktree, 2, mode);
+      expect(remaining).toBe(0);
+      expect(reply).toEqual({ cleaned: [] });
+      expect(bytes).toBe(skipWorktree ? "local edits\n" : "v2\n");
     }
-  });
+  );
 });
 
 describe("a reviewed replacement removal with a lineage read lost or cut short", () => {

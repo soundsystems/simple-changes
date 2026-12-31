@@ -10,7 +10,7 @@ import {
   readSync,
   realpathSync,
 } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { inspectChangelogCoordination } from "./changelog-coordination.ts";
 import { EXIT_CODES, SimpleChangesError } from "./errors.ts";
 import { inspectPreset, presetPolicy } from "./full-self-drive.ts";
@@ -501,7 +501,9 @@ const inventoryBranches = (root: string): BranchInventory[] => {
         name: name ?? "",
         sha: sha ?? "",
         upstream: upstream || null,
-        worktreePath: worktreePath || null,
+        // Git emits forward slashes on Windows. Match the native separators
+        // in the worktree listing without folding case or resolving aliases.
+        worktreePath: worktreePath?.replaceAll("/", sep) || null,
       };
     })
     .sort((left, right) => left.name.localeCompare(right.name));

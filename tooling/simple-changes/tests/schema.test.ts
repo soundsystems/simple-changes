@@ -306,7 +306,9 @@ describe("closed schemas", () => {
       validateSchema("migration-apply-plan", {
         adapter: "exact-operation-argv-v1",
         command: [
-          realpathSync("/usr/bin/true"),
+          realpathSync(
+            process.platform === "win32" ? process.execPath : "/usr/bin/true"
+          ),
           "apply-exact",
           "--target",
           "supabase/db/production",
@@ -317,7 +319,15 @@ describe("closed schemas", () => {
         ],
         digest,
         executableDigest: createHash("sha256")
-          .update(readFileSync(realpathSync("/usr/bin/true")))
+          .update(
+            readFileSync(
+              realpathSync(
+                process.platform === "win32"
+                  ? process.execPath
+                  : "/usr/bin/true"
+              )
+            )
+          )
           .digest("hex"),
         expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
         issuedAt: new Date().toISOString(),

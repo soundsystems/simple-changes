@@ -9,7 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { spawnSync } from "bun";
 import {
   acceptPausedWorktreeChange,
@@ -179,11 +179,7 @@ describe("completed replan archives", () => {
     expect(read()).toEqual([]);
     restore();
 
-    // An archive-recorded attempt, or an intent of that kind, is not a replan.
-    const recorded = archive.attempt.replace("/replan-", "/archive-recorded-");
-    renameSync(archive.attempt, recorded);
-    expect(read()).toEqual([]);
-    restore();
+    // An archive-recorded intent is not a replan.
     writeFileSync(
       intent,
       intentBytes.replace(
@@ -193,6 +189,21 @@ describe("completed replan archives", () => {
     );
     expect(read()).toEqual([]);
     restore();
+  });
+
+  test("an archive-recorded attempt is not a replan", () => {
+    const archive = replanArchive();
+    const recorded = join(
+      archive.runDirectory,
+      basename(archive.attempt).replace("replan-", "archive-recorded-")
+    );
+    const read = () => replannedRegistrations(archive.common, archive.runId);
+    expect(read()).toContainEqual(adoptedRegistration(archive));
+    expect(recorded).not.toBe(archive.attempt);
+    renameSync(archive.attempt, recorded);
+    expect(read()).toEqual([]);
+    renameSync(recorded, archive.attempt);
+    expect(read()).toContainEqual(adoptedRegistration(archive));
   });
 
   test("refuses an archive recorded for another run or repository", () => {

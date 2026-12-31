@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.54.0 - 2026-12-28
+
+### Improvements
+
+- Create a new branch and claim its linked checkout in one command.
+  Only start editing after the command reports a successful claim.
+- Check for missing checkouts, switched branches and unclaimed additions
+  before integration without scanning the contents of every checkout.
+- Lock refusals distinguish an absent local process from a busy owner
+  and explain when to preserve both locks for inspection.
+- GitLab checks recognize more default settings from glab 1.102.0 while
+  still verifying the destination before publication.
+<!-- simple-changelogs-signature agent="gpt-6" at="2026-12-28T21:06:45Z" -->
+
 ## 0.53.0 - 2026-12-28
 
 ### Improvements

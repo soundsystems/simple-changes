@@ -12,7 +12,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "bun";
 import { SimpleChangesError } from "../../../skills/simple-changes/scripts/lib/errors.ts";
@@ -422,7 +422,7 @@ const installCallback = (
   );
   chmodSync(script, 0o755);
   if (kind === "fsmonitor") {
-    git(root, ["config", "core.fsmonitor", script]);
+    git(root, ["config", "core.fsmonitor", script.replaceAll(sep, "/")]);
   } else {
     git(root, ["config", "core.hooksPath", hooks]);
   }
@@ -492,7 +492,8 @@ const actingScript = (
   const directory = join(lineage.fixture.base, "programs");
   mkdirSync(directory, { recursive: true });
   const marker = join(lineage.fixture.base, `${name}-acted`);
-  const script = join(directory, name);
+  // Git parses backslashes as escapes in config and shell commands.
+  const script = join(directory, name).replaceAll(sep, "/");
   writeFileSync(
     script,
     [
@@ -515,7 +516,7 @@ const actingProcessFilter = (
   lineage: LineageFixture
 ): { marker: string; script: string } => {
   const { marker, script: act } = actingScript(lineage, "process-act", "");
-  const script = join(lineage.fixture.base, "programs", "process-filter");
+  const script = join(lineage.fixture.base, "programs", "process-filter.js");
   writeFileSync(
     script,
     `#!${process.execPath}
@@ -555,7 +556,7 @@ readList(); write("capability=clean\\n"); flush();
 for (;;) {
   readList();
   const content = readList();
-  execFileSync(${JSON.stringify(act)});
+  execFileSync("sh", [${JSON.stringify(act)}]);
   write("status=success\\n"); flush();
   for (const packet of content) { write(packet); }
   flush(); flush();
@@ -563,7 +564,13 @@ for (;;) {
 `
   );
   chmodSync(script, 0o755);
-  return { marker, script };
+  // Git for Windows executes filter commands through its shell. Bun's
+  // native child process API cannot directly execute a shell script.
+  const command =
+    process.platform === "win32"
+      ? `'${process.execPath.replaceAll(sep, "/")}' '${script.replaceAll(sep, "/")}'`
+      : script;
+  return { marker, script: command };
 };
 
 // Keeps a tracked source file stat-dirty, so every status rehashes it
@@ -2041,7 +2048,7 @@ describe("reviewed replacement lineage cleanup", () => {
 
   test("the prune command refuses a missing receipt file, naming it, and writes nothing", () => {
     const lineage = lineageFixture(false);
-    const missing = "/nonexistent.json";
+    const missing = join(lineage.fixture.base, "nonexistent.json");
     expect(existsSync(missing)).toBe(false);
     const result = spawnSync(
       [

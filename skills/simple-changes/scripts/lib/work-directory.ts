@@ -150,7 +150,7 @@ const repositoryKey = (repository: WorkDirectoryRepository): string =>
     repository.commonGitDirectory
   ).slice(0, 12)}`;
 
-const configuredRoot = (environment: NodeJS.ProcessEnv): string => {
+export const configuredWorkRoot = (environment: NodeJS.ProcessEnv): string => {
   const override = environment[WORK_ROOT_ENVIRONMENT]?.trim();
   if (override) {
     if (!isAbsolute(override)) {
@@ -493,7 +493,7 @@ export const repositoryWorkDirectory = (
   repository: WorkDirectoryRepository,
   environment: NodeJS.ProcessEnv = process.env
 ): string => {
-  const configured = configuredRoot(environment);
+  const configured = configuredWorkRoot(environment);
   if (process.platform === "win32") {
     assertIndependentWindowsRoot(configured);
   }

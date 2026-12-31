@@ -34,6 +34,7 @@ import {
   isLossyName,
   locateRepository,
 } from "./inventory.ts";
+import { coordinationLockAdvice } from "./lock-diagnostics.ts";
 import {
   linkedCheckoutDirectories,
   provenCheckoutAbsent,
@@ -246,7 +247,7 @@ const acquireNamedLock = (
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       throw SimpleChangesError.withCause(
-        `${label} is busy at ${lockPath}. Retry after the current operation finishes.`,
+        `${label} is busy at ${lockPath}. ${coordinationLockAdvice(lockPath)}`,
         EXIT_CODES.unsafe,
         error,
         { guard: "coordination-lock-busy" }

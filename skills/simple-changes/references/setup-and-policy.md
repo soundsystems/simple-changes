@@ -118,8 +118,8 @@ is saved, and never carries consequential authority.
 A saved policy with an older meaningful guidance version triggers the separate
 installed-update checkpoint before write-capable mutation or loop creation. It
 does not restart first-use onboarding. Present Simple Changes changes and
-settings only and persist the user's reviewed, accepted, or deferred
-disposition for that version. Detect Simple Changelogs updates separately. When
+settings only. Save a disposition only with explicit approval for that version.
+Detect Simple Changelogs updates separately. When
 the current request requires changelog work, resolve its owner-controlled
 disposition before starting an integration loop; never pause an already-created
 shipment loop for that conversation.
@@ -403,9 +403,9 @@ It never changes what a command decides or grants authority.
   previews never writes, so its refusals are not logged: `preview`,
   `initialize --mode preview`, any `--dry-run`, the turn-end hook
   `loop turn-check`, `help`, `--help`, `-h`, `version`, `--version`, `-v`,
-  `status`, `inventory`, `report refusals`, `report friction`, `release-notes`, `validate`,
+  `status`, `inventory`, `doctor`, `report refusals`, `report friction`, `release-notes`, `validate`,
   `verify-markdown`, `skill check`, `branch audit`, `negotiate-changelog`,
-  `permissions bundle`, `migration decision`, `proposal audit`,
+  `permissions bundle`, `migration decision`, `proposal audit`, `proposal draft-status`,
   `proposal-signatures`, `release-gate`, `release-delivery`, `paired-mobile`,
   `validate-changelog-transaction`, `validate-changelog-release-set`,
   `reviewer room`, `hold status`, `loop status`, `loop replan-status`,

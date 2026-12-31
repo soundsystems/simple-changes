@@ -10,7 +10,13 @@ Thanks for helping make repository integration safer and easier to understand.
 3. Keep normative workflow rules in one canonical reference. Link to them from
    provider notes instead of copying them.
 4. Add a credential-free fixture and test for every behavior change.
-5. Run `bun run check` before opening a change proposal.
+5. Use focused checks while editing. A clearly marked draft may open after
+   focused checks if it lists what passed and what remains unverified. Open
+   the draft before freezing the shipment list. Before requesting review or
+   marking a proposal ready, run `bun run check:receipt` on the final commit
+   or verify an existing valid receipt for that exact commit. This includes
+   proposals opened ready for review. Follow the [batching guidance](skills/simple-changes/references/review-and-merge.md#avoid-redundant-full-runs)
+   for late edits. A draft is never permission to merge.
 6. Read the [threat model](SECURITY.md#threat-model) before designing a
    safety change, and include it in every independent review prompt. Reviews
    grade severity against it.

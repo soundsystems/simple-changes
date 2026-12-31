@@ -310,6 +310,12 @@ describe("bounded loop-lock waits for metadata writers", () => {
     const report = errorReport(timedOut);
     expect(report.error).toContain("Active-loop state is busy");
     expect(report.error).toContain("did not run, and wrote nothing");
+    expect(report.error).toContain(
+      `Recorded holder: test holder, PID ${holder.pid}`
+    );
+    expect(report.error).toContain("since recorded acquisition");
+    expect(report.error).toContain("Do not extend waits indefinitely");
+    expect(report.error).not.toContain(String(before?.token));
     expect(report.lockWait).toMatchObject({
       executed: false,
       operation: "author attest",
@@ -340,8 +346,21 @@ describe("bounded loop-lock waits for metadata writers", () => {
       "worktree-coordination.lock"
     );
     mkdirSync(second);
+    const secondPath = join(second, "owner.json");
+    const secondRecord = JSON.stringify({
+      ...stale,
+      operation: "worktree claim",
+      token: "second-only-token",
+    });
+    writeFileSync(secondPath, secondRecord);
     const busy = errorReport(await runCli(attestArgs(checkout)));
     expect(busy.error).toContain("Preserve both locks");
+    expect(busy.error).toContain(
+      `Coordination: Recorded holder: worktree claim, PID ${holder.pid}`
+    );
+    expect(busy.error).toContain("report blocked recovery to the owner");
+    expect(busy.error).not.toContain("second-only-token");
+    expect(readFileSync(secondPath, "utf8")).toBe(secondRecord);
     expect(busy.error).not.toContain(checkout.common);
     expect(existsSync(second)).toBe(true);
     expect(readOwner(checkout.common)).toEqual(stale);
@@ -707,4 +726,70 @@ describe("bounded loop-lock waits for metadata writers", () => {
     expect(existsSync(reviewLedgerPath(checkout.common))).toBe(false);
     await holder.release();
   });
+});
+
+test("coordination contention in CLI names the holder and leaves ownership and checkout intact", async () => {
+  const checkout = claimedCommit();
+  const second = join(
+    dirname(loopLockPath(checkout.common)),
+    "worktree-coordination.lock"
+  );
+  mkdirSync(second);
+  const recordPath = join(second, "owner.json");
+  const base = {
+    createdAt: new Date(Date.now() - 7500).toISOString(),
+    hostname: hostname(),
+    operation: "worktree claim",
+    pid: process.pid,
+    token: "holder-private-token",
+  };
+  const attempt = () =>
+    runCli([
+      "worktree",
+      "claim",
+      "--agent-id",
+      "author",
+      "--adapter",
+      "test-adapter",
+      "--worktree",
+      checkout.path,
+      "--repo",
+      checkout.path,
+      "--json",
+    ]);
+  const check = async (record: string, next: string) => {
+    writeFileSync(recordPath, record);
+    const result = await attempt();
+    expect(result.exitCode).toBe(EXIT_CODES.unsafe);
+    const { error } = errorReport(result);
+    expect(error).toContain(next);
+    expect(error).not.toContain(base.token);
+    expect(readFileSync(recordPath, "utf8")).toBe(record);
+    expect(git(checkout.path, ["rev-parse", "HEAD"])).toBe(checkout.commit);
+  };
+  await check(
+    JSON.stringify(base),
+    `Recorded holder: worktree claim, PID ${process.pid}, host ${hostname()},`
+  );
+  await check(
+    JSON.stringify({ ...base, hostname: "remote-holder.invalid" }),
+    "Check the owning host"
+  );
+  await check(
+    JSON.stringify({ ...base, operation: "token=secret" }),
+    "[unavailable]"
+  );
+  await check("{incomplete", "Recorded holder is missing or unreadable");
+  await check(
+    JSON.stringify({ ...base, createdAt: "invalid" }),
+    "acquisition age unavailable"
+  );
+  const holder = await holdLock(checkout);
+  holder.child.kill("SIGKILL");
+  await holder.child.exited;
+  await check(
+    JSON.stringify({ ...base, pid: holder.pid }),
+    "The recorded local PID is absent, not proof the run ended"
+  );
+  expect(ledgerAttestations(checkout)).toEqual([]);
 });

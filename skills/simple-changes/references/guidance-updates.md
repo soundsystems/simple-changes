@@ -61,8 +61,8 @@ because several versions were skipped.
 Offer these multiple-choice actions:
 
 - **Continue with current settings (Recommended when nothing is unresolved):**
-  Acknowledge the update and resume the original request with existing
-  confirmed choices.
+  Save the acknowledgement for this version in the existing policy, keeping
+  confirmed choices. Name the file before asking.
 - **Short walkthrough (Recommended when a setting change is proposed):** Show
   required answers first, then recommended changes, then at most three practical
   improvements. Do not enumerate every intervening version.
@@ -75,17 +75,24 @@ Offer these multiple-choice actions:
   instead of printing notes: show its link to that release in the full
   changelog and the notice bullets of each guidance version that release
   introduced. Exit `6` is not a failure.
-- **Decide later:** Leave the update unresolved so it appears again next time.
-  When `requiredAnswers` is empty and the user chooses this a second time for
-  the same version, record `deferred` instead so the notice stops repeating;
-  the release notes remain available on request.
+- **Decide later:** Write nothing. The update remains open and the write-capable
+  run stays paused. Repeating this choice never authorizes a saved decision.
+
+If the owner wants to defer **only this run**, explain once: the saved
+repository or personal policy takes precedence. Run-only setup
+(`--policy-request`) covers a missing policy, not an update to a saved one.
+There is no one-run exception. Keep the candidate and primary checkout
+untouched and pause. Only if the owner separately approves saving a decision
+for this guidance version may you use `acknowledge-update`. In particular,
+`deferred` suppresses this version’s notice on **future runs** too. Approval
+to ship a reviewed candidate is not permission to change its policy.
 
 If no choice is required and there is no recommended setting change, it is also
 acceptable to say only that Simple Changes improved behind the scenes and ask
 whether the user wants the short summary, expanded walkthrough, or full release
 notes. Do not manufacture a settings decision.
 
-After the user reviews, accepts, or defers the update, record that exact choice:
+After explicit approval to save a disposition, record that exact choice:
 
 ```sh
 simple-changes acknowledge-update \
@@ -94,8 +101,9 @@ simple-changes acknowledge-update \
 ```
 
 Do not record a disposition because the notice was merely prepared or shown.
-Resume the original request after the acknowledgement succeeds. A later
-guidance version may cause one new prompt.
+Rerun initialization after saving. Recheck any affected candidate or trust
+before resuming; push, review, CI, and companion checks still apply. A later
+meaningful version prompts again.
 
 The acknowledgement edits only the `guidance` disposition and version in the
 saved policy file. Every other byte stays as written, including consequential

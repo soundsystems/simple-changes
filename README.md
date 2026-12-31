@@ -1,5 +1,7 @@
 # Simple Changes
 
+By [Sound Systems](https://sndsys.co)
+
 **Keep working. Merge when ready.**
 
 Simple Changes is an open-source, agent-neutral skill that turns ready work in a
@@ -24,7 +26,7 @@ Skills CLI commands below therefore use the mirror; the installed tree is byte-i
 either way.
 
 For the standalone CLI, check availability with
-`pnpm view simple-changes@0.54.0 version repository.url`. Confirm the
+`pnpm view simple-changes@0.55.0 version repository.url`. Confirm the
 Sound Systems GitLab repository and release before installing. If the registry
 has no matching release, use the tagged source. A Git tag alone does not
 confirm package publication. Installing the CLI does not update local skill
@@ -33,7 +35,7 @@ copies or project forks.
 Clone the canonical repository, then from its root:
 
 ```sh
-git clone --branch v0.54.0 https://gitlab.com/soundsystems/simple-changes.git
+git clone --branch v0.55.0 https://gitlab.com/soundsystems/simple-changes.git
 cd simple-changes
 bun install
 bun run simple-changes initialize --mode sync
@@ -101,6 +103,13 @@ after checking the original process and all children have stopped. An incomplete
 reservation requires inspection. Existing independent checkouts still use
 `worktree claim`. A coordination adapter name alone grants no authorship.
 Use `loop status --worktree-preflight` for an early inventory check.
+For low disk space or failed file creation, use `simple-changes doctor --repo PATH`.
+It reports Git object-store counts and local volume capacity (free bytes and,
+where supported, file slots) for the requested checkout, shared Git/object
+directories, temp and agent scratch roots. It does not diagnose every
+destination, enforce a quota, delete files, or run maintenance. Investigate
+other affected volumes separately; keep temporary Git files while any operation
+may be using them.
 For a handoff that must preserve every unreleased claim, add `--preserve-claims`
 to `loop finalize`. An unreleased claim stops finalization before cleanup and
 keeps the controller active. A reason alone does not protect a claim.
@@ -260,6 +269,16 @@ tooling/simple-changes/check-fork-sync.sh \
   receipt says why it stayed.
 - Builds a deterministic preview plan for stable work and validates path
   conservation, authority, and closed JSON schemas.
+- For one clean, actively claimed linked checkout, `preview committed`
+  compares the exact reviewed head with its single parent, the pinned target.
+  Pass full lowercase commit IDs and a full target ref (for example,
+  `refs/remotes/origin/main`). The primary must be at that base. The report
+  separates committed review paths from preserved local edits and stops on
+  overlap, drift or policy changes. Only unstaged, equivalent JSON without
+  trust requirements is treated as formatting. This local check does not
+  fetch, verify approval, or authorize delivery. Its output is **not** a
+  shipment plan: never feed it to `loop record-scope`. If the controller
+  cannot preserve unrelated work, stop and report that blocker.
 - Classifies database and data-system changes without prescribing a provider,
   ORM, query language, or migration tool.
 - Audits proposal Markdown, including accidentally escaped newlines outside
@@ -335,8 +354,11 @@ simple-changes setup [--finish review|integrate|ship]
 simple-changes acknowledge-update --guidance-decision accepted|reviewed|deferred
   [--agent-id ID] [--json] [--repo PATH]
 simple-changes inventory [--json] [--repo PATH]
+simple-changes doctor [--json] [--repo PATH]
 simple-changes status [--all [--root DIR ...]] [--json] [--repo PATH]
 simple-changes preview [--json] [--repo PATH] [--settle-ms N]
+simple-changes preview committed --worktree PATH --claim-id ID --head SHA
+  --target FULL_REF --base SHA [--json] [--repo PATH] [--settle-ms N]
 simple-changes report refusals [--json] [--repo PATH]
 simple-changes report friction [issue CAUSE|fix CAUSE|decline] [--run-id ID|--receipt PATH] [--json] [--repo PATH]
 simple-changes remote-inventory build --pages PAGES_FILE

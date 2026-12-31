@@ -928,6 +928,47 @@ describe("Simple Changes skill contract", () => {
     );
   });
 
+  test("schedules costly checks without carrying proof across heads", async () => {
+    const text = (await readFile(reviewAndMergePath, "utf8")).replace(
+      /\s+/g,
+      " "
+    );
+    const policy = (
+      await readFile(
+        new URL("../../../CONTRIBUTING.md", import.meta.url),
+        "utf8"
+      )
+    ).replace(/\s+/g, " ");
+    expect(policy).toContain("draft may open after focused checks");
+    expect(policy).toContain("lists what passed and what remains unverified");
+    expect(policy).toContain(
+      "Before requesting review or marking a proposal ready"
+    );
+    expect(policy).toContain("valid receipt for that exact commit");
+    expect(policy).toContain("A draft is never permission to merge");
+    expect(policy).not.toContain(
+      "Run `bun run check` before opening a change proposal"
+    );
+    const scenarios = [
+      ["ready notes", "Prepare them together"],
+      ["pre-proposal check", "Never skip a required pre-proposal check"],
+      ["new GitLab proposal", "queue the draft first if permitted"],
+      ["running job", "already verified before starting a second copy"],
+      ["reused proof", "identical commit, required inputs and environment"],
+      ["changed commit", "A changed head still needs fresh review"],
+      ["new proposal, same commit", "refresh provider inventory and approvals"],
+      ["linked checkouts", "check the Git common directory"],
+      ["late README edit", "get new exact-head proof when required"],
+      ["advanced target", "invalidate stale target-bound evidence"],
+      ["late fix", "corrected candidate before shipment"],
+      ["late credit", "name the next already-required run"],
+      ["no planned run", "ask whether to run separately or defer"],
+    ] as const;
+    for (const [scenario, rule] of scenarios) {
+      expect(text, scenario).toContain(rule);
+    }
+  });
+
   test("Queue mode reports every discovered deferred unit", async () => {
     const source = await readFile(skillPath, "utf8");
     const normalizedSource = source.replace(/\s+/g, " ");

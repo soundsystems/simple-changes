@@ -3,7 +3,7 @@
   "distribution": "skill-repository",
   "guidance": {
     "backfillStatus": "not-applicable",
-    "version": 26
+    "version": 33
   },
   "developerChangelog": "required",
   "signatures": "agent-and-timestamp",

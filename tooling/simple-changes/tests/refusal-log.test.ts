@@ -2253,6 +2253,8 @@ describe("report refusals", () => {
     );
     const usage = cli(["report", "--repo", repository.root]);
     expect(usage.exitCode).toBe(EXIT_CODES.usage);
-    expect(usage.stderr).toBe("simple-changes: report requires refusals\n");
+    expect(usage.stderr).toBe(
+      "simple-changes: report requires refusals or friction\n"
+    );
   });
 });

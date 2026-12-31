@@ -338,6 +338,7 @@ simple-changes inventory [--json] [--repo PATH]
 simple-changes status [--all [--root DIR ...]] [--json] [--repo PATH]
 simple-changes preview [--json] [--repo PATH] [--settle-ms N]
 simple-changes report refusals [--json] [--repo PATH]
+simple-changes report friction [issue CAUSE|fix CAUSE|decline] [--run-id ID|--receipt PATH] [--json] [--repo PATH]
 simple-changes remote-inventory build --pages PAGES_FILE
   [--opening-remote-inventory FILE [--decisions FILE]] [--output FILE] [--json]
 simple-changes loop start --mode MODE --agent-id ID [--changelog-required]
@@ -514,6 +515,11 @@ by command; `--json` prints the same counts as JSON. The
 [refusal log](skills/simple-changes/references/setup-and-policy.md#refusal-log)
 section says what each guard ID means, which commands never log, the size
 cap, and the `refusalLog` opt-out.
+
+The read-only [friction report](skills/simple-changes/references/setup-and-policy.md#local-friction-report)
+groups recurring failures and flags contradictory adapter observations. Set
+`SIMPLE_CHANGES_FRICTION=1` for a plain-text hint on qualifying refusals.
+Drafts stay local. No agent, network request or repair starts automatically.
 
 `release-notes` renders the latest released section of the packaged Simple
 Changes `CHANGELOG.md` and omits pending `Unreleased` content and HTML comments.
@@ -749,6 +755,9 @@ commits, pushes, and records nothing. Each behaviour below reaches past an
 ordinary Git command in the current checkout, so it is listed with what
 triggers it, what it can touch, how to opt out, and the check that enforces the
 boundary. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+For claim and recovery steps, see
+[Preparing an independent checkout](#preparing-an-independent-checkout).
 
 **Claimed worktree merge hook.**
 

@@ -40,7 +40,7 @@ import { MINTED_RUN_ID_PATTERN, RUN_ID_PATTERN } from "./run-id.ts";
 // message text, file contents, environment values, or credentials are
 // recorded, and the ID comes only from the refusal site, never from the
 // message or the stack. The log is outside every strictly validated state
-// file and nothing but `report refusals` reads it. It is written only where
+// file and used only for local diagnostics. It is written only where
 // that state directory already exists, so a repository that holds no Simple
 // Changes state is left without any. Logging is best effort: every failure
 // is swallowed by the caller, and the refusal it would have recorded was
@@ -822,17 +822,18 @@ const listedGenerations = (directory: string): number[] => {
 };
 
 /**
- * Reads every generation; a line that is not a valid entry is skipped, and
- * so is a generation writers removed between its listing and its open.
+ * Reads all generations by default. Skip invalid lines and generations
+ * that writers removed between listing and opening them.
  */
 export const readRefusalLog = (
-  commonGitDirectory: string
+  commonGitDirectory: string,
+  newest = Number.POSITIVE_INFINITY
 ): RefusalLogContents => {
   const directory = join(commonGitDirectory, STATE_DIRECTORY);
   const generations: number[] = [];
   const entries: RefusalEntry[] = [];
   let skipped = 0;
-  for (const generation of listedGenerations(directory)) {
+  for (const generation of listedGenerations(directory).slice(-newest)) {
     const text = generationText(
       join(directory, refusalLogGeneration(generation))
     );

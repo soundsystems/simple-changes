@@ -396,15 +396,14 @@ inside its checkout, made repository-relative, and, for an unfinished
 `loop finalize` or `loop end`, the `blockers` kinds that stood. It never
 holds message text, file contents, environment values, credentials, or
 absolute paths, and every string passes through the same redaction as
-reported errors. The log is no state file: no command reads it but `report
-refusals`, so it never changes what a command decides, and a refusal that
-says nothing was written means no state changed.
+reported errors. Local reports and an opt-in friction hint read it.
+It never changes what a command decides or grants authority.
 
 - **Never logged:** a command that only displays, checks input, or
   previews never writes, so its refusals are not logged: `preview`,
   `initialize --mode preview`, any `--dry-run`, the turn-end hook
   `loop turn-check`, `help`, `--help`, `-h`, `version`, `--version`, `-v`,
-  `status`, `inventory`, `report refusals`, `release-notes`, `validate`,
+  `status`, `inventory`, `report refusals`, `report friction`, `release-notes`, `validate`,
   `verify-markdown`, `skill check`, `branch audit`, `negotiate-changelog`,
   `permissions bundle`, `migration decision`, `proposal audit`,
   `proposal-signatures`, `release-gate`, `release-delivery`, `paired-mobile`,
@@ -468,6 +467,54 @@ says nothing was written means no state changed.
 generation, oldest first, and prints counts by guard ID, by finalization
 blocker, and by command, each with its latest time, the generations it read,
 and whether logging is on.
+
+### Local friction report
+
+Set `SIMPLE_CHANGES_FRICTION=1` for an optional one-line hint in plain
+text when a recorded failure first crosses the threshold in the same run
+(or among unscoped failures). It only reads local evidence after a qualifying
+refusal. JSON, exit codes, lock handling and approval checks stay unchanged.
+
+When the current runtime lists `report friction` in help, check once at a
+blocked handoff for repeated lock waits or settings read-back failures.
+Run `simple-changes report friction --json` with `--run-id` for a known run.
+It reads the two newest local log generations if logging is enabled. Three
+episodes of the same cause within one run (or unscoped) in the last 30
+minutes qualify, counting retries
+less than a minute from the last counted episode together. A possible stall
+does not establish a bug. Never retry to reach a threshold.
+
+For a contradictory result, an adapter can instead pass `--receipt PATH`
+for a private regular JSON file (16 KiB, 64 events maximum). Use only
+machine observations of the same action. Never infer them from messages.
+Version 1 accepts exactly `schemaVersion`, `events` and optionally `seen`
+(cause names already offered). Each event has a UTC millisecond `at` timestamp
+and one known pair of `condition` and `outcome`. A single contradictory pair
+in the same window qualifies. The following pairs describe possible defects.
+
+- `verified-transfer-unchanged` with `completed-checks-restarted` (same base,
+  candidate tree and still-applicable review evidence, not new host checks)
+- `preserve-only` with `publish-approval-required`
+- `windows-glab-probed` with `resolver-missed`
+- `dirty-primary-excluded` with `blocked-as-in-scope`
+- `relay-exact-verified` with `adapter-rejected`
+- `run-only-optional-deferred` with `saved-ack-required`
+
+A successful native probe or independent verification must already exist.
+A receipt can never prove approval. Keep every gate in force. Expected checks,
+ordinary dirty state, permission errors and transient network failures do
+not warrant an issue. Use private reporting for suspected security problems.
+
+Offer once per relevant cause in the conversation. “I found a possible
+tooling problem. File an issue (less usage), fix and file a draft PR (more
+usage), or skip?” Respect silence or decline. Keep prior offers in conversation
+context or pass them as `seen` in the adapter receipt. No prompt history is saved.
+Only after a choice or matching scoped authorization, append `issue CAUSE`
+or `fix CAUSE` to `report friction` with the same evidence. A cause in
+`seen` suppresses repeated offers but can still be selected explicitly if
+current evidence qualifies. Both prepare local text only. Search existing issues and proposals first, check the draft
+for privacy, and follow normal authorization, isolated author, testing,
+independent review and publication rules. Never send the log or receipt.
 
 ### Guard IDs
 

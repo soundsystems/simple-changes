@@ -495,6 +495,8 @@ Usage:
   simple-changes status [--all [--root DIR ...]] [--json] [--repo PATH]
   simple-changes preview [--json] [--repo PATH] [--settle-ms N]
   simple-changes report refusals [--json] [--repo PATH]
+  simple-changes report friction [issue CAUSE|fix CAUSE|decline]
+    [--run-id ID|--receipt PATH] [--json] [--repo PATH]
   simple-changes remote-inventory build --pages PAGES_FILE
     [--opening-remote-inventory FILE [--decisions FILE]] [--output FILE]
     [--json]
@@ -2253,9 +2255,18 @@ const relinquishedGuard = (
 
 // Read-only: it reads where refusals are logged and writes nothing, not even
 // the state directory.
-const runReport = (options: CliOptions): void => {
+const runReport = async (options: CliOptions): Promise<void> => {
+  if (options.positional[0] === "friction") {
+    const { frictionReport } = await import("./lib/friction.ts");
+    const report = frictionReport(options);
+    writeOutput(report, options.json, `${report.text}\n`);
+    return;
+  }
   if (options.positional.length !== 1 || options.positional[0] !== "refusals") {
-    throw new SimpleChangesError("report requires refusals", EXIT_CODES.usage);
+    throw new SimpleChangesError(
+      "report requires refusals or friction",
+      EXIT_CODES.usage
+    );
   }
   const location = locateRefusalLog(options.repo);
   if (location === null) {
@@ -7958,22 +7969,24 @@ const invocationHarnessFor = (
  * a guard check (`lib/refusal-commands.ts`) and the policy leaves the log
  * on. The command is named from the parser's own options, which it gives
  * even for a line whose arguments it refused, so the log and the parser
- * never read a line apart. Best effort: nothing it does or fails to do
- * reaches the output or the exit code.
+ * never read a line apart. An optional human hint follows a logged refusal.
+ * Neither logging nor diagnostics can change the exit code or JSON.
  */
-const logRefusal = (
+const logRefusal = async (
   command: string,
   line: ParsedCommandLine,
   refusal: RefusalMetadata
-): void => {
+): Promise<void> => {
   try {
     const { options } = line;
     const named = refusalCommandLine(command, options);
     if (!named.logged) {
       return;
     }
-    recordRefusal({
+    const now = new Date();
+    const outcome = recordRefusal({
       command: named.name,
+      now,
       // A line whose arguments were refused records no paths.
       paths:
         line.refusal === null
@@ -7989,6 +8002,19 @@ const logRefusal = (
       runId: options.runId ?? null,
       version: VERSION,
     });
+    if (
+      outcome === "recorded" &&
+      !options.json &&
+      process.env.SIMPLE_CHANGES_FRICTION === "1" &&
+      (refusal.guard === "state-lock-wait-ended" ||
+        refusal.guard === "policy-verify-failed")
+    ) {
+      const { frictionHint } = await import("./lib/friction.ts");
+      const hint = frictionHint(options.repo, refusal.guard, now);
+      if (hint) {
+        process.stderr.write(hint);
+      }
+    }
   } catch {
     // The refusal is already reported; a log it could not reach changes nothing.
   }
@@ -8072,7 +8098,7 @@ const dispatchCommand = async (
       await runPreview(options);
       return EXIT_CODES.success;
     case "report":
-      runReport(options);
+      await runReport(options);
       return EXIT_CODES.success;
     case "loop":
       await (options.positional[0] === "turn-check"
@@ -8411,7 +8437,7 @@ export const runCli = async (args: string[]): Promise<number> => {
     if (typeof result === "number") {
       return result;
     }
-    logRefusal(command, line, result);
+    await logRefusal(command, line, result);
     return result.exitCode;
   } catch (error) {
     const exitCode =
@@ -8435,7 +8461,7 @@ export const runCli = async (args: string[]): Promise<number> => {
       line !== null &&
       process.env.SIMPLE_CHANGES_HOST_RESTRICTION === undefined
     ) {
-      logRefusal(command, line, error);
+      await logRefusal(command, line, error);
     }
     return exitCode;
   }

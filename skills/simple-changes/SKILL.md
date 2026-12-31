@@ -179,6 +179,10 @@ update the checkout, before integrating or shipping. When it reports
 
 ## Communicate
 
+At a repeated stall or a structured contradiction, check the
+[local friction report](references/setup-and-policy.md#local-friction-report)
+once if supported. Offer only relevant new causes. Never bypass a guard.
+
 Default every user-facing message to plain language. Lead with what happened,
 what it means for the user, and what happens next. Keep most progress updates
 to one to three short sentences. Say each thing once, ask only what the user

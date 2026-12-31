@@ -88,6 +88,7 @@ export const REFUSAL_COMMANDS = {
   "release-notes": "read-only",
   "release-tag": "writes",
   "remote-inventory build": "writes",
+  "report friction": "read-only",
   "report refusals": "read-only",
   "review-loop-rule refresh": "writes",
   "reviewer room": "read-only",

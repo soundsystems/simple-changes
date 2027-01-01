@@ -211,6 +211,16 @@ export const buildPreviewPlan = (
   ) {
     warnings.push("The canonical primary checkout changed between snapshots.");
   }
+  if (
+    current.worktrees.length > 1 &&
+    units.some(
+      (unit) => unit.sourceWorktree === current.repository.primaryCheckout
+    )
+  ) {
+    warnings.push(
+      "This preview includes uncommitted changes from the primary checkout. It does not select committed work or check for overlap. Before recording scope, compare the reviewed head with the current target, including both sides of renames. Stop if paths overlap or scope is unclear. Explicitly preserve unrelated edits."
+    );
+  }
   const plan: ChangePlan = {
     baselineDigest: opening.baselineDigest,
     exclusions: [],

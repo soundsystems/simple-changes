@@ -37,6 +37,7 @@ export const renderPlan = (plan: ChangePlan): string => {
     lines.push(
       "",
       `- ${unit.title}`,
+      `  Source: ${unit.sourceWorktree}`,
       `  Outcome: ${unit.outcome}`,
       `  Paths: ${unit.paths.join(", ")}`,
       `  Checks: ${unit.checks.join(", ")}`

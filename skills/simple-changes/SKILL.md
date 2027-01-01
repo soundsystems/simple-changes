@@ -4,7 +4,7 @@ description: Use when a user asks to sync with remote main, package, queue, publ
 license: Apache-2.0
 compatibility: Requires Git and Bun 1.2 or later
 metadata:
-  version: "0.54.0"
+  version: "0.55.0"
 ---
 
 # Simple Changes
@@ -34,23 +34,23 @@ stable unit, including clean branches and separate worktrees.
 
 ## Core workflow
 
-1. Read repository instructions and [setup and policy](references/setup-and-policy.md).
-2. Initialize, resolve companion notices, capture the primary
-   checkout and complete GitLab opening remote inventory when
-   applicable, then start the required controller lease with that evidence.
+1. Read repo instructions and [setup and policy](references/setup-and-policy.md).
+2. Initialize, resolve companion notices, capture the primary checkout and,
+   for GitLab, complete opening remote inventory. Start the controller lease
+   with that evidence.
    See [initialize](#initialize-before-mutation) and
    [the lease](#hold-one-controller-lease).
 3. Refresh the intended target before diff-derived decisions. Preserve dirty,
    conflicted, detached, mid-operation, active, and unclaimed state.
 4. Group stable work by outcome, dependency, data boundary, ownership, and
-   parity. For work that can affect separately released installed clients,
-   record the installed-client compatibility result from
+   parity. For changes that can affect separately released clients, record
+   installed-client compatibility under
    [high-risk actions](references/migrations-and-high-risk-actions.md). Every
    path belongs to one unit or an explicit preserved set. Before reapplying an
    old local branch, run `branch audit` per
    [replacement lineage](references/replacement-lineage.md).
-5. Run repository-native checks. Separate pre-existing failures from new
-   ones. Fix and recheck new failures.
+5. Run repository-native checks. Distinguish pre-existing failures. Fix and
+   recheck new ones.
 6. Coordinate changelog ownership without authoring release text. Negotiate
    supported versions and features from the provider's declared marker when
    present, and accept only current locally validated receipts.
@@ -68,8 +68,8 @@ stable unit, including clean branches and separate worktrees.
    loop is incomplete when the live revision differs from the latest canonical
    target revision. Tag only per
    [release tags](references/changelog-coordination.md#release-tags).
-10. Run final local/provider inventory and clean only proven objects. For a target
-    GitLab remote, complete the remote-branch reconciliation gate across every
+10. Run final local/provider inventory and clean only proven objects. For
+    GitLab targets, complete the remote-branch reconciliation gate across every
     paginated branch before completion. Delete proven-obsolete remote branches
     only after exact evidence; preserve uncertainty.
 11. Restore the exact original primary checkout clean at the refreshed target,
@@ -169,17 +169,21 @@ with the private digest-bound local trust receipt described in
 is unsafe.
 
 When initialization reports `turnEndGuard` as not installed or outdated, offer
-once to install it with its `installCommand` when it has one: a harness Stop hook that blocks
-ending a turn while this session still controls an active run. It is persistent
+once to install it with its `installCommand` if present: a Stop hook blocking
+turn end while this session controls an active run. It is persistent
 harness configuration, so ask first; declining changes nothing. When it reports
-`runtimeFreshness` as `behind-target`, run the target branch's newer copy, or
-update the checkout, before integrating or shipping. When it reports
+`runtimeFreshness` as `behind-target`, use the newer target copy or update the
+checkout before integrating or shipping. When it reports
 `scratchFileRule` or `reviewLoopRule` as `stale`, offer once to run its
 `refreshCommand`.
 
 ## Communicate
 
-Default every user-facing message to plain language. Lead with what happened,
+On recurring stalls or structured contradictions, check the
+[local friction report](references/setup-and-policy.md#local-friction-report)
+once if supported. Offer only relevant new causes. Never bypass a guard.
+
+Default to plain language. Lead with what happened,
 what it means for the user, and what happens next. Keep most progress updates
 to one to three short sentences. Say each thing once, ask only what the user
 must decide, and let a pending decision block only its own unit. Under
@@ -191,11 +195,11 @@ mutation, send a concise pre-ship brief in the same assistant turn. State scope,
 checks, proposal/merge/release/deploy path, consequential boundaries, and
 preserved work. Explain that this is an interruption window rather than a
 permission gate when authority already covers the run.
-When a Ship run opens with any local changes, generate one non-mutating preview
-plan from the current inventory, record it with
+When Ship opens with local changes, generate one non-mutating preview plan from
+the current inventory, record it with
 `loop record-scope --receipt <change-plan.json>`, and present the returned
 pre-ship scope before any `loop guard` or `loop exec`.
-When permission is still required, inventory every unresolved boundary already
+When permission is needed, inventory every unresolved boundary already
 knowable from the validated plan and present them together in one exact-target
 checklist the user can approve whole, decline whole, or by named item. It
 never covers unknown future actions; ask again only for a newly discovered
@@ -219,9 +223,8 @@ When an active loop assigns a new author into that same integration unit, run
 `simple-changes prepare-agent` before edits. Use `worktree prepare` or immediately
 `worktree claim` an independent checkout. A claim is the lock:
 while it is active, no controller packages, merges, or cleans that checkout.
-After registration,
-both run-prepared and independently claimed authors edit, generate, format,
-test, stage, and commit normally and concurrently in their own
+After registration, both run-prepared and independently claimed authors edit,
+generate, format, test, stage, and commit normally and concurrently in their own
 worktrees and branches. Run only shared integration mutations through `loop
 exec`. Use `loop guard` only for
 external provider calls and verify immediately. Before merge,
@@ -233,19 +236,17 @@ only on a passing result. After review and integration settle, record one exact
 `loop draft-outcome`, before completion. A busy lock blocks only the named
 short integration operation, never unrelated authors, whose `workdir` waits.
 
-When scheduling and the host allow parallel authoring, delegate independent
-units per
+When scheduling and host allow, delegate independent units per
 [parallel agents](references/inventory-and-concurrency.md#parallel-agents):
 the controller prepares every agent's worktree with `prepare-agent`, and the
 controller alone pushes, merges, and finalizes.
 
-Before every
-terminal assistant response after a loop has started, including a blocked or
-failed handoff, run `loop finalize --reason "<why the turn ends>" --json`, then
+Before every terminal assistant response after a loop has started, including
+a blocked or failed handoff, run `loop finalize --reason "<why the turn ends>" --json`, then
 `loop status --json` and verify
 that your controller is released or relinquished. When the turn ends on a
-question the run needs answered, such as a migration, deployment, or cleanup
-approval, add `--awaiting-user "<question>"` once per question: the run pauses,
+required question (e.g. migration, deployment, or cleanup approval), add
+`--awaiting-user "<question>"` once per question: the run pauses,
 records the questions, exits zero, and resumes with `loop start --mode resume`
 after the answer. A nonzero exit alone does not
 prove release; if state cannot be written, report that exact blocker. If

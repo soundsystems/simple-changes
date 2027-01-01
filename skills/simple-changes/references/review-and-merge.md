@@ -383,6 +383,39 @@ independence rule above is decided by executor identity, not by signatures.
 
 ## Ordered parallel check preparation
 
+### Avoid redundant full runs
+
+Before expensive checks, inventory approved, ready changes for the same
+outcome, including documentation and release notes. Prepare them together
+where the existing scope, ownership and policy allow. Do not combine
+unrelated work to save a run. Use focused checks during editing. Never
+skip a required pre-proposal check. When the provider requires an opening
+inventory of existing proposals, queue the draft first if permitted, then
+refresh inventory before the Ship run. Do not widen frozen scope.
+
+For the same candidate, check whether the required run is in progress or
+already verified before starting a second copy. Reuse only if the repository
+accepts that proof for the identical commit, required inputs and environment,
+and the evidence is current. Never relabel an earlier result. A changed head
+still needs fresh review and every check required for that revision.
+
+Keep commit evidence separate from provider and integration evidence:
+- New MR, same head: refresh provider inventory and approvals. Where
+  repository policy shares receipts across linked worktrees, check the Git
+  common directory. A new MR alone does not invalidate commit-only checks.
+- New head, even a README credit: get new exact-head proof when required.
+- Target advanced: revalidate against the new target and invalidate stale
+  target-bound evidence. Repeat full qualification if the candidate changes
+  or required proof no longer applies. Never reuse a stale merge result.
+
+If work arrives mid-run, distinguish release blockers from polish. A defect
+that changes correctness, safety or release accuracy needs a corrected
+candidate before shipment. For optional polish, preserve it separately and
+name the next already-required run that will include it. If there is none,
+tell the owner and ask whether to run separately or defer. Never silently
+defer required scope or mark pending work shipped. Do not cancel another
+owner's checks or create a second controller.
+
 Order independently reviewed changes before starting bounded parallel CI
 preparation. Review and live holds still apply to each unit. Check
 preparation does not authorize a merge. Actual integration remains serialized

@@ -875,6 +875,14 @@ const registeredBranchViolations = (
   return violations;
 };
 
+const replacementClaimHeadDrift = (
+  registered: LoopWorktreeLease,
+  worktree: WorktreeInventory
+): string =>
+  worktree.headSha === registered.baselineHeadSha
+    ? ""
+    : ` Recorded HEAD ${registered.baselineHeadSha ?? "(unknown)"} now differs from ${worktree.headSha ?? "(unknown)"}.`;
+
 const staleConcurrentClaimCause = (
   registered: LoopWorktreeLease,
   worktree: WorktreeInventory,
@@ -882,7 +890,8 @@ const staleConcurrentClaimCause = (
 ): string => {
   const claimId = registered.claimId ?? "(none)";
   if (liveClaim && liveClaim.claimId !== registered.claimId) {
-    return `This concurrent author worktree is now held by claim ${liveClaim.claimId} of ${liveClaim.owner.agentId}, not by its registered claim ${claimId}.`;
+    const drift = replacementClaimHeadDrift(registered, worktree);
+    return `This concurrent author worktree is now held by claim ${liveClaim.claimId} of ${liveClaim.owner.agentId}, not by its registered claim ${claimId}.${drift} A replacement claim is not by itself proof of unchanged work.`;
   }
   if (linkedClaim?.state === "released") {
     const reason = linkedClaim.releaseReason ?? "unrecorded";
@@ -1109,22 +1118,51 @@ const unregisteredWorktreeViolations = (
   ];
 };
 
-const isDetachedNonBlockingReview = (
+const detachedReviewBlocker = (
   lease: LoopLease,
   worktree: WorktreeInventory,
   target: string | null,
   unregistered: boolean
-): boolean =>
-  Boolean(
-    target &&
-      unregistered &&
-      !worktree.branch &&
-      !worktree.isPrimary &&
-      (worktree.headSha === target ||
-        boundedLateCommitPaths(lease, worktree, target) !== null) &&
-      !pauseBlocker(worktree) &&
-      provenCleanWorktree(worktree)
-  );
+): string | null => {
+  if (!(target && unregistered && !worktree.branch && !worktree.isPrimary)) {
+    return "Only unregistered detached checkouts without a live claim qualify for the late-review exception.";
+  }
+  if (worktree.headSha !== target) {
+    let reason = "Could not prove independent committed paths.";
+    if (
+      boundedLateCommitPaths(lease, worktree, target, (cause) => {
+        reason = cause;
+      }) === null
+    ) {
+      return reason;
+    }
+  }
+  const blocker = pauseBlocker(worktree);
+  if (blocker) {
+    return `Checkout cannot be proven ready for inspection (${blocker}).`;
+  }
+  return provenCleanWorktree(worktree)
+    ? null
+    : "Checkout is not proven clean; inspect its local changes with its owner.";
+};
+
+const preservedChangeMessage = (
+  registered: LoopWorktreeLease,
+  worktree: WorktreeInventory
+): string => {
+  const parts = [
+    ...(registered.baselineHeadSha === worktree.headSha
+      ? []
+      : [
+          `HEAD: ${registered.baselineHeadSha ?? "(unknown)"} → ${worktree.headSha ?? "(unknown)"}.`,
+        ]),
+    ...(registered.baselineChangeDigest === worktree.changeDigest
+      ? []
+      : ["Local change digest changed."]),
+  ];
+  return `A baseline worktree changed after loop start. ${parts.join(" ")} Its exact path and current status digest need a recorded user-approved override before integration continues. Inspect the changed checkout with its owner; use loop status for the applicable recovery command rather than retrying the merge unchanged.`;
+};
+
 const currentWorktreeViolations = (
   lease: LoopLease,
   worktree: WorktreeInventory,
@@ -1160,8 +1198,7 @@ const currentWorktreeViolations = (
       changeDigest: worktree.changeDigest,
       code: "preserved-worktree-changed",
       headSha: worktree.headSha,
-      message:
-        "A baseline worktree changed after loop start. Its exact path and current status digest need a recorded user-approved override before integration continues.",
+      message: preservedChangeMessage(registered, worktree),
       path: worktree.path,
     });
   }
@@ -1285,6 +1322,28 @@ const bindingViolations = (
   return violations;
 };
 
+const withDetachedReviewDetail = (
+  violations: LoopViolation[],
+  target: string | null,
+  worktree: WorktreeInventory,
+  blocker: string
+): LoopViolation[] => {
+  if (!target || worktree.branch) {
+    return violations;
+  }
+  return violations.map((violation) =>
+    violation.code === "unregistered-worktree"
+      ? {
+          ...violation,
+          message: `${violation.message} ${blocker} Preserve the checkout and resolve its exact state with its owner before retrying.`,
+        }
+      : violation
+  );
+};
+
+const missingPreservedMessage = (registered: LoopWorktreeLease): string =>
+  `A baseline worktree disappeared after loop start. Its recorded HEAD was ${registered.baselineHeadSha ?? "(unknown)"} on ${registered.branch ?? "(detached)"}. The loop cannot assume that deletion was safe. Verify the recorded commit is still reachable and ownership has been resolved, then request approval for loop retire-absent-worktree; otherwise recover the missing work. A retry alone does not restore it.`;
+
 const verificationAgainst = (
   lease: LoopLease,
   inventory: RepositoryInventory
@@ -1333,39 +1392,44 @@ const verificationAgainst = (
     const registered = registeredByPath.get(worktree.path);
     // A clean detached inspection at the exact target has zero branch, file,
     // or migration delta. Its checkout is not adopted and is never cleaned.
-    if (
-      isDetachedNonBlockingReview(
-        lease,
-        worktree,
-        reviewTarget,
-        !(
-          registered ||
-          preparationByPath.has(worktree.path) ||
-          coordination.claims.some(
-            (claim) =>
-              claim.path === worktree.path &&
-              claim.state !== "released" &&
-              claim.state !== "stale"
-          )
+    const reviewBlocker = detachedReviewBlocker(
+      lease,
+      worktree,
+      reviewTarget,
+      !(
+        registered ||
+        preparationByPath.has(worktree.path) ||
+        coordination.claims.some(
+          (claim) =>
+            claim.path === worktree.path &&
+            claim.state !== "released" &&
+            claim.state !== "stale"
         )
       )
-    ) {
+    );
+    if (reviewBlocker === null) {
       nonBlockingReviewCheckouts.push(worktree.path);
       continue;
     }
-    violations.push(
-      ...currentWorktreeViolations(
+    const current = currentWorktreeViolations(
+      lease,
+      worktree,
+      registered,
+      preparationByPath.get(worktree.path),
+      claimContextFor(
         lease,
+        coordination,
         worktree,
         registered,
-        preparationByPath.get(worktree.path),
-        claimContextFor(
-          lease,
-          coordination,
-          worktree,
-          registered,
-          concurrentClaim
-        )
+        concurrentClaim
+      )
+    );
+    violations.push(
+      ...withDetachedReviewDetail(
+        current,
+        reviewTarget,
+        worktree,
+        reviewBlocker
       )
     );
   }
@@ -1390,8 +1454,7 @@ const verificationAgainst = (
         changeDigest: null,
         code: "missing-preserved-worktree",
         headSha: null,
-        message:
-          "A baseline worktree disappeared after loop start. The loop cannot assume that deletion was safe.",
+        message: missingPreservedMessage(registered),
         path: registered.path,
       });
     }

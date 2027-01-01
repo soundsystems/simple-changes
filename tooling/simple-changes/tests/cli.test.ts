@@ -26,7 +26,10 @@ import {
 } from "../../../skills/simple-changes/scripts/lib/schema.ts";
 import { refreshScratchFileRule } from "../../../skills/simple-changes/scripts/lib/scratch-file-rule.ts";
 import { locateWorkDirectoryRepository } from "../../../skills/simple-changes/scripts/lib/work-directory.ts";
-import { worktreeCoordinationPath } from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
+import {
+  claimWorktree,
+  worktreeCoordinationPath,
+} from "../../../skills/simple-changes/scripts/lib/worktree-coordination.ts";
 import { resolveTestTimeoutMs } from "../../test-timeout.ts";
 import {
   createTestRepository,
@@ -3692,6 +3695,68 @@ while (!existsSync(process.env.SIMPLE_CHANGES_TEST_RELEASE_PATH)) {
     expect(output.mutationCount).toBe(0);
     expect(output.units).toHaveLength(1);
   });
+
+  test.each(["local-only.txt", "ui.txt"])(
+    "warns about primary edits (%s) without selecting a clean claimed branch",
+    (localPath) => {
+      const fixture = createTestRepository();
+      repositories.push(fixture);
+      const policy = ".simple-changes.json";
+      writeFixture(fixture.root, policy, JSON.stringify(DEFAULT_POLICY));
+      git(fixture.root, ["add", policy]);
+      git(fixture.root, ["commit", "-m", "Save policy"]);
+      git(fixture.root, ["branch", "sibling"]);
+      const author = resolve(fixture.base, "author");
+      git(fixture.root, ["worktree", "add", "-b", "feature", author]);
+      writeFixture(author, "ui.txt", "committed feature\n");
+      git(author, ["add", "ui.txt"]);
+      git(author, ["commit", "-m", "Change UI"]);
+      claimWorktree(fixture.root, "author", author, "test");
+      writeFixture(
+        fixture.root,
+        policy,
+        JSON.stringify(DEFAULT_POLICY, null, 2)
+      );
+      writeFixture(fixture.root, localPath, "local work\n");
+      const snapshot = () => ({
+        branches: git(fixture.root, ["show-ref", "--heads"]),
+        claims: readFileSync(
+          worktreeCoordinationPath(resolve(fixture.root, ".git"))
+        ),
+        local: readFileSync(resolve(fixture.root, localPath)),
+        policy: readFileSync(resolve(fixture.root, policy)),
+        worktrees: git(fixture.root, ["worktree", "list", "--porcelain"]),
+      });
+      const before = snapshot();
+      const args = [process.execPath, cliPath, "preview", "--repo", author];
+      const json = spawnSync([...args, "--json"]);
+      expect(json.exitCode).toBe(0);
+      const plan = JSON.parse(decoder.decode(json.stdout));
+      expect(plan).toMatchObject({
+        exclusions: [],
+        mutationCount: 0,
+        mutationsAllowed: false,
+        preserved: [],
+        units: [
+          {
+            operations: [],
+            paths: [policy, localPath],
+            sourceWorktree: fixture.root,
+          },
+        ],
+      });
+      expect(plan.units).toHaveLength(1);
+      const human = spawnSync(args);
+      expect(human.exitCode).toBe(0);
+      const text = decoder.decode(human.stdout);
+      expect(snapshot()).toEqual(before);
+      expect(plan.warnings).toHaveLength(1);
+      expect(plan.warnings[0]).toContain("does not select committed work");
+      expect(plan.warnings[0]).toContain("Stop if paths overlap");
+      expect(text).toContain(plan.warnings[0]);
+      expect(text).toContain(`Source: ${fixture.root}`);
+    }
+  );
 
   test("records and reports a comprehensive Ship scope before mutation", () => {
     const fixture = createTestRepository();

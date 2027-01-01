@@ -48,6 +48,10 @@ import { auditBranchReplacements } from "./lib/branch-audit.ts";
 import { inspectChangelogCoordination } from "./lib/changelog-coordination.ts";
 import { installClaimCommitHook } from "./lib/claimed-commit-hook.ts";
 import {
+  committedPreview,
+  validateCommittedPreviewArguments,
+} from "./lib/committed-preview.ts";
+import {
   COMMUNICATION_STYLES,
   type CommunicationStyle,
   communicationPaths,
@@ -61,7 +65,7 @@ import {
   probeCoordinationAdapter,
 } from "./lib/coordination-adapter.ts";
 import { EXIT_CODES, SimpleChangesError } from "./lib/errors.ts";
-import { classifyFailure } from "./lib/failure-kind.ts";
+import { classifyFailure, NO_SPACE } from "./lib/failure-kind.ts";
 import {
   blockerKindsByPriority,
   FINALIZE_INCOMPLETE_GUARD,
@@ -95,6 +99,7 @@ import {
   compareSnapshots,
   locateRepository,
 } from "./lib/inventory.ts";
+import { localDoctor, renderDoctor } from "./lib/local-doctor.ts";
 import {
   acceptPausedWorktreeChange,
   adoptPausedWorktree,
@@ -209,6 +214,7 @@ import {
 } from "./lib/policy.ts";
 import { runGit } from "./lib/process.ts";
 import { auditProposalBody, type ProposalAudit } from "./lib/proposal-audit.ts";
+import { draftStatus } from "./lib/proposal-draft-status.ts";
 import {
   buildProposalSignatureBlock,
   type ProposalSignatureRole,
@@ -418,7 +424,7 @@ import {
   standaloneWorktreeCleanup,
 } from "./lib/worktree-maintenance.ts";
 
-const VERSION = "0.54.0";
+const VERSION = "0.55.0";
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
 const PLAIN_SHELL_WORD_PATTERN = /^[\w./-]+$/u;
 const PACKAGE_ROOT = resolve(dirname(SCRIPT_FILE), "..");
@@ -492,9 +498,14 @@ Usage:
   simple-changes migration apply --state REVIEW_FILE --pending PENDING_FILE --apply-plan APPLY_PLAN_FILE [--json] [--repo PATH]
   simple-changes permissions bundle REQUESTS_FILE [--json]
   simple-changes inventory [--json] [--repo PATH]
+  simple-changes doctor [--json] [--repo PATH]
   simple-changes status [--all [--root DIR ...]] [--json] [--repo PATH]
   simple-changes preview [--json] [--repo PATH] [--settle-ms N]
+  simple-changes preview committed --worktree PATH --claim-id ID --head SHA
+    --target FULL_REF --base SHA [--json] [--repo PATH] [--settle-ms N]
   simple-changes report refusals [--json] [--repo PATH]
+  simple-changes report friction [issue CAUSE|fix CAUSE|decline]
+    [--run-id ID|--receipt PATH] [--json] [--repo PATH]
   simple-changes remote-inventory build --pages PAGES_FILE
     [--opening-remote-inventory FILE [--decisions FILE]] [--output FILE]
     [--json]
@@ -660,6 +671,8 @@ Usage:
     [--fork-discovery FILE] [--json] [--repo PATH]
   simple-changes proposal-signatures --agent NAME --role authored|reviewed|merged
     [--base REF --head REF] [--changelog-receipt FILE] [--json] [--repo PATH]
+  simple-changes proposal draft-status --source-branch NAME --head SHA --target REMOTE/BRANCH
+    --pages FILE [--json] [--repo PATH]
   simple-changes proposal preflight-publish --base REF --head SHA [--json] [--repo PATH]
   simple-changes proposal audit --file FILE [--template FILE] [--json]
   simple-changes proposal record-authors --proposal ID [--base SHA] [--target REF] --head SHA
@@ -2208,7 +2221,48 @@ const runInventory = (options: CliOptions): void => {
   writeOutput(inventory, options.json, renderInventory(inventory));
 };
 
-const runPreview = async (options: CliOptions): Promise<void> => {
+const runPreview = async (options: CliOptions): Promise<number> => {
+  if (
+    options.positional[0] === "committed" &&
+    options.positional.length === 1
+  ) {
+    const report = await committedPreview(
+      {
+        base: requireCliOption(options.baseRef, "--base"),
+        claimId: requireCliOption(options.claimId, "--claim-id"),
+        head: requireCliOption(options.headRef, "--head"),
+        repo: options.repo,
+        target: requireCliOption(options.targetRef, "--target"),
+        worktree: requireCliOption(options.worktreePath, "--worktree"),
+      },
+      options.settleMs
+    );
+    const text = [
+      report.warning,
+      `Review ${report.review.head} against ${report.review.target} at ${report.review.base}`,
+      `Source: ${report.review.sourceWorktree}`,
+      ...report.review.paths.map((path) => `  ${path}`),
+      ...report.preserved.map(
+        (item) => `Preserve in ${item.worktree}: ${item.paths.join(", ")}`
+      ),
+      ...report.blockers.map((reason) => `Stop: ${reason}`),
+    ];
+    writeOutput(report, options.json, `${text.join("\n")}\n`);
+    return report.blockers.length ? EXIT_CODES.unsafe : EXIT_CODES.success;
+  }
+  if (
+    options.positional.length ||
+    options.headRef ||
+    options.targetRef ||
+    options.worktreePath ||
+    options.claimId ||
+    options.baseRef
+  ) {
+    throw new SimpleChangesError(
+      "Use preview committed with --worktree, --claim-id, --head, --target and --base.",
+      EXIT_CODES.usage
+    );
+  }
   const opening = captureInventory(options.repo);
   if (options.settleMs > 0) {
     await sleep(options.settleMs);
@@ -2217,6 +2271,7 @@ const runPreview = async (options: CliOptions): Promise<void> => {
   const comparison = compareSnapshots(opening, current);
   const plan = buildPreviewPlan(opening, current, comparison);
   writeOutput(plan, options.json, renderPlan(plan));
+  return EXIT_CODES.success;
 };
 
 /**
@@ -2253,9 +2308,18 @@ const relinquishedGuard = (
 
 // Read-only: it reads where refusals are logged and writes nothing, not even
 // the state directory.
-const runReport = (options: CliOptions): void => {
+const runReport = async (options: CliOptions): Promise<void> => {
+  if (options.positional[0] === "friction") {
+    const { frictionReport } = await import("./lib/friction.ts");
+    const report = frictionReport(options);
+    writeOutput(report, options.json, `${report.text}\n`);
+    return;
+  }
   if (options.positional.length !== 1 || options.positional[0] !== "refusals") {
-    throw new SimpleChangesError("report requires refusals", EXIT_CODES.usage);
+    throw new SimpleChangesError(
+      "report requires refusals or friction",
+      EXIT_CODES.usage
+    );
   }
   const location = locateRefusalLog(options.repo);
   if (location === null) {
@@ -3226,11 +3290,11 @@ const appendCombinedUpdateChoice = (
     "Choose one:",
     actionRequired
       ? "- Resolve required choices (Recommended): Ask only the unanswered multiple-choice questions, starting with the recommended answer."
-      : "- Continue with current settings (Recommended): Acknowledge both updates without changing confirmed choices.",
+      : "- Continue with current settings (Recommended): Save each acknowledgement with its own skill without changing confirmed choices.",
     "- Short walkthrough: Show only required answers, recommended changes, and the main practical improvements.",
     "- Expanded walkthrough: Explain every intervening behavior, example, consequence, setting, and safety boundary.",
     "- View full release notes: Show the detailed owner-controlled notes for both skills.",
-    "- Decide later: Leave the update unresolved and ask again next time."
+    `- Decide later: ${status.guidanceUpdate.actionDescriptions.defer}`
   );
 };
 
@@ -4776,12 +4840,29 @@ const runProposalCommand = (options: CliOptions): CommandResult => {
     runProposalLedgerCommand(action, options);
     return EXIT_CODES.success;
   }
+  if (options.positional.length === 1 && action === "draft-status") {
+    const report = draftStatus(
+      options.repo,
+      {
+        head: requireCliOption(options.headRef, "--head"),
+        sourceBranch: requireCliOption(options.sourceBranch, "--source-branch"),
+        target: requireCliOption(options.targetRef, "--target"),
+      },
+      readJsonFile(requireCliOption(options.pagesPath, "--pages"))
+    );
+    writeOutput(
+      report,
+      options.json,
+      `${report.status}: ${report.sourceBranch} at ${report.head} (authors: ${report.authorCoverage}). Snapshot only; refresh before acting. No publication or ready transition authorized. Use --json for proposal matches.\n`
+    );
+    return EXIT_CODES.success;
+  }
   if (options.positional.length === 1 && action === "preflight-publish") {
     return runAuthorCoverage(options, true);
   }
   if (options.positional.length !== 1 || action !== "audit") {
     throw new SimpleChangesError(
-      "proposal requires audit, preflight-publish, record-authors, record-decision, record-review, or waive-coverage",
+      "proposal requires audit, draft-status, preflight-publish, record-authors, record-decision, record-review, or waive-coverage",
       EXIT_CODES.usage
     );
   }
@@ -4845,9 +4926,17 @@ const renderLoopVerification = (
     `Run: ${result.runId ?? "none"}`,
     `Manifest: ${result.ok ? "clean" : "blocked"}`,
   ];
+  for (const path of result.nonBlockingReviewCheckouts ?? []) {
+    lines.push(`- Preserved, nonblocking detached review: ${path}`);
+  }
+  for (const path of result.reachableAbsentPreserved ?? []) {
+    lines.push(
+      `- Absent preserved checkout; recorded HEAD reachable: ${path} (not retired)`
+    );
+  }
   for (const violation of result.violations) {
     lines.push(
-      `- ${violation.code}: ${violation.path} (${violation.changeDigest ?? "no digest"})`
+      `- ${violation.code}: ${violation.path} (${violation.changeDigest ?? "no digest"})\n  ${redactSecrets(violation.message)}`
     );
   }
   return `${lines.join("\n")}\n`;
@@ -5717,7 +5806,7 @@ const runLoopStart = (options: CliOptions): void => {
     );
     if (initialization.preLoopActionRequired) {
       throw new SimpleChangesError(
-        "Complete Simple Changes initialization and every required update choice before loop start.",
+        `${initialization.reason} Complete Simple Changes initialization and every required update choice before loop start.`,
         EXIT_CODES.unsafe,
         { guard: "initialization-incomplete" }
       );
@@ -7958,22 +8047,24 @@ const invocationHarnessFor = (
  * a guard check (`lib/refusal-commands.ts`) and the policy leaves the log
  * on. The command is named from the parser's own options, which it gives
  * even for a line whose arguments it refused, so the log and the parser
- * never read a line apart. Best effort: nothing it does or fails to do
- * reaches the output or the exit code.
+ * never read a line apart. An optional human hint follows a logged refusal.
+ * Neither logging nor diagnostics can change the exit code or JSON.
  */
-const logRefusal = (
+const logRefusal = async (
   command: string,
   line: ParsedCommandLine,
   refusal: RefusalMetadata
-): void => {
+): Promise<void> => {
   try {
     const { options } = line;
     const named = refusalCommandLine(command, options);
     if (!named.logged) {
       return;
     }
-    recordRefusal({
+    const now = new Date();
+    const outcome = recordRefusal({
       command: named.name,
+      now,
       // A line whose arguments were refused records no paths.
       paths:
         line.refusal === null
@@ -7989,6 +8080,19 @@ const logRefusal = (
       runId: options.runId ?? null,
       version: VERSION,
     });
+    if (
+      outcome === "recorded" &&
+      !options.json &&
+      process.env.SIMPLE_CHANGES_FRICTION === "1" &&
+      (refusal.guard === "state-lock-wait-ended" ||
+        refusal.guard === "policy-verify-failed")
+    ) {
+      const { frictionHint } = await import("./lib/friction.ts");
+      const hint = frictionHint(options.repo, refusal.guard, now);
+      if (hint) {
+        process.stderr.write(hint);
+      }
+    }
   } catch {
     // The refusal is already reported; a log it could not reach changes nothing.
   }
@@ -8043,6 +8147,11 @@ const dispatchCommand = async (
       );
       return EXIT_CODES.success;
     }
+    case "doctor": {
+      const report = withReadOnlyGit(() => localDoctor(options.repo));
+      writeOutput(report, options.json, renderDoctor(report));
+      return EXIT_CODES.success;
+    }
     case "inventory":
       runInventory(options);
       return EXIT_CODES.success;
@@ -8069,10 +8178,9 @@ const dispatchCommand = async (
       runPermissionCommand(options);
       return EXIT_CODES.success;
     case "preview":
-      await runPreview(options);
-      return EXIT_CODES.success;
+      return runPreview(options);
     case "report":
-      runReport(options);
+      await runReport(options);
       return EXIT_CODES.success;
     case "loop":
       await (options.positional[0] === "turn-check"
@@ -8300,10 +8408,9 @@ const validatePresetOptions = (
   }
 };
 
-const NO_SPACE = /\bENOSPC\b|no space left on device/iu;
 export const diskSpaceAdvice = (message: string): string =>
   NO_SPACE.test(message)
-    ? `${message} Check free disk space and run git count-objects -vH in the repository. Nothing is automatically deleted.`
+    ? `${message} Run simple-changes doctor --repo PATH for the affected repository to inspect its volume capacity and Git objects (or git count-objects -vH). If cloning a new repository failed, inspect the destination's free space and file slots separately. Nothing is automatically deleted.`
     : message;
 
 // An adapter can declare a restriction, never a grant. No TTY, session
@@ -8373,6 +8480,26 @@ const validateClaimPreservation = (command: string, options: CliOptions) => {
   }
 };
 
+const validateDoctorArguments = (
+  command: string,
+  options: CliOptions,
+  args: string[]
+): void => {
+  if (command !== "doctor" || options.help) {
+    return;
+  }
+  const allowed = new Set(["--json", "--repo"]);
+  if (
+    options.positional.length ||
+    args.some((arg) => arg.startsWith("-") && !allowed.has(arg))
+  ) {
+    throw new SimpleChangesError(
+      "Use doctor [--json] [--repo PATH] for a read-only report.",
+      EXIT_CODES.usage
+    );
+  }
+};
+
 export const runCli = async (args: string[]): Promise<number> => {
   const [command = "help", ...rest] = args;
   let line: ParsedCommandLine | null = null;
@@ -8386,7 +8513,9 @@ export const runCli = async (args: string[]): Promise<number> => {
     if (line.refusal !== null) {
       throw line.refusal;
     }
+    validateCommittedPreviewArguments(command, line.options, rest);
     validateClaimPreservation(command, line.options);
+    validateDoctorArguments(command, line.options, rest);
     validatePresetOptions(command, line.options, rest);
     if (command === "setup-recovery") {
       const { yes, attemptId, positional } = line.options;
@@ -8411,7 +8540,7 @@ export const runCli = async (args: string[]): Promise<number> => {
     if (typeof result === "number") {
       return result;
     }
-    logRefusal(command, line, result);
+    await logRefusal(command, line, result);
     return result.exitCode;
   } catch (error) {
     const exitCode =
@@ -8435,7 +8564,7 @@ export const runCli = async (args: string[]): Promise<number> => {
       line !== null &&
       process.env.SIMPLE_CHANGES_HOST_RESTRICTION === undefined
     ) {
-      logRefusal(command, line, error);
+      await logRefusal(command, line, error);
     }
     return exitCode;
   }

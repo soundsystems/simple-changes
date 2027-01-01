@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -291,7 +292,9 @@ test("GitLab inspection and dispatch share a checkout and environment under the 
 });
 
 test("publication checks worktree fetch and push bindings before reading a proposal or branches", () => {
-  const root = mkdtempSync(join(tmpdir(), "publication-binding-"));
+  const root = realpathSync(
+    mkdtempSync(join(tmpdir(), "publication-binding-"))
+  );
   const checkout = join(root, "linked");
   const url = "https://gitlab.com/fixture/site.git";
   const other = "https://gitlab.com/fixture/other.git";

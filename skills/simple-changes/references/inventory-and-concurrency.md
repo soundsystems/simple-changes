@@ -323,7 +323,13 @@ metadata cannot be read, is waited on until the bound, and no acquisition
 starts after it. The wait covers the loop state lock
 only: once `loop record-outcome` or `worktree release --ready-receipt` holds
 it, a busy worktree coordination lock still exits 5 at once, before anything
-is written.
+is written. Busy refusals show the recorded operation, PID, host and age
+when the owner file can be read. This is acquisition evidence, not proof of
+continued ownership, elapsed work, or permission to recover. The file does not
+record an agent ID; do not infer one from the PID. If a same-host PID is absent
+and both locks remain, inspect both owner records and surviving children. If the
+original controller cannot act, report the blocked recovery to the owner instead
+of repeatedly attempting stale-lease recovery or manually removing locks.
 
 Every early end and every timeout exits 5 with the usual busy message and
 writes nothing. With `--json`, the error on stderr adds `lockWait`:

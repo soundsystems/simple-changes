@@ -43,6 +43,7 @@ import {
   isLossyName,
   locateRepository,
 } from "./inventory.ts";
+import { reportLockAt, reportLockHolder } from "./lock-diagnostics.ts";
 import { assertNoSymlinkAncestors } from "./path-safety.ts";
 import { runGit } from "./process.ts";
 import {
@@ -333,7 +334,7 @@ const lockGuidance = (directory: string, owner: LoopLockOwner | null) => {
         throwIfNoEntry: false,
       })
     ) {
-      return "The local owner PID is absent and a coordination lock also exists. Preserve both locks. Ask the original controller to inspect both owners and child processes. A different session cannot recover them by claiming its identity.";
+      return `The local owner PID is absent and a coordination lock also exists. Preserve both locks. Coordination: ${reportLockAt(join(directory, "worktree-coordination.lock"))} Ask the original controller to inspect both owners and child processes. A different session cannot recover them by claiming its identity. If the original controller is unavailable, inspect loop status --json and report blocked recovery to the owner; do not repeatedly retry stale-lease recovery or remove either lock by hand.`;
     }
   } catch {
     return "Cannot inspect the coordination lock. Check local permissions before retrying.";
@@ -354,7 +355,7 @@ const acquireStateLock = (
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       const owner = readLockOwner(commonGitDirectory);
       throw SimpleChangesError.withCause(
-        `Active-loop state is busy at the repository lock. ${lockGuidance(directory, owner)}`,
+        `Active-loop state is busy at the repository lock. ${reportLockHolder(owner)} ${lockGuidance(directory, owner)}`,
         EXIT_CODES.unsafe,
         error,
         { guard: "state-lock-busy" }
@@ -672,7 +673,8 @@ const LOCK_WAIT_ENDINGS: Record<
     `This command runs inside ${owner?.operation ?? "the owner"} itself, so waiting cannot end before it does; ${waited}. Run it after that operation returns.`,
   "owner-not-running": (owner, waited) =>
     `Its owner PID ${owner?.pid ?? "unknown"} is not running on this host, so waiting cannot free it; ${waited}. A wait never recovers a lock: follow the stale-lock rules of loop recover.`,
-  "timed-out": (_owner, waited) => `${waited}.`,
+  "timed-out": (_owner, waited) =>
+    `${waited}. Recheck the recorded holder and retry only after its operation finishes. Do not extend waits indefinitely while ownership remains unresolved.`,
 };
 
 const loopLockWaitError = (

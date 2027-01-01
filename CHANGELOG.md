@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.55.0 - 2026-12-31
+
+### Previews and drafts
+
+- See which checkout a preview covers. Use `preview committed` to compare
+  one committed change in a clean, claimed worktree with local edits you
+  want to keep. This comparison does not authorize shipment.
+- Use `proposal draft-status` with a GitLab inventory to spot existing
+  merge requests and see which commits they cover before opening another.
+- Choosing **Decide later** leaves saved settings alone and keeps the run
+  paused. It does not grant a one-time exception.
+
+### Troubleshooting
+
+- Use `report friction` to group recurring failures and draft an issue or
+  a fix plan locally. Nothing is posted or changed automatically.
+- Busy locks show the recorded host and process ID when available.
+  If a checkout changes mid-run, see what prevented the run from continuing.
+- Use `doctor` to check Git storage, available disk space and, where
+  supported, remaining file slots without deleting anything.
+
+<!-- simple-changelogs-signature agent="unreported" at="2026-12-31T21:19:53Z" -->
+
 ## 0.54.0 - 2026-12-28
 
 ### Improvements

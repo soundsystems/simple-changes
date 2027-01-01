@@ -1492,11 +1492,11 @@ export const inspectGuidanceUpdate = (
   return {
     actionDescriptions: {
       defer:
-        "Pause this update decision without changing settings; the same guidance version remains unresolved until explicitly acknowledged.",
+        "Save nothing and keep the update unresolved. Work that requires this decision stays paused.",
       "expanded-walkthrough":
         "Explain every intervening behavior, example, consequence, setting, and safety boundary.",
       "keep-current-settings":
-        "Acknowledge the update and continue with the existing confirmed choices.",
+        "Save this version’s acknowledgement in the existing policy without changing your choices.",
       "review-settings":
         "Show the short practical walkthrough: required answers, recommended changes, and the main behind-the-scenes improvements.",
       "review-with-simple-changelogs":

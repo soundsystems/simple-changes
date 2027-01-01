@@ -9,6 +9,43 @@ Contents:
 
 ## Create and audit proposals
 
+### Recover a draft and finish the handoff
+
+For each implementation unit at its first coherent commit, after an interrupted
+push or creation, and at pause or handoff, check for an existing proposal
+before opening another. With fresh GitLab remote inventory pages (including
+host, listing counts and open targets) and fetched history, run in that unit's
+checkout:
+
+```sh
+simple-changes proposal draft-status --source-branch feature/name --head FULL_SHA --target origin/main --pages FILE --json
+```
+
+This is a read-only snapshot of same-project work. It cannot establish
+permission, freshness, fork coverage, or a provider's draft flag. Exit zero
+means a report, not permission to publish, mark ready, merge or clean up.
+
+- Check `dirty`, `publishedHead`, `matches`, `history` and the observation time.
+  Reuse confirmed coverage, including renamed or stacked work. Do not change
+  another unit's proposal. Target ancestry proves containment; matching
+  patches alone do not. Resolve unknowns, conflicts, stale heads, other
+  targets, earlier closed proposals and possible squashes before proceeding.
+- For local-only work, prompt for a draft only after scope, author, secret,
+  push policy and permission checks. Never publish scratch or recovery work.
+  For an exact pushed head without an open proposal, recheck the provider
+  immediately before creating a draft, not another push. After a timeout,
+  refresh and check again. Record the unit, owner, dependencies, exact SHA,
+  outstanding changes, location and next step; if parked, state why.
+- When implementation and checks are finished, do not leave an authorized
+  draft waiting. `inspectReadyState` only signals a same-source, same-target
+  exact open head with author coverage. Re-read the provider, confirm scope,
+  ownership, body and permission, record authors and use the guarded ready
+  transition below if still draft. Verify afterward. Never duplicate an
+  already-ready request. If blocked, report the exact blocker. Draft creation
+  itself does not request review, run release CI or grant a waiver.
+
+### Publication checks
+
 Use **change proposal** as the neutral internal term. Its identity may be a
 hosted pull/merge request, a signed patch, or another provider object. Do not
 require a numeric ID, centralized API, shared namespace, or always-online host.

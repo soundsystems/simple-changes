@@ -91,8 +91,16 @@ test("diagnostics do not expose alternate paths, duplicate, partial or unsafe co
   ).toBeNull();
 });
 test("only out-of-space errors suggest read-only diagnostics", () => {
-  for (const message of ["ENOSPC: write", "fatal: No space left on device"]) {
+  for (const message of [
+    "ENOSPC: write",
+    "fatal: No space left on device",
+    "There is not enough space on the disk",
+    "disk full",
+  ]) {
     expect(diskSpaceAdvice(message)).toContain("git count-objects -vH");
+    expect(diskSpaceAdvice(message)).toContain(
+      "simple-changes doctor --repo PATH"
+    );
   }
   expect(diskSpaceAdvice("unrelated failure")).toBe("unrelated failure");
 });

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.55.0 - 2026-12-31
+
+- Keep committed previews separate from shipment plans. Require a single
+  non-merge commit directly above the pinned target and recheck the claim,
+  checkout and local edits before reporting independent paths.
+- Compare supplied GitLab inventory with local ancestry and author evidence.
+  Recheck the provider before changing draft status. A successful report
+  does not establish freshness or permission.
+- Allow focused checks for explicitly marked drafts. Batch late edits before
+  the full check. Require a valid check receipt for the exact final commit
+  before requesting review or marking a proposal ready.
+- Recheck current refusal evidence when a user selects a friction action,
+  even if the suggestion was shown earlier. Keep saved guidance decisions
+  distinct from run-only setup.
+- Report lock acquisition details and specific reasons a late commit could
+  overlap frozen work. Keep recovery rules unchanged. Collect object-store
+  and volume diagnostics on demand without running maintenance.
+
+<!-- simple-changelogs-signature agent="unreported" at="2026-12-31T21:19:53Z" -->
+
 ## 0.54.0 - 2026-12-28
 
 - Reserve new sibling checkouts outside the claim ledger, pin the source

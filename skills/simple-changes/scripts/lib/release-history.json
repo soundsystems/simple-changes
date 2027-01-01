@@ -1,4 +1,5 @@
 [
+  { "date": "2026-12-31", "guidance": 35, "version": "0.55.0" },
   { "date": "2026-12-28", "guidance": 35, "version": "0.54.0" },
   { "date": "2026-12-28", "guidance": 35, "version": "0.53.0" },
   { "date": "2026-12-28", "guidance": 35, "version": "0.52.2" },

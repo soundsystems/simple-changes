@@ -1,3 +1,6 @@
+export const NO_SPACE =
+  /\b(?:ENOSPC|no space left on device|disk full|not enough space on (?:the )?disk)\b/iu;
+
 const rules = [
   [
     "provider-rate-limit",
@@ -6,8 +9,8 @@ const rules = [
   ],
   [
     "host-storage",
-    /\b(?:ENOSPC|no space left on device|disk full)\b/iu,
-    "Check free disk space on the affected host. No cleanup was authorized.",
+    NO_SPACE,
+    "Run the read-only doctor for the affected repository and check the destination volume. No cleanup was authorized.",
   ],
   [
     "platform-permission",

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "roles": {
+    "review": {
+      "harness": "running",
+      "extensions": {
+        "capDecision": "ask"
+      }
+    }
+  },
+  "harnesses": {}
+}

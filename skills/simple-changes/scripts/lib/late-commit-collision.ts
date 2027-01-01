@@ -56,10 +56,20 @@ const singleParentEdge = (
   );
 };
 
+const pathRefusal = (path: string): string | null => {
+  if (!safePath(path)) {
+    return "A changed path has ambiguous spelling; independence is unproven.";
+  }
+  return migration.test(path)
+    ? `Potential migration ordering overlap at ${path}.`
+    : null;
+};
+
 const readEdgePaths = (
   checkout: string,
   revisions: readonly string[],
-  targetIndex: number
+  targetIndex: number,
+  refuse: (reason: string) => null
 ): Set<string> | null => {
   const paths = new Set<string>();
   let bytes = 0;
@@ -69,7 +79,9 @@ const readEdgePaths = (
     const revision = revisions[i];
     const parent = revisions[i + 1];
     if (!(revision && parent && singleParentEdge(checkout, revision, parent))) {
-      return null;
+      return refuse(
+        "First-parent history is incomplete or includes a merge; exact commit paths are not proven."
+      );
     }
     const diff = runGit(
       checkout,
@@ -92,19 +104,26 @@ const readEdgePaths = (
       bytes > 16_384 ||
       (diff.stdout !== "" && !diff.stdout.endsWith("\0"))
     ) {
-      return null;
+      return refuse(
+        "Changed-path evidence was unavailable or exceeded the bounded scan; independence is unproven."
+      );
     }
     for (const path of diff.stdout.split("\0").filter(Boolean)) {
-      if (!safePath(path) || migration.test(path)) {
-        return null;
+      const failure = pathRefusal(path);
+      if (failure) {
+        return refuse(failure);
       }
       paths.add(path);
       if (paths.size > 64) {
-        return null;
+        return refuse(
+          "More than 64 changed paths; bounded scan cannot prove independence."
+        );
       }
     }
     if (!(diff.stdout || identicalTrees(checkout, parent, revision))) {
-      return null;
+      return refuse(
+        "An empty path list could not be confirmed against the commit trees."
+      );
     }
   }
   return paths;
@@ -113,14 +132,27 @@ const readEdgePaths = (
 export const boundedLateCommitPaths = (
   lease: LoopLease,
   candidate: WorktreeInventory,
-  target: string | null
+  target: string | null,
+  onRefusal: (reason: string) => void = () => undefined
 ): string[] | null => {
+  const refuse = (reason: string): null => {
+    onRefusal(reason);
+    return null;
+  };
   const scope = lease.shipmentScope;
   const head = candidate.headSha;
   if (
-    !(target && head && scope && exactSha.test(target) && exactSha.test(head))
+    !(
+      target !== null &&
+      head &&
+      scope &&
+      exactSha.test(target) &&
+      exactSha.test(head)
+    )
   ) {
-    return null;
+    return refuse(
+      "No exact frozen target, candidate HEAD, or shipment scope to compare."
+    );
   }
   const protectedPaths = [
     ...scope.plan.units.flatMap((unit) => unit.paths),
@@ -132,7 +164,7 @@ export const boundedLateCommitPaths = (
     protectedPaths.length > 2000 ||
     protectedPaths.some((path) => !safePath(path))
   ) {
-    return null;
+    return refuse("Frozen path list is ambiguous or exceeds the bounded scan.");
   }
   // Check at most 16 first-parent steps and require the exact target on
   // that path. Do not search the whole graph for a possible merge base.
@@ -148,26 +180,28 @@ export const boundedLateCommitPaths = (
     revisions.some((revision) => !exactSha.test(revision)) ||
     !revisions.includes(target)
   ) {
-    return null;
+    return refuse(
+      "The exact target is not proven within 16 first-parent steps."
+    );
   }
   const paths = readEdgePaths(
     lease.primaryCheckout,
     revisions,
-    revisions.indexOf(target)
+    revisions.indexOf(target),
+    refuse
   );
   if (!paths) {
     return null;
   }
-  const normalized = protectedPaths.map((path) => path.toLowerCase());
-  if (
-    [...paths].some((path) => {
-      const key = path.toLowerCase();
-      return normalized.some(
-        (p) => key === p || key.startsWith(`${p}/`) || p.startsWith(`${key}/`)
-      );
-    })
-  ) {
-    return null;
+  for (const path of paths) {
+    const key = path.toLowerCase();
+    const collision = protectedPaths.find((protectedPath) => {
+      const p = protectedPath.toLowerCase();
+      return key === p || key.startsWith(`${p}/`) || p.startsWith(`${key}/`);
+    });
+    if (collision) {
+      return refuse(`Path overlap: ${path} touches frozen path ${collision}.`);
+    }
   }
   return [...paths];
 };

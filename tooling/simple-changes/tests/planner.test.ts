@@ -41,6 +41,7 @@ describe("preview planning", () => {
       current,
       compareSnapshots(opening, current)
     );
+    expect(plan.warnings).toEqual([]);
     expect(plan.units).toHaveLength(2);
     expect(() => validatePlanConservation(plan, current)).not.toThrow();
     expect(planFingerprint(plan)).toHaveLength(64);

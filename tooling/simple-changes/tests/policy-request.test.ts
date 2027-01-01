@@ -806,10 +806,12 @@ test("a saved policy blocks run-only guidance deferral without disturbing a clai
   const { root } = context.repository;
   const saved = {
     ...DEFAULT_POLICY,
+    gitPushAuthorization: "never",
     guidance: {
       disposition: "reviewed",
       version: CURRENT_GUIDANCE_VERSION - 2,
     },
+    productionDeploy: "deny",
   };
   writeFixture(root, ".simple-changes.json", `${JSON.stringify(saved)}\n`);
   git(root, ["add", ".simple-changes.json"]);
@@ -821,19 +823,29 @@ test("a saved policy blocks run-only guidance deferral without disturbing a clai
     clean: git(worktree, ["status", "--porcelain"]),
     common: git(root, ["worktree", "list", "--porcelain"]),
     kept: readFileSync(join(root, "unrelated.txt"), "utf8"),
+    loop: existsSync(activeLoopPath(context.repository)),
     policy: readFileSync(join(root, ".simple-changes.json"), "utf8"),
+    primary: git(root, ["status", "--porcelain"]),
     settings: readdirSync(context.configuration),
     source: readFileSync(join(worktree, ".simple-changes.json"), "utf8"),
   });
   const before = snapshot();
   expect(before.clean).toBe("");
   expect(before.claim).toEqual(["active"]);
-  const request = JSON.stringify({
+  expect(before.loop).toBe(false);
+  const deferred = {
     ...saved,
     guidance: { disposition: "deferred", version: CURRENT_GUIDANCE_VERSION },
+  };
+  const request = JSON.stringify(deferred);
+  const escalated = JSON.stringify({
+    ...deferred,
+    gitPushAuthorization: "configure-harness",
+    productionDeploy: "allow",
   });
   for (const args of [
     ["--policy-request", request],
+    ["--policy-request", escalated],
     ["--guidance-decision", "deferred"],
     [],
   ]) {
@@ -849,6 +861,7 @@ test("a saved policy blocks run-only guidance deferral without disturbing a clai
     ]);
     expect(result.code).toBe(0);
     expect(result.json).toMatchObject({
+      gitPushAuthorization: "never",
       guidanceUpdate: {
         currentVersion: CURRENT_GUIDANCE_VERSION,
         status: "update-available",
@@ -856,6 +869,7 @@ test("a saved policy blocks run-only guidance deferral without disturbing a clai
       mutationAllowed: false,
       policySource: "repository",
       preLoopActionRequired: true,
+      productionDeploy: "deny",
     });
     expect(result.json.reason).toContain("saved repository policy");
     expect(result.json.reason).toContain("run-only deferral");
@@ -865,4 +879,72 @@ test("a saved policy blocks run-only guidance deferral without disturbing a clai
     }
     expect(snapshot()).toEqual(before);
   }
+  const start = [
+    "loop",
+    "start",
+    "--mode",
+    "ship",
+    "--changelog-required",
+    "--repo",
+    worktree,
+  ];
+  for (const attempt of [
+    ["--agent-id", "guidance-owner", "--policy-request", request],
+    ["--agent-id", "another-controller"],
+  ]) {
+    const blocked = context.run([...start, ...attempt]);
+    expect(blocked.code).toBe(5);
+    expect(blocked.stderr).toContain("saved repository policy");
+    expect(blocked.stderr).toContain("run-only deferral");
+    expect(snapshot()).toEqual(before);
+  }
+  const stale = context.run([
+    ...start,
+    "--agent-id",
+    "guidance-owner",
+    "--policy-request",
+    JSON.stringify(saved),
+  ]);
+  expect(stale.code).toBe(2);
+  expect(stale.stderr).toContain("not the current");
+  expect(snapshot()).toEqual(before);
+});
+
+test("Decide later never implies saving a personal guidance decision", () => {
+  const current = fixture();
+  const filename = "simple-changes/preferences.json";
+  const saved = JSON.stringify({
+    ...DEFAULT_POLICY,
+    guidance: {
+      disposition: "deferred",
+      version: CURRENT_GUIDANCE_VERSION - 1,
+    },
+  });
+  writeFixture(current.configuration, filename, saved);
+  const request = JSON.stringify(DEFAULT_POLICY);
+  for (const args of [["--policy-request", request], [], []]) {
+    const result = initialize(current, "ship", args);
+    expect(result.code).toBe(0);
+    expect(result.json).toMatchObject({
+      guidanceUpdate: { status: "update-available" },
+      mutationAllowed: false,
+      policySource: "user",
+      preLoopActionRequired: true,
+    });
+    expect(result.json.reason).toContain("saved personal policy");
+    expect(readFileSync(join(current.configuration, filename), "utf8")).toBe(
+      saved
+    );
+  }
+  const notice = current.run([
+    "initialize",
+    "--mode",
+    "ship",
+    "--repo",
+    current.repository.root,
+  ]);
+  expect(notice.code).toBe(0);
+  expect(notice.stdout.split("run-only deferral")).toHaveLength(2);
+  expect(notice.stdout).toContain("Decide later: Save nothing");
+  expect(notice.stdout).toContain("Save this version’s acknowledgement");
 });
